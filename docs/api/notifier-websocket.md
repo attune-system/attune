@@ -96,7 +96,7 @@ interface Notification<P> {
 }
 ```
 
-`notification_type` is the PostgreSQL channel name. `entity_type`, `entity_id`, and `user_id` are copied from the PostgreSQL payload. `payload` is the complete PostgreSQL payload. `timestamp` is the UTC time when the notifier parsed the PostgreSQL message, not the database row's creation or update time.
+`notification_type` is the PostgreSQL channel name. `entity_type`, `entity_id`, and `user_id` are copied from the PostgreSQL payload. `payload` contains the PostgreSQL payload, subject to the connection's delivery rules. `timestamp` is the UTC time when the notifier parsed the PostgreSQL message, not the database row's creation or update time.
 
 Attune IDs are signed 64-bit integers. The wire format uses JSON numbers, so JavaScript clients must account for values above `Number.MAX_SAFE_INTEGER` if the database can reach that range.
 
@@ -137,7 +137,7 @@ Delivery checks vary by entity family:
 
 Unknown entity and notification types are denied at subscription time. Known queue/item/inquiry streams accept scoped read grants and check each concrete target before delivery. Inquiry stream admission also allows Access-token participants; each delivered target must still satisfy the persisted participant or read-grant check. These streams do not gain the Access-token baseline reads used by existing operational streams.
 
-The notifier captures roles and grants when the connection opens for dispatch filtering. Access-token frames recheck current identity and permission assignments after socket readiness, so revocation prevents queued delivery. Recorded credentials retain their separate current source and target fences; sensor subscriptions remain restricted to admitted trigger refs.
+The notifier captures roles and grants when the connection opens for dispatch filtering. Access-token frames recheck current identity and permission assignments after socket readiness, so revocation prevents queued delivery. Recorded credentials retain their separate current source and target fences and receive deferred deliveries that retain trace tags when present; sensor subscriptions remain restricted to admitted trigger refs.
 
 Sources: [`SubscriptionFilter::matches()`](../../crates/notifier/src/subscriber_manager.rs#L17-L61), [filter authorization](../../crates/notifier/src/websocket_server.rs#L405-L467), [delivery authorization](../../crates/notifier/src/websocket_server.rs#L701-L730), [filter parser](../../crates/notifier/src/websocket_server.rs#L1454-L1486).
 
@@ -189,6 +189,7 @@ interface ExecutionCreatedPayload {
   created: string;
   updated: string;
   auth_mode: "full";
+  trace_tag: string | null;
 }
 ```
 
@@ -204,6 +205,7 @@ interface CompactExecutionPayload {
   status: string;
   old_status?: string;
   auth_mode: "deferred";
+  trace_tag: string | null;
 }
 ```
 
@@ -269,26 +271,29 @@ interface EventCreatedPayload {
   has_payload: boolean;
   created: string;
   auth_mode: "full";
+  trace_tag: string | null;
 }
 ```
 
 `has_payload` reports whether the event payload column is SQL null. Fetch
-the event through the API to read its payload, source reference, or trace tag.
+the event through the API to read its payload or source reference.
 
 The compact form is:
 
 ```typescript
 interface CompactEventCreatedPayload {
+  created: string;
   entity_type: "event";
   entity_id: number;
   id: number;
   trigger_ref: string;
   rule_ref: string | null;
   auth_mode: "deferred";
+  trace_tag: string | null;
 }
 ```
 
-Sources: [current event payload function](../../migrations/20260902000002_related_notification_trace_tags.sql#L5-L41), [trigger attachment](../../migrations/20250101000004_trigger_sensor_event_rule.sql#L430-L433).
+Sources: [current event payload function](../../migrations/20261129000001_shared_notification_trace_tags.sql), [trigger attachment](../../migrations/20250101000004_trigger_sensor_event_rule.sql#L430-L433).
 
 ## Enforcement streams
 
@@ -308,17 +313,18 @@ interface EnforcementCreatedPayload {
   created: string;
   resolved_at: string | null;
   auth_mode: "full";
+  trace_tag: string | null;
 }
 ```
 
 `enforcement_status_changed` adds `old_status: string` to the full payload.
 
 The compact form keeps `entity_type`, `entity_id`, `id`, `rule`, `rule_ref`,
-`trigger_ref`, `event`, `status`, and `auth_mode: "deferred"`. It also keeps
-`old_status` for `enforcement_status_changed`. Fetch an execution or
-enforcement through the API to read its trace tag.
+`trigger_ref`, `event`, `status`, `trace_tag`, and `auth_mode: "deferred"`. It also keeps
+`old_status` for `enforcement_status_changed`. The trace tag comes from the first
+related tagged execution, or from the source event when there is no tagged execution.
 
-Sources: [current enforcement payload functions](../../migrations/20260902000002_related_notification_trace_tags.sql#L43-L159), [trigger attachments](../../migrations/20250101000004_trigger_sensor_event_rule.sql#L462-L500).
+Sources: [current enforcement payload functions](../../migrations/20261129000001_shared_notification_trace_tags.sql), [trigger attachments](../../migrations/20250101000004_trigger_sensor_event_rule.sql#L462-L500).
 
 ## Workflow execution stream
 
@@ -336,6 +342,7 @@ interface WorkflowExecutionStatusChangedPayload {
   parent: number | null;
   created: string;
   updated: string;
+  trace_tag: string | null;
 }
 ```
 
@@ -343,7 +350,7 @@ Despite the channel name, `entity_type` is `execution`, and all three ID fields 
 
 One workflow status transition emits both `execution_status_changed` and `workflow_execution_status_changed`. A client subscribed with `entity_type:execution` receives both and must deduplicate if one refresh is enough. This stream has no compact fallback.
 
-Source: [workflow execution trigger function and attachment](../../migrations/20250101000006_workflow_system.sql#L203-L231).
+Sources: [workflow execution payload](../../migrations/20261129000001_shared_notification_trace_tags.sql), [trigger attachment](../../migrations/20250101000006_workflow_system.sql#L229-L233).
 
 ## Artifact streams
 
@@ -454,6 +461,7 @@ interface WorkQueueItemCreatedPayload {
   attempt_count: number;
   created: string;
   updated: string;
+  trace_tag: string | null;
 }
 ```
 
@@ -461,10 +469,9 @@ interface WorkQueueItemCreatedPayload {
 
 `requested_by_identity` is provenance, not a notifier recipient. It does not populate the outer `user_id` and does not make a `user:<id>` filter match.
 
-Fetch queue details through the API for labels, item keys, trace tags, and
-enqueue sources. These four streams have no compact fallback.
+Fetch queue details through the API for labels, item keys, and enqueue sources. These four streams have no compact fallback.
 
-Sources: [current notification payload functions](../../migrations/20261123000002_shared_operational_notifications.sql), [work queue trigger attachments](../../migrations/20250101000012_work_queues.sql#L284-L434).
+Sources: [queue definitions](../../migrations/20261123000002_shared_operational_notifications.sql), [queue items](../../migrations/20261129000001_shared_notification_trace_tags.sql), [work queue trigger attachments](../../migrations/20250101000012_work_queues.sql#L284-L434).
 
 ## Rule lifecycle stream
 

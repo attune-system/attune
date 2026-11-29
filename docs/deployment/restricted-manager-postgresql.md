@@ -62,13 +62,13 @@ enrollment-grant changes and database binding revocation are separate controls.
 
 The restricted profile shares operational notifications on the existing
 PostgreSQL database. Managers can observe cross-pool identifiers, routing
-references, status, and the timing of activity. Treat notifications as wakeup
+references, trace tags, status, and the timing of activity. Treat notifications as wakeup
 hints and verify the underlying record through its authorized operation.
 
 Rule parameters, artifact names and progress messages, event source
-references, queue item keys, and trace tags are available through the
+references, and queue item keys are available through the
 corresponding authorized APIs. The PostgreSQL payloads retain status,
-identifiers, and numeric progress. Use API-only operation for pools that
+identifiers, and numeric progress. Supply only non-sensitive identifiers as trace tags. Use API-only operation for pools that
 require cross-pool activity privacy.
 
 Apply the shared-notification migration and update all API replicas before

@@ -26,7 +26,7 @@ async fn receive_payload(
 }
 
 #[tokio::test]
-async fn related_entity_notifications_keep_routing_and_omit_business_identifiers() {
+async fn related_entity_notifications_keep_routing_and_trace_tags_while_omitting_private_fields() {
     let pool = helpers::create_test_pool().await.expect("test pool");
     let mut listener = PgListener::connect_with(&pool)
         .await
@@ -34,6 +34,9 @@ async fn related_entity_notifications_keep_routing_and_omit_business_identifiers
     listener
         .listen_all([
             "event_created",
+            "execution_created",
+            "execution_status_changed",
+            "workflow_execution_status_changed",
             "enforcement_created",
             "enforcement_status_changed",
             "work_queue_item_created",
@@ -51,7 +54,7 @@ async fn related_entity_notifications_keep_routing_and_omit_business_identifiers
         r#"
         INSERT INTO event (trigger_ref, payload, trace_tag)
         VALUES ($1, '{}'::jsonb, $2)
-        RETURNING id
+        RETURNING id, created
         "#,
     )
     .bind(&trigger_ref)
@@ -60,23 +63,32 @@ async fn related_entity_notifications_keep_routing_and_omit_business_identifiers
     .await
     .expect("create event");
     let event_id: i64 = event.get("id");
+    let event_created: chrono::DateTime<chrono::Utc> = event.get("created");
+    sqlx::query("INSERT INTO event (id, created, trigger_ref, trace_tag) VALUES ($1, $2::timestamptz - interval '1 day', $3, 'other-partition')")
+        .bind(event_id)
+        .bind(event_created)
+        .bind(format!("test.other-{suffix}"))
+        .execute(&pool)
+        .await
+        .expect("insert a different event with the same numeric ID");
 
     let event_payload =
         receive_payload(&mut listener, "event_created", "trigger_ref", &trigger_ref).await;
     assert_eq!(event_payload["entity_id"], event_id);
-    assert!(event_payload.get("trace_tag").is_none());
+    assert_eq!(event_payload["trace_tag"], source_trace_tag);
 
     let rule_ref = format!("test.rule-{suffix}");
     let enforcement = sqlx::query(
         r#"
-        INSERT INTO enforcement (rule_ref, trigger_ref, event, payload)
-        VALUES ($1, $2, $3, '{}'::jsonb)
+        INSERT INTO enforcement (rule_ref, trigger_ref, event, payload, event_created)
+        VALUES ($1, $2, $3, '{}'::jsonb, $4)
         RETURNING id
         "#,
     )
     .bind(&rule_ref)
     .bind(&trigger_ref)
     .bind(event_id)
+    .bind(event_created)
     .fetch_one(&pool)
     .await
     .expect("create enforcement");
@@ -85,21 +97,71 @@ async fn related_entity_notifications_keep_routing_and_omit_business_identifiers
     let enforcement_created =
         receive_payload(&mut listener, "enforcement_created", "rule_ref", &rule_ref).await;
     assert_eq!(enforcement_created["entity_id"], enforcement_id);
-    assert!(enforcement_created.get("trace_tag").is_none());
+    assert_eq!(enforcement_created["trace_tag"], source_trace_tag);
 
+    let pack_ref = format!("notify_{}", &suffix[..8]);
+    let pack_id: i64 = sqlx::query_scalar("INSERT INTO pack (ref, label, version) VALUES ($1, 'Notification fixture', '1.0.0') RETURNING id")
+        .bind(&pack_ref)
+        .fetch_one(&pool)
+        .await
+        .expect("create fixture pack");
+    let workflow_def: i64 = sqlx::query_scalar(
+        "INSERT INTO workflow_definition (ref, pack, pack_ref, label, version, definition)
+         VALUES ($1, $2, $3, 'Notification fixture', '1.0.0', '{}'::jsonb) RETURNING id",
+    )
+    .bind(format!("{pack_ref}.workflow"))
+    .bind(pack_id)
+    .bind(&pack_ref)
+    .fetch_one(&pool)
+    .await
+    .expect("create workflow definition");
     let execution_trace_tag = format!("trace.execution.{suffix}");
-    sqlx::query(
+    let action_ref = format!("test.action-{suffix}");
+    let execution_id: i64 = sqlx::query_scalar(
         r#"
-        INSERT INTO execution (action_ref, enforcement, trace_tag)
-        VALUES ($1, $2, $3)
+        INSERT INTO execution (action_ref, enforcement, trace_tag, workflow_def)
+        VALUES ($1, $2, $3, $4)
+        RETURNING id
         "#,
     )
-    .bind(format!("test.action-{suffix}"))
+    .bind(&action_ref)
     .bind(enforcement_id)
     .bind(&execution_trace_tag)
-    .execute(&pool)
+    .bind(workflow_def)
+    .fetch_one(&pool)
     .await
     .expect("create linked execution");
+    let created = receive_payload(
+        &mut listener,
+        "execution_created",
+        "action_ref",
+        &action_ref,
+    )
+    .await;
+    assert_eq!(created["trace_tag"], execution_trace_tag);
+    sqlx::query("UPDATE execution SET status = 'running' WHERE id = $1")
+        .bind(execution_id)
+        .execute(&pool)
+        .await
+        .expect("update execution status");
+    timeout(Duration::from_secs(5), async {
+        let mut channels = std::collections::HashSet::new();
+        while channels.len() < 2 {
+            let notification = listener.recv().await.expect("receive execution update");
+            if matches!(
+                notification.channel(),
+                "execution_status_changed" | "workflow_execution_status_changed"
+            ) {
+                let payload: Value = serde_json::from_str(notification.payload()).unwrap();
+                if payload["entity_id"] == execution_id {
+                    assert_eq!(payload["trace_tag"], execution_trace_tag);
+                    channels.insert(notification.channel().to_owned());
+                }
+            }
+        }
+    })
+    .await
+    .expect("receive both execution update channels");
     sqlx::query("UPDATE enforcement SET status = 'processed' WHERE id = $1")
         .bind(enforcement_id)
         .execute(&pool)
@@ -114,7 +176,7 @@ async fn related_entity_notifications_keep_routing_and_omit_business_identifiers
     )
     .await;
     assert_eq!(enforcement_updated["entity_id"], enforcement_id);
-    assert!(enforcement_updated.get("trace_tag").is_none());
+    assert_eq!(enforcement_updated["trace_tag"], execution_trace_tag);
 
     let queue_ref = format!("test.queue-{suffix}");
     let queue = sqlx::query(
@@ -154,7 +216,7 @@ async fn related_entity_notifications_keep_routing_and_omit_business_identifiers
     )
     .await;
     assert_eq!(item_created["entity_id"], item_id);
-    assert!(item_created.get("trace_tag").is_none());
+    assert_eq!(item_created["trace_tag"], queue_trace_tag);
     assert!(item_created.get("item_key").is_none());
 
     sqlx::query("UPDATE work_queue_item SET status = 'completed' WHERE id = $1")
@@ -170,11 +232,11 @@ async fn related_entity_notifications_keep_routing_and_omit_business_identifiers
     )
     .await;
     assert_eq!(item_updated["entity_id"], item_id);
-    assert!(item_updated.get("trace_tag").is_none());
+    assert_eq!(item_updated["trace_tag"], queue_trace_tag);
     assert!(item_updated.get("item_key").is_none());
     assert_eq!(item_updated["status"], "completed");
 
-    let compact_trigger_ref = format!("test.compact-trigger-{suffix}");
+    let compact_trigger_ref = format!("test.compact-trigger-{suffix}-{}", "x".repeat(6800));
     let compact_trace_tag = format!("trace.compact.{suffix}");
     sqlx::query(
         r#"
@@ -196,8 +258,9 @@ async fn related_entity_notifications_keep_routing_and_omit_business_identifiers
         &compact_trigger_ref,
     )
     .await;
-    assert_eq!(compact_event["auth_mode"], "full");
-    assert!(compact_event.get("trace_tag").is_none());
+    assert_eq!(compact_event["auth_mode"], "deferred");
+    assert!(compact_event["created"].is_string());
+    assert_eq!(compact_event["trace_tag"], compact_trace_tag);
     assert!(compact_event.get("source_ref").is_none());
 
     let artifact_ref = format!("test.progress-{suffix}");

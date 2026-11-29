@@ -815,6 +815,13 @@ async fn dispatch_with_authorizer<F, Fut>(
             // plaintext result/configuration delivery channel.
             delivery.payload = serde_json::json!({"auth_mode": "deferred"});
             delivery.user_id = None;
+            if let Some(trace_tag) = notification
+                .payload
+                .get("trace_tag")
+                .filter(|value| value.is_string() || value.is_null())
+            {
+                delivery.payload["trace_tag"] = trace_tag.clone();
+            }
             if notification.entity_type == "event" {
                 if let Some(created) = notification.payload.get("created") {
                     delivery.payload["created"] = created.clone();
@@ -2713,7 +2720,7 @@ mod tests {
         let mut allowed = register_all(&manager, context(11));
         let mut denied = register_all(&manager, context(12));
         let mut notification = make_notification("execution");
-        notification.payload = serde_json::json!({"result":"private content", "requester":99});
+        notification.payload = serde_json::json!({"result":"private content", "requester":99, "trace_tag":"trace.execution"});
         notification.user_id = Some(99);
         let evaluations = AtomicUsize::new(0);
         dispatch_with_authorizer(&manager, notification, |auth| {
@@ -2728,7 +2735,7 @@ mod tests {
         let delivery = allowed.try_recv().unwrap();
         assert_eq!(
             delivery.payload,
-            serde_json::json!({"auth_mode":"deferred"})
+            serde_json::json!({"auth_mode":"deferred", "trace_tag":"trace.execution"})
         );
         assert_eq!(delivery.user_id, None);
         assert!(denied.try_recv().is_err());

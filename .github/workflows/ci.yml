@@ -588,7 +588,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Run tier 1 and live-API SSE tests
+      - name: Run tier 1 and live notification tests
         run: >-
           timeout --signal=TERM --kill-after=120s 110m
           bash scripts/run-integration-tests.sh --runtime-lifecycle --tier 1
