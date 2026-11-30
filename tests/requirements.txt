@@ -16,7 +16,7 @@ httpx>=0.23.0,<0.29.0
 psycopg[binary]>=3.1.0
 
 # WebSocket client (for notifier tests)
-websockets>=11.0.0
+websockets>=14.0.0
 
 # Data validation
 pydantic>=2.0.0

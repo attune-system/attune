@@ -81,6 +81,21 @@ pub struct WorkQueueSearchResult {
 
 pub struct WorkQueueRepository;
 
+#[derive(Clone, Copy)]
+pub enum QueueVisibilityTarget {
+    Queue(Id),
+    Item(Id),
+}
+
+#[derive(sqlx::FromRow)]
+pub struct WorkQueueVisibility {
+    pub id: Id,
+    pub reference: String,
+    pub pack_ref: Option<String>,
+    pub managing_pack_id: Option<Id>,
+    pub reference_visibility: ActionReferenceVisibility,
+}
+
 impl Repository for WorkQueueRepository {
     type Entity = WorkQueue;
 
@@ -687,6 +702,62 @@ impl Delete for WorkQueueRepository {
 }
 
 impl WorkQueueRepository {
+    pub async fn find_visibility_target(
+        connection: &mut PgConnection,
+        target: QueueVisibilityTarget,
+    ) -> Result<Option<WorkQueueVisibility>> {
+        Self::load_visibility_target(connection, target, false).await
+    }
+
+    /// In a transaction with shared graph admission, preserve the item,
+    /// queue, then managing pack lock order of runtime target resolution.
+    /// This method retains the item and queue rows for the caller.
+    pub async fn lock_visibility_target(
+        connection: &mut PgConnection,
+        target: QueueVisibilityTarget,
+    ) -> Result<Option<WorkQueueVisibility>> {
+        Self::load_visibility_target(connection, target, true).await
+    }
+
+    async fn load_visibility_target(
+        connection: &mut PgConnection,
+        target: QueueVisibilityTarget,
+        lock_rows: bool,
+    ) -> Result<Option<WorkQueueVisibility>> {
+        let lock = if lock_rows { " FOR SHARE" } else { "" };
+        let id = match target {
+            QueueVisibilityTarget::Queue(id) => id,
+            QueueVisibilityTarget::Item(id) => {
+                if lock_rows {
+                    crate::runtime_authority::positive_id(id)?;
+                }
+                // Item grants use the stored parent relation. The item's
+                // copied queue_ref is historical metadata.
+                let query = format!("SELECT queue FROM work_queue_item WHERE id = $1{lock}");
+                let Some(queue) = sqlx::query_scalar(&query)
+                    .bind(id)
+                    .fetch_optional(&mut *connection)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                queue
+            }
+        };
+        if lock_rows {
+            crate::runtime_authority::positive_id(id)?;
+        }
+        let managing_pack = super::iam_ownership::component_pack("q");
+        let query = format!(
+            "SELECT q.id, q.ref AS reference, q.pack_ref, {managing_pack} AS managing_pack_id, \
+             q.reference_visibility FROM work_queue q WHERE q.id = $1 AND q.retired_at IS NULL{lock}"
+        );
+        Ok(sqlx::query_as(&query)
+            .bind(id)
+            .fetch_optional(connection)
+            .await?)
+    }
+
     pub async fn find_by_id_for_share(
         connection: &mut PgConnection,
         queue_id: Id,

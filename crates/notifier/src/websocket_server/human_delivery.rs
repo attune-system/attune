@@ -1,80 +1,180 @@
 //! Current Access authority at dequeue, after actual socket readiness.
 use super::*;
+use crate::authorization_connection::AuthorizationConnection;
+use sqlx::Connection;
+
+const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) async fn allowed(
     pool: &PgPool,
     auth: &WebSocketAuthContext,
     message: &ClientMessage,
 ) -> bool {
-    async {
-        let mut tx = pool.begin().await?;
-        attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx)
+    let notification = match message {
+        ClientMessage::Notification(notification) => Some(notification),
+        _ => None,
+    };
+    let timing = HotPath::new(notification, auth);
+    let start = hot_path::start();
+    let allowed = tokio::time::timeout(AUTHORIZATION_TIMEOUT, async {
+        let mut owner = timing
+            .measure("access_acquire", AuthorizationConnection::acquire(pool))
             .await?;
-        if matches!(message, ClientMessage::Notification(notification)
-            if matches!(notification.entity_type.as_str(), "work_queue" | "work_queue_item")) {
-            // A directly assigned pack_owner grant can depend on a declared
-            // role even when that role has no permission-set assignment.
-            attune_common::repositories::iam_ownership::IamOwnershipRepository::lock_pack_owner_memberships(
-                &mut tx, auth.identity_id,
-            ).await?;
-        }
-        let identity = IdentityRepository::find_by_id_for_share(&mut tx, auth.identity_id)
-            .await?
-            .filter(|identity| !identity.frozen)
-            .ok_or_else(|| anyhow::anyhow!("Access identity unavailable"))?;
-        let mut sets =
-            PermissionSetRepository::find_by_identity_for_share(&mut tx, auth.identity_id).await?;
-        sets.extend(
-            PermissionSetRepository::find_by_identity_roles_for_share(&mut tx, auth.identity_id)
-                .await?,
-        );
-        let mut seen = std::collections::HashSet::new();
-        sets.retain(|set| seen.insert(set.id));
-        let mut current = auth.clone();
-        current.grants = attune_common::delegation::grants_from_sets(sets)?;
-        current.roles = IdentityRoleAssignmentRepository::find_role_names_by_identity(
-            &mut *tx,
-            auth.identity_id,
-        )
-        .await?;
-        current.identity_attributes = match identity.attributes {
-            serde_json::Value::Object(attributes) => attributes.into_iter().collect(),
-            _ => HashMap::new(),
-        };
-        if let ClientMessage::Notification(notification) = message {
-            // These are metadata target locks, not native result disclosure.
-            // Keep current identity/assignment/set locks through the target wait.
-            use attune_common::repositories::runtime_target::{
-                RuntimeTarget, RuntimeTargetRepository,
-            };
-            let target = match notification.entity_type.as_str() {
-                "execution" => Some(RuntimeTarget::Execution(notification.entity_id)),
-                "artifact" => Some(RuntimeTarget::Artifact(notification.entity_id)),
-                "work_queue" => Some(RuntimeTarget::Component(
-                    attune_common::repositories::runtime_target::ComponentTarget::Queue,
-                    notification.entity_id,
-                )),
-                "work_queue_item" => Some(RuntimeTarget::QueueItem(notification.entity_id)),
-                "inquiry" => Some(RuntimeTarget::Inquiry(notification.entity_id)),
-                _ => None,
-            };
-            if let Some(target) = target {
-                RuntimeTargetRepository::resolve(&mut tx, target, auth.identity_id)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("Notification target unavailable"))?;
-            }
-            if !notification_allowed_for_identity(notification, &current, pool).await {
-                return Err(anyhow::anyhow!("Current notification grant unavailable"));
+        // PostgreSQL may keep running a blocked command after client disconnect.
+        // Bound server-side work as well as the lifetime of this future.
+        let mut tx = timing
+            .measure(
+                "access_begin",
+                owner
+                    .connection()
+                    .begin_with("BEGIN; SET LOCAL statement_timeout = '5s'"),
+            )
+            .await?;
+        let authorization = authorize(&mut tx, auth, notification, &timing).await;
+        match authorization {
+            Ok(()) => tx.commit().await?,
+            Err(error) => {
+                tx.rollback().await?;
+                owner.release_clean();
+                return Err(error);
             }
         }
-        tx.commit().await?;
-        // No application await follows this check before start_send. IAM was
-        // held through commit; a queued frame cannot reuse its handshake snapshot.
+        owner.release_clean();
+        // No application await follows this check before start_send.
         if is_token_expired(auth.token_exp, chrono::Utc::now().timestamp()) {
             return Err(anyhow::anyhow!("Access token expired"));
         }
         Ok::<_, anyhow::Error>(())
-    }
+    })
     .await
-    .is_ok()
+    .is_ok_and(|outcome| outcome.is_ok());
+    if !allowed {
+        timing.record("access_denied", start);
+    }
+    allowed
+}
+
+async fn authorize(
+    tx: &mut PgConnection,
+    auth: &WebSocketAuthContext,
+    notification: Option<&Notification>,
+    timing: &HotPath<'_>,
+) -> anyhow::Result<()> {
+    // Control frames only inspect IAM. They never resolve a graph-dependent
+    // target or proceed to another lock class after the permission reads.
+    if notification.is_some() {
+        timing
+            .measure(
+                "access_schema_lock",
+                attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(
+                    &mut *tx,
+                ),
+            )
+            .await?;
+    }
+    let iam_start = hot_path::start();
+    let queue_target = notification.and_then(|notification| {
+        queue_visibility_target(&notification.entity_type, notification.entity_id)
+    });
+    let (identity, queue_roles) = if queue_target.is_some() {
+        // A directly assigned pack_owner grant can depend on a declared
+        // role even when that role has no permission-set assignment.
+        let (identity, roles) = timing
+            .measure(
+                "access_queue_membership_locks",
+                IamOwnershipRepository::lock_pack_owner_memberships_and_identity(
+                    &mut *tx,
+                    auth.identity_id,
+                ),
+            )
+            .await?;
+        (identity, Some(roles))
+    } else {
+        let identity = timing
+            .measure(
+                "access_identity_lock",
+                IdentityRepository::find_by_id_for_share(&mut *tx, auth.identity_id),
+            )
+            .await?
+            .filter(|identity| !identity.frozen)
+            .ok_or_else(|| anyhow::anyhow!("Access identity unavailable"))?;
+        (identity, None)
+    };
+    let mut sets = timing
+        .measure(
+            "access_direct_grant_locks",
+            PermissionSetRepository::find_by_identity_for_share(&mut *tx, auth.identity_id),
+        )
+        .await?;
+    sets.extend(
+        timing
+            .measure(
+                "access_role_grant_locks",
+                PermissionSetRepository::find_by_identity_roles_for_share(
+                    &mut *tx,
+                    auth.identity_id,
+                ),
+            )
+            .await?,
+    );
+    let mut seen = std::collections::HashSet::new();
+    sets.retain(|set| seen.insert(set.id));
+    let mut current = auth.clone();
+    current.grants = attune_common::delegation::grants_from_sets(sets)?;
+    current.identity_attributes = match identity.attributes {
+        serde_json::Value::Object(attributes) => attributes.into_iter().collect(),
+        _ => HashMap::new(),
+    };
+    timing.record("access_iam", iam_start);
+    if let Some(notification) = notification {
+        // These are metadata target locks, not native result disclosure.
+        // Keep current identity/assignment/set locks through the target wait.
+        use attune_common::repositories::runtime_target::{RuntimeTarget, RuntimeTargetRepository};
+        let target = match notification.entity_type.as_str() {
+            "execution" => Some(RuntimeTarget::Execution(notification.entity_id)),
+            "artifact" => Some(RuntimeTarget::Artifact(notification.entity_id)),
+            "inquiry" => Some(RuntimeTarget::Inquiry(notification.entity_id)),
+            _ => None,
+        };
+        if let Some(target) = target {
+            timing
+                .measure(
+                    "access_target_lock",
+                    RuntimeTargetRepository::resolve_after_graph_selection(
+                        &mut *tx,
+                        target,
+                        auth.identity_id,
+                    ),
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Notification target unavailable"))?;
+        }
+        let queue = if let Some(target) = queue_target {
+            Some(
+                timing
+                    .measure(
+                        "access_target_lock",
+                        WorkQueueRepository::lock_visibility_target(&mut *tx, target),
+                    )
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("Notification queue unavailable"))?,
+            )
+        } else {
+            None
+        };
+        let locked_queue = queue
+            .as_ref()
+            .zip(queue_roles.as_deref())
+            .map(|(queue, roles)| LockedQueueVisibility { queue, roles });
+        if !timing
+            .measure(
+                "access_visibility",
+                notification_readable_on(notification, &current, &mut *tx, locked_queue),
+            )
+            .await?
+        {
+            return Err(anyhow::anyhow!("Current notification grant unavailable"));
+        }
+    }
+    Ok(())
 }

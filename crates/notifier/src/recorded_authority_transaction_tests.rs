@@ -438,11 +438,8 @@ async fn validation_rolls_back_incidental_writes_and_denies_rollback_failure() -
             .await
             .context("valid authority denied")?;
         let mut holder = ValidationHolder::new();
-        let mut owner =
-            ValidationConnection::acquire(&fixture.pool, TokioInstant::now() + VALIDATION_TIMEOUT)
-                .await
-                .context("validation connection")?;
-        let mut tx = owner.0.as_mut().unwrap().begin().await?;
+        let mut owner = AuthorizationConnection::acquire(&fixture.pool).await?;
+        let mut tx = owner.connection().begin().await?;
         holder.select(&mut tx).await.context("shared admission")?;
         let incidental = IdentityRepository::create(
             &mut *tx,
@@ -458,7 +455,7 @@ async fn validation_rolls_back_incidental_writes_and_denies_rollback_failure() -
             .await
             .is_some());
         ensure!(holder.confirmed);
-        ensure!(owner.release().await);
+        ensure!(owner.release_confirmed().await);
         ensure!(
             IdentityRepository::find_by_id(fixture.db.pool(), incidental.id)
                 .await?
@@ -466,11 +463,8 @@ async fn validation_rolls_back_incidental_writes_and_denies_rollback_failure() -
         );
         fixture.released().await?;
         let mut holder = ValidationHolder::new();
-        let mut owner =
-            ValidationConnection::acquire(&fixture.pool, TokioInstant::now() + VALIDATION_TIMEOUT)
-                .await
-                .context("validation connection")?;
-        let mut tx = owner.0.as_mut().unwrap().begin().await?;
+        let mut owner = AuthorizationConnection::acquire(&fixture.pool).await?;
+        let mut tx = owner.connection().begin().await?;
         holder.select(&mut tx).await.context("shared admission")?;
         let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
             .bind(fixture.backend)
@@ -618,13 +612,8 @@ async fn pending_statement_cancellation_is_drained_before_confirmed_rollback() -
             .execute(&mut *blocker)
             .await?;
         let mut holder = ValidationHolder::new();
-        let mut owner = ValidationConnection::acquire(
-            &fixture.pool,
-            TokioInstant::now() + VALIDATION_TIMEOUT,
-        )
-        .await
-        .context("validation connection")?;
-        let mut tx = owner.0.as_mut().unwrap().begin().await?;
+        let mut owner = AuthorizationConnection::acquire(&fixture.pool).await?;
+        let mut tx = owner.connection().begin().await?;
         holder.select(&mut tx).await.context("shared admission")?;
         sqlx::query("SET LOCAL statement_timeout = '1000ms'")
             .execute(&mut *tx)
@@ -642,7 +631,7 @@ async fn pending_statement_cancellation_is_drained_before_confirmed_rollback() -
         }
         ensure!(rollback_validation(tx, None, &mut holder).await.is_none());
         ensure!(holder.confirmed, "pending 57014 prevented confirmed rollback");
-        ensure!(owner.release().await, "pool return did not complete");
+        ensure!(owner.release_confirmed().await, "pool return did not complete");
         fixture.released().await?;
         let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&fixture.pool)

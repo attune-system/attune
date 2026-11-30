@@ -261,12 +261,20 @@ pub(crate) fn push_visibility_scope_predicate(
 fn push_event_visibility_predicate(
     qb: &mut QueryBuilder<'_, Postgres>,
     visibility: &EventVisibilityFilter,
+    exact_identity: bool,
 ) {
+    let enforcement_link = if exact_identity {
+        "ea.event = event.id AND (ea.event_created IS NULL OR ea.event_created = event.created)"
+    } else {
+        "ea.event = event.id"
+    };
     qb.push("(")
         .push("EXISTS (")
         .push("SELECT 1 FROM enforcement ea ")
         .push("JOIN rule r ON r.id = ea.rule ")
-        .push("WHERE ea.event = event.id AND ");
+        .push("WHERE ")
+        .push(enforcement_link)
+        .push(" AND ");
     push_visibility_scope_predicate(
         qb,
         &visibility.rule_scope,
@@ -278,7 +286,9 @@ fn push_event_visibility_predicate(
     );
     qb.push(")")
         .push(" OR (")
-        .push("NOT EXISTS (SELECT 1 FROM enforcement ea WHERE ea.event = event.id) ")
+        .push("NOT EXISTS (SELECT 1 FROM enforcement ea WHERE ")
+        .push(enforcement_link)
+        .push(") ")
         .push("AND EXISTS (")
         .push("SELECT 1 FROM trigger t ")
         .push("WHERE t.id = event.trigger AND ");
@@ -500,7 +510,7 @@ impl EventRepository {
         let mut query =
             QueryBuilder::<Postgres>::new("SELECT DISTINCT id FROM event WHERE id = ANY(");
         query.push_bind(ids.to_vec()).push(") AND ");
-        push_event_visibility_predicate(&mut query, visibility);
+        push_event_visibility_predicate(&mut query, visibility, false);
         query
             .build_query_scalar()
             .fetch_all(executor)
@@ -529,12 +539,11 @@ impl EventRepository {
             .push("::BIGINT[],")
             .push_bind(identities.iter().map(|(_, created)| *created).collect::<Vec<_>>())
             .push("::TIMESTAMPTZ[]) q(id,created) ON event.id=q.id AND event.created=q.created WHERE ");
-        // Enforcement links still carry only event.id. With partition twins,
-        // they cannot prove which event's rule visibility the caller owns.
-        // Do not borrow a twin's rule relationship for constrained disclosure.
-        query.push("NOT (EXISTS(SELECT 1 FROM enforcement ea WHERE ea.event=event.id) \
+        // Only legacy links can be ambiguous between surviving partition twins.
+        // Qualified links match their recorded timestamp even after retention.
+        query.push("NOT (EXISTS(SELECT 1 FROM enforcement ea WHERE ea.event=event.id AND ea.event_created IS NULL) \
             AND (SELECT count(*) FROM (SELECT 1 FROM event twin WHERE twin.id=event.id LIMIT 2) twins)>1) AND ");
-        push_event_visibility_predicate(&mut query, visibility);
+        push_event_visibility_predicate(&mut query, visibility, true);
         query
             .build_query_as()
             .fetch_all(executor)
@@ -756,8 +765,8 @@ impl EventRepository {
                 qb.push(" AND ");
                 count_qb.push(" AND ");
             }
-            push_event_visibility_predicate(&mut qb, visibility);
-            push_event_visibility_predicate(&mut count_qb, visibility);
+            push_event_visibility_predicate(&mut qb, visibility, false);
+            push_event_visibility_predicate(&mut count_qb, visibility, false);
         }
 
         // Suppress unused-assignment warning from the macro's last expansion.
@@ -1360,6 +1369,21 @@ impl EnforcementRepository {
             enforcement,
             created: false,
         })
+    }
+
+    pub async fn is_visible<'e, E>(
+        executor: E,
+        id: Id,
+        visibility: &EnforcementVisibilityFilter,
+    ) -> Result<bool>
+    where
+        E: Executor<'e, Database = Postgres> + 'e,
+    {
+        let mut query = QueryBuilder::new("SELECT EXISTS (SELECT 1 FROM enforcement WHERE id = ");
+        query.push_bind(id).push(" AND ");
+        push_enforcement_visibility_predicate(&mut query, visibility);
+        query.push(")");
+        Ok(query.build_query_scalar().fetch_one(executor).await?)
     }
 
     /// Search enforcements with all filters pushed into SQL.

@@ -207,7 +207,8 @@ const AUTHORIZATION_LINEAGE_SELECT: &str = "WITH RECURSIVE lineage AS ( \
     FILTER (WHERE depth BETWEEN 1 AND 64 AND executor IS NOT NULL), ARRAY[]::BIGINT[]) AS ancestor_identity_ids \
     FROM lineage GROUP BY execution_id) \
     SELECT DISTINCT ON (l.execution_id) l.execution_id, l.id AS anchor_id, \
-    l.action_ref AS anchor_action_ref, o.ancestor_identity_ids, o.cyclic \
+    l.action_ref AS anchor_action_ref, o.ancestor_identity_ids, o.cyclic, \
+    (l.depth < 64 AND l.parent IS NOT NULL) AS missing_ancestor_within_owner_scope \
     FROM lineage l JOIN owners o USING (execution_id) ORDER BY l.execution_id, l.depth DESC";
 
 impl From<&Execution> for ExecutionAuthorizationRow {
@@ -466,6 +467,24 @@ impl ExecutionRepository {
             .fetch_all(executor)
             .await
             .map_err(Into::into)
+    }
+
+    /// Notifications deny when their bounded ancestor-owner walk would
+    /// encounter a missing parent. An anchor beyond that walk may be the
+    /// last surviving ancestor, as with ordinary historical visibility.
+    pub async fn find_notification_authorization_lineage(
+        connection: &mut PgConnection,
+        id: Id,
+    ) -> Result<Option<ExecutionLineageRow>> {
+        let query = format!(
+            "SELECT execution_id, anchor_id, anchor_action_ref, ancestor_identity_ids, cyclic \
+             FROM ({AUTHORIZATION_LINEAGE_SELECT}) lineage \
+             WHERE NOT cyclic AND NOT missing_ancestor_within_owner_scope"
+        );
+        Ok(sqlx::query_as(&query)
+            .bind([id])
+            .fetch_optional(connection)
+            .await?)
     }
 
     /// Approval requires complete ancestry, unlike historical visibility, which

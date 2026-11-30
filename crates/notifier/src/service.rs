@@ -23,6 +23,9 @@ use crate::postgres_listener::PostgresListener;
 use crate::subscriber_manager::SubscriberManager;
 use crate::websocket_server::WebSocketServer;
 
+#[cfg(test)]
+mod access_delivery_tests;
+
 /// Notification message that can be broadcast to subscribers
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Notification {
@@ -43,6 +46,15 @@ pub struct Notification {
 
     /// Timestamp when notification was created
     pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+impl Notification {
+    pub(crate) fn event_created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let value = self.payload.get("created")?.as_str()?;
+        chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|created| created.with_timezone(&chrono::Utc))
+    }
 }
 
 /// Main notifier service that coordinates all components

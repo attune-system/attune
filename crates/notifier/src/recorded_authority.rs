@@ -11,46 +11,17 @@ use attune_common::{
         schema_type::SchemaTypeRepository,
     },
 };
-use sqlx::{pool::PoolConnection, Connection, PgPool, Postgres, Transaction};
+use sqlx::{Connection, PgPool, Postgres, Transaction};
 use std::time::{Duration, Instant};
 use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 
-use crate::service::Notification;
+use crate::{
+    authorization_connection::{AuthorizationConnection, CLEANUP_TIMEOUT},
+    service::Notification,
+};
 
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
 const STATEMENT_TIMEOUT: &str = "5000ms";
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Own the socket before BEGIN, including while BEGIN itself is pending. SQLx's
-/// ordinary pool return pings the connection and can wait on an abandoned query.
-/// Cancellation instead detaches and drops the socket synchronously. No cleanup
-/// task owns it after this guard is dropped.
-struct ValidationConnection(Option<PoolConnection<Postgres>>);
-
-impl ValidationConnection {
-    async fn acquire(pool: &PgPool, deadline: TokioInstant) -> Option<Self> {
-        let mut connection = timeout_at(deadline, pool.acquire()).await.ok()?.ok()?;
-        connection.close_on_drop();
-        Some(Self(Some(connection)))
-    }
-
-    async fn release(mut self) -> bool {
-        let mut connection = self.0.take().unwrap();
-        // This future takes custody synchronously. Dropping it closes the raw
-        // socket, rather than starting SQLx's async return-to-pool fallback.
-        let returning = connection.return_to_pool();
-        drop(connection); // Empty wrapper, no socket remains in its Drop task.
-        timeout(CLEANUP_TIMEOUT, returning).await.is_ok()
-    }
-}
-
-impl Drop for ValidationConnection {
-    fn drop(&mut self) {
-        if let Some(connection) = self.0.take() {
-            drop(connection.detach());
-        }
-    }
-}
 
 /// One holder record per outer validation, not one per repository reentry.
 struct ValidationHolder {
@@ -175,8 +146,11 @@ impl RecordedConnection {
     pub(crate) async fn source_fence(&self, pool: &PgPool) -> Option<ApprovalEffectFence> {
         let deadline = TokioInstant::now() + VALIDATION_TIMEOUT;
         let mut holder = ValidationHolder::new();
-        let mut owner = ValidationConnection::acquire(pool, deadline).await?;
-        let mut tx = timeout_at(deadline, owner.0.as_mut().unwrap().begin())
+        let mut owner = timeout_at(deadline, AuthorizationConnection::acquire(pool))
+            .await
+            .ok()?
+            .ok()?;
+        let mut tx = timeout_at(deadline, owner.connection().begin())
             .await
             .ok()?
             .ok()?;
@@ -200,7 +174,7 @@ impl RecordedConnection {
         .ok()
         .flatten();
         let fence = rollback_validation(tx, fence, &mut holder).await;
-        if holder.confirmed && owner.release().await {
+        if holder.confirmed && owner.release_confirmed().await {
             fence
         } else {
             None
@@ -226,14 +200,10 @@ impl RecordedConnection {
         // and ambiguous event IDs cannot establish a structural owner.
         let target = match notification.entity_type.as_str() {
             "event" => {
-                let created = notification
-                    .payload
-                    .get("created")
-                    .and_then(|value| value.as_str())
-                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())?;
+                let created = notification.event_created_at()?;
                 RuntimeTarget::Event {
                     id: notification.entity_id,
-                    created: created.with_timezone(&chrono::Utc),
+                    created,
                 }
             }
             "execution" => RuntimeTarget::Execution(notification.entity_id),
@@ -250,8 +220,11 @@ impl RecordedConnection {
         };
         let deadline = TokioInstant::now() + VALIDATION_TIMEOUT;
         let mut holder = ValidationHolder::new();
-        let mut owner = ValidationConnection::acquire(pool, deadline).await?;
-        let mut tx = timeout_at(deadline, owner.0.as_mut().unwrap().begin())
+        let mut owner = timeout_at(deadline, AuthorizationConnection::acquire(pool))
+            .await
+            .ok()?
+            .ok()?;
+        let mut tx = timeout_at(deadline, owner.connection().begin())
             .await
             .ok()?
             .ok()?;
@@ -322,7 +295,7 @@ impl RecordedConnection {
         })
         .await.ok().flatten();
         let fence = rollback_validation(tx, fence, &mut holder).await;
-        if holder.confirmed && owner.release().await {
+        if holder.confirmed && owner.release_confirmed().await {
             fence
         } else {
             None

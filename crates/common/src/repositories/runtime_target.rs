@@ -424,6 +424,17 @@ impl RuntimeTargetRepository {
     ) -> Result<Option<ResolvedRuntimeTarget>> {
         positive_id(sponsor_identity)?;
         super::schema_type::SchemaTypeRepository::lock_selection(&mut *connection).await?;
+        Self::resolve_after_graph_selection(connection, target, sponsor_identity).await
+    }
+
+    /// Resolve on the same transaction that already acquired shared graph
+    /// admission, typically before taking IAM locks.
+    pub async fn resolve_after_graph_selection(
+        connection: &mut PgConnection,
+        target: RuntimeTarget,
+        sponsor_identity: Id,
+    ) -> Result<Option<ResolvedRuntimeTarget>> {
+        positive_id(sponsor_identity)?;
         let mut context = AuthorizationContext::new(sponsor_identity);
         let mut owner_id = None;
         let (resource, id, pack_id, available) = match target {

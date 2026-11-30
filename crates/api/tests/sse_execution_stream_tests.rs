@@ -507,7 +507,7 @@ async fn test_postgresql_notify_trigger_fires() -> Result<()> {
     let created_payload =
         receive_execution_notification(&mut listener, "execution_created", execution.id).await?;
     assert_eq!(created_payload["entity_id"], execution.id);
-    assert_eq!(created_payload["trace_tag"], trace_tag);
+    assert!(created_payload.get("trace_tag").is_none());
     assert_eq!(created_payload["auth_mode"], "full");
 
     sqlx::query("UPDATE execution SET status = 'running' WHERE id = $1")
@@ -518,7 +518,7 @@ async fn test_postgresql_notify_trigger_fires() -> Result<()> {
         receive_execution_notification(&mut listener, "execution_status_changed", execution.id)
             .await?;
     assert_eq!(updated_payload["entity_id"], execution.id);
-    assert_eq!(updated_payload["trace_tag"], trace_tag);
+    assert!(updated_payload.get("trace_tag").is_none());
     assert_eq!(updated_payload["auth_mode"], "full");
 
     let compact_trace_tag = format!("sse-compact-{}", uuid::Uuid::new_v4().simple());
@@ -547,7 +547,7 @@ async fn test_postgresql_notify_trigger_fires() -> Result<()> {
         receive_execution_notification(&mut listener, "execution_created", compact_execution.id)
             .await?;
     assert_eq!(compact_created["entity_id"], compact_execution.id);
-    assert_eq!(compact_created["trace_tag"], compact_trace_tag);
+    assert!(compact_created.get("trace_tag").is_none());
     assert_eq!(compact_created["auth_mode"], "deferred");
 
     sqlx::query("UPDATE execution SET status = 'running' WHERE id = $1")
@@ -561,7 +561,7 @@ async fn test_postgresql_notify_trigger_fires() -> Result<()> {
     )
     .await?;
     assert_eq!(compact_updated["entity_id"], compact_execution.id);
-    assert_eq!(compact_updated["trace_tag"], compact_trace_tag);
+    assert!(compact_updated.get("trace_tag").is_none());
     assert_eq!(compact_updated["auth_mode"], "deferred");
 
     Ok(())

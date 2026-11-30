@@ -13,7 +13,7 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,15 +33,16 @@ use attune_common::{
         action::ActionRepository,
         artifact::{ArtifactReadContext, ArtifactRepository},
         event::{
-            EnforcementRepository, EnforcementSearchFilters, EnforcementVisibilityFilter,
-            EventRepository, EventSearchFilters, EventVisibilityFilter, VisibilityGrantFilter,
-            VisibilityReadScope,
+            EnforcementRepository, EnforcementVisibilityFilter, EventRepository,
+            EventVisibilityFilter, VisibilityGrantFilter, VisibilityReadScope,
         },
         execution::ExecutionRepository,
+        iam_ownership::IamOwnershipRepository,
         identity::{IdentityRepository, IdentityRoleAssignmentRepository, PermissionSetRepository},
         inquiry::InquiryRepository,
         rule::RuleRepository,
-        work_queue::{WorkQueueItemRepository, WorkQueueRepository},
+        runtime_target::ComponentTarget,
+        work_queue::{QueueVisibilityTarget, WorkQueueRepository, WorkQueueVisibility},
         FindById, FindByRef,
     },
 };
@@ -49,7 +50,9 @@ use attune_common::{
 use crate::recorded_authority::RecordedConnection;
 use crate::service::Notification;
 use crate::subscriber_manager::{ClientId, SubscriberManager, SubscriptionFilter};
+mod hot_path;
 mod human_delivery;
+use hot_path::HotPath;
 #[cfg(test)]
 mod target_authorization_tests;
 
@@ -446,13 +449,14 @@ fn is_token_expired(exp: i64, now: i64) -> bool {
 /// (`other_id == identity_id`) or that the identity holds the `admin` role.
 async fn filter_allowed_for_identity(
     filter: &SubscriptionFilter,
-    identity_id: i64,
+    context: AuthorizationContext,
     token_type: &TokenType,
     sensor_trigger_refs: &[String],
     roles: &[String],
     grants: &[Grant],
     db_pool: &PgPool,
 ) -> bool {
+    let identity_id = context.identity_id;
     if *token_type == TokenType::Sensor {
         return match filter {
             SubscriptionFilter::TriggerRef(trigger_ref) => sensor_trigger_refs
@@ -489,31 +493,35 @@ async fn filter_allowed_for_identity(
             if allows_baseline_collection_read(token_type, resource) {
                 return true;
             }
-            let Some(ctx) = operational_entity_context(
-                db_pool,
-                identity_id,
-                token_type,
-                entity_type,
-                *entity_id,
-            )
-            .await
+            let Ok(mut connection) = db_pool.acquire().await else {
+                return false;
+            };
+            if let Some(target) = queue_visibility_target(entity_type, *entity_id) {
+                return queue_notification_readable(
+                    &mut connection,
+                    grants,
+                    context,
+                    token_type,
+                    target,
+                    None,
+                )
+                .await
+                .unwrap_or(false);
+            }
+            if entity_type == "inquiry" {
+                return inquiry_readable(&mut connection, grants, context, token_type, *entity_id)
+                    .await
+                    .unwrap_or(false);
+            }
+            let Some(ctx) =
+                operational_entity_context(&mut connection, context, entity_type, *entity_id)
+                    .await
+                    .ok()
+                    .flatten()
             else {
                 return false;
             };
-            if entity_type == "inquiry"
-                && *token_type == TokenType::Access
-                && inquiry_participant(db_pool, identity_id, *entity_id).await
-            {
-                return true;
-            }
-            if matches!(entity_type.as_str(), "work_queue" | "work_queue_item")
-                && !queue_notification_visible(db_pool, grants, &ctx, entity_type).await
-            {
-                return false;
-            }
-            has_operational_read(grants, resource, ctx.clone())
-                || (resource == Resource::QueueItems
-                    && has_operational_read(grants, Resource::Queues, ctx))
+            has_operational_read(grants, resource, ctx)
         }
         SubscriptionFilter::NotificationType(notification_type) => {
             notification_type_resource(notification_type).is_some_and(|resource| {
@@ -597,21 +605,18 @@ fn notification_type_resource(notification_type: &str) -> Option<Resource> {
 }
 
 async fn operational_entity_context(
-    db_pool: &PgPool,
-    identity_id: i64,
-    token_type: &TokenType,
+    connection: &mut PgConnection,
+    mut ctx: AuthorizationContext,
     entity_type: &str,
     entity_id: i64,
-) -> Option<AuthorizationContext> {
-    let mut ctx = AuthorizationContext::new(identity_id);
+) -> attune_common::Result<Option<AuthorizationContext>> {
     ctx.target_id = Some(entity_id);
 
     match entity_type {
         "event" => {
-            let event = EventRepository::find_by_id(db_pool, entity_id)
-                .await
-                .ok()
-                .flatten()?;
+            let Some(event) = EventRepository::find_by_id(connection, entity_id).await? else {
+                return Ok(None);
+            };
             ctx.target_ref = Some(event.trigger_ref.clone());
             ctx.pack_ref = event
                 .trigger_ref
@@ -619,10 +624,11 @@ async fn operational_entity_context(
                 .map(|(pack, _)| pack.to_string());
         }
         "enforcement" => {
-            let enforcement = EnforcementRepository::find_by_id(db_pool, entity_id)
-                .await
-                .ok()
-                .flatten()?;
+            let Some(enforcement) =
+                EnforcementRepository::find_by_id(connection, entity_id).await?
+            else {
+                return Ok(None);
+            };
             ctx.target_ref = Some(enforcement.rule_ref.clone());
             ctx.pack_ref = enforcement
                 .rule_ref
@@ -630,10 +636,10 @@ async fn operational_entity_context(
                 .map(|(pack, _)| pack.to_string());
         }
         "execution" => {
-            let execution = ExecutionRepository::find_by_id(db_pool, entity_id)
-                .await
-                .ok()
-                .flatten()?;
+            let Some(execution) = ExecutionRepository::find_by_id(connection, entity_id).await?
+            else {
+                return Ok(None);
+            };
             ctx.target_ref = Some(execution.action_ref.clone());
             ctx.pack_ref = execution
                 .action_ref
@@ -643,10 +649,10 @@ async fn operational_entity_context(
             ctx.execution_owner_identity_id = execution.executor;
         }
         "artifact" => {
-            let artifact = ArtifactRepository::find_by_id(db_pool, entity_id)
-                .await
-                .ok()
-                .flatten()?;
+            let Some(artifact) = ArtifactRepository::find_by_id(connection, entity_id).await?
+            else {
+                return Ok(None);
+            };
             ctx.target_ref = Some(artifact.r#ref.clone());
             ctx.owner_type = Some(artifact.scope);
             ctx.owner_ref = Some(artifact.owner.clone());
@@ -664,94 +670,25 @@ async fn operational_entity_context(
                 _ => None,
             };
         }
-        "work_queue" | "work_queue_item" => {
-            // Item grants use the parent queue's ID/ref, as the queue-item API
-            // does. A copied queue_ref in the item/notification is not authority.
-            let queue_id = if entity_type == "work_queue_item" {
-                WorkQueueItemRepository::find_by_id(db_pool, entity_id)
-                    .await
-                    .ok()
-                    .flatten()?
-                    .queue
-            } else {
-                entity_id
-            };
-            let queue = WorkQueueRepository::find_by_id(db_pool, queue_id)
-                .await
-                .ok()
-                .flatten()?;
-            ctx.target_id = Some(queue.id);
-            ctx.target_ref = Some(queue.r#ref);
-            ctx.pack_ref = queue.pack_ref;
-            use attune_common::repositories::{
-                iam_ownership::IamOwnershipRepository, runtime_target::ComponentTarget,
-            };
-            ctx.managing_pack_id =
-                IamOwnershipRepository::component_pack(db_pool, ComponentTarget::Queue, queue.id)
-                    .await
-                    .ok()?;
-            IamOwnershipRepository::populate_pack_owner(db_pool, Resource::Queues, &mut ctx)
-                .await
-                .ok()?;
-            IamOwnershipRepository::populate_pack_role_membership(
-                db_pool,
-                Resource::Queues,
-                &mut ctx,
-                *token_type == TokenType::Access,
-            )
-            .await
-            .ok()?;
-        }
-        "inquiry" => {
-            let inquiry = InquiryRepository::find_by_id(db_pool, entity_id)
-                .await
-                .ok()
-                .flatten()?;
-            ctx.target_ref = Some(format!("inquiry:{entity_id}"));
-            if let Some(execution) =
-                ExecutionRepository::find_by_id(db_pool, inquiry.created_by_execution)
-                    .await
-                    .ok()
-                    .flatten()
-            {
-                ctx.pack_ref = execution
-                    .action_ref
-                    .split_once('.')
-                    .map(|(pack, _)| pack.to_string());
-                ctx.owner_identity_id = execution.executor;
-                ctx.execution_owner_identity_id = execution.executor;
-            }
-        }
         "rule_lifecycle" => {
-            let rule = RuleRepository::find_by_id(db_pool, entity_id)
-                .await
-                .ok()
-                .flatten()?;
+            let Some(rule) = RuleRepository::find_by_id(connection, entity_id).await? else {
+                return Ok(None);
+            };
             ctx.target_ref = Some(rule.r#ref.clone());
             ctx.pack_ref = Some(rule.pack_ref.clone());
         }
-        _ => return None,
+        _ => return Ok(None),
     }
 
-    Some(ctx)
-}
-
-#[derive(Debug, Clone, sqlx::FromRow)]
-struct ExecutionVisibilityAnchorRow {
-    id: i64,
-    action_ref: String,
+    Ok(Some(ctx))
 }
 
 /// Fan a single notification out to every subscribed connection, evaluating
 /// notification-visibility **once per distinct authorization fingerprint**.
 ///
-/// This replaces the previous design where each connection's outgoing task ran
-/// its own `notification_allowed_for_identity` DB check. Because that check is
-/// a pure function of `(auth snapshot, notification)`, and all of an identity's
-/// connections share one snapshot (hence one fingerprint), a notification now
-/// costs at most one visibility evaluation per identity regardless of how many
-/// sockets/tabs that identity has open. Filter matching still runs per
-/// subscriber; only the (potentially DB-backed) authorization step is memoized.
+/// Filter matching runs per subscriber. The memoized authorization uses the
+/// connection's snapshot and precedes enqueue. Access delivery independently
+/// authorizes each ready socket against current authority.
 pub async fn dispatch_notification(
     subscriber_manager: &SubscriberManager,
     db_pool: &PgPool,
@@ -762,7 +699,14 @@ pub async fn dispatch_notification(
     dispatch_with_authorizer(subscriber_manager, notification, move |auth| {
         let notification = notification_for_auth.clone();
         let db_pool = db_pool.clone();
-        async move { notification_allowed_for_identity(&notification, &auth, &db_pool).await }
+        async move {
+            HotPath::new(Some(&notification), &auth)
+                .measure(
+                    "fanout_visibility",
+                    notification_allowed_for_identity(&notification, &auth, &db_pool),
+                )
+                .await
+        }
     })
     .await;
 }
@@ -782,7 +726,10 @@ async fn dispatch_with_authorizer<F, Fut>(
     F: Fn(Arc<WebSocketAuthContext>) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
+    let start = hot_path::start();
     let candidates = subscriber_manager.collect_delivery_candidates(&notification);
+    let candidate_count = candidates.len();
+    let match_us = hot_path::elapsed_us(start);
     if candidates.is_empty() {
         return;
     }
@@ -810,18 +757,14 @@ async fn dispatch_with_authorizer<F, Fut>(
         }
 
         let mut delivery = notification.clone();
+        if let Some(payload) = delivery.payload.as_object_mut() {
+            payload.remove("trace_tag");
+        }
         if candidate.auth.recorded.is_some() {
             // Runtime notifications are invalidation hints, never an alternate
             // plaintext result/configuration delivery channel.
             delivery.payload = serde_json::json!({"auth_mode": "deferred"});
             delivery.user_id = None;
-            if let Some(trace_tag) = notification
-                .payload
-                .get("trace_tag")
-                .filter(|value| value.is_string() || value.is_null())
-            {
-                delivery.payload["trace_tag"] = trace_tag.clone();
-            }
             if notification.entity_type == "event" {
                 if let Some(created) = notification.payload.get("created") {
                     delivery.payload["created"] = created.clone();
@@ -864,16 +807,18 @@ async fn dispatch_with_authorizer<F, Fut>(
         subscriber_manager.unregister(&client_id);
     }
 
-    if sent_count > 0 || evaluations > 0 {
-        debug!(
-            "Dispatched notification: type={}, entity_type={}, entity_id={}, sent={}, auth_evaluations={}",
-            notification.notification_type,
-            notification.entity_type,
-            notification.entity_id,
-            sent_count,
-            evaluations,
-        );
-    }
+    debug!(
+        target: "attune_notifier::hot_path",
+        stage = "fanout",
+        notification_type = %notification.notification_type,
+        entity_type = %notification.entity_type,
+        candidates = candidate_count,
+        sent = sent_count,
+        authorization_evaluations = evaluations,
+        subscription_match_us = match_us,
+        elapsed_us = hot_path::elapsed_us(start),
+        "Notifier hot path"
+    );
 }
 
 async fn notification_allowed_for_identity(
@@ -881,12 +826,7 @@ async fn notification_allowed_for_identity(
     auth: &WebSocketAuthContext,
     db_pool: &PgPool,
 ) -> bool {
-    if is_token_expired(auth.token_exp, chrono::Utc::now().timestamp()) {
-        return false;
-    }
-    if notification_entity_type(&notification.notification_type)
-        != Some(notification.entity_type.as_str())
-    {
+    if !notification_matches_identity(notification, auth) {
         return false;
     }
     if let Some(recorded) = &auth.recorded {
@@ -904,106 +844,248 @@ async fn notification_allowed_for_identity(
                         .any(|allowed_ref| allowed_ref == trigger_ref)
                 });
     }
-
-    match notification.entity_type.as_str() {
-        "execution" => execution_notification_readable(auth, db_pool, notification.entity_id).await,
-        "event" => event_notification_readable(auth, db_pool, notification.entity_id).await,
-        "enforcement" => {
-            enforcement_notification_readable(auth, db_pool, notification.entity_id).await
-        }
-        "artifact" => artifact_notification_readable(auth, db_pool, notification.entity_id).await,
-        "rule_lifecycle" => {
-            rule_lifecycle_notification_readable(auth, db_pool, notification.entity_id).await
-        }
-        "work_queue" | "work_queue_item" | "inquiry" => {
-            let Some(mut ctx) = operational_entity_context(
-                db_pool,
-                auth.identity_id,
-                &auth.token_type,
-                &notification.entity_type,
-                notification.entity_id,
-            )
-            .await
-            else {
-                return false;
-            };
-            ctx.identity_attributes = auth.identity_attributes.clone();
-            if notification.entity_type == "inquiry"
-                && auth.token_type == TokenType::Access
-                && inquiry_participant(db_pool, auth.identity_id, notification.entity_id).await
-            {
-                return true;
-            }
-            if matches!(
-                notification.entity_type.as_str(),
-                "work_queue" | "work_queue_item"
-            ) && !queue_notification_visible(
-                db_pool,
-                &auth.grants,
-                &ctx,
-                &notification.entity_type,
-            )
-            .await
-            {
-                return false;
-            }
-            let Some(resource) = entity_type_resource(&notification.entity_type) else {
-                return false;
-            };
-            has_operational_read(&auth.grants, resource, ctx.clone())
-                || (resource == Resource::QueueItems
-                    && has_operational_read(&auth.grants, Resource::Queues, ctx))
-        }
-        _ => false,
+    if let Some(allowed) = unfiltered_notification_visibility(notification, auth) {
+        return allowed;
     }
+
+    let Ok(mut connection) = db_pool.acquire().await else {
+        return false;
+    };
+    notification_readable_on(notification, auth, &mut connection, None)
+        .await
+        .unwrap_or(false)
+}
+
+fn notification_matches_identity(notification: &Notification, auth: &WebSocketAuthContext) -> bool {
+    !is_token_expired(auth.token_exp, chrono::Utc::now().timestamp())
+        && notification_entity_type(&notification.notification_type)
+            == Some(notification.entity_type.as_str())
+}
+
+fn unfiltered_notification_visibility(
+    notification: &Notification,
+    auth: &WebSocketAuthContext,
+) -> Option<bool> {
+    let resource = match notification.entity_type.as_str() {
+        "event" => Resource::Events,
+        "enforcement" => Resource::Enforcements,
+        _ => return None,
+    };
+    if has_unconstrained_resource_action(&auth.grants, resource, Action::Read) {
+        return Some(true);
+    }
+    if auth.token_type != TokenType::Access
+        && !resource_action_grant_exists(&auth.grants, resource, Action::Read)
+    {
+        return Some(false);
+    }
+    None
+}
+
+struct LockedQueueVisibility<'a> {
+    queue: &'a WorkQueueVisibility,
+    roles: &'a [String],
+}
+
+async fn notification_readable_on(
+    notification: &Notification,
+    auth: &WebSocketAuthContext,
+    connection: &mut PgConnection,
+    locked_queue: Option<LockedQueueVisibility<'_>>,
+) -> attune_common::Result<bool> {
+    if !notification_matches_identity(notification, auth) {
+        return Ok(false);
+    }
+    if let Some(allowed) = unfiltered_notification_visibility(notification, auth) {
+        return Ok(allowed);
+    }
+
+    let mut context = AuthorizationContext::new(auth.identity_id);
+    context.identity_attributes = auth.identity_attributes.clone();
+    let entity_id = notification.entity_id;
+    match notification.entity_type.as_str() {
+        "execution" => {
+            execution_notification_readable(auth, connection, notification, context).await
+        }
+        "event" => {
+            let visibility = event_visibility_filter_from_grants(
+                &auth.grants,
+                auth.token_type == TokenType::Access,
+            );
+            let Some(created) = notification.event_created_at() else {
+                return Ok(false);
+            };
+            Ok(!EventRepository::visible_identities(
+                connection,
+                &[(entity_id, created)],
+                &visibility,
+            )
+            .await?
+            .is_empty())
+        }
+        "enforcement" => {
+            let visibility = enforcement_visibility_filter_from_grants(&auth.grants);
+            EnforcementRepository::is_visible(connection, entity_id, &visibility).await
+        }
+        "artifact" => artifact_notification_readable(auth, connection, entity_id).await,
+        "rule_lifecycle" => {
+            let Some(context) =
+                operational_entity_context(connection, context, "rule_lifecycle", entity_id)
+                    .await?
+            else {
+                return Ok(false);
+            };
+            Ok(has_operational_read(&auth.grants, Resource::Rules, context))
+        }
+        "inquiry" => {
+            inquiry_readable(
+                connection,
+                &auth.grants,
+                context,
+                &auth.token_type,
+                entity_id,
+            )
+            .await
+        }
+        entity_type => match queue_visibility_target(entity_type, entity_id) {
+            Some(target) => {
+                queue_notification_readable(
+                    connection,
+                    &auth.grants,
+                    context,
+                    &auth.token_type,
+                    target,
+                    locked_queue,
+                )
+                .await
+            }
+            None => Ok(false),
+        },
+    }
+}
+
+fn queue_visibility_target(entity_type: &str, id: i64) -> Option<QueueVisibilityTarget> {
+    match entity_type {
+        "work_queue" => Some(QueueVisibilityTarget::Queue(id)),
+        "work_queue_item" => Some(QueueVisibilityTarget::Item(id)),
+        _ => None,
+    }
+}
+
+async fn queue_notification_readable(
+    connection: &mut PgConnection,
+    grants: &[Grant],
+    mut context: AuthorizationContext,
+    token_type: &TokenType,
+    target: QueueVisibilityTarget,
+    locked: Option<LockedQueueVisibility<'_>>,
+) -> attune_common::Result<bool> {
+    let loaded;
+    let queue = if let Some(locked) = &locked {
+        locked.queue
+    } else {
+        let Some(queue) = WorkQueueRepository::find_visibility_target(connection, target).await?
+        else {
+            return Ok(false);
+        };
+        loaded = queue;
+        &loaded
+    };
+    context.target_id = Some(queue.id);
+    context.target_ref = Some(queue.reference.clone());
+    context.pack_ref = queue.pack_ref.clone();
+    if let Some(locked) = locked {
+        context.managing_pack_id = queue.managing_pack_id;
+        IamOwnershipRepository::lock_queue_pack_ownership(connection, &mut context, locked.roles)
+            .await?;
+    } else {
+        context.managing_pack_id = IamOwnershipRepository::component_pack(
+            &mut *connection,
+            ComponentTarget::Queue,
+            queue.id,
+        )
+        .await?;
+        IamOwnershipRepository::populate_pack_owner(
+            &mut *connection,
+            Resource::Queues,
+            &mut context,
+        )
+        .await?;
+        IamOwnershipRepository::populate_pack_role_membership(
+            connection,
+            Resource::Queues,
+            &mut context,
+            *token_type == TokenType::Access,
+        )
+        .await?;
+    }
+    let is_item = matches!(target, QueueVisibilityTarget::Item(_));
+    Ok(queue_notification_visible(queue, grants, &context, is_item)
+        && ((is_item && has_operational_read(grants, Resource::QueueItems, context.clone()))
+            || has_operational_read(grants, Resource::Queues, context)))
 }
 
 // Subscription admission and delivery must use the same private-queue predicate:
 // otherwise success/error at entity subscription is an existence oracle.
-async fn queue_notification_visible(
-    pool: &PgPool,
+fn queue_notification_visible(
+    queue: &WorkQueueVisibility,
     grants: &[Grant],
-    ctx: &AuthorizationContext,
-    entity_type: &str,
+    context: &AuthorizationContext,
+    is_item: bool,
 ) -> bool {
-    let Some(queue_id) = ctx.target_id else {
-        return false;
-    };
-    let Ok(Some(queue)) = WorkQueueRepository::find_by_id(pool, queue_id).await else {
-        return false;
-    };
-    attune_common::action_visibility::queue_reference_allowed(&queue, None)
+    // Notifier clients do not have a referencing pack.
+    queue.reference_visibility == ActionReferenceVisibility::Public
         || [Action::Update, Action::Delete].into_iter().any(|action| {
             grants
                 .iter()
-                .any(|grant| grant.allows(Resource::Queues, action, ctx))
+                .any(|grant| grant.allows(Resource::Queues, action, context))
         })
-        || (entity_type == "work_queue_item"
+        || (is_item
             && grants.iter().any(|grant| {
                 grant.constraints.as_ref().is_some_and(|c| {
                     c.ids.as_ref().is_some_and(|ids| ids.contains(&queue.id))
                         || c.refs
                             .as_ref()
-                            .is_some_and(|refs| refs.contains(&queue.r#ref))
+                            .is_some_and(|refs| refs.contains(&queue.reference))
                         || c.pack_refs.as_ref().is_some_and(|refs| {
                             queue.pack_ref.as_ref().is_some_and(|p| refs.contains(p))
                         })
-                }) && grant.allows(Resource::QueueItems, Action::Read, ctx)
+                }) && grant.allows(Resource::QueueItems, Action::Read, context)
             }))
 }
 
-async fn inquiry_participant(pool: &PgPool, identity_id: i64, inquiry_id: i64) -> bool {
-    let Ok(Some(inquiry)) = InquiryRepository::find_by_id(pool, inquiry_id).await else {
-        return false;
+async fn inquiry_readable(
+    connection: &mut PgConnection,
+    grants: &[Grant],
+    mut context: AuthorizationContext,
+    token_type: &TokenType,
+    inquiry_id: i64,
+) -> attune_common::Result<bool> {
+    let Some(inquiry) = InquiryRepository::find_by_id(&mut *connection, inquiry_id).await? else {
+        return Ok(false);
     };
-    if inquiry.assigned_to == Some(identity_id) {
-        return true;
+    let execution =
+        ExecutionRepository::find_by_id(connection, inquiry.created_by_execution).await?;
+    if *token_type == TokenType::Access
+        && (inquiry.assigned_to == Some(context.identity_id)
+            || execution
+                .as_ref()
+                .is_some_and(|row| row.executor == Some(context.identity_id)))
+    {
+        return Ok(true);
     }
-    ExecutionRepository::find_by_id(pool, inquiry.created_by_execution)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|execution| execution.executor == Some(identity_id))
+
+    context.target_id = Some(inquiry_id);
+    context.target_ref = Some(format!("inquiry:{inquiry_id}"));
+    if let Some(execution) = execution {
+        context.pack_ref = execution
+            .action_ref
+            .split_once('.')
+            .map(|(pack, _)| pack.to_string());
+        context.owner_identity_id = execution.executor;
+        context.execution_owner_identity_id = execution.executor;
+    }
+    Ok(has_operational_read(grants, Resource::Inquiries, context))
 }
 
 fn resource_action_grant_exists(grants: &[Grant], resource: Resource, action: Action) -> bool {
@@ -1127,219 +1209,80 @@ fn enforcement_visibility_filter_from_grants(grants: &[Grant]) -> EnforcementVis
     }
 }
 
-async fn event_notification_readable(
-    auth: &WebSocketAuthContext,
-    db_pool: &PgPool,
-    event_id: i64,
-) -> bool {
-    let has_resource_grant =
-        resource_action_grant_exists(&auth.grants, Resource::Events, Action::Read);
-    let allow_public_trigger_read = auth.token_type == TokenType::Access;
-    if !has_resource_grant && !allow_public_trigger_read {
-        return false;
-    }
-    if has_resource_grant
-        && has_unconstrained_resource_action(&auth.grants, Resource::Events, Action::Read)
-    {
-        return true;
-    }
-
-    let filters = EventSearchFilters {
-        id: Some(event_id),
-        include_total: false,
-        limit: 1,
-        offset: 0,
-        visibility: Some(event_visibility_filter_from_grants(
-            &auth.grants,
-            allow_public_trigger_read,
-        )),
-        ..Default::default()
-    };
-
-    EventRepository::search(db_pool, &filters)
-        .await
-        .map(|result| !result.rows.is_empty())
-        .unwrap_or(false)
-}
-
-async fn enforcement_notification_readable(
-    auth: &WebSocketAuthContext,
-    db_pool: &PgPool,
-    enforcement_id: i64,
-) -> bool {
-    let has_resource_grant =
-        resource_action_grant_exists(&auth.grants, Resource::Enforcements, Action::Read);
-    let allow_collection_without_resource_grant = auth.token_type == TokenType::Access;
-    if !has_resource_grant && !allow_collection_without_resource_grant {
-        return false;
-    }
-    if has_resource_grant
-        && has_unconstrained_resource_action(&auth.grants, Resource::Enforcements, Action::Read)
-    {
-        return true;
-    }
-
-    let filters = EnforcementSearchFilters {
-        id: Some(enforcement_id),
-        include_total: false,
-        limit: 1,
-        offset: 0,
-        visibility: Some(enforcement_visibility_filter_from_grants(&auth.grants)),
-        ..Default::default()
-    };
-
-    EnforcementRepository::search(db_pool, &filters)
-        .await
-        .map(|result| !result.rows.is_empty())
-        .unwrap_or(false)
-}
-
-async fn execution_visibility_anchor(
-    db_pool: &PgPool,
-    execution: &attune_common::models::Execution,
-) -> Option<ExecutionVisibilityAnchorRow> {
-    if execution.parent.is_none() {
-        return Some(ExecutionVisibilityAnchorRow {
-            id: execution.id,
-            action_ref: execution.action_ref.clone(),
-        });
-    }
-
-    sqlx::query_as::<_, ExecutionVisibilityAnchorRow>(
-        r#"
-        WITH RECURSIVE lineage AS (
-            SELECT id, parent, action_ref, 0 AS depth
-            FROM execution
-            WHERE id = $1
-            UNION ALL
-            SELECT p.id, p.parent, p.action_ref, lineage.depth + 1
-            FROM execution p
-            INNER JOIN lineage ON lineage.parent = p.id
-        )
-        SELECT id, action_ref
-        FROM lineage
-        ORDER BY depth DESC
-        LIMIT 1
-        "#,
-    )
-    .bind(execution.id)
-    .fetch_optional(db_pool)
-    .await
-    .ok()
-    .flatten()
-}
-
-async fn execution_ancestor_identity_ids(
-    db_pool: &PgPool,
-    mut parent_id: Option<i64>,
-) -> Option<Vec<i64>> {
-    let mut identities = Vec::new();
-    let mut guard = 0;
-    while let Some(id) = parent_id {
-        guard += 1;
-        if guard > 64 {
-            break;
-        }
-        let parent = ExecutionRepository::find_by_id(db_pool, id)
-            .await
-            .ok()
-            .flatten()?;
-        if let Some(executor) = parent.executor {
-            identities.push(executor);
-        }
-        parent_id = parent.parent;
-    }
-    identities.sort_unstable();
-    identities.dedup();
-    Some(identities)
-}
-
-async fn execution_anchor_is_public_action(db_pool: &PgPool, action_ref: &str) -> bool {
-    ActionRepository::find_by_ref(db_pool, action_ref)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|action| action.reference_visibility == ActionReferenceVisibility::Public)
-}
-
 async fn execution_notification_readable(
     auth: &WebSocketAuthContext,
-    db_pool: &PgPool,
-    execution_id: i64,
-) -> bool {
-    let Some(execution) = ExecutionRepository::find_by_id(db_pool, execution_id)
-        .await
-        .ok()
-        .flatten()
+    connection: &mut PgConnection,
+    notification: &Notification,
+    mut context: AuthorizationContext,
+) -> attune_common::Result<bool> {
+    let timing = HotPath::new(Some(notification), auth);
+    let Some(execution) = timing
+        .measure(
+            "execution_row",
+            ExecutionRepository::find_by_id(&mut *connection, notification.entity_id),
+        )
+        .await?
     else {
-        return false;
+        return Ok(false);
     };
-    let Some(anchor) = execution_visibility_anchor(db_pool, &execution).await else {
-        return false;
-    };
-    let Some(ancestor_ids) = execution_ancestor_identity_ids(db_pool, execution.parent).await
-    else {
-        return false;
+    let (anchor_id, action_ref, ancestor_ids) = if execution.parent.is_some() {
+        let lineage = timing
+            .measure(
+                "execution_lineage",
+                ExecutionRepository::find_notification_authorization_lineage(
+                    &mut *connection,
+                    execution.id,
+                ),
+            )
+            .await?;
+        let Some(lineage) = lineage else {
+            return Ok(false);
+        };
+        (
+            lineage.anchor_id,
+            lineage.anchor_action_ref,
+            lineage.ancestor_identity_ids,
+        )
+    } else {
+        (execution.id, execution.action_ref, Vec::new())
     };
 
-    let mut context = AuthorizationContext::new(auth.identity_id);
-    context.identity_attributes = auth.identity_attributes.clone();
-    context.target_id = Some(anchor.id);
-    context.target_ref = Some(anchor.action_ref.clone());
-    context.pack_ref = anchor
-        .action_ref
-        .split_once('.')
-        .map(|(pack, _)| pack.to_string());
+    context.target_id = Some(anchor_id);
+    context.target_ref = Some(action_ref.clone());
+    context.pack_ref = action_ref.split_once('.').map(|(pack, _)| pack.to_string());
     context.owner_identity_id = execution.executor;
     context.execution_owner_identity_id = execution.executor;
     context.execution_ancestor_identity_ids = ancestor_ids;
 
     if has_operational_read(&auth.grants, Resource::Executions, context) {
-        return true;
+        return Ok(true);
     }
-
-    auth.token_type == TokenType::Access
-        && execution_anchor_is_public_action(db_pool, &anchor.action_ref).await
+    if auth.token_type != TokenType::Access {
+        return Ok(false);
+    }
+    Ok(timing
+        .measure(
+            "execution_action_visibility",
+            ActionRepository::find_by_ref(connection, &action_ref),
+        )
+        .await?
+        .is_some_and(|action| action.reference_visibility == ActionReferenceVisibility::Public))
 }
 
 async fn artifact_notification_readable(
     auth: &WebSocketAuthContext,
-    db_pool: &PgPool,
+    connection: &mut PgConnection,
     artifact_id: i64,
-) -> bool {
+) -> attune_common::Result<bool> {
     if !matches!(auth.token_type, TokenType::Access | TokenType::Execution) {
-        return false;
+        return Ok(false);
     }
     let read_ctx = ArtifactReadContext {
         identity_id: auth.identity_id,
         identity_attributes: auth.identity_attributes.clone(),
         grants: auth.grants.clone(),
     };
-    ArtifactRepository::is_readable(db_pool, artifact_id, &read_ctx)
-        .await
-        .unwrap_or(false)
-}
-
-async fn rule_lifecycle_notification_readable(
-    auth: &WebSocketAuthContext,
-    db_pool: &PgPool,
-    rule_id: i64,
-) -> bool {
-    let Some(rule) = RuleRepository::find_by_id(db_pool, rule_id)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return false;
-    };
-
-    let mut context = AuthorizationContext::new(auth.identity_id);
-    context.identity_attributes = auth.identity_attributes.clone();
-    context.target_id = Some(rule.id);
-    context.target_ref = Some(rule.r#ref.clone());
-    context.pack_ref = Some(rule.pack_ref.clone());
-
-    has_operational_read(&auth.grants, Resource::Rules, context)
+    ArtifactRepository::is_readable(connection, artifact_id, &read_ctx).await
 }
 
 /// Returns true if `roles` contains the admin role.
@@ -1717,38 +1660,72 @@ async fn send_checked_frame(
     let OutgoingFrame::Message(message) = frame else {
         return false;
     };
-    let Ok(json) = serde_json::to_string(&message) else {
+    let notification = match &message {
+        ClientMessage::Notification(notification) => Some(notification),
+        _ => None,
+    };
+    let timing = HotPath::new(notification, auth);
+    let Ok(json) = timing.measure_sync("serialize", || serde_json::to_string(&message)) else {
         return false;
     };
-    if futures::future::poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx))
+    if timing
+        .measure(
+            "socket_ready",
+            futures::future::poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx)),
+        )
         .await
         .is_err()
     {
         return false;
     }
-    if auth.token_type == TokenType::Access && !human_delivery::allowed(pool, auth, &message).await
+    let mut access_authorization_us = None;
+    if auth.token_type == TokenType::Access {
+        let start = hot_path::start();
+        if !human_delivery::allowed(pool, auth, &message).await {
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: CLOSE_CODE_TOKEN_EXPIRED,
+                    reason: "authorization no longer valid".into(),
+                })))
+                .await;
+            return false;
+        }
+        access_authorization_us = hot_path::elapsed_us(start);
+    }
+    if auth.workload_claims.is_some()
+        && !timing
+            .measure(
+                "workload_source",
+                workload_source_is_live(pool, &auth.workload_claims),
+            )
+            .await
     {
-        let _ = socket
-            .send(Message::Close(Some(CloseFrame {
-                code: CLOSE_CODE_TOKEN_EXPIRED,
-                reason: "authorization no longer valid".into(),
-            })))
-            .await;
         return false;
     }
-    if !workload_source_is_live(pool, &auth.workload_claims).await {
-        return false;
-    }
+    let mut recorded_clock_us = None;
     if let Some(recorded) = &auth.recorded {
         let fence = match &message {
             ClientMessage::Notification(notification) => {
-                recorded.notification_fence(pool, notification).await
+                timing
+                    .measure(
+                        "recorded_target",
+                        recorded.notification_fence(pool, notification),
+                    )
+                    .await
             }
             _ => recorded.source_fence(pool).await,
         };
         let valid = if let Some(fence) = fence {
-            match pool.acquire().await {
-                Ok(mut connection) => fence.ensure_fresh_on(&mut connection).await.is_ok(),
+            match timing
+                .measure("recorded_clock_acquire", pool.acquire())
+                .await
+            {
+                Ok(mut connection) => {
+                    let start = hot_path::start();
+                    let valid = fence.ensure_fresh_on(&mut connection).await.is_ok();
+                    recorded_clock_us = hot_path::elapsed_us(start);
+                    valid
+                }
                 Err(_) => false,
             }
         } else {
@@ -1781,7 +1758,10 @@ async fn send_checked_frame(
     {
         return false;
     }
-    socket.flush().await.is_ok()
+    let flushed = timing.measure("socket_flush", socket.flush()).await.is_ok();
+    timing.record_elapsed("access_authorization", access_authorization_us);
+    timing.record_elapsed("recorded_clock", recorded_clock_us);
+    flushed
 }
 
 /// Push an `Error` frame back to the client via the control channel.
@@ -1825,9 +1805,11 @@ async fn handle_client_message(
                     SubscriptionFilter::User(_) | SubscriptionFilter::TriggerRef(_)
                 ) && recorded.is_live(ctx.db_pool).await
             } else {
+                let mut principal = AuthorizationContext::new(ctx.auth.identity_id);
+                principal.identity_attributes = ctx.auth.identity_attributes.clone();
                 filter_allowed_for_identity(
                     &subscription_filter,
-                    ctx.auth.identity_id,
+                    principal,
                     &ctx.auth.token_type,
                     &ctx.auth.sensor_trigger_refs,
                     &ctx.auth.roles,
@@ -2216,7 +2198,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::User(99),
-                99,
+                AuthorizationContext::new(99),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2232,7 +2214,7 @@ mod tests {
         assert!(
             !filter_allowed_for_identity(
                 &SubscriptionFilter::User(99),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2249,7 +2231,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::User(99),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &roles,
@@ -2266,7 +2248,7 @@ mod tests {
         assert!(
             !filter_allowed_for_identity(
                 &SubscriptionFilter::User(99),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &roles,
@@ -2282,7 +2264,7 @@ mod tests {
         assert!(
             !filter_allowed_for_identity(
                 &SubscriptionFilter::User(99),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2303,7 +2285,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::User(99),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &roles,
@@ -2319,7 +2301,7 @@ mod tests {
         assert!(
             !filter_allowed_for_identity(
                 &SubscriptionFilter::All,
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2336,7 +2318,7 @@ mod tests {
         assert!(
             !filter_allowed_for_identity(
                 &SubscriptionFilter::All,
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2354,7 +2336,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::All,
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2370,7 +2352,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::EntityType("execution".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2382,7 +2364,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::EntityType("execution".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2394,7 +2376,7 @@ mod tests {
         assert!(
             !filter_allowed_for_identity(
                 &SubscriptionFilter::EntityType("rule_lifecycle".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2406,7 +2388,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::EntityType("rule_lifecycle".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2425,7 +2407,7 @@ mod tests {
                     entity_type: "execution".to_string(),
                     entity_id: 1
                 },
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2441,7 +2423,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::NotificationType("execution_status_changed".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2453,7 +2435,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::NotificationType("execution_status_changed".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2465,7 +2447,7 @@ mod tests {
         assert!(
             !filter_allowed_for_identity(
                 &SubscriptionFilter::NotificationType("rule_lifecycle_changed".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2477,7 +2459,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::NotificationType("rule_lifecycle_changed".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Access,
                 &[],
                 &[],
@@ -2497,7 +2479,7 @@ mod tests {
         assert!(
             filter_allowed_for_identity(
                 &SubscriptionFilter::TriggerRef("core.intervaltimer".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Sensor,
                 &allowed_refs,
                 &[],
@@ -2509,7 +2491,7 @@ mod tests {
         assert!(
             !filter_allowed_for_identity(
                 &SubscriptionFilter::TriggerRef("core.webhook".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Sensor,
                 &allowed_refs,
                 &[],
@@ -2521,7 +2503,7 @@ mod tests {
         assert!(
             !filter_allowed_for_identity(
                 &SubscriptionFilter::NotificationType("event_created".to_string()),
-                42,
+                AuthorizationContext::new(42),
                 &TokenType::Sensor,
                 &allowed_refs,
                 &[],
@@ -2735,7 +2717,7 @@ mod tests {
         let delivery = allowed.try_recv().unwrap();
         assert_eq!(
             delivery.payload,
-            serde_json::json!({"auth_mode":"deferred", "trace_tag":"trace.execution"})
+            serde_json::json!({"auth_mode":"deferred"})
         );
         assert_eq!(delivery.user_id, None);
         assert!(denied.try_recv().is_err());
