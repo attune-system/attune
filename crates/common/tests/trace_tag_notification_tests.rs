@@ -267,14 +267,15 @@ async fn related_entity_notifications_keep_routing_while_omitting_trace_tags_and
     assert!(compact_event.get("trace_tag").is_none());
     assert!(compact_event.get("source_ref").is_none());
 
-    let oversized_event: i64 = sqlx::query_scalar(
-        "INSERT INTO event (trigger_ref, trace_tag) VALUES ($1, $2) RETURNING id",
-    )
-    .bind("é".repeat(4_500))
-    .bind(&compact_trace_tag)
-    .fetch_one(&pool)
-    .await
-    .expect("insert event even when the compact reference is oversized");
+    let (oversized_event, oversized_created): (i64, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as(
+            "INSERT INTO event (trigger_ref, trace_tag) VALUES ($1, $2) RETURNING id, created",
+        )
+        .bind("é".repeat(4_500))
+        .bind(&compact_trace_tag)
+        .fetch_one(&pool)
+        .await
+        .expect("insert event even when the compact reference is oversized");
     let minimal_event = receive_payload(
         &mut listener,
         "event_created",
@@ -283,7 +284,12 @@ async fn related_entity_notifications_keep_routing_while_omitting_trace_tags_and
     )
     .await;
     assert_eq!(minimal_event["auth_mode"], "deferred");
-    assert!(minimal_event["created"].is_string());
+    assert_eq!(minimal_event["entity_id"], oversized_event);
+    assert_eq!(
+        serde_json::from_value::<chrono::DateTime<chrono::Utc>>(minimal_event["created"].clone())
+            .expect("parse the event partition timestamp"),
+        oversized_created
+    );
     assert!(minimal_event.get("trace_tag").is_none());
     assert!(minimal_event.get("trigger_ref").is_none());
 

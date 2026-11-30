@@ -1025,6 +1025,24 @@ async fn check_non_queue_visibility(
 
     // A qualified enforcement authorizes its event, including when a twin
     // exists, and cannot authorize the twin after the original is deleted.
+    let (event_id, visible_created): (i64, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "INSERT INTO event (trigger_ref) VALUES ('targets.enforcement-only') RETURNING id, created",
+    )
+    .fetch_one(pool)
+    .await?;
+    let hidden_created = visible_created - chrono::Duration::days(1);
+    sqlx::query("INSERT INTO event (id, trigger_ref, created) VALUES ($1, $2, $3)")
+        .bind(event_id)
+        .bind("targets.hidden-trigger")
+        .bind(hidden_created)
+        .execute(pool)
+        .await?;
+    let mut visible = notification("event", event_id);
+    visible.payload["created"] = json!(visible_created);
+    assert!(!notification_allowed_for_identity(&visible, &auth, pool).await);
+    assert!(
+        !human_delivery::allowed(pool, &auth, &ClientMessage::Notification(visible.clone())).await
+    );
     let qualified = "INSERT INTO enforcement
         (rule, rule_ref, trigger_ref, event, event_created, status, payload)
         VALUES ($1, $2, $3, $4, $5, 'processed', '{}') RETURNING id";
@@ -1036,8 +1054,6 @@ async fn check_non_queue_visibility(
         .bind(visible_created)
         .fetch_one(pool)
         .await?;
-    let mut visible = notification("event", event_id);
-    visible.payload["created"] = json!(visible_created);
     let mut hidden = notification("event", event_id);
     hidden.payload["created"] = json!(hidden_created);
     assert!(notification_allowed_for_identity(&visible, &auth, pool).await);

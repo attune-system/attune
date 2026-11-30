@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
-    time::{sleep, timeout},
+    time::{sleep, timeout, Instant},
 };
 use tokio_tungstenite::{
     connect_async,
@@ -375,18 +375,24 @@ async fn check_four_access_sockets(db: &TestDatabase, mut config: Config) -> Res
 
         let mut revoked_payload = payload;
         revoked_payload["test_marker"] = json!("four-socket-revocation");
-        let blocker =
-            dispatch_at_advisory_barrier(db, &service, &mut notifications, &revoked_payload)
-                .await?;
-        // The database wait proves every checked writer started delivery from
-        // its queue. Commit the revocation before any of them can read IAM.
-        let removed = timeout(
-            SETUP_DEADLINE,
-            PermissionAssignmentRepository::delete(db.pool(), assignment_id),
-        )
-        .await;
-        blocker.rollback().await?;
-        ensure!(removed.context("assignment revocation was blocked before IAM")??);
+        // Measure from before any writer can start its five-second statement
+        // timeout, through acknowledged release of the graph blocker.
+        let revocation_started = Instant::now();
+        timeout(DELIVER_DEADLINE, async {
+            let blocker =
+                dispatch_at_advisory_barrier(db, &service, &mut notifications, &revoked_payload)
+                    .await?;
+            let removed = PermissionAssignmentRepository::delete(db.pool(), assignment_id).await;
+            blocker.rollback().await?;
+            ensure!(removed?, "assignment disappeared before revocation");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("revocation must release the graph barrier before any writer can time out")??;
+        ensure!(
+            revocation_started.elapsed() < DELIVER_DEADLINE,
+            "revocation exceeded the graph barrier deadline"
+        );
         timeout(
             DELIVER_DEADLINE,
             try_join_all(

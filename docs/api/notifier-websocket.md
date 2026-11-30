@@ -342,7 +342,12 @@ interface WorkflowExecutionStatusChangedPayload {
 
 Despite the channel name, `entity_type` is `execution`, and all three ID fields identify the execution row. The trigger runs on `execution`, not `workflow_execution`.
 
-One workflow status transition emits both `execution_status_changed` and `workflow_execution_status_changed`. A client subscribed with `entity_type:execution` receives both and must deduplicate if one refresh is enough. This stream has no compact fallback.
+One workflow status transition emits both `execution_status_changed` and
+`workflow_execution_status_changed`. A client subscribed with
+`entity_type:execution` receives both and may deduplicate refreshes. If the
+workflow status payload exceeds the size budget, the deferred form keeps
+`entity_type`, `entity_id`, `id`, `created`, `status`, and `old_status`.
+Use `entity_id` to refresh the execution through the API.
 
 Sources: [workflow execution payload](../../migrations/20261129000002_bound_shared_notification_metadata.sql), [trigger attachment](../../migrations/20250101000006_workflow_system.sql#L229-L233).
 
@@ -462,7 +467,11 @@ interface WorkQueueItemCreatedPayload {
 
 `requested_by_identity` is provenance, not a notifier recipient. It does not populate the outer `user_id` and does not make a `user:<id>` filter match.
 
-Fetch queue details through the API for labels, item keys, and enqueue sources. These four streams have no compact fallback.
+Fetch queue details through the API for labels, item keys, and enqueue sources.
+Queue definition notifications have no compact fallback. Oversized queue-item
+notifications carry `auth_mode: "deferred"` with `entity_type`, `entity_id`,
+`id`, `queue`, `created`, and `status`. Updates also keep `old_status`. Use
+the queue and item identifiers to refresh the item through the API.
 
 Sources: [queue definitions](../../migrations/20261123000002_shared_operational_notifications.sql), [queue items](../../migrations/20261129000002_bound_shared_notification_metadata.sql), [work queue trigger attachments](../../migrations/20250101000012_work_queues.sql#L284-L434).
 
