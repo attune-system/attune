@@ -9,6 +9,15 @@ import {
   useCallback,
   ReactNode,
 } from "react";
+import { isTokenExpired } from "@/lib/api-wrapper";
+import {
+  isCurrentBrowserSession,
+  isSameBrowserSession,
+  readBrowserSession,
+  refreshSession,
+  requireSignInForSession,
+  type BrowserSession,
+} from "@/lib/session-refresh";
 import { safeErrorSummary } from "@/lib/safe-error-summary";
 
 export interface Notification {
@@ -44,14 +53,8 @@ interface WebSocketProviderProps {
  * **Authentication:** the notifier service requires a JWT on connect. Browser
  * WebSocket clients cannot set an `Authorization` header, so the access token
  * from `localStorage` is sent as a secondary `Sec-WebSocket-Protocol` value.
- * If no token is present, the provider waits and does not connect; if the
- * server rejects with `1008` (policy violation, treated here as auth failure /
- * closure on 401), we attempt to refresh the token via the existing API client
- * and reconnect.
- *
- * Note: In React 18 StrictMode (development only), components mount twice to help detect
- * side effects. This may briefly create two WebSocket connections, but the first one is
- * cleaned up immediately. In production builds, only one connection is created.
+ * The provider waits for a token before connecting. It reopens the socket
+ * with the current token on session changes and when the page resumes.
  */
 export function WebSocketProvider({
   children,
@@ -74,197 +77,12 @@ export function WebSocketProvider({
   const url = baseUrl.endsWith("/ws") ? baseUrl : `${baseUrl}/ws`;
 
   const [connected, setConnected] = useState(false);
+  const [signIn, setSignIn] = useState<(() => void) | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const shouldConnectRef = useRef(autoConnect);
-  const reconnectAttemptsRef = useRef(0);
-  const isConnectingRef = useRef(false);
-
   // Map of filter -> Set of handlers
   const subscriptionsRef = useRef<Map<string, Set<NotificationHandler>>>(
     new Map(),
   );
-
-  /**
-   * Read the current access token. Returns null if no token is available —
-   * caller should defer connection until the user logs in.
-   */
-  const getAccessToken = useCallback((): string | null => {
-    const token = localStorage.getItem("access_token");
-    if (!token) {
-      return null;
-    }
-    return token;
-  }, []);
-
-  const connect = useCallback(() => {
-    // Don't reconnect if we're already connected, connecting, or explicitly disconnected
-    if (
-      wsRef.current?.readyState === WebSocket.OPEN ||
-      isConnectingRef.current ||
-      !shouldConnectRef.current
-    ) {
-      return;
-    }
-
-    // Check max reconnect attempts
-    if (reconnectAttemptsRef.current >= maxReconnectAttempts) {
-      console.error(
-        `[WebSocket] Max reconnection attempts (${maxReconnectAttempts}) reached. Giving up.`,
-      );
-      shouldConnectRef.current = false;
-      return;
-    }
-
-    const attemptConnect = () => {
-      try {
-        const token = getAccessToken();
-        if (!token) {
-          // No token yet — defer; the auth flow will trigger reconnect once
-          // the user logs in (see `useEffect` below that watches storage).
-          isConnectingRef.current = false;
-          return;
-        }
-
-        isConnectingRef.current = true;
-        const ws = new WebSocket(url, ["attune.v1", `attune.jwt.${token}`]);
-
-        ws.onopen = () => {
-          setConnected(true);
-          isConnectingRef.current = false;
-          reconnectAttemptsRef.current = 0; // Reset attempts on successful connection
-
-          // Re-subscribe to all filters
-          subscriptionsRef.current.forEach((_, filter) => {
-            ws.send(
-              JSON.stringify({
-                type: "subscribe",
-                filter,
-              }),
-            );
-          });
-        };
-
-        ws.onmessage = (event) => {
-          try {
-            const message = JSON.parse(event.data);
-
-            // Handle different message types
-            if (message.type === "welcome") {
-              // Connection acknowledged
-            } else if (message.notification_type) {
-              // This is a notification - dispatch to all relevant handlers
-              const notification = message as Notification;
-
-              // Call handlers for entity_type:* subscriptions
-              const entityFilter = `entity_type:${notification.entity_type}`;
-              const handlers = subscriptionsRef.current.get(entityFilter);
-              if (handlers) {
-                handlers.forEach((handler) => {
-                  try {
-                    handler(notification);
-                  } catch (error) {
-                    console.error(
-                      "[WebSocket] Handler error:",
-                      safeErrorSummary(error),
-                    );
-                  }
-                });
-              }
-            }
-          } catch (error) {
-            console.error(
-              "[WebSocket] Failed to parse message:",
-              safeErrorSummary(error),
-            );
-          }
-        };
-
-        ws.onerror = (error) => {
-          console.error("[WebSocket] Error:", safeErrorSummary(error));
-        };
-
-        ws.onclose = (event) => {
-          setConnected(false);
-          isConnectingRef.current = false;
-          wsRef.current = null;
-
-          // 1008 = policy violation. Browsers also map auth-failure HTTP 401
-          // responses (returned during the WS handshake) into close codes
-          // outside the normal range. Treat these as "token may be invalid"
-          // and clear it so the user is bounced to login by the rest of the
-          // app on their next API call. Do NOT auto-retry indefinitely.
-          if (event.code === 1008) {
-            console.warn(
-              "[WebSocket] Connection closed with policy violation (likely auth failure)",
-            );
-          }
-
-          // Attempt to reconnect if we should still be connected
-          if (
-            shouldConnectRef.current &&
-            reconnectAttemptsRef.current < maxReconnectAttempts
-          ) {
-            reconnectAttemptsRef.current += 1;
-            const delay = Math.min(
-              reconnectInterval * reconnectAttemptsRef.current,
-              30000,
-            );
-            // Attempting reconnection with backoff
-            reconnectTimeoutRef.current = setTimeout(() => {
-              attemptConnect();
-            }, delay);
-          }
-        };
-
-        wsRef.current = ws;
-      } catch (error) {
-        console.error(
-          "[WebSocket] Failed to connect:",
-          safeErrorSummary(error),
-        );
-        isConnectingRef.current = false;
-
-        // Retry connection with backoff
-        if (
-          shouldConnectRef.current &&
-          reconnectAttemptsRef.current < maxReconnectAttempts
-        ) {
-          reconnectAttemptsRef.current += 1;
-          const delay = Math.min(
-            reconnectInterval * reconnectAttemptsRef.current,
-            30000,
-          );
-          reconnectTimeoutRef.current = setTimeout(() => {
-            attemptConnect();
-          }, delay);
-        }
-      }
-    };
-
-    attemptConnect();
-  }, [getAccessToken, reconnectInterval, maxReconnectAttempts, url]);
-
-  const disconnect = useCallback(() => {
-    shouldConnectRef.current = false;
-    isConnectingRef.current = false;
-    reconnectAttemptsRef.current = 0;
-
-    if (reconnectTimeoutRef.current) {
-      clearTimeout(reconnectTimeoutRef.current);
-      reconnectTimeoutRef.current = null;
-    }
-
-    if (wsRef.current) {
-      // Close connection cleanly
-      if (wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.close(1000, "Client disconnecting");
-      }
-      wsRef.current = null;
-    }
-
-    setConnected(false);
-  }, []);
 
   const subscribe = useCallback(
     (filter: string, handler: NotificationHandler) => {
@@ -313,60 +131,250 @@ export function WebSocketProvider({
     [],
   );
 
-  // Connect on mount if autoConnect is enabled, and re-connect when the
-  // access token changes (login/logout/refresh) so the new token is sent on
-  // the new handshake.
   useEffect(() => {
     if (!autoConnect) return;
 
-    shouldConnectRef.current = true;
-    connect();
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryAttempts = 0;
+    let wasHidden = document.visibilityState === "hidden";
+    let pageAway = false;
+    let disposed = false;
+    let refreshing = false;
+    let expiredRotation: BrowserSession | undefined;
+    let failedSession: BrowserSession | undefined;
 
-    // Watch for auth token changes (login, logout, or refresh) so we
-    // immediately reconnect with a fresh token. localStorage events fire
-    // across tabs; in-tab updates need a custom event ("auth:token-changed")
-    // which the API wrapper can dispatch on refresh — we tolerate its
-    // absence by falling back to the periodic reconnect on close.
-    const handleStorage = (e: StorageEvent) => {
-      if (e.key === "access_token") {
-        // Drop the existing socket so the next connect picks up the new token.
-        if (wsRef.current) {
-          try {
-            wsRef.current.close(1000, "Token refreshed");
-          } catch {
-            // ignore
-          }
-          wsRef.current = null;
-        }
-        reconnectAttemptsRef.current = 0;
-        shouldConnectRef.current = true;
+    function scheduleReconnect() {
+      if (
+        disposed ||
+        pageAway ||
+        retryTimer !== undefined ||
+        retryAttempts >= maxReconnectAttempts
+      ) {
+        return;
+      }
+
+      retryAttempts += 1;
+      const delay = Math.min(reconnectInterval * retryAttempts, 30000);
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
         connect();
-      }
-    };
+      }, delay);
+    }
 
-    const handleTokenChanged = () => {
-      if (wsRef.current) {
+    function connect() {
+      if (disposed || pageAway || wsRef.current) return;
+
+      if (failedSession) {
+        if (isCurrentBrowserSession(failedSession)) return;
+        failedSession = undefined;
+        setSignIn(null);
+      }
+
+      const session = readBrowserSession();
+      const token = session.access;
+      if (!token) return;
+
+      // A backgrounded browser may miss the proactive refresh timer entirely.
+      // Use the same single-flight rotation as the API client when back in view.
+      if (!wasHidden && isTokenExpired(token) && session.refresh) {
+        if (refreshing || navigator.onLine === false) return;
+        refreshing = true;
+        void refreshSession().then(
+          (access) => {
+            refreshing = false;
+            if (disposed || pageAway) return;
+            const current = readBrowserSession();
+            if (!current.access) return;
+            if (access !== current.access) {
+              reconnect();
+              return;
+            }
+            if (isTokenExpired(current.access)) {
+              expiredRotation = current;
+              scheduleReconnect();
+            } else {
+              connect();
+            }
+          },
+          () => {
+            refreshing = false;
+            if (disposed || pageAway) return;
+            if (isCurrentBrowserSession(session)) {
+              failedSession = session;
+              setSignIn(() => () => requireSignInForSession(session));
+            } else {
+              reconnect();
+            }
+          },
+        );
+        return;
+      }
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url, ["attune.v1", `attune.jwt.${token}`]);
+      } catch (error) {
+        console.error(
+          "[WebSocket] Failed to connect:",
+          safeErrorSummary(error),
+        );
+        scheduleReconnect();
+        return;
+      }
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (wsRef.current !== ws) return;
+        setConnected(true);
+        retryAttempts = 0;
+
+        subscriptionsRef.current.forEach((_, filter) => {
+          ws.send(JSON.stringify({ type: "subscribe", filter }));
+        });
+      };
+
+      ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
         try {
-          wsRef.current.close(1000, "Token refreshed");
-        } catch {
-          // ignore
-        }
-        wsRef.current = null;
-      }
-      reconnectAttemptsRef.current = 0;
-      shouldConnectRef.current = true;
-      connect();
-    };
+          const message = JSON.parse(event.data);
+          if (!message.notification_type) return;
 
+          const notification = message as Notification;
+          const filter = `entity_type:${notification.entity_type}`;
+          subscriptionsRef.current.get(filter)?.forEach((handler) => {
+            try {
+              handler(notification);
+            } catch (error) {
+              console.error(
+                "[WebSocket] Handler error:",
+                safeErrorSummary(error),
+              );
+            }
+          });
+        } catch (error) {
+          console.error(
+            "[WebSocket] Failed to parse message:",
+            safeErrorSummary(error),
+          );
+        }
+      };
+
+      ws.onerror = (error) => {
+        if (wsRef.current !== ws) return;
+        console.error("[WebSocket] Error:", safeErrorSummary(error));
+      };
+
+      ws.onclose = (event) => {
+        if (wsRef.current !== ws) return;
+        wsRef.current = null;
+        setConnected(false);
+
+        if (event.code === 1008) {
+          console.warn(
+            "[WebSocket] Connection closed with policy violation (likely auth failure)",
+          );
+        }
+        scheduleReconnect();
+      };
+    }
+
+    function disconnect() {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+
+      // Retire the socket before closing it so late events cannot affect its
+      // replacement. This also closes handshakes suspended in CONNECTING.
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (
+        ws?.readyState === WebSocket.OPEN ||
+        ws?.readyState === WebSocket.CONNECTING
+      ) {
+        ws.close(1000, "Client disconnecting");
+      }
+      setConnected(false);
+    }
+
+    function reconnect() {
+      disconnect();
+      retryAttempts = 0;
+      expiredRotation = undefined;
+      connect();
+    }
+
+    function handleTokenChanged() {
+      // The refresh completion owns this reconnect, including its retry budget.
+      if (refreshing) return;
+      const current = readBrowserSession();
+      if (expiredRotation && current.access && isTokenExpired(current.access)) {
+        const expired = expiredRotation;
+        if (isCurrentBrowserSession(expired)) return;
+        void isSameBrowserSession(expired, current).then((sameSession) => {
+          if (
+            !sameSession &&
+            !disposed &&
+            expiredRotation === expired &&
+            isCurrentBrowserSession(current)
+          ) {
+            reconnect();
+          }
+        });
+        return;
+      }
+      reconnect();
+    }
+
+    function handleStorage(event: StorageEvent) {
+      if (event.key === "access_token" || event.key === null)
+        handleTokenChanged();
+    }
+
+    function handleVisibilityChange() {
+      const hidden = document.visibilityState === "hidden";
+      const resumed = wasHidden && !hidden;
+      wasHidden = hidden;
+      if (resumed && !pageAway) {
+        // A suspended transport can still report OPEN after losing its network.
+        reconnect();
+      }
+    }
+
+    function handlePageHide() {
+      pageAway = true;
+      disconnect();
+    }
+
+    function handlePageShow(event: PageTransitionEvent) {
+      if (!pageAway && !event.persisted) return;
+      pageAway = false;
+      wasHidden = document.visibilityState === "hidden";
+      if (!wasHidden) reconnect();
+    }
+
+    function handleOnline() {
+      if (!pageAway && !wasHidden && !refreshing && !wsRef.current) reconnect();
+    }
+
+    window.addEventListener("online", handleOnline);
     window.addEventListener("storage", handleStorage);
     window.addEventListener("auth:token-changed", handleTokenChanged);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
+    connect();
 
     return () => {
+      disposed = true;
+      setSignIn(null);
+      window.removeEventListener("online", handleOnline);
       window.removeEventListener("storage", handleStorage);
       window.removeEventListener("auth:token-changed", handleTokenChanged);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("pageshow", handlePageShow);
       disconnect();
     };
-  }, [autoConnect, connect, disconnect]);
+  }, [autoConnect, maxReconnectAttempts, reconnectInterval, url]);
 
   const value: WebSocketContextValue = {
     connected,
@@ -376,6 +384,20 @@ export function WebSocketProvider({
 
   return (
     <WebSocketContext.Provider value={value}>
+      {signIn && (
+        <div className="flex items-center justify-center gap-3 bg-amber-50 px-4 py-2 text-sm text-amber-950">
+          <span role="status">
+            Live notifications paused. Sign in again to reconnect.
+          </span>
+          <button
+            type="button"
+            className="font-medium underline"
+            onClick={signIn}
+          >
+            Sign in again
+          </button>
+        </div>
+      )}
       {children}
     </WebSocketContext.Provider>
   );
@@ -425,7 +447,7 @@ export function useEntityNotifications(
   );
 
   useEffect(() => {
-    if (!connected || !enabled) return;
+    if (!enabled) return;
 
     const filter = `entity_type:${entityType}`;
 
@@ -434,7 +456,7 @@ export function useEntityNotifications(
     return () => {
       unsubscribe(filter, stableHandler);
     };
-  }, [connected, enabled, entityType, subscribe, unsubscribe, stableHandler]);
+  }, [enabled, entityType, subscribe, unsubscribe, stableHandler]);
 
   return { connected };
 }

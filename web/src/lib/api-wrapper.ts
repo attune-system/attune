@@ -1,5 +1,6 @@
-import { refreshSession } from "./session-refresh";
-import axios, { type InternalAxiosRequestConfig } from "axios";
+import { refreshSessionForApi } from "./session-refresh";
+import axios from "axios";
+import { configureApiAuthentication } from "./api-authentication";
 
 /**
  * This module configures the generated API client to properly handle token refresh
@@ -22,23 +23,7 @@ import axios, { type InternalAxiosRequestConfig } from "axios";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "";
 
-// Clear auth state and redirect to the login page.
-// Safe to call multiple times — only the first redirect takes effect.
-function clearSessionAndRedirect(): void {
-  localStorage.removeItem("access_token");
-  localStorage.removeItem("refresh_token");
-
-  const currentPath = window.location.pathname;
-  if (currentPath !== "/login" && currentPath !== "/auth/logout") {
-    sessionStorage.setItem("redirect_after_login", currentPath);
-  }
-
-  if (currentPath !== "/auth/logout") {
-    window.location.href = "/auth/logout";
-  }
-}
-
-// Helper to decode JWT and check if it's expired or about to expire
+// Read the expiry hint only. The server validates the JWT.
 export function isTokenExpiringSoon(
   token: string,
   thresholdSeconds: number = 300,
@@ -46,51 +31,20 @@ export function isTokenExpiringSoon(
   try {
     const parts = token.split(".");
     if (parts.length !== 3) return true;
-
-    const payload = JSON.parse(atob(parts[1]));
-    const exp = payload.exp;
-
-    if (!exp) return true;
-
-    const now = Math.floor(Date.now() / 1000);
-    const timeUntilExpiry = exp - now;
-
-    // Return true if token expires within threshold seconds (default 5 minutes)
-    return timeUntilExpiry <= thresholdSeconds;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+    const { exp } = JSON.parse(new TextDecoder().decode(bytes));
+    return (
+      !Number.isFinite(exp) ||
+      exp - Math.floor(Date.now() / 1000) <= thresholdSeconds
+    );
   } catch {
     return true;
   }
 }
 
-// Helper to check if token is completely expired (not just expiring soon)
 export function isTokenExpired(token: string): boolean {
-  try {
-    const parts = token.split(".");
-    if (parts.length !== 3) return true;
-
-    const payload = JSON.parse(atob(parts[1]));
-    const exp = payload.exp;
-
-    if (!exp) return true;
-
-    const now = Math.floor(Date.now() / 1000);
-    return exp <= now;
-  } catch {
-    return true;
-  }
-}
-
-// Attempt to refresh the access token using the refresh token.
-// Returns true on success, false on failure.
-// On failure, clears session and redirects to login.
-async function attemptTokenRefresh(): Promise<boolean> {
-  try {
-    await refreshSession();
-    return true;
-  } catch {
-    clearSessionAndRedirect();
-    return false;
-  }
+  return isTokenExpiringSoon(token, 0);
 }
 
 // Helper to proactively refresh token if needed
@@ -102,9 +56,10 @@ export async function ensureValidToken(): Promise<void> {
     return; // No tokens to refresh
   }
 
-  // Check if token is expiring soon (within 5 minutes)
+  // Refresh up to one minute before the token expires.
   if (isTokenExpiringSoon(token, 60)) {
-    await attemptTokenRefresh();
+    // The shared helper handles a failure for the current session.
+    await refreshSessionForApi().catch(() => {});
   }
 }
 
@@ -145,59 +100,7 @@ export function configureAxiosDefaults(): void {
   // Set default headers
   axios.defaults.headers.common["Content-Type"] = "application/json";
 
-  // Request interceptor — attach JWT to outgoing requests
-  axios.interceptors.request.use(
-    (config) => {
-      const token = localStorage.getItem("access_token");
-      if (token && config.headers) {
-        config.headers.Authorization = `Bearer ${token}`;
-      }
-      return config;
-    },
-    (error) => {
-      return Promise.reject(error);
-    },
-  );
-
-  // Response interceptor — handle 401 with a single refresh attempt
-  axios.interceptors.response.use(
-    (response) => response,
-    async (error) => {
-      const originalRequest = error.config as InternalAxiosRequestConfig & {
-        _retry?: boolean;
-      };
-
-      // Handle 401 Unauthorized — token expired or invalid
-      if (error.response?.status === 401 && !originalRequest._retry) {
-        originalRequest._retry = true;
-
-        const refreshed = await attemptTokenRefresh();
-        if (refreshed) {
-          // Retry original request with new token
-          const newToken = localStorage.getItem("access_token");
-          if (originalRequest.headers && newToken) {
-            originalRequest.headers.Authorization = `Bearer ${newToken}`;
-          }
-          return axios(originalRequest);
-        }
-
-        // attemptTokenRefresh already cleared session and redirected
-        return Promise.reject(error);
-      }
-
-      // Handle 403 Forbidden — valid token but insufficient permissions
-      if (error.response?.status === 403) {
-        error.isAuthorizationError = true;
-
-        console.warn(
-          "Access forbidden - insufficient permissions for this resource",
-        );
-        return Promise.reject(error);
-      }
-
-      return Promise.reject(error);
-    },
-  );
+  configureApiAuthentication(axios);
 }
 
 // Initialize the API wrapper

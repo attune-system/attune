@@ -1,22 +1,39 @@
-import { beforeEach, expect, it, vi } from "vitest";
+import { webcrypto } from "node:crypto";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const post = vi.hoisted(() => vi.fn());
 vi.mock("axios", () => ({ default: { create: () => ({ post }) } }));
-import { refreshSession, revokeBrowserSession } from "./session-refresh";
+import {
+  refreshSession,
+  refreshSessionForApi,
+  revokeBrowserSession,
+} from "./session-refresh";
 beforeEach(() => {
   const values = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => values.set(key, value),
     clear: () => values.clear(),
+    removeItem: (key: string) => values.delete(key),
   });
+  vi.stubGlobal("crypto", webcrypto);
+  let waiting: Promise<unknown> = Promise.resolve();
   vi.stubGlobal("navigator", {
     locks: {
-      request: async (_name: string, callback: () => Promise<string>) =>
-        await callback(),
+      request: (_name: string, callback: () => Promise<string>) => {
+        const result = waiting.then(callback);
+        waiting = result.catch(() => {});
+        return result;
+      },
     },
   });
   post.mockReset();
 });
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
 it("shares one rotation across concurrent API and proactive callers", async () => {
   localStorage.setItem("refresh_token", "old");
   post.mockResolvedValue({
@@ -74,4 +91,66 @@ it("uses the configured API origin for logout and retains credentials on failure
   );
   expect(localStorage.getItem("refresh_token")).toBe("old");
   vi.unstubAllEnvs();
+});
+
+it("shares a completed rotation with another tab waiting for the same credential", async () => {
+  vi.resetModules();
+  const otherTab = await import("./session-refresh");
+  localStorage.setItem("refresh_token", "old");
+  post.mockResolvedValue({
+    data: { data: { access_token: "access", refresh_token: "next" } },
+  });
+
+  expect(
+    await Promise.all([refreshSession(), otherTab.refreshSession()]),
+  ).toEqual(["access", "access"]);
+  expect(post).toHaveBeenCalledOnce();
+});
+
+it("preserves a newer login when a stale refresh fails and rotates it independently", async () => {
+  localStorage.setItem("access_token", "old-access");
+  localStorage.setItem("refresh_token", "old-refresh");
+  let rejectOld!: (error: Error) => void;
+  post.mockImplementationOnce(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectOld = reject;
+      }),
+  );
+  const oldSocket = refreshSession();
+  const oldApi = refreshSessionForApi();
+  await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+
+  localStorage.setItem("access_token", "new-access");
+  localStorage.setItem("refresh_token", "new-refresh");
+  const newerRotation = refreshSession();
+  expect(newerRotation).not.toBe(oldSocket);
+
+  post.mockImplementationOnce(async () => {
+    expect(localStorage.getItem("access_token")).toBe("new-access");
+    expect(localStorage.getItem("refresh_token")).toBe("new-refresh");
+    return {
+      data: { data: { access_token: "rotated", refresh_token: "next" } },
+    };
+  });
+  rejectOld(new Error("old refresh failed"));
+  await expect(oldSocket).rejects.toThrow("old refresh failed");
+  await expect(oldApi).rejects.toThrow("old refresh failed");
+  await expect(newerRotation).resolves.toBe("rotated");
+  expect(post.mock.calls.map(([, body]) => body.refresh_token)).toEqual([
+    "old-refresh",
+    "new-refresh",
+  ]);
+  expect(localStorage.getItem("refresh_token")).toBe("next");
+});
+
+it("does not resubmit a credential after losing the rotation response, even from another tab", async () => {
+  localStorage.setItem("refresh_token", "whose-response-was-lost");
+  post.mockRejectedValueOnce(new Error("connection lost"));
+  await expect(refreshSession()).rejects.toThrow("connection lost");
+
+  vi.resetModules();
+  const otherTab = await import("./session-refresh");
+  await expect(otherTab.refreshSession()).rejects.toThrow("Sign in again");
+  expect(post).toHaveBeenCalledOnce();
 });
