@@ -273,8 +273,9 @@ describe("WebSocket page lifecycle", () => {
         new StorageEvent("storage", { key: "access_token" }),
       ),
     );
-    await act(async () => {});
-    expect(refresh).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(3));
+    });
     expect(TestSocket.instances).toHaveLength(1);
   });
 
