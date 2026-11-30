@@ -294,6 +294,80 @@ describe("WebSocket page lifecycle", () => {
     );
   });
 
+  it("keeps the replacement socket when a retired provider effect completes its refresh", async () => {
+    localStorage.setItem("refresh_token", "test-refresh-token");
+    localStorage.setItem("access_token", accessToken(-1));
+    let completeRefresh!: (token: string) => void;
+    vi.mocked(refreshSession).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          completeRefresh = resolve;
+        }),
+    );
+    const { rerender } = renderProvider();
+
+    const replacementToken = accessToken(600);
+    localStorage.setItem("access_token", replacementToken);
+    rerender(
+      <WebSocketProvider url="ws://replacement.test">
+        <Subscriber onNotification={vi.fn()} />
+      </WebSocketProvider>,
+    );
+    const [replacement] = TestSocket.instances;
+    await act(async () => completeRefresh(accessToken(300)));
+
+    expect(replacement.close).not.toHaveBeenCalled();
+    expect(TestSocket.instances).toEqual([replacement]);
+  });
+
+  it("waits for network recovery before refreshing an expired token offline", async () => {
+    const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    try {
+      localStorage.setItem("access_token", accessToken(-1));
+      localStorage.setItem("refresh_token", "test-refresh-token");
+      const fresh = accessToken(600);
+      vi.mocked(refreshSession).mockImplementation(async () => {
+        localStorage.setItem("access_token", fresh);
+        return fresh;
+      });
+      renderProvider();
+      expect(refreshSession).not.toHaveBeenCalled();
+      expect(requireSignInForSession).not.toHaveBeenCalled();
+
+      online.mockReturnValue(true);
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+      });
+
+      expect(refreshSession).toHaveBeenCalledOnce();
+      expect(TestSocket.instances).toHaveLength(1);
+    } finally {
+      online.mockRestore();
+    }
+  });
+
+  it("defers sign-in recovery while the page is away", async () => {
+    localStorage.setItem("access_token", accessToken(-1));
+    localStorage.setItem("refresh_token", "test-refresh-token");
+    let rejectRefresh!: (error: Error) => void;
+    vi.mocked(refreshSession)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectRefresh = reject;
+          }),
+      )
+      .mockRejectedValueOnce(new Error("Sign in again"));
+    renderProvider();
+    pageTransition("pagehide", true);
+    await act(async () => rejectRefresh(new Error("response lost")));
+    expect(requireSignInForSession).not.toHaveBeenCalled();
+
+    pageTransition("pageshow", true);
+    await act(async () => {});
+    expect(requireSignInForSession).toHaveBeenCalledOnce();
+  });
+
   it.each(["disabled", "signed out"])(
     "does not connect on return when %s",
     (state) => {

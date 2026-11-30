@@ -169,11 +169,12 @@ export function WebSocketProvider({
       // A backgrounded browser may miss the proactive refresh timer entirely.
       // Use the same single-flight rotation as the API client when back in view.
       if (!wasHidden && isTokenExpired(token) && session.refresh) {
-        if (refreshing) return;
+        if (refreshing || navigator.onLine === false) return;
         refreshing = true;
         void refreshSession().then(
           (access) => {
             refreshing = false;
+            if (disposed || pageAway) return;
             const current = readBrowserSession();
             if (!current.access) return;
             if (access !== current.access) {
@@ -189,7 +190,7 @@ export function WebSocketProvider({
           },
           () => {
             refreshing = false;
-            if (disposed) return;
+            if (disposed || pageAway) return;
             if (isCurrentBrowserSession(session)) {
               requireSignInForSession(session);
             } else {
@@ -341,6 +342,11 @@ export function WebSocketProvider({
       if (!wasHidden) reconnect();
     }
 
+    function handleOnline() {
+      if (!pageAway && !wasHidden && !refreshing && !wsRef.current) reconnect();
+    }
+
+    window.addEventListener("online", handleOnline);
     window.addEventListener("storage", handleStorage);
     window.addEventListener("auth:token-changed", handleTokenChanged);
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -350,6 +356,7 @@ export function WebSocketProvider({
 
     return () => {
       disposed = true;
+      window.removeEventListener("online", handleOnline);
       window.removeEventListener("storage", handleStorage);
       window.removeEventListener("auth:token-changed", handleTokenChanged);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
