@@ -167,8 +167,10 @@ describe("WebSocket page lifecycle", () => {
     expect(TestSocket.instances).toHaveLength(3);
     setVisibility("hidden");
     act(() => TestSocket.instances[2].finishClose());
+    expect(vi.getTimerCount()).toBe(1);
 
     setVisibility("visible");
+    expect(vi.getTimerCount()).toBe(0);
     act(() => vi.advanceTimersByTime(2000));
     expect(TestSocket.instances).toHaveLength(4);
   });
@@ -220,6 +222,52 @@ describe("WebSocket page lifecycle", () => {
       "attune.v1",
       `attune.jwt.${refreshedToken}`,
     ]);
+  });
+
+  it("backs off and stops when successful rotations still look expired", async () => {
+    const refresh = vi.mocked(refreshSession);
+    let expiry = -10;
+    refresh.mockImplementation(async () => {
+      const token = accessToken(expiry--);
+      localStorage.setItem("access_token", token);
+      window.dispatchEvent(new Event("auth:token-changed"));
+      return token;
+    });
+    localStorage.setItem("refresh_token", "test-refresh-token");
+    localStorage.setItem("access_token", accessToken(-1));
+    renderProvider();
+
+    await act(async () => {});
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(1);
+    act(() =>
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: "access_token" }),
+      ),
+    );
+    expect(refresh).toHaveBeenCalledOnce();
+
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    act(() =>
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: "access_token" }),
+      ),
+    );
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(TestSocket.instances).toHaveLength(0);
+  });
+
+  it("does not schedule another rotation after losing its response", async () => {
+    const refresh = vi.mocked(refreshSession);
+    refresh.mockRejectedValue(new Error("response lost"));
+    localStorage.setItem("refresh_token", "test-refresh-token");
+    localStorage.setItem("access_token", accessToken(-1));
+    renderProvider();
+
+    await act(async () => {});
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each(["disabled", "signed out"])(

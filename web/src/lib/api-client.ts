@@ -1,4 +1,4 @@
-import { refreshSession } from "./session-refresh";
+import { refreshSessionForApi } from "./session-refresh";
 import axios, {
   type AxiosError,
   type AxiosInstance,
@@ -6,21 +6,6 @@ import axios, {
 } from "axios";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "";
-
-// Clear auth state and redirect to the login page.
-function clearSessionAndRedirect(): void {
-  localStorage.removeItem("access_token");
-  localStorage.removeItem("refresh_token");
-
-  const currentPath = window.location.pathname;
-  if (currentPath !== "/login" && currentPath !== "/auth/logout") {
-    sessionStorage.setItem("redirect_after_login", currentPath);
-  }
-
-  if (currentPath !== "/auth/logout") {
-    window.location.href = "/auth/logout";
-  }
-}
 
 // Create axios instance
 export const apiClient: AxiosInstance = axios.create({
@@ -54,25 +39,28 @@ apiClient.interceptors.response.use(
     };
 
     // Handle 401 Unauthorized — token expired or invalid
-    if (error.response?.status === 401 && !originalRequest._retry) {
+    if (
+      error.response?.status === 401 &&
+      originalRequest &&
+      !originalRequest._retry
+    ) {
+      const token = localStorage.getItem("access_token");
+      const authorization = token ? `Bearer ${token}` : undefined;
+      if (
+        (originalRequest.headers?.get("Authorization") ?? undefined) !==
+        authorization
+      ) {
+        return Promise.reject(error);
+      }
       originalRequest._retry = true;
 
-      try {
-        const access_token = await refreshSession();
-
-        // Retry original request with new token
-        if (originalRequest.headers) {
-          originalRequest.headers.Authorization = `Bearer ${access_token}`;
-        }
-        return apiClient(originalRequest);
-      } catch (refreshError) {
-        // Refresh failed - clear tokens and redirect to login
-        console.error(
-          "Token refresh failed, clearing session and redirecting to login",
-        );
-        clearSessionAndRedirect();
-        return Promise.reject(refreshError);
+      const accessToken = await refreshSessionForApi();
+      if (accessToken !== localStorage.getItem("access_token")) {
+        return Promise.reject(error);
       }
+
+      originalRequest.headers.Authorization = `Bearer ${accessToken}`;
+      return apiClient(originalRequest);
     }
 
     // Handle 403 Forbidden - valid token but insufficient permissions

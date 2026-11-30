@@ -132,6 +132,7 @@ export function WebSocketProvider({
     let pageAway = false;
     let disposed = false;
     let refreshing = false;
+    let retryingExpiredRotation = false;
 
     function scheduleReconnect() {
       if (
@@ -169,18 +170,20 @@ export function WebSocketProvider({
         void refreshSession().then(
           () => {
             refreshing = false;
-            // Rotation normally reconnects via auth:token-changed. Reading
-            // storage also covers a rotation performed by another tab.
-            if (localStorage.getItem("access_token") !== token) connect();
+            const current = localStorage.getItem("access_token");
+            if (!current) return;
+            if (isTokenExpired(current)) {
+              retryingExpiredRotation = true;
+              scheduleReconnect();
+            } else {
+              connect();
+            }
           },
           () => {
             refreshing = false;
-            if (
-              !wsRef.current &&
-              localStorage.getItem("access_token") === token
-            ) {
-              scheduleReconnect();
-            }
+            // A failed rotation may have consumed its credential. A different
+            // session can still connect if it replaced this one during refresh.
+            if (localStorage.getItem("access_token") !== token) connect();
           },
         );
         return;
@@ -274,11 +277,21 @@ export function WebSocketProvider({
     function reconnect() {
       disconnect();
       retryAttempts = 0;
+      retryingExpiredRotation = false;
       connect();
     }
 
+    function handleTokenChanged() {
+      // The refresh completion owns this reconnect, including its retry budget.
+      if (refreshing) return;
+      const token = localStorage.getItem("access_token");
+      if (retryingExpiredRotation && token && isTokenExpired(token)) return;
+      reconnect();
+    }
+
     function handleStorage(event: StorageEvent) {
-      if (event.key === "access_token" || event.key === null) reconnect();
+      if (event.key === "access_token" || event.key === null)
+        handleTokenChanged();
     }
 
     function handleVisibilityChange() {
@@ -304,7 +317,7 @@ export function WebSocketProvider({
     }
 
     window.addEventListener("storage", handleStorage);
-    window.addEventListener("auth:token-changed", reconnect);
+    window.addEventListener("auth:token-changed", handleTokenChanged);
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("pagehide", handlePageHide);
     window.addEventListener("pageshow", handlePageShow);
@@ -313,7 +326,7 @@ export function WebSocketProvider({
     return () => {
       disposed = true;
       window.removeEventListener("storage", handleStorage);
-      window.removeEventListener("auth:token-changed", reconnect);
+      window.removeEventListener("auth:token-changed", handleTokenChanged);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("pagehide", handlePageHide);
       window.removeEventListener("pageshow", handlePageShow);

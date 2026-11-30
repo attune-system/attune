@@ -52,6 +52,10 @@ expiry until identity deletion; successful redemption deletes it.
 The browser UI requires Web Locks (a supported browser in a secure context) for
 automatic refresh. Without it refresh fails before sending a credential; sign in
 again in a supported environment. It never falls back to unsafe per-tab rotation.
+While holding the lock, the UI records a hash of the credential before submitting
+it. Tabs reuse a stored successor from the same rotation. If the outcome is
+unknown, the recorded credential cannot be submitted again and the user must
+sign in to renew the session.
 
 Interactive JSON refresh updates HttpOnly auth cookies only when the incoming
 refresh cookie exactly matches the submitted credential. Cookie-only refresh
