@@ -279,7 +279,7 @@ describe("WebSocket page lifecycle", () => {
     expect(TestSocket.instances).toHaveLength(1);
   });
 
-  it("requires sign-in without scheduling another rotation after losing its response", async () => {
+  it("offers sign-in without ending the session or retrying after losing the response", async () => {
     const refresh = vi.mocked(refreshSession);
     refresh.mockRejectedValue(new Error("response lost"));
     localStorage.setItem("refresh_token", "test-refresh-token");
@@ -289,9 +289,18 @@ describe("WebSocket page lifecycle", () => {
     await act(async () => {});
     expect(refresh).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+    expect(requireSignInForSession).not.toHaveBeenCalled();
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(refresh).toHaveBeenCalledOnce();
+    act(() => screen.getByRole("button", { name: "Sign in again" }).click());
     expect(requireSignInForSession).toHaveBeenCalledWith(
       expect.objectContaining({ refresh: "test-refresh-token" }),
     );
+
+    localStorage.setItem("access_token", accessToken(600));
+    localStorage.setItem("refresh_token", "new-login");
+    act(() => window.dispatchEvent(new Event("auth:token-changed")));
+    expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
   });
 
   it("keeps the replacement socket when a retired provider effect completes its refresh", async () => {
@@ -361,11 +370,12 @@ describe("WebSocket page lifecycle", () => {
     renderProvider();
     pageTransition("pagehide", true);
     await act(async () => rejectRefresh(new Error("response lost")));
-    expect(requireSignInForSession).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
 
     pageTransition("pageshow", true);
     await act(async () => {});
-    expect(requireSignInForSession).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeVisible();
+    expect(requireSignInForSession).not.toHaveBeenCalled();
   });
 
   it.each(["disabled", "signed out"])(

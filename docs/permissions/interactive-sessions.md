@@ -57,8 +57,9 @@ it. Tabs reuse a stored successor from the same rotation. If the outcome is
 unknown, the recorded credential cannot be submitted again and the user must
 sign in to renew the session. The web client uses recorded rotation lineage to
 retry a delayed HTTP 401 only with credentials from the same browser login.
-An interrupted notification refresh uses the same sign-in flow as an API refresh
-failure when the attempted session is still current and the page is active.
+An interrupted notification refresh stops reconnecting for the affected
+credentials and prompts the user to sign in again. Signing in from that prompt
+is a user action.
 The notification client waits for network recovery when the browser reports
 that it is offline. A tab running older client code can still resubmit a
 credential because it does not consult the attempt record.

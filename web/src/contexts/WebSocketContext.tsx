@@ -77,6 +77,7 @@ export function WebSocketProvider({
   const url = baseUrl.endsWith("/ws") ? baseUrl : `${baseUrl}/ws`;
 
   const [connected, setConnected] = useState(false);
+  const [signIn, setSignIn] = useState<(() => void) | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   // Map of filter -> Set of handlers
   const subscriptionsRef = useRef<Map<string, Set<NotificationHandler>>>(
@@ -140,6 +141,7 @@ export function WebSocketProvider({
     let disposed = false;
     let refreshing = false;
     let expiredRotation: BrowserSession | undefined;
+    let failedSession: BrowserSession | undefined;
 
     function scheduleReconnect() {
       if (
@@ -161,6 +163,12 @@ export function WebSocketProvider({
 
     function connect() {
       if (disposed || pageAway || wsRef.current) return;
+
+      if (failedSession) {
+        if (isCurrentBrowserSession(failedSession)) return;
+        failedSession = undefined;
+        setSignIn(null);
+      }
 
       const session = readBrowserSession();
       const token = session.access;
@@ -192,7 +200,8 @@ export function WebSocketProvider({
             refreshing = false;
             if (disposed || pageAway) return;
             if (isCurrentBrowserSession(session)) {
-              requireSignInForSession(session);
+              failedSession = session;
+              setSignIn(() => () => requireSignInForSession(session));
             } else {
               reconnect();
             }
@@ -356,6 +365,7 @@ export function WebSocketProvider({
 
     return () => {
       disposed = true;
+      setSignIn(null);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("storage", handleStorage);
       window.removeEventListener("auth:token-changed", handleTokenChanged);
@@ -374,6 +384,20 @@ export function WebSocketProvider({
 
   return (
     <WebSocketContext.Provider value={value}>
+      {signIn && (
+        <div className="flex items-center justify-center gap-3 bg-amber-50 px-4 py-2 text-sm text-amber-950">
+          <span role="status">
+            Live notifications paused. Sign in again to reconnect.
+          </span>
+          <button
+            type="button"
+            className="font-medium underline"
+            onClick={signIn}
+          >
+            Sign in again
+          </button>
+        </div>
+      )}
       {children}
     </WebSocketContext.Provider>
   );
