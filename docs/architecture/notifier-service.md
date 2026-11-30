@@ -48,11 +48,15 @@ Source: [service orchestration](../../crates/notifier/src/service.rs#L48-L165).
 
 ## Authorization model
 
-For human access tokens the notifier captures roles, permission grants, identity attributes, token type, and token expiry at connection time. It checks token expiry every 30 seconds, but permission changes do not alter that snapshot. Reconnect after changing a human identity's roles or permission sets.
+For human access tokens, subscription admission and fanout use the roles, grants,
+and identity attributes captured at connection time. Delivery reloads current
+IAM after the socket is ready, so a revoked grant cannot authorize a queued
+frame. Reconnect to refresh the subscription and fanout snapshot after receiving
+new permissions. The notifier checks token expiry every 30 seconds.
 
 Recorded execution credentials do not load human IAM. Upgrade validates the persisted execution, admission, attempt, sponsor, selected refs and external approvals. Fanout checks the resolved structural target, and the socket writer checks again after dequeueing each notification. Execution, admission, attempt, selection and expiry participate in the authorization fingerprint, so two executions with the same sponsor cannot share a permit. Terminal, revoked or unavailable authority closes the connection at delivery or the next 30-second liveness check. Database failures deny delivery. Reconnect cannot restore a revoked credential.
 
-Recorded deliveries contain only the notification envelope and `payload.auth_mode: deferred`. Fetch content through the API, which applies secret-origin disclosure. Unknown entity kinds and event notifications without an exact retained partition identity are denied for recorded connections. This is not a claim that all recorded HTTP consumers or production worker issuance are enabled.
+Recorded deliveries contain the notification envelope, `payload.auth_mode: deferred`, and the event creation timestamp for event notifications. Fetch content and trace tags through the API, which applies the underlying record's authorization and secret-origin disclosure. Unknown entity kinds and event notifications without an exact retained partition identity are denied for recorded connections. This is not a claim that all recorded HTTP consumers or production worker issuance are enabled.
 
 Filter authorization limits what a connection may request. Delivery authorization checks each matching notification against the connected identity. Sensor tokens are narrower: they may subscribe only to `trigger_ref:<ref>` filters listed in the token and receive only matching `rule_lifecycle_changed` messages.
 
@@ -115,3 +119,43 @@ Set the service log level to `debug` to inspect PostgreSQL channel receipt, subs
 - Keep notification payloads below PostgreSQL's 8,000-byte limit. Guarded publishers switch to a compact payload at 7,000 bytes.
 - Treat payloads as invalidation hints. The API remains the source of current state.
 - Use TLS at the ingress or reverse proxy so that JWT-bearing WebSocket handshakes use `wss://`.
+
+### Profile notification delivery
+
+Enable the notifier's timing events for a short capture.
+
+```sh
+RUST_LOG=info,attune_notifier::hot_path=debug attune-notifier
+```
+
+Each timing event reports `stage` and `elapsed_us`. Compare latency distributions
+by notification type and credential kind. The `fanout` event also reports
+subscription matching time, candidate and send counts, and the number of
+distinct authorization evaluations. Start there to see whether fanout cost
+grows with the number of subscribers or with the number of distinct grants.
+
+For database work, compare `fanout_visibility` and `access_visibility` by
+entity type. Access delivery uses one working connection for its current IAM,
+target locks, and visibility queries after the socket is ready. Its
+authorization deadline is ten seconds, with a five-second PostgreSQL statement
+deadline inside the transaction. Cancellation disposes the session. Access
+notification authorization takes graph admission before IAM. Control replies
+check IAM alone. Filtered event visibility uses the event ID and creation
+timestamp together. Execution
+timings separate the row lookup, lineage, and public-action fallback. Socket
+delivery timings separate readiness and flush from the Access transaction,
+recorded authority and clock checks, and workload liveness checks. Stages are
+nested, so compare the parent totals and their child timings separately.
+
+The timing events omit payloads, trace tags, tokens, and identity IDs.
+
+For lock investigations, `access_schema_lock` measures acquisition of the
+transaction-scoped shared schema-graph advisory lock. The Access identity,
+direct grant, role grant, queue membership, and target stages time their
+respective row-locking operations. Each elapsed time includes the query and
+network round trip as well as any lock wait. Use PostgreSQL lock wait events to
+confirm contention.
+
+For recorded execution checks, also enable
+`attune_notifier::recorded_authority=debug` to see the graph lock acquisition
+and rollback-confirmed hold times.

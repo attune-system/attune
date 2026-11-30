@@ -65,11 +65,21 @@ PostgreSQL database. Managers can observe cross-pool identifiers, routing
 references, status, and the timing of activity. Treat notifications as wakeup
 hints and verify the underlying record through its authorized operation.
 
-Rule parameters, artifact names and progress messages, event source
-references, queue item keys, and trace tags are available through the
-corresponding authorized APIs. The PostgreSQL payloads retain status,
-identifiers, and numeric progress. Use API-only operation for pools that
-require cross-pool activity privacy.
+Rule parameters, trace tags, artifact names and progress messages, event source
+references, and queue item keys are available through the corresponding
+authorized APIs. The PostgreSQL payloads retain status, identifiers, and
+numeric progress. Use API-only operation for pools that require cross-pool
+activity privacy.
+
+### Upgrading across the trace-tag migrations
+
+Before applying `20261129000001` and `20261129000002` to a running database,
+stop all notification-producing services and drain their in-flight transactions.
+The first migration commits a publisher that includes stored trace tags. The
+second restores redaction at the database boundary. Keep writers stopped until
+the migration runner confirms that both migrations succeeded. If migration is
+interrupted after the first commit, resume migration before restarting writers.
+WebSocket authorization cannot protect readers of the shared PostgreSQL channels.
 
 Apply the shared-notification migration and update all API replicas before
 granting direct database connections to managers. The API publishes rule

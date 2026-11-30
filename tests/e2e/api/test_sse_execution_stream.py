@@ -11,6 +11,7 @@ Tests verify:
 5. Streaming all executions (no filter) works
 """
 
+import asyncio
 import json
 import os
 import threading
@@ -21,6 +22,7 @@ import httpx
 import psycopg
 import pytest
 import requests
+import websockets
 
 
 def _uid():
@@ -386,3 +388,100 @@ class TestSSEExecutionStream:
         finally:
             conn.close()
             writer_conn.close()
+
+
+@pytest.mark.api
+@pytest.mark.websocket
+def test_websocket_keeps_trace_tags_private():
+    """Verify real notifier frames omit stored trace tags."""
+    token = _get_auth_token()
+    ws_url = os.getenv("ATTUNE_WS_URL", "ws://localhost:8081").rstrip("/") + "/ws"
+    trace_tag = f"ws-trace-{_uid()}"
+
+    async def verify(conn, pack_id, action_id, action_ref):
+        async with websockets.connect(
+            ws_url,
+            additional_headers={"Authorization": f"Bearer {token}"},
+            subprotocols=["attune.v1"],
+            open_timeout=10,
+        ) as websocket:
+            async with asyncio.timeout(30):
+                welcome = json.loads(await websocket.recv())
+                assert welcome["type"] == "welcome"
+                await websocket.send(json.dumps({"type": "subscribe", "filter": "all"}))
+                # The notifier reads frames in order. A pong confirms it has
+                # processed the preceding subscription before we write rows.
+                await (await websocket.ping())
+
+                event_id, created = conn.execute(
+                    "INSERT INTO event (trigger_ref, trace_tag) VALUES (%s, %s) RETURNING id, created",
+                    (action_ref, trace_tag),
+                ).fetchone()
+                enforcement_id = conn.execute(
+                    """INSERT INTO enforcement (rule_ref, trigger_ref, event, event_created, status, payload)
+                       VALUES (%s, %s, %s, %s, 'processed', '{}') RETURNING id""",
+                    (action_ref, action_ref, event_id, created),
+                ).fetchone()[0]
+                workflow_def = conn.execute(
+                    """INSERT INTO workflow_definition (ref, pack, pack_ref, label, version, definition)
+                       VALUES (%s, %s, %s, 'Trace fixture', '1.0.0', '{}') RETURNING id""",
+                    (action_ref, pack_id, action_ref.split(".")[0]),
+                ).fetchone()[0]
+                execution_id = conn.execute(
+                    """INSERT INTO execution (action, action_ref, enforcement, workflow_def, status, trace_tag)
+                       VALUES (%s, %s, %s, %s, 'completed', %s) RETURNING id""",
+                    (action_id, action_ref, enforcement_id, workflow_def, trace_tag),
+                ).fetchone()[0]
+                queue_id = conn.execute(
+                    """INSERT INTO work_queue (ref, label, dispatch_action_ref)
+                       VALUES (%s, 'Trace fixture', %s) RETURNING id""",
+                    (action_ref, action_ref),
+                ).fetchone()[0]
+                item_id = conn.execute(
+                    """INSERT INTO work_queue_item (queue, queue_ref, status, payload, trace_tag, enqueue_source)
+                       VALUES (%s, %s, 'completed', '{}', %s, 'test') RETURNING id""",
+                    (queue_id, action_ref, trace_tag),
+                ).fetchone()[0]
+                conn.execute("UPDATE enforcement SET status = 'disabled' WHERE id = %s", (enforcement_id,))
+                conn.execute("UPDATE execution SET status = 'failed' WHERE id = %s", (execution_id,))
+                conn.execute("UPDATE work_queue_item SET status = 'failed' WHERE id = %s", (item_id,))
+                conn.commit()
+
+                pending = {
+                    ("event_created", event_id),
+                    ("enforcement_created", enforcement_id),
+                    ("enforcement_status_changed", enforcement_id),
+                    ("execution_created", execution_id),
+                    ("execution_status_changed", execution_id),
+                    ("workflow_execution_status_changed", execution_id),
+                    ("work_queue_item_created", item_id),
+                    ("work_queue_item_updated", item_id),
+                }
+                try:
+                    async with asyncio.timeout(15):
+                        while pending:
+                            frame = json.loads(await websocket.recv())
+                            assert frame["type"] != "error", frame
+                            if frame["type"] != "notification":
+                                continue
+                            key = (frame["notification_type"], frame["entity_id"])
+                            if key in pending:
+                                assert "trace_tag" not in frame["payload"], key
+                                pending.remove(key)
+                except TimeoutError:
+                    pytest.fail(f"Missing notifier frames: {sorted(pending)}")
+
+    # These rows only exist in the disposable CI stack. Use terminal states
+    # so the executor and queue dispatcher do not claim synthetic work.
+    with psycopg.connect(_db_url()) as conn:
+        pack_id, action_id, action_ref = _create_test_pack_and_action(conn)
+        try:
+            asyncio.run(verify(conn, pack_id, action_id, action_ref))
+        finally:
+            conn.rollback()
+            conn.execute("DELETE FROM work_queue WHERE ref = %s", (action_ref,))
+            conn.execute("DELETE FROM execution WHERE action_ref = %s", (action_ref,))
+            conn.execute("DELETE FROM enforcement WHERE rule_ref = %s", (action_ref,))
+            conn.execute("DELETE FROM event WHERE trigger_ref = %s", (action_ref,))
+            conn.execute("DELETE FROM pack WHERE id = %s", (pack_id,))
+            conn.commit()

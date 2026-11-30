@@ -12,7 +12,7 @@ use attune_common::{
             PermissionAssignmentRepository,
         },
         inquiry::CreateInquiryInput,
-        work_queue::{CreateWorkQueueInput, CreateWorkQueueItemInput},
+        work_queue::{CreateWorkQueueInput, CreateWorkQueueItemInput, WorkQueueItemRepository},
         Create, Delete,
     },
     test_database::TestDatabase,
@@ -49,7 +49,16 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
     let db = TestDatabase::create(&config.database)
         .await?
         .with_cleanup_on_drop();
-    let pool = db.pool();
+    let one_slot = db
+        .pool()
+        .options()
+        .clone()
+        .min_connections(0)
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_with(db.pool().connect_options().as_ref().clone())
+        .await?;
+    let pool = &one_slot;
     let owner = IdentityRepository::create(
         pool,
         CreateIdentityInput {
@@ -101,7 +110,7 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
         pool,
         CreateWorkQueueItemInput {
             queue: queue.id,
-            queue_ref: queue.r#ref.clone(),
+            queue_ref: "targets.old_inbox".into(),
             item_key: None,
             priority: 0,
             status: WorkQueueItemStatus::Queued,
@@ -192,7 +201,7 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
             assert!(
                 filter_allowed_for_identity(
                     &filter,
-                    owner.id,
+                    AuthorizationContext::new(owner.id),
                     &TokenType::Access,
                     &[],
                     &[],
@@ -279,7 +288,9 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
     let auth = WebSocketAuthContext::test_context(owner.id, TokenType::Access, vec![grant]);
     let message = ClientMessage::Notification(notification("work_queue", queue.id));
     assert!(human_delivery::allowed(pool, &auth, &message).await);
-    PermissionAssignmentRepository::delete(pool, assignment.id).await?;
+    check_cancelled_delivery_releases_locks(db.pool(), pool, queue.id, &auth, &message).await?;
+    check_revocation_waits_for_delivery(db.pool(), pool, queue.id, assignment.id, &auth, &message)
+        .await?;
     assert!(
         !human_delivery::allowed(pool, &auth, &message).await,
         "queued frame after revocation"
@@ -298,7 +309,7 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
         assert!(
             !filter_allowed_for_identity(
                 &filter,
-                owner.id,
+                AuthorizationContext::new(owner.id),
                 &TokenType::Access,
                 &[],
                 &["admin".into()],
@@ -329,7 +340,7 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
                 entity_type: "work_queue".into(),
                 entity_id: queue.id
             },
-            owner.id,
+            AuthorizationContext::new(owner.id),
             &TokenType::Access,
             &[],
             &[],
@@ -395,7 +406,7 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
                 entity_type: "inquiry".into(),
                 entity_id: inquiry.id
             },
-            neighbor.id,
+            AuthorizationContext::new(neighbor.id),
             &TokenType::Access,
             &[],
             &[],
@@ -406,7 +417,10 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
     );
     // Structural pack ownership and current declared-role membership.
     use attune_common::repositories::{
-        identity::CreateIdentityRoleAssignmentInput,
+        identity::{
+            CreateIdentityRoleAssignmentInput, CreatePermissionSetRoleAssignmentInput,
+            PermissionSetRoleAssignmentRepository, UpdateIdentityInput,
+        },
         pack::{CreatePackInput, PackRepository},
         Patch,
     };
@@ -435,7 +449,6 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
         UpdateWorkQueueInput {
             pack: Some(Patch::Set(pack.id)),
             pack_ref: Some(Patch::Set(pack.r#ref.clone())),
-            is_adhoc: Some(false),
             ..Default::default()
         },
     )
@@ -451,6 +464,19 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
         vec![owner_grant.clone()],
     );
     let queue_notification = notification("work_queue", queue.id);
+    assert!(
+        !notification_allowed_for_identity(&queue_notification, &owned, pool).await,
+        "pack association does not establish management of an ad hoc queue"
+    );
+    WorkQueueRepository::update(
+        pool,
+        queue.id,
+        UpdateWorkQueueInput {
+            is_adhoc: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
     assert!(notification_allowed_for_identity(&queue_notification, &owned, pool).await);
     assert!(!notification_allowed_for_identity(&queue_notification, &member, pool).await);
     let mut connection = pool.acquire().await?;
@@ -501,11 +527,565 @@ async fn notifier_targets_scope_unknown_and_revocation() -> Result<()> {
         !human_delivery::allowed(
             pool,
             &member,
-            &ClientMessage::Notification(queue_notification)
+            &ClientMessage::Notification(queue_notification.clone())
         )
         .await
     );
+
+    let scoped_item_grant = scoped(Resource::QueueItems, &queue.r#ref);
+    let item_set = PermissionSetRepository::create(
+        pool,
+        CreatePermissionSetInput {
+            r#ref: "targets.item_read".into(),
+            pack: None,
+            pack_ref: None,
+            label: None,
+            description: None,
+            grants: serde_json::to_value(vec![scoped_item_grant.clone()])?,
+        },
+    )
+    .await?;
+    IdentityRoleAssignmentRepository::create(
+        pool,
+        CreateIdentityRoleAssignmentInput {
+            identity: owner.id,
+            role: "target-item-readers".into(),
+            source: "local".into(),
+            managed: false,
+        },
+    )
+    .await?;
+    let item_role = PermissionSetRoleAssignmentRepository::create(
+        pool,
+        CreatePermissionSetRoleAssignmentInput {
+            permset: item_set.id,
+            role: "target-item-readers".into(),
+        },
+    )
+    .await?;
+    let item_auth =
+        WebSocketAuthContext::test_context(owner.id, TokenType::Access, vec![scoped_item_grant]);
+    let item_message = ClientMessage::Notification(notification("work_queue_item", item.id));
+    assert!(human_delivery::allowed(pool, &item_auth, &item_message).await);
+    IdentityRepository::update(
+        pool,
+        owner.id,
+        UpdateIdentityInput {
+            frozen: Some(true),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(!human_delivery::allowed(pool, &item_auth, &item_message).await);
+    IdentityRepository::update(
+        pool,
+        owner.id,
+        UpdateIdentityInput {
+            frozen: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(human_delivery::allowed(pool, &item_auth, &item_message).await);
+    PermissionSetRoleAssignmentRepository::delete(pool, item_role.id).await?;
+    assert!(!human_delivery::allowed(pool, &item_auth, &item_message).await);
+    check_non_queue_visibility(pool, owner.id, &pack).await?;
+    one_slot.close().await;
     db.cleanup().await?;
+    Ok(())
+}
+
+async fn wait_for_blocker(pool: &PgPool, waiter: i32, blocker: i32) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let blocked = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
+                .bind(waiter)
+                .bind(blocker)
+                .fetch_one(pool)
+                .await?;
+            if blocked {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("backend {waiter} did not wait for {blocker}"))??;
+    Ok(())
+}
+
+async fn check_revocation_waits_for_delivery(
+    fixture_pool: &PgPool,
+    delivery_pool: &PgPool,
+    queue_id: i64,
+    assignment_id: i64,
+    auth: &WebSocketAuthContext,
+    message: &ClientMessage,
+) -> Result<()> {
+    let delivery_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(delivery_pool)
+        .await?;
+    let mut holder = fixture_pool.begin().await?;
+    let holder_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    WorkQueueRepository::find_by_id_for_update(&mut holder, queue_id)
+        .await?
+        .context("queue unavailable for delivery fence test")?;
+    let mut revoker = fixture_pool.begin().await?;
+    let revoker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *revoker)
+        .await?;
+    // A target-row wait means delivery has already retained the IAM rows.
+    let revoke = async {
+        wait_for_blocker(fixture_pool, delivery_pid, holder_pid).await?;
+        anyhow::ensure!(
+            PermissionAssignmentRepository::delete(&mut *revoker, assignment_id).await?,
+            "assignment disappeared before revocation"
+        );
+        revoker.commit().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let unlock = async {
+        wait_for_blocker(fixture_pool, revoker_pid, delivery_pid).await?;
+        holder.rollback().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let deliver = async {
+        anyhow::ensure!(
+            human_delivery::allowed(delivery_pool, auth, message).await,
+            "delivery that already fenced the direct grant was denied"
+        );
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::try_join!(deliver, revoke, unlock)
+    })
+    .await
+    .context("delivery and revocation did not finish after releasing the target")??;
+    Ok(())
+}
+
+async fn check_cancelled_delivery_releases_locks(
+    fixture_pool: &PgPool,
+    delivery_pool: &PgPool,
+    queue_id: i64,
+    auth: &WebSocketAuthContext,
+    message: &ClientMessage,
+) -> Result<()> {
+    use attune_common::repositories::schema_type::SchemaTypeRepository;
+
+    let delivery_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(delivery_pool)
+        .await?;
+    let mut holder = fixture_pool.begin().await?;
+    let holder_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    WorkQueueRepository::find_by_id_for_update(&mut holder, queue_id)
+        .await?
+        .context("queue unavailable for cancellation test")?;
+    {
+        let delivery = human_delivery::allowed(delivery_pool, auth, message);
+        tokio::pin!(delivery);
+        tokio::select! {
+            _ = &mut delivery => anyhow::bail!("delivery did not wait on the queue"),
+            result = wait_for_blocker(fixture_pool, delivery_pid, holder_pid) => result?,
+        }
+    }
+    let mut writer = fixture_pool.begin().await?;
+    // Keep the external row lock held throughout both probes. Release of
+    // graph admission depends on disposing the cancelled delivery.
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        SchemaTypeRepository::lock_reclamation(&mut writer),
+    )
+    .await
+    .context("cancelled delivery retained graph admission")??;
+    let control = ClientMessage::Error {
+        message: "invalid filter".into(),
+    };
+    anyhow::ensure!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            human_delivery::allowed(delivery_pool, auth, &control)
+        )
+        .await
+        .context("control frame waited on graph admission")?,
+        "control frame did not reuse the working pool"
+    );
+    writer.rollback().await?;
+    holder.rollback().await?;
+    Ok(())
+}
+
+async fn check_non_queue_visibility(
+    pool: &PgPool,
+    identity_id: i64,
+    pack: &attune_common::models::Pack,
+) -> Result<()> {
+    use attune_common::{
+        models::{
+            ArtifactClassification, ArtifactType, ArtifactVisibility, EnforcementCondition,
+            EnforcementStatus, OwnerType, RetentionPolicyType,
+        },
+        repositories::{
+            action::CreateActionInput,
+            artifact::CreateArtifactInput,
+            event::{CreateEnforcementInput, CreateEventInput},
+            rule::CreateRuleInput,
+            trigger::{CreateTriggerInput, TriggerRepository},
+        },
+    };
+    let action = ActionRepository::create(
+        pool,
+        CreateActionInput {
+            r#ref: "targets.visibility".into(),
+            pack: pack.id,
+            pack_ref: pack.r#ref.clone(),
+            label: "Visibility".into(),
+            description: None,
+            entrypoint: Some("run.py".into()),
+            launch: None,
+            parameter_delivery: None,
+            parameter_format: None,
+            runtime: None,
+            enabled: true,
+            runtime_version_constraint: None,
+            required_worker_runtimes: json!({}),
+            worker_selector: json!({}),
+            worker_tolerations: json!([]),
+            worker_affinity: json!({}),
+            param_schema: None,
+            out_schema: None,
+            output_policy: Default::default(),
+            output_format: Default::default(),
+            is_adhoc: false,
+            accesses_mcp: false,
+            default_execution_permission_set_refs: vec![],
+            reference_visibility: ActionReferenceVisibility::Public,
+            reference_allowed_pack_refs: vec![],
+            log_retention_policy: None,
+            log_retention_limit: None,
+            artifact_retention_policy: None,
+            artifact_retention_limit: None,
+            timeout_seconds: None,
+        },
+    )
+    .await?;
+    let trigger = TriggerRepository::create(
+        pool,
+        CreateTriggerInput {
+            r#ref: "targets.trigger".into(),
+            pack: Some(pack.id),
+            pack_ref: Some(pack.r#ref.clone()),
+            label: "Trigger".into(),
+            description: None,
+            enabled: true,
+            param_schema: None,
+            out_schema: None,
+            event_config_schema: None,
+            sensor: None,
+            sensor_ref: None,
+            is_adhoc: false,
+            reference_visibility: ActionReferenceVisibility::Public,
+            reference_allowed_pack_refs: vec![],
+        },
+    )
+    .await?;
+    let rule = RuleRepository::create(
+        pool,
+        CreateRuleInput {
+            r#ref: "targets.rule".into(),
+            pack: pack.id,
+            pack_ref: pack.r#ref.clone(),
+            label: "Rule".into(),
+            description: None,
+            action: action.id,
+            action_ref: action.r#ref.clone(),
+            trigger: trigger.id,
+            trigger_ref: trigger.r#ref.clone(),
+            conditions: json!({}),
+            action_params: json!({}),
+            trigger_params: json!({}),
+            trace_tag_template: None,
+            permission_set_refs: None,
+            enabled: true,
+            is_adhoc: false,
+            owner_identity: None,
+        },
+    )
+    .await?;
+    let event = EventRepository::create(
+        pool,
+        CreateEventInput {
+            trigger: Some(trigger.id),
+            trigger_ref: trigger.r#ref.clone(),
+            config: None,
+            payload: None,
+            trace_tag: None,
+            source: None,
+            source_ref: None,
+            rule: None,
+            rule_ref: None,
+        },
+    )
+    .await?;
+    let enforcement = EnforcementRepository::create(
+        pool,
+        CreateEnforcementInput {
+            rule: Some(rule.id),
+            rule_ref: rule.r#ref.clone(),
+            trigger_ref: trigger.r#ref.clone(),
+            config: None,
+            event: Some(event.id),
+            status: EnforcementStatus::Created,
+            payload: json!({}),
+            condition: EnforcementCondition::All,
+            conditions: json!([]),
+        },
+    )
+    .await?;
+    let artifact = ArtifactRepository::create(
+        pool,
+        CreateArtifactInput {
+            r#ref: "targets.visibility.artifact".into(),
+            scope: OwnerType::Action,
+            owner: action.r#ref.clone(),
+            r#type: ArtifactType::Progress,
+            visibility: ArtifactVisibility::Private,
+            classification: ArtifactClassification::General,
+            retention_policy: RetentionPolicyType::Versions,
+            retention_limit: 10,
+            name: None,
+            description: None,
+            content_type: None,
+            data: None,
+        },
+    )
+    .await?;
+    let root = ExecutionRepository::create(
+        pool,
+        CreateExecutionInput {
+            action: Some(action.id),
+            action_ref: action.r#ref.clone(),
+            executor: Some(identity_id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let child = ExecutionRepository::create(
+        pool,
+        CreateExecutionInput {
+            action_ref: "targets.child".into(),
+            parent: Some(root.id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let orphan = ExecutionRepository::create(
+        pool,
+        CreateExecutionInput {
+            action_ref: action.r#ref,
+            parent: Some(i64::MAX),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let grants = vec![
+        scoped(Resource::Rules, &rule.r#ref),
+        scoped(Resource::Artifacts, &artifact.r#ref),
+    ];
+    let permission_set = PermissionSetRepository::create(
+        pool,
+        CreatePermissionSetInput {
+            r#ref: "targets.non_queue".into(),
+            pack: None,
+            pack_ref: None,
+            label: None,
+            description: None,
+            grants: serde_json::to_value(&grants)?,
+        },
+    )
+    .await?;
+    PermissionAssignmentRepository::create(
+        pool,
+        CreatePermissionAssignmentInput {
+            identity: identity_id,
+            permset: permission_set.id,
+        },
+    )
+    .await?;
+    let auth = WebSocketAuthContext::test_context(identity_id, TokenType::Access, grants);
+    let mut rule_notification = notification("rule_lifecycle", rule.id);
+    rule_notification.notification_type = "rule_lifecycle_changed".into();
+    for frame in [
+        notification("enforcement", enforcement.id),
+        rule_notification,
+        notification("artifact", artifact.id),
+        notification("execution", child.id),
+    ] {
+        let kind = frame.entity_type.clone();
+        assert!(
+            human_delivery::allowed(pool, &auth, &ClientMessage::Notification(frame)).await,
+            "{kind} must authorize with one working connection"
+        );
+    }
+    assert!(
+        !human_delivery::allowed(
+            pool,
+            &auth,
+            &ClientMessage::Notification(notification("execution", orphan.id))
+        )
+        .await,
+        "a public action cannot rescue missing ancestry within the owner walk"
+    );
+    let mut branch = orphan.id;
+    for depth in 1..=64 {
+        branch = ExecutionRepository::create(
+            pool,
+            CreateExecutionInput {
+                action_ref: "targets.child".into(),
+                parent: Some(branch),
+                ..Default::default()
+            },
+        )
+        .await?
+        .id;
+        if depth >= 63 {
+            let frame = ClientMessage::Notification(notification("execution", branch));
+            assert_eq!(
+                human_delivery::allowed(pool, &auth, &frame).await,
+                depth == 64,
+                "missing parent relative to the 64-ancestor owner scope"
+            );
+        }
+    }
+    // Corrupt this owned fixture to exercise defensive cycle handling.
+    sqlx::query("UPDATE execution SET parent = id WHERE id = $1")
+        .bind(orphan.id)
+        .execute(pool)
+        .await?;
+    let cycle = ClientMessage::Notification(notification("execution", orphan.id));
+    assert!(
+        !tokio::time::timeout(
+            Duration::from_secs(2),
+            human_delivery::allowed(pool, &auth, &cycle),
+        )
+        .await?
+    );
+    let mut event_notice = notification("event", event.id);
+    event_notice.payload["created"] = json!(event.created);
+    let event_frame = ClientMessage::Notification(event_notice);
+    // Shadow only the visibility query's relation on this dedicated connection.
+    // The Access transaction starts and loads IAM before that query fails.
+    sqlx::query("CREATE TEMP TABLE event (id TEXT)")
+        .execute(pool)
+        .await?;
+    assert!(!human_delivery::allowed(pool, &auth, &event_frame).await);
+    sqlx::query("DROP TABLE IF EXISTS pg_temp.event")
+        .execute(pool)
+        .await?;
+    assert!(human_delivery::allowed(pool, &auth, &event_frame).await);
+
+    let visible_event = sqlx::query_as::<_, (i64, chrono::DateTime<chrono::Utc>)>(
+        "INSERT INTO event (trigger, trigger_ref) VALUES ($1, $2) RETURNING id, created",
+    )
+    .bind(trigger.id)
+    .bind(&trigger.r#ref)
+    .fetch_one(pool)
+    .await?;
+    let (event_id, visible_created) = visible_event;
+    let hidden_created = visible_created - chrono::Duration::days(1);
+    sqlx::query("INSERT INTO event (id, trigger_ref, created) VALUES ($1, $2, $3)")
+        .bind(event_id)
+        .bind("targets.hidden-trigger")
+        .bind(hidden_created)
+        .execute(pool)
+        .await?;
+    for (created, allowed) in [
+        (json!(visible_created), true),
+        (json!(hidden_created), false),
+        (json!("invalid"), false),
+        (serde_json::Value::Null, false),
+    ] {
+        let mut notice = notification("event", event_id);
+        if !created.is_null() {
+            notice.payload["created"] = created;
+        }
+        assert_eq!(
+            notification_allowed_for_identity(&notice, &auth, pool).await,
+            allowed
+        );
+        assert_eq!(
+            human_delivery::allowed(pool, &auth, &ClientMessage::Notification(notice)).await,
+            allowed
+        );
+    }
+
+    // A qualified enforcement authorizes its event, including when a twin
+    // exists, and cannot authorize the twin after the original is deleted.
+    let (event_id, visible_created): (i64, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "INSERT INTO event (trigger_ref) VALUES ('targets.enforcement-only') RETURNING id, created",
+    )
+    .fetch_one(pool)
+    .await?;
+    let hidden_created = visible_created - chrono::Duration::days(1);
+    sqlx::query("INSERT INTO event (id, trigger_ref, created) VALUES ($1, $2, $3)")
+        .bind(event_id)
+        .bind("targets.hidden-trigger")
+        .bind(hidden_created)
+        .execute(pool)
+        .await?;
+    let mut visible = notification("event", event_id);
+    visible.payload["created"] = json!(visible_created);
+    assert!(!notification_allowed_for_identity(&visible, &auth, pool).await);
+    assert!(
+        !human_delivery::allowed(pool, &auth, &ClientMessage::Notification(visible.clone())).await
+    );
+    let qualified = "INSERT INTO enforcement
+        (rule, rule_ref, trigger_ref, event, event_created, status, payload)
+        VALUES ($1, $2, $3, $4, $5, 'processed', '{}') RETURNING id";
+    let enforcement_id: i64 = sqlx::query_scalar(qualified)
+        .bind(rule.id)
+        .bind(&rule.r#ref)
+        .bind(&trigger.r#ref)
+        .bind(event_id)
+        .bind(visible_created)
+        .fetch_one(pool)
+        .await?;
+    let mut hidden = notification("event", event_id);
+    hidden.payload["created"] = json!(hidden_created);
+    assert!(notification_allowed_for_identity(&visible, &auth, pool).await);
+    assert!(
+        human_delivery::allowed(pool, &auth, &ClientMessage::Notification(visible.clone())).await
+    );
+    assert!(!notification_allowed_for_identity(&hidden, &auth, pool).await);
+    let legacy_id: i64 = sqlx::query_scalar(qualified)
+        .bind(rule.id)
+        .bind(&rule.r#ref)
+        .bind(&trigger.r#ref)
+        .bind(event_id)
+        .bind(Option::<chrono::DateTime<chrono::Utc>>::None)
+        .fetch_one(pool)
+        .await?;
+    assert!(!notification_allowed_for_identity(&visible, &auth, pool).await);
+    assert!(!notification_allowed_for_identity(&hidden, &auth, pool).await);
+    assert!(EnforcementRepository::delete(pool, legacy_id).await?);
+    assert_eq!(
+        sqlx::query("DELETE FROM event WHERE id = $1 AND created = $2")
+            .bind(event_id)
+            .bind(visible_created)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+        1
+    );
+    assert!(EnforcementRepository::find_by_id(pool, enforcement_id)
+        .await?
+        .is_some());
+    assert!(!notification_allowed_for_identity(&hidden, &auth, pool).await);
+    assert!(!human_delivery::allowed(pool, &auth, &ClientMessage::Notification(hidden)).await);
     Ok(())
 }
 

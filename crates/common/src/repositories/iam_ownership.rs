@@ -418,18 +418,58 @@ impl IamOwnershipRepository {
         connection: &mut sqlx::PgConnection,
         identity: Id,
     ) -> Result<()> {
-        super::identity::IdentityRepository::find_by_id_for_share(connection, identity)
-            .await?
-            .filter(|identity| !identity.frozen)
-            .ok_or_else(|| {
-                crate::Error::AuthenticationFailed("Pack owner principal is unavailable".into())
-            })?;
-        let _: Vec<Id> = sqlx::query_scalar(
-            "SELECT id FROM identity_role_assignment WHERE identity = $1 ORDER BY id FOR SHARE",
+        Self::lock_pack_owner_memberships_and_identity(connection, identity)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn lock_pack_owner_memberships_and_identity(
+        connection: &mut sqlx::PgConnection,
+        identity: Id,
+    ) -> Result<(crate::models::Identity, Vec<String>)> {
+        let principal =
+            super::identity::IdentityRepository::find_by_id_for_share(connection, identity)
+                .await?
+                .filter(|identity| !identity.frozen)
+                .ok_or_else(|| {
+                    crate::Error::AuthenticationFailed("Pack owner principal is unavailable".into())
+                })?;
+        let roles = sqlx::query_scalar(
+            "SELECT role FROM identity_role_assignment WHERE identity = $1 ORDER BY id FOR SHARE",
         )
         .bind(identity)
         .fetch_all(connection)
         .await?;
+        Ok((principal, roles))
+    }
+
+    /// Lock a managed queue's owning pack after the queue row. Only previously
+    /// locked identity-role assignments may contribute to this decision.
+    pub async fn lock_queue_pack_ownership(
+        connection: &mut sqlx::PgConnection,
+        context: &mut crate::rbac::AuthorizationContext,
+        locked_roles: &[String],
+    ) -> Result<()> {
+        let Some(pack) = context.managing_pack_id else {
+            return Ok(());
+        };
+        let ownership: Option<(Option<Id>, bool)> = sqlx::query_as(
+            "SELECT CASE WHEN NOT p.is_standard THEN p.installed_by END, \
+                NOT p.is_standard AND p.owner_roles && $3 AND NOT EXISTS ( \
+                    SELECT 1 FROM pack_runtime_identity WHERE identity = $2 \
+                ) FROM pack p WHERE p.id = $1 FOR SHARE OF p",
+        )
+        .bind(pack)
+        .bind(context.identity_id)
+        .bind(locked_roles)
+        .fetch_optional(connection)
+        .await?;
+        if let Some((owner, member)) = ownership {
+            context.pack_owner_identity_id = owner;
+            context.pack_owner_role_member = member;
+        } else {
+            context.managing_pack_id = None;
+        }
         Ok(())
     }
 

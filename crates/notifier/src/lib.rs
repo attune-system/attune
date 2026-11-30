@@ -1,4 +1,5 @@
 //! Notifier service and the production WebSocket router, shared with socket tests.
+mod authorization_connection;
 pub mod postgres_listener;
 mod recorded_authority;
 pub mod service;

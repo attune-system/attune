@@ -14,6 +14,9 @@ ignore = [
     # upgrading requires migrating Attune's custom JWT crypto provider. Review by
     # 2026-11-22; cargo-deny 0.20.2 does not support enforced ignore expiry.
     { id = "RUSTSEC-2026-0387", reason = "Upgrade to jsonwebtoken 12 and openidconnect 4.1, including custom JWT provider migration; tracked in PR #14; review by 2026-11-22" },
+    # The locked curve25519-dalek 4.1.3 AVX-512 backend requires nightly Rust.
+    # CI and release builds use stable Rust, which selects an unaffected backend.
+    { id = "RUSTSEC-2026-0620", reason = "Locked curve25519-dalek 4.1.3 is unaffected on the stable Rust toolchain used for Attune builds. Reassess before changing the backend, compiler channel, or locked version. Remove after JWT and OIDC dependencies adopt curve25519-dalek 5.1 or newer." },
     # Temporary acceptance of these specific unmaintained-crate advisories; all
     # versions are affected and none has a patched release. These exceptions do
     # not suppress other advisories for the same crates. Review dates are manual,
