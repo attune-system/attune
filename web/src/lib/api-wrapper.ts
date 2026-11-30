@@ -1,5 +1,6 @@
 import { refreshSessionForApi } from "./session-refresh";
-import axios, { type InternalAxiosRequestConfig } from "axios";
+import axios from "axios";
+import { configureApiAuthentication } from "./api-authentication";
 
 /**
  * This module configures the generated API client to properly handle token refresh
@@ -99,66 +100,7 @@ export function configureAxiosDefaults(): void {
   // Set default headers
   axios.defaults.headers.common["Content-Type"] = "application/json";
 
-  // Request interceptor — attach JWT to outgoing requests
-  axios.interceptors.request.use(
-    (config) => {
-      const token = localStorage.getItem("access_token");
-      if (token && config.headers) {
-        config.headers.Authorization = `Bearer ${token}`;
-      }
-      return config;
-    },
-    (error) => {
-      return Promise.reject(error);
-    },
-  );
-
-  // Response interceptor — handle 401 with a single refresh attempt
-  axios.interceptors.response.use(
-    (response) => response,
-    async (error) => {
-      const originalRequest = error.config as InternalAxiosRequestConfig & {
-        _retry?: boolean;
-      };
-
-      // Handle 401 Unauthorized — token expired or invalid
-      if (
-        error.response?.status === 401 &&
-        originalRequest &&
-        !originalRequest._retry
-      ) {
-        const token = localStorage.getItem("access_token");
-        const authorization = token ? `Bearer ${token}` : undefined;
-        if (
-          (originalRequest.headers?.get("Authorization") ?? undefined) !==
-          authorization
-        ) {
-          return Promise.reject(error);
-        }
-        originalRequest._retry = true;
-
-        const refreshed = await refreshSessionForApi().catch(() => null);
-        if (refreshed && refreshed === localStorage.getItem("access_token")) {
-          originalRequest.headers.Authorization = `Bearer ${refreshed}`;
-          return axios(originalRequest);
-        }
-
-        return Promise.reject(error);
-      }
-
-      // Handle 403 Forbidden — valid token but insufficient permissions
-      if (error.response?.status === 403) {
-        error.isAuthorizationError = true;
-
-        console.warn(
-          "Access forbidden - insufficient permissions for this resource",
-        );
-        return Promise.reject(error);
-      }
-
-      return Promise.reject(error);
-    },
-  );
+  configureApiAuthentication(axios);
 }
 
 // Initialize the API wrapper

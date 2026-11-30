@@ -10,7 +10,14 @@ import {
   ReactNode,
 } from "react";
 import { isTokenExpired } from "@/lib/api-wrapper";
-import { refreshSession } from "@/lib/session-refresh";
+import {
+  isCurrentBrowserSession,
+  isSameBrowserSession,
+  readBrowserSession,
+  refreshSession,
+  requireSignInForSession,
+  type BrowserSession,
+} from "@/lib/session-refresh";
 import { safeErrorSummary } from "@/lib/safe-error-summary";
 
 export interface Notification {
@@ -132,7 +139,7 @@ export function WebSocketProvider({
     let pageAway = false;
     let disposed = false;
     let refreshing = false;
-    let retryingExpiredRotation = false;
+    let expiredRotation: BrowserSession | undefined;
 
     function scheduleReconnect() {
       if (
@@ -155,25 +162,26 @@ export function WebSocketProvider({
     function connect() {
       if (disposed || pageAway || wsRef.current) return;
 
-      const token = localStorage.getItem("access_token");
+      const session = readBrowserSession();
+      const token = session.access;
       if (!token) return;
 
       // A backgrounded browser may miss the proactive refresh timer entirely.
       // Use the same single-flight rotation as the API client when back in view.
-      if (
-        !wasHidden &&
-        isTokenExpired(token) &&
-        localStorage.getItem("refresh_token")
-      ) {
+      if (!wasHidden && isTokenExpired(token) && session.refresh) {
         if (refreshing) return;
         refreshing = true;
         void refreshSession().then(
-          () => {
+          (access) => {
             refreshing = false;
-            const current = localStorage.getItem("access_token");
-            if (!current) return;
-            if (isTokenExpired(current)) {
-              retryingExpiredRotation = true;
+            const current = readBrowserSession();
+            if (!current.access) return;
+            if (access !== current.access) {
+              reconnect();
+              return;
+            }
+            if (isTokenExpired(current.access)) {
+              expiredRotation = current;
               scheduleReconnect();
             } else {
               connect();
@@ -181,9 +189,12 @@ export function WebSocketProvider({
           },
           () => {
             refreshing = false;
-            // A failed rotation may have consumed its credential. A different
-            // session can still connect if it replaced this one during refresh.
-            if (localStorage.getItem("access_token") !== token) connect();
+            if (disposed) return;
+            if (isCurrentBrowserSession(session)) {
+              requireSignInForSession(session);
+            } else {
+              reconnect();
+            }
           },
         );
         return;
@@ -277,15 +288,29 @@ export function WebSocketProvider({
     function reconnect() {
       disconnect();
       retryAttempts = 0;
-      retryingExpiredRotation = false;
+      expiredRotation = undefined;
       connect();
     }
 
     function handleTokenChanged() {
       // The refresh completion owns this reconnect, including its retry budget.
       if (refreshing) return;
-      const token = localStorage.getItem("access_token");
-      if (retryingExpiredRotation && token && isTokenExpired(token)) return;
+      const current = readBrowserSession();
+      if (expiredRotation && current.access && isTokenExpired(current.access)) {
+        const expired = expiredRotation;
+        if (isCurrentBrowserSession(expired)) return;
+        void isSameBrowserSession(expired, current).then((sameSession) => {
+          if (
+            !sameSession &&
+            !disposed &&
+            expiredRotation === expired &&
+            isCurrentBrowserSession(current)
+          ) {
+            reconnect();
+          }
+        });
+        return;
+      }
       reconnect();
     }
 

@@ -4,6 +4,7 @@ import {
   useContext,
   useState,
   useEffect,
+  useRef,
   ReactNode,
 } from "react";
 import { AuthService } from "@/api";
@@ -14,7 +15,11 @@ import {
 } from "@/lib/api-wrapper";
 import { safeErrorSummary } from "@/lib/safe-error-summary";
 
-import { revokeBrowserSession } from "@/lib/session-refresh";
+import {
+  isCurrentBrowserSession,
+  readBrowserSession,
+  revokeBrowserSession,
+} from "@/lib/session-refresh";
 
 interface AuthContextType {
   user: CurrentUserResponse | null;
@@ -40,31 +45,41 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [user, setUser] = useState<CurrentUserResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  async function loadUser() {
-    const token = localStorage.getItem("access_token");
-    if (!token) {
-      setIsLoading(false);
-      return;
-    }
+  const userLoad = useRef(0);
 
+  async function loadUser() {
+    const load = ++userLoad.current;
     try {
-      const response = await AuthService.getCurrentUser();
-      setUser(response.data);
-    } catch (error) {
-      console.error("Failed to load user:", safeErrorSummary(error));
-      localStorage.removeItem("access_token");
-      localStorage.removeItem("refresh_token");
-      setUser(null);
+      while (load === userLoad.current) {
+        const session = readBrowserSession();
+        if (!session.access) {
+          setUser(null);
+          return;
+        }
+
+        try {
+          const response = await AuthService.getCurrentUser();
+          if (load !== userLoad.current) return;
+          if (!isCurrentBrowserSession(session)) continue;
+          setUser(response.data);
+        } catch (error) {
+          if (load !== userLoad.current) return;
+          if (!isCurrentBrowserSession(session)) continue;
+          console.error("Failed to load user:", safeErrorSummary(error));
+          localStorage.removeItem("access_token");
+          localStorage.removeItem("refresh_token");
+          setUser(null);
+        }
+        return;
+      }
     } finally {
-      setIsLoading(false);
+      if (load === userLoad.current) setIsLoading(false);
     }
   }
 
-  /* eslint-disable react-hooks/set-state-in-effect -- initializes authentication state from the persisted session */
   useEffect(() => {
     void loadUser();
   }, []);
-  /* eslint-enable react-hooks/set-state-in-effect */
 
   // Start/stop token refresh monitoring based on auth state
   useEffect(() => {

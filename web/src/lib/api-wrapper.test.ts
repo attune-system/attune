@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { createHash, webcrypto } from "node:crypto";
 import axios, { AxiosError } from "axios";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { apiClient } from "./api-client";
@@ -9,7 +10,10 @@ import {
 } from "./api-wrapper";
 import { refreshSessionForApi } from "./session-refresh";
 
-vi.mock("./session-refresh", () => ({ refreshSessionForApi: vi.fn() }));
+vi.mock("./session-refresh", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./session-refresh")>()),
+  refreshSessionForApi: vi.fn(),
+}));
 
 beforeAll(() => configureAxiosDefaults());
 afterEach(() => vi.unstubAllGlobals());
@@ -39,14 +43,21 @@ it.each([
 ])(
   "rejects a stale 401 without refreshing a newer login in the %s client",
   async (_name, client) => {
-    let token = "old-access";
-    vi.stubGlobal("localStorage", { getItem: () => token });
+    const storage = new Map([
+      ["access_token", "old-access"],
+      ["refresh_token", "old-refresh"],
+    ]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+    });
+    vi.stubGlobal("crypto", webcrypto);
 
     await expect(
       client.get("/test", {
         adapter: async (config) => {
           expect(config.headers.get("Authorization")).toBe("Bearer old-access");
-          token = "new-access";
+          storage.set("access_token", "new-access");
+          storage.set("refresh_token", "different-login");
           throw new AxiosError(
             "Old request rejected",
             undefined,
@@ -63,6 +74,62 @@ it.each([
         },
       }),
     ).rejects.toThrow("Old request rejected");
+    expect(refreshSessionForApi).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["default", axios],
+  ["custom", apiClient],
+])(
+  "replays a stale 401 once with a verified same-session rotation in the %s client",
+  async (_name, client) => {
+    const before = "old-access";
+    const after = "new-access";
+    const oldHash = createHash("sha256").update("old-refresh").digest("hex");
+    const newHash = createHash("sha256").update("new-refresh").digest("hex");
+    const accessHash = createHash("sha256").update(after).digest("hex");
+    const storage = new Map([
+      ["access_token", before],
+      ["refresh_token", "old-refresh"],
+    ]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+    });
+    vi.stubGlobal("crypto", webcrypto);
+
+    let attempts = 0;
+    const result = await client.get("/test", {
+      adapter: async (config) => {
+        attempts += 1;
+        if (attempts === 1) {
+          expect(config.headers.get("Authorization")).toBe(`Bearer ${before}`);
+          storage.set("access_token", after);
+          storage.set("refresh_token", "new-refresh");
+          storage.set(
+            "attune:refresh-rotation",
+            `${oldHash}:${newHash}:${oldHash}:${accessHash}`,
+          );
+          throw new AxiosError("Expired", undefined, config, undefined, {
+            config,
+            data: null,
+            headers: {},
+            status: 401,
+            statusText: "Unauthorized",
+          });
+        }
+        expect(config.headers.get("Authorization")).toBe(`Bearer ${after}`);
+        return {
+          config,
+          data: "retried",
+          headers: {},
+          status: 200,
+          statusText: "OK",
+        };
+      },
+    });
+    expect(result.data).toBe("retried");
+    expect(attempts).toBe(2);
     expect(refreshSessionForApi).not.toHaveBeenCalled();
   },
 );

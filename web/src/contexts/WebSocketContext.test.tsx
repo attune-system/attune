@@ -5,9 +5,13 @@ import {
   useEntityNotifications,
   type NotificationHandler,
 } from "./WebSocketContext";
-import { refreshSession } from "@/lib/session-refresh";
+import { refreshSession, requireSignInForSession } from "@/lib/session-refresh";
 
-vi.mock("@/lib/session-refresh", () => ({ refreshSession: vi.fn() }));
+vi.mock("@/lib/session-refresh", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/session-refresh")>()),
+  refreshSession: vi.fn(),
+  requireSignInForSession: vi.fn(),
+}));
 
 class TestSocket {
   static readonly CONNECTING = 0;
@@ -256,9 +260,25 @@ describe("WebSocket page lifecycle", () => {
     expect(refresh).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
     expect(TestSocket.instances).toHaveLength(0);
+
+    const freshToken = accessToken(600);
+    refresh.mockImplementationOnce(async () => {
+      localStorage.setItem("access_token", freshToken);
+      return freshToken;
+    });
+    localStorage.setItem("access_token", accessToken(-100));
+    localStorage.setItem("refresh_token", "different-login");
+    act(() =>
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: "access_token" }),
+      ),
+    );
+    await act(async () => {});
+    expect(refresh).toHaveBeenCalledTimes(3);
+    expect(TestSocket.instances).toHaveLength(1);
   });
 
-  it("does not schedule another rotation after losing its response", async () => {
+  it("requires sign-in without scheduling another rotation after losing its response", async () => {
     const refresh = vi.mocked(refreshSession);
     refresh.mockRejectedValue(new Error("response lost"));
     localStorage.setItem("refresh_token", "test-refresh-token");
@@ -268,6 +288,9 @@ describe("WebSocket page lifecycle", () => {
     await act(async () => {});
     expect(refresh).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+    expect(requireSignInForSession).toHaveBeenCalledWith(
+      expect.objectContaining({ refresh: "test-refresh-token" }),
+    );
   });
 
   it.each(["disabled", "signed out"])(

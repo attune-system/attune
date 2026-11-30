@@ -5,6 +5,23 @@ const rotationRecordKey = "attune:refresh-rotation";
 let inFlight:
   { credential: string | null; promise: Promise<string> } | undefined;
 
+export function readBrowserSession() {
+  return {
+    access: localStorage.getItem("access_token"),
+    refresh: localStorage.getItem("refresh_token"),
+    rotation: localStorage.getItem(rotationRecordKey),
+  };
+}
+
+export type BrowserSession = ReturnType<typeof readBrowserSession>;
+
+export function isCurrentBrowserSession(session: BrowserSession): boolean {
+  return (
+    localStorage.getItem("refresh_token") === session.refresh &&
+    localStorage.getItem("access_token") === session.access
+  );
+}
+
 async function credentialFingerprint(credential: string): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
@@ -15,27 +32,60 @@ async function credentialFingerprint(credential: string): Promise<string> {
   ).join("");
 }
 
+function rotationFamily(fingerprint: string, record: string | null): string {
+  const [attempted, successor, family] = (record ?? "").split(":");
+  return successor === fingerprint || attempted === fingerprint
+    ? family || attempted
+    : fingerprint;
+}
+
+export async function isSameBrowserSession(
+  before: BrowserSession,
+  after: BrowserSession,
+): Promise<boolean> {
+  if (!before.refresh || !after.refresh || !after.access) return false;
+  if (before.refresh === after.refresh) return before.access === after.access;
+  if (!crypto.subtle) return false;
+  const [oldFingerprint, newFingerprint, accessFingerprint] = await Promise.all(
+    [
+      credentialFingerprint(before.refresh),
+      credentialFingerprint(after.refresh),
+      credentialFingerprint(after.access),
+    ],
+  );
+  const [attempted, successor, , recordedAccess] = (after.rotation ?? "").split(
+    ":",
+  );
+  return (
+    (successor || attempted) === newFingerprint &&
+    recordedAccess === accessFingerprint &&
+    rotationFamily(oldFingerprint, before.rotation) ===
+      rotationFamily(newFingerprint, after.rotation)
+  );
+}
+
 /** Callers sharing a credential share one rotation. Web Locks also serialize tabs. */
 export function refreshSession(): Promise<string> {
-  const observed = localStorage.getItem("refresh_token");
+  const session = readBrowserSession();
+  const observed = session.refresh;
   if (inFlight?.credential === observed) return inFlight.promise;
   const rotate = async () => {
     if (!observed) throw new Error("No refresh session");
-    const fingerprint = await credentialFingerprint(observed);
-    const [attempted, successor] = (
-      localStorage.getItem(rotationRecordKey) ?? ""
-    ).split(":");
-    const current = localStorage.getItem("refresh_token");
-    if (current !== observed) {
-      // Another tab may have completed this exact rotation under the lock.
+    const [fingerprint, accessFingerprint] = await Promise.all([
+      credentialFingerprint(observed),
+      session.access ? credentialFingerprint(session.access) : "",
+    ]);
+    const record = localStorage.getItem(rotationRecordKey);
+    const [attempted] = (record ?? "").split(":");
+    if (!isCurrentBrowserSession(session)) {
+      // Another tab may have completed a rotation under the lock.
+      const current = readBrowserSession();
       if (
-        current &&
-        attempted === fingerprint &&
-        successor === (await credentialFingerprint(current)) &&
-        localStorage.getItem("refresh_token") === current
+        current.access &&
+        (await isSameBrowserSession(session, current)) &&
+        isCurrentBrowserSession(current)
       ) {
-        const access = localStorage.getItem("access_token");
-        if (access) return access;
+        return current.access;
       }
       throw new Error("Session changed during refresh");
     }
@@ -44,20 +94,25 @@ export function refreshSession(): Promise<string> {
 
     // Record the attempt before sending it. An interrupted request may have
     // consumed the credential, even if no tab received the successor.
-    localStorage.setItem(rotationRecordKey, fingerprint);
+    const family = rotationFamily(fingerprint, record);
+    localStorage.setItem(
+      rotationRecordKey,
+      `${fingerprint}::${family}:${accessFingerprint}`,
+    );
     const base = import.meta.env.VITE_API_BASE_URL || "";
     const response = await refreshClient.post(`${base}/auth/refresh`, {
       refresh_token: observed,
     });
     const tokens = response.data.data;
-    const successorFingerprint = await credentialFingerprint(
-      tokens.refresh_token,
-    );
-    if (localStorage.getItem("refresh_token") !== observed)
+    const [successorFingerprint, successorAccess] = await Promise.all([
+      credentialFingerprint(tokens.refresh_token),
+      credentialFingerprint(tokens.access_token),
+    ]);
+    if (!isCurrentBrowserSession(session))
       throw new Error("Session changed during refresh");
     localStorage.setItem(
       rotationRecordKey,
-      `${fingerprint}:${successorFingerprint}`,
+      `${fingerprint}:${successorFingerprint}:${family}:${successorAccess}`,
     );
     localStorage.setItem("access_token", tokens.access_token);
     localStorage.setItem("refresh_token", tokens.refresh_token);
@@ -81,24 +136,19 @@ export function refreshSession(): Promise<string> {
   return promise;
 }
 
-/** Apply the API client's sign-in policy only to the session that failed. */
+/** Apply the sign-in policy only to the session that failed. */
 export async function refreshSessionForApi(): Promise<string> {
-  const refresh = localStorage.getItem("refresh_token");
-  const access = localStorage.getItem("access_token");
+  const session = readBrowserSession();
   try {
     return await refreshSession();
   } catch (error) {
-    if (
-      localStorage.getItem("refresh_token") === refresh &&
-      localStorage.getItem("access_token") === access
-    ) {
-      clearSessionAndRedirect();
-    }
+    requireSignInForSession(session);
     throw error;
   }
 }
 
-function clearSessionAndRedirect(): void {
+export function requireSignInForSession(session: BrowserSession): void {
+  if (!isCurrentBrowserSession(session)) return;
   localStorage.removeItem("access_token");
   localStorage.removeItem("refresh_token");
 

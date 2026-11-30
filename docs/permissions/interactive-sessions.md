@@ -55,7 +55,10 @@ again in a supported environment. It never falls back to unsafe per-tab rotation
 While holding the lock, the UI records a hash of the credential before submitting
 it. Tabs reuse a stored successor from the same rotation. If the outcome is
 unknown, the recorded credential cannot be submitted again and the user must
-sign in to renew the session.
+sign in to renew the session. The web client uses recorded rotation lineage to
+retry a delayed HTTP 401 only with credentials from the same browser login.
+An interrupted notification refresh uses the same sign-in flow as an API refresh
+failure when the attempted session is still current.
 
 Interactive JSON refresh updates HttpOnly auth cookies only when the incoming
 refresh cookie exactly matches the submitted credential. Cookie-only refresh
