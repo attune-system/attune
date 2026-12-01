@@ -552,6 +552,102 @@ async fn queue_reference_visibility_filters_discovery_by_referencing_pack() {
 }
 
 #[tokio::test]
+async fn public_queue_items_require_operation_grants() -> Result<()> {
+    use attune_common::auth::jwt::{generate_worker_token, validate_token};
+
+    let ctx = TestContext::new().await?.with_auth().await?;
+    let access = register_queue_admin(&ctx).await;
+    let actor = validate_token(&access, &ctx.state.jwt_config)?
+        .sub
+        .parse()?;
+    let worker = generate_worker_token(actor, "queue-worker", &ctx.state.jwt_config, Some(300))?;
+    let (_pack, action) = create_pack_with_action(
+        &ctx,
+        "public_queue_fixture",
+        "public_queue_fixture.dispatch",
+    )
+    .await;
+    let queue_ref = "adhoc.public_items";
+    ctx.post(
+        "/api/v1/queues",
+        json!({
+            "ref": queue_ref,
+            "label": "Public items",
+            "dispatch_action_ref": action.r#ref,
+            "item_schema": {"record": {"type": "string"}}
+        }),
+        Some(&access),
+    )
+    .await?
+    .assert_status(StatusCode::CREATED);
+    let queue_path = format!("/api/v1/queues/{queue_ref}");
+    let items_path = format!("{queue_path}/items");
+    let enqueue = ctx
+        .post(
+            &items_path,
+            json!({"payload":{"record":"accepted"}}),
+            Some(&access),
+        )
+        .await?
+        .assert_status(StatusCode::CREATED);
+    let body: serde_json::Value = enqueue.json().await?;
+    let item_id = body["data"]["id"].as_i64().ok_or("missing queue item ID")?;
+    let item_path = format!("{items_path}/{item_id}");
+    let before = WorkQueueItemRepository::find_by_id(&ctx.pool, item_id)
+        .await?
+        .ok_or("missing accepted queue item")?;
+    let service = Some(worker.as_str());
+    for path in [&items_path, &item_path] {
+        ctx.get(path, service)
+            .await?
+            .assert_status(StatusCode::FORBIDDEN);
+    }
+    for (suffix, request) in [
+        ("", json!({"payload":{}})),
+        ("/bulk", json!({"items":[{"payload":{}}]})),
+        ("/query/preview", json!({"selector":{"path":"$"}})),
+        (
+            "/query/apply",
+            json!({"selector":{"path":"$"}, "operation":"reprioritize", "priority":10}),
+        ),
+    ] {
+        ctx.post(&format!("{items_path}{suffix}"), request, service)
+            .await?
+            .assert_status(StatusCode::FORBIDDEN);
+    }
+    ctx.put(&item_path, json!({"priority":10}), service)
+        .await?
+        .assert_status(StatusCode::FORBIDDEN);
+    // Definition deletion would also delete the queue's items.
+    for path in [&item_path, &queue_path] {
+        ctx.delete(path, service)
+            .await?
+            .assert_status(StatusCode::FORBIDDEN);
+    }
+    ctx.get(&item_path, Some(&access))
+        .await?
+        .assert_status(StatusCode::OK);
+    let execution = helpers::delegated_source::token(&ctx, actor, &["standard".into()]).await?;
+    ctx.get(&item_path, Some(&execution))
+        .await?
+        .assert_status(StatusCode::FORBIDDEN);
+    let trace_path = format!("/api/v1/traces/{queue_ref}.{item_id}");
+    for (token, expected) in [(&execution, vec![]), (&access, vec![item_id])] {
+        let body = ctx
+            .get(&trace_path, Some(token))
+            .await?
+            .assert_status(StatusCode::OK)
+            .json()
+            .await?;
+        assert_eq!(trace_queue_item_ids(&body), expected);
+    }
+    let items = WorkQueueItemRepository::list_for_queue(&ctx.pool, before.queue).await?;
+    assert_eq!(serde_json::to_value(items)?, json!([before]));
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn private_queue_item_submission_requires_constrained_item_grant() {
     let ctx = TestContext::new()
         .await

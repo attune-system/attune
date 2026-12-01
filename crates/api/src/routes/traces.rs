@@ -459,10 +459,18 @@ async fn queue_visible_for_trace(
     }
 
     let visible = match WorkQueueRepository::find_by_id(&state.db, queue_id).await? {
-        Some(queue) => {
-            crate::routes::work_queues::queue_item_visible(state, user, RbacAction::Read, &queue)
-                .await?
-        }
+        Some(queue) => match crate::routes::work_queues::authorize_legacy_queue_item(
+            state,
+            user,
+            RbacAction::Read,
+            &queue,
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(ApiError::Forbidden(_)) => false,
+            Err(error) => return Err(error),
+        },
         None => false,
     };
     cache.insert(queue_id, visible);

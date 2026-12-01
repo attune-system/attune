@@ -453,10 +453,11 @@ pub async fn update_queue(
         || request.trace_tag_template.is_some()
         || request.permission_set_refs.is_some()
         || request.config.is_some();
-    if recorded::active(&user)? && metadata_changed && !queue.is_adhoc {
+    // Managed readmission can issue durable external approvals from the editor's
+    // live IAM. An execution token cannot spend its requester's personal grants.
+    if metadata_changed && !queue.is_adhoc && user.claims.token_type != TokenType::Access {
         return Err(ApiError::Forbidden(
-            "Recorded queue behavior edits require a typed control-plane readmission authorizer"
-                .into(),
+            "Managed queue behavior edits require an access token".into(),
         ));
     }
 
@@ -2480,21 +2481,12 @@ async fn authorize_queue_action(
     if recorded::active(user)? {
         return Ok(());
     }
-    if !matches!(
-        user.claims.token_type,
-        TokenType::Access | TokenType::Execution
-    ) {
-        return Ok(());
-    }
 
-    let identity_id = user
-        .identity_id()
-        .map_err(|_| ApiError::Unauthorized("Invalid user identity".to_string()))?;
     authorize_queue_context_action(
         state,
         user,
         action,
-        queue_authorization_context(identity_id, queue),
+        queue_authorization_context_for_token(user, queue)?,
     )
     .await
 }
@@ -2510,6 +2502,15 @@ async fn preflight_item(
     if recorded::active(user)? {
         return Ok(());
     }
+    authorize_legacy_queue_item(state, user, action, queue).await
+}
+
+pub(crate) async fn authorize_legacy_queue_item(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    action: RbacAction,
+    queue: &WorkQueue,
+) -> ApiResult<()> {
     authorize_queue_item_action(state, user, action, queue).await?;
     ensure_queue_item_visibility(state, user, action, queue).await
 }
@@ -2526,15 +2527,8 @@ pub(crate) async fn authorize_queue_item_action(
         ));
     }
     let authz = state.authorization_service();
-    if !matches!(
-        user.claims.token_type,
-        TokenType::Access | TokenType::Execution
-    ) {
-        return Ok(());
-    }
-    let context = item_queue_authorization_context(state, user, queue).await?;
-
     let grants = authz.effective_grants(user).await?;
+    let context = item_queue_authorization_context(state, user, queue).await?;
     if AuthorizationService::is_allowed(&grants, Resource::QueueItems, action, &context)
         || AuthorizationService::is_allowed(&grants, Resource::Queues, action, &context)
     {
@@ -2581,9 +2575,8 @@ async fn queue_visible_for_discovery(
     has_queue_management_access(state, user, queue).await
 }
 
-/// Determine whether the caller may see items belonging to the given queue,
-/// applying the same per-queue visibility rules used by queue-item endpoints.
-pub(crate) async fn queue_item_visible(
+/// Apply reference visibility after checking authorization for the operation.
+async fn queue_item_visible(
     state: &Arc<AppState>,
     user: &AuthenticatedUser,
     action: RbacAction,

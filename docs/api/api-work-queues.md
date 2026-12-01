@@ -26,7 +26,11 @@ Work queues have `reference_visibility` and `reference_allowed_pack_refs` fields
 - `private`: only the queue's own pack may target it; direct API item operations require a constrained `queue_items:*` grant or queue-management access.
 - `restricted`: the queue's own pack and `reference_allowed_pack_refs` may target it; direct API item operations still require a constrained item grant or queue-management access.
 
-List/detail endpoints accept `referencing_pack_ref` for discovery, so UIs can show queues usable from a selected pack. Item write endpoints do not trust caller-supplied pack context; execution-scoped calls use server-derived execution pack context, and direct API callers need RBAC grants.
+List/detail endpoints accept `referencing_pack_ref` for discovery, so UIs can
+show queues usable from a selected pack. Item endpoints require an access or
+execution credential with authority for the operation on the target queue,
+including for public queues. Execution-scoped calls use server-derived execution
+pack context.
 
 ## Batch requester grouping
 
