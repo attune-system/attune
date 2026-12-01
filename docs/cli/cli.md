@@ -95,7 +95,7 @@ Current MCP tool families:
 - actions: list, get, execute
 - packs: list, get, update configuration, list actions, and check local pack metadata
 - workflows: list, get
-- executions: get, cancel
+- executions: get, cancel, and export to a private file over local stdio
 - queues: list, get, enqueue
 - artifacts: list, get
 - events: list, get
@@ -147,8 +147,9 @@ credentials.
 
 HTTP is request-scoped and retains no cache-refresh metadata across calls. Clients
 using an explicitly enabled refresh policy must supply seal metadata explicitly.
-The default read-only policy excludes mutations and execution file export.
-Existing filesystem root confinement still applies with any explicit policy.
+The default read-only policy excludes mutations. Execution file export is
+available only over local stdio. Pack checks remain confined to configured
+filesystem roots on HTTP under every policy.
 
 Use an MCP image that requires per-request bearer authentication with the chart.
 
@@ -156,7 +157,8 @@ Use an MCP image that requires per-request bearer authentication with the chart.
 
 `executions_get` always requests the ordinary redacted execution view. To obtain
 an authorized plaintext execution without putting its content into the model
-context, call `executions_export` with an explicit output filepath:
+context, call `executions_export` over local stdio with the execution ID and an
+explicit output filepath.
 
 ```json
 {"id": 123, "output_file": "/workspace/private/execution-123.json"}
@@ -176,22 +178,24 @@ temporary-file fallback. API denial creates no file, and errors
 do not echo remote response bodies. If a failed write cannot safely clean up its
 own partial file, the tool reports failure; it never deletes an unowned target.
 
-The filepath refers to the MCP server filesystem, including when using HTTP.
-Because export writes a local file, its annotation is `readOnlyHint: false` and
-the default read-only MCP policy excludes it. Enable it through an existing
-custom tool allowlist or `full-access`; normal Attune API permissions still apply.
-Do not load the exported secret file back into model context when processing it.
+The filepath refers to the local MCP server filesystem. HTTP omits and rejects
+this tool under every policy. Because export writes a local file, its annotation
+is `readOnlyHint: false` and the default read-only MCP policy excludes it. Enable
+it on stdio through a custom tool allowlist or `full-access`. Normal Attune API
+permissions still apply. Do not load the exported secret file back into model
+context when processing it.
 
 #### User-managed MCP access policies
 
 MCP defaults to the built-in **read-only** access policy. Select `full-access`
-explicitly to permit every MCP tool within the authenticated user's Attune
-permissions. Both built-ins work without a policy file; their names are reserved.
+explicitly to permit all tools available on the transport, subject to the
+authenticated user's Attune permissions. Both built-ins work without a policy
+file. Their names are reserved.
 
 Custom policies are **named lists of exact tool names**. Each listed tool is
 permitted by the policy, whether it reads or modifies data. Tools not listed are
-excluded, and an empty list permits none. The user's Attune API permissions and
-HTTP filesystem restrictions still apply to every request.
+excluded, and an empty list permits none. Transport restrictions and the user's
+Attune API permissions still apply to every request.
 
 The optional, user-managed file is `attune/mcp-policies.yaml` beneath the
 operating system's user config directory (`$XDG_CONFIG_HOME/attune/mcp-policies.yaml`,
@@ -220,7 +224,7 @@ attune-mcp --profile prod
 # Built-in full tool catalog, still subject to the user's Attune permissions
 attune-mcp --profile prod --access-policy full-access
 
-# Exactly the custom policy's listed tools
+# Tools selected by a custom policy
 attune-mcp --profile prod --access-policy limited-operator
 
 # An explicit location for the user's policy file
@@ -231,8 +235,7 @@ attune-mcp --profile prod --policy-config /absolute/path/to/mcp-policies.yaml --
 `ATTUNE_MCP_ACCESS_POLICY` independently selects an MCP access policy. The
 selection order is the explicit flag, the environment variable, the file's
 `default_policy`, then built-in `read-only`. Custom policies may contain any
-combination of read-only and modifying tools; there is no second mode or tool
-filter applied to their lists.
+combination of read-only and modifying tools.
 
 `--policy-config` or `ATTUNE_MCP_POLICY_CONFIG` selects another file location.
 For containers, mount your own file read-only and select it in that process.
