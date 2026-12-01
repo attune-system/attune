@@ -1237,32 +1237,22 @@ impl ImmutableInputOriginRepository {
                             }
                         }
                     }
-                    SecretOrigin::QueueItem {
-                        queue_id,
-                        queue_ref,
-                        pack_ref,
-                        item_id,
-                        ..
-                    } => {
-                        let item = target(
+                    origin @ SecretOrigin::QueueItem { .. } => {
+                        let targets = RuntimeTargetRepository::resolve_recorded_queue_item(
                             conn,
-                            authorities,
-                            RuntimeTarget::QueueItem(item_id),
-                            &[Action::Read, Action::Decrypt],
+                            authorities.first().ok_or_else(denied)?.identity_id,
+                            &origin,
                         )
-                        .await?;
-                        let queue = target(
-                            conn,
-                            authorities,
-                            RuntimeTarget::Component(ComponentTarget::Queue, queue_id),
-                            &[Action::Read, Action::Decrypt],
-                        )
-                        .await?;
-                        if item.context().target_ref.as_deref() != Some(queue_ref.as_str())
-                            || queue.context().target_ref.as_deref() != Some(queue_ref.as_str())
-                            || queue.context().pack_ref != pack_ref
-                        {
-                            return Err(denied());
+                        .await?
+                        .ok_or_else(denied)?;
+                        for target in targets {
+                            if authorities.iter().any(|authority| {
+                                [Action::Read, Action::Decrypt].into_iter().any(|action| {
+                                    !authority.allows_input_origin_target(&target, action)
+                                })
+                            }) {
+                                return Err(denied());
+                            }
                         }
                     }
                     SecretOrigin::Local { source_kind, .. } => {

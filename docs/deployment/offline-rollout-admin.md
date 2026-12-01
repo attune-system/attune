@@ -17,8 +17,9 @@ replicas, health, boots, release identity or orchestration state. Each restart
 requires a newly staged authoritative generation under the exact-boot model.
 Stage and activation are deliberately separate commands.
 
-All input files are regular, non-symlink, single-link files owned by the invoking
-OS user with mode exactly 0600. Credential files are bounded to 16 KiB, receipt
+Credential, manifest, and receipt input files are regular, non-symlink,
+single-link files owned by the invoking OS user with mode exactly 0600.
+Credential files are bounded to 16 KiB, receipt
 files to 16 KiB and manifests to 2 MiB. Inputs are opened once with no-follow and
 nonblocking semantics and read from that FD, with identity/metadata revalidation;
 FIFO/device/socket, hard-link, replacement and insecure-mode inputs are denied.
@@ -46,10 +47,16 @@ The credential JSON has exactly these fields:
 
 This is a schema example, not usable credentials. DBA/IaC obtains the complete
 installation identity from `recorded_rollout_installation()` on its trusted
-installation connection and secrets the exact values with the URL. The URL
-must explicitly include user, password, host and database (no pgpass fallback); only `sslmode` query options
-are accepted. Startup `options`/`role`/service-file/environment fallback is not
-supported. Username must match both `session_user` and `current_user`. Linux
+installation connection and secrets the exact values with the URL. Use an
+explicit TCP host, user, password and database. The URL must contain exactly one
+`sslmode=verify-full` so the server certificate and hostname are both verified
+before authentication. An optional single `sslrootcert` specifies a trusted CA
+PEM file. Supply an absolute path to a deployment-managed, read-only CA mount
+when the endpoint uses a private CA. The endpoint's certificate must cover the
+DNS/IP name used in the URL, including when the Job connects through a proxy.
+Configure TLS and mount its trust bundle before upgrading existing invocations.
+The CLI rejects weaker or duplicated modes, Unix sockets, and other query
+options. Username must match both `session_user` and `current_user`. Linux
 parent non-dumpability is applied before credential read; the one-shot process sets
 umask 077 before creating files. The environment is
 cleared before the current-thread runtime is constructed. The tool uses one
@@ -172,8 +179,10 @@ installation/CAS/expiry fences. Rotation never rewrites receipt evidence.
 
 Local fixtures use run-owned databases, separately authenticated real login
 sessions, exact cluster-role ownership manifests and awaited teardown on success
-and failure. Timing fault controls use the existing owned plaintext PostgreSQL
-relay with synthetic secrets only; they are not deployment transport. Expiry
+and failure. A loopback TLS frontend with an explicit test CA exercises the
+real credential path and hostname/CA rejection. Timing fault controls put the
+owned plaintext PostgreSQL relay behind that frontend with synthetic test
+credentials. Expiry
 fixtures age private metadata using DBA-only trigger bypass in their disposable
 database, rather than add a production clock override or wait fifteen minutes.
 

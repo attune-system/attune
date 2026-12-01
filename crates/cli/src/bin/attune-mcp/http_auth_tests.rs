@@ -9,18 +9,19 @@ async fn start(
     api: &MockServer,
     policy: ToolPolicy,
     origins: Vec<String>,
+    packs_check_access: PacksCheckAccess,
 ) -> (
     String,
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
 ) {
-    let server = McpServer::new(
+    let mut server = McpServer::new(
         ApiClient::for_caller(&api.uri(), None).unwrap(),
         "http-test".into(),
+        Transport::Http,
         None,
-        PacksCheckAccess::Disabled,
+        packs_check_access,
     );
-    let mut server = server;
     server.tool_policy = policy;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -72,7 +73,13 @@ async fn concurrent_callers_keep_authority_and_invalid_callers_never_dispatch_or
             .mount(&api)
             .await;
     }
-    let (url, stop, task) = start(&api, ToolPolicy::ReadOnly, vec![]).await;
+    let (url, stop, task) = start(
+        &api,
+        ToolPolicy::ReadOnly,
+        vec![],
+        PacksCheckAccess::Disabled,
+    )
+    .await;
     let client = reqwest::Client::new();
     let request = call("events_get");
     let (a, b, expired) = tokio::join!(
@@ -124,6 +131,7 @@ async fn host_origin_and_default_policy_reject_before_tools() {
         &api,
         ToolPolicy::ReadOnly,
         vec!["https://console.example.invalid".into()],
+        PacksCheckAccess::Disabled,
     )
     .await;
     let client = reqwest::Client::new();
@@ -176,6 +184,74 @@ async fn host_origin_and_default_policy_reject_before_tools() {
 }
 
 #[tokio::test]
+async fn http_omits_and_rejects_execution_export_even_when_policy_allows_it() {
+    let api = MockServer::start().await;
+    caller(&api, "fixture-a", 200).await;
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("fixture-output.json");
+    let client = reqwest::Client::new();
+    for policy in [
+        ToolPolicy::FullAccess,
+        ToolPolicy::Allowlist(vec![
+            "executions_export".into(),
+            "executions_get".into(),
+            "packs_check".into(),
+        ]),
+    ] {
+        let (url, stop, task) = start(
+            &api,
+            policy,
+            vec![],
+            http_packs_check_access(&[root.path().to_path_buf()]).unwrap(),
+        )
+        .await;
+        let request = |body: Value| client.post(&url).bearer_auth("fixture-a").json(&body);
+        let reply: Value = request(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        assert!(!tools.iter().any(|tool| tool["name"] == "executions_export"));
+        for name in ["executions_get", "packs_check"] {
+            assert!(tools.iter().any(|tool| tool["name"] == name));
+        }
+
+        for arguments in [json!({}), json!({"id":42,"output_file":target})] {
+            let mut call = call("executions_export");
+            call["params"]["arguments"] = arguments;
+            let reply: Value = request(call)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(reply
+                .to_string()
+                .contains("available only over local stdio"));
+            assert!(!reply.to_string().contains("fixture-output.json"));
+            assert!(!target.exists());
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap();
+    }
+
+    let requests = api.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(requests
+        .iter()
+        .all(|request| request.url.path() == "/auth/me"));
+}
+
+#[tokio::test]
 async fn caller_client_rejects_redirects_and_has_no_refresh_fallback() {
     let api = MockServer::start().await;
     let other = MockServer::start().await;
@@ -186,7 +262,13 @@ async fn caller_client_rejects_redirects_and_has_no_refresh_fallback() {
         )
         .mount(&api)
         .await;
-    let (url, stop, task) = start(&api, ToolPolicy::ReadOnly, vec![]).await;
+    let (url, stop, task) = start(
+        &api,
+        ToolPolicy::ReadOnly,
+        vec![],
+        PacksCheckAccess::Disabled,
+    )
+    .await;
     assert_eq!(
         reqwest::Client::new()
             .post(url)

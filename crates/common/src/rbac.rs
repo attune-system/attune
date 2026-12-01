@@ -315,6 +315,44 @@ impl AuthorizationContext {
 }
 
 impl Grant {
+    /// Whether this grant has an explicit selector that narrows artifact targets.
+    /// Principal attributes alone do not scope the artifact being authorized.
+    pub fn has_artifact_scope(&self) -> bool {
+        self.constraints.as_ref().is_some_and(|scope| {
+            scope.managing_pack_id.is_some()
+                || scope
+                    .pack_refs
+                    .as_ref()
+                    .is_some_and(|refs| !refs.is_empty())
+                || matches!(
+                    scope.owner,
+                    Some(OwnerConstraint::SelfOnly | OwnerConstraint::None)
+                )
+                || scope.owner_types.as_ref().is_some_and(|types| {
+                    !types.is_empty()
+                        && [
+                            OwnerType::System,
+                            OwnerType::Identity,
+                            OwnerType::Pack,
+                            OwnerType::Action,
+                            OwnerType::Sensor,
+                        ]
+                        .iter()
+                        .any(|kind| !types.contains(kind))
+                })
+                || scope
+                    .owner_refs
+                    .as_ref()
+                    .is_some_and(|refs| !refs.is_empty())
+                || scope.visibility.as_ref().is_some_and(|visibility| {
+                    visibility.contains(&ArtifactVisibility::Private)
+                        ^ visibility.contains(&ArtifactVisibility::Public)
+                })
+                || scope.refs.as_ref().is_some_and(|refs| !refs.is_empty())
+                || scope.ids.as_ref().is_some_and(|ids| !ids.is_empty())
+        })
+    }
+
     pub fn allows(&self, resource: Resource, action: Action, ctx: &AuthorizationContext) -> bool {
         self.resource == resource && self.actions.contains(&action) && self.constraints_match(ctx)
     }

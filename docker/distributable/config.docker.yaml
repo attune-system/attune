@@ -71,11 +71,9 @@ log:
   mirror_runtime_stderr_to_stdio: false
 
 # Security settings
-# jwt_secret and encryption_key are intentional placeholders — they MUST be
-# overridden via ATTUNE__SECURITY__JWT_SECRET and ATTUNE__SECURITY__ENCRYPTION_KEY
-# environment variables in docker-compose.yaml (or a .env file).
+# Compose requires JWT_SECRET and passes it as ATTUNE__SECURITY__JWT_SECRET.
+# Supply ATTUNE__SECURITY__ENCRYPTION_KEY for deployments.
 security:
-  jwt_secret: override-via-ATTUNE__SECURITY__JWT_SECRET-env-var
   jwt_access_expiration: 3600 # 1 hour
   jwt_refresh_expiration: 604800 # 7 days
   encryption_key: override-via-ATTUNE__SECURITY__ENCRYPTION_KEY-env-var

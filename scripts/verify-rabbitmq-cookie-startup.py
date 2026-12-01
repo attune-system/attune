@@ -264,7 +264,13 @@ def main():
     parser.add_argument("--baseline", action="store_true", help="Prove old root healthcheck fails, then test configured healthcheck")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    config = json.loads(run(["docker", "compose", "-f", str(args.compose_file), "config", "--format", "json"]).stdout)
+    # Compose resolves the signing key for the entire bundle, but the probe
+    # starts only RabbitMQ and never passes it that value.
+    compose_env = dict(os.environ, JWT_SECRET="rabbitmq-probe-config-only")
+    config = json.loads(run(
+        ["docker", "compose", "-f", str(args.compose_file), "config", "--format", "json"],
+        env=compose_env,
+    ).stdout)
     service = config["services"]["rabbitmq"]
     health = service["healthcheck"]["test"]
     assert health[0] == "CMD", "Probe requires an exec-form Compose healthcheck"

@@ -10,7 +10,7 @@ use serde_json::json;
 use attune_common::{
     models::enums::{EnforcementCondition, EnforcementStatus},
     repositories::{
-        event::{CreateEnforcementInput, EnforcementRepository},
+        event::{CreateEnforcementInput, CreateEventInput, EnforcementRepository, EventRepository},
         identity::{
             CreatePermissionAssignmentInput, CreatePermissionSetInput, IdentityRepository,
             PermissionAssignmentRepository, PermissionSetRepository,
@@ -378,4 +378,386 @@ async fn test_global_enforcement_read_returns_all() {
         .collect();
     rule_refs.sort();
     assert_eq!(rule_refs, vec!["packa.rule_one", "packb.rule_two"]);
+}
+
+#[tokio::test]
+async fn event_read_and_decrypt_apply_their_own_scope() -> Result<()> {
+    let ctx = TestContext::new().await?;
+    let pack = create_test_pack(&ctx.pool, "event_scope").await?;
+    let trigger = create_test_trigger(&ctx.pool, pack.id, "event_scope.public_trigger").await?;
+    let input = CreateEventInput {
+        trigger: Some(trigger.id),
+        trigger_ref: trigger.r#ref.clone(),
+        config: None,
+        payload: Some(json!({"message": "fixture"})),
+        trace_tag: None,
+        source: None,
+        source_ref: None,
+        rule: None,
+        rule_ref: None,
+    };
+    let visible = EventRepository::create(&ctx.pool, input.clone()).await?;
+    let hidden = EventRepository::create(&ctx.pool, input.clone()).await?;
+    let other_trigger =
+        create_test_trigger(&ctx.pool, pack.id, "event_scope.other_trigger").await?;
+    let mismatched_ref = EventRepository::create(
+        &ctx.pool,
+        CreateEventInput {
+            trigger: Some(other_trigger.id),
+            trigger_ref: other_trigger.r#ref,
+            ..input
+        },
+    )
+    .await?;
+    let read = json!({"resource": "events", "actions": ["read"], "constraints": {
+        "ids": [visible.id, mismatched_ref.id], "refs": [trigger.r#ref], "pack_refs": [trigger.pack_ref]
+    }});
+    let decrypt = json!({"resource": "events", "actions": ["decrypt"], "constraints": {
+        "ids": [visible.id]
+    }});
+    let token = register_scoped_user(&ctx, "event_scope_public", json!([read, decrypt])).await?;
+    let visible_path = format!("/api/v1/events/{}", visible.id);
+    let hidden_path = format!("/api/v1/events/{}", hidden.id);
+    let decrypt_path = format!("{visible_path}?include_secret_values=true");
+    assert_eq!(
+        ctx.get(&visible_path, Some(&token)).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        ctx.get(&hidden_path, Some(&token)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let mismatched_path = format!("/api/v1/events/{}", mismatched_ref.id);
+    assert_eq!(
+        ctx.get(&mismatched_path, Some(&token)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ctx.get(&decrypt_path, Some(&token)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let body: serde_json::Value = ctx
+        .get("/api/v1/events?include_total=true&per_page=1", Some(&token))
+        .await?
+        .json()
+        .await?;
+    assert_eq!(body["pagination"]["total_items"], 1);
+    assert_eq!(body["pagination"]["has_next"], false);
+    assert_eq!(body["items"][0]["id"], visible.id);
+
+    let trigger_grant = json!({"resource": "triggers", "actions": ["read"], "constraints": {
+        "refs": [trigger.r#ref]
+    }});
+    let wrong_target = register_scoped_user(
+        &ctx,
+        "event_scope_wrong_decrypt",
+        json!([read, trigger_grant, {
+            "resource": "events", "actions": ["decrypt"], "constraints": {"ids": [hidden.id]}
+        }]),
+    )
+    .await?;
+    assert_eq!(
+        ctx.get(&decrypt_path, Some(&wrong_target)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let permitted = register_scoped_user(
+        &ctx,
+        "event_scope_matching_decrypt",
+        json!([read, trigger_grant, decrypt]),
+    )
+    .await?;
+    assert_eq!(
+        ctx.get(&decrypt_path, Some(&permitted)).await?.status(),
+        StatusCode::OK
+    );
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn enforcement_decrypt_checks_its_own_selector() -> Result<()> {
+    let ctx = TestContext::new().await?;
+    let rule = seed_rule(&ctx, "enforcement_scope", "rule").await?;
+    let readable = seed_enforcement(&ctx, &rule).await?;
+    let other = seed_enforcement(&ctx, &rule).await?;
+    let token = register_scoped_user(
+        &ctx,
+        "enforcement_scope_reader",
+        json!([
+            {"resource": "rules", "actions": ["read"], "constraints": {"ids": [rule.id]}},
+            {"resource": "enforcements", "actions": ["read"], "constraints": {"ids": [readable]}},
+            {"resource": "enforcements", "actions": ["decrypt"], "constraints": {"ids": [other]}}
+        ]),
+    )
+    .await?;
+    let readable_path = format!("/api/v1/enforcements/{readable}");
+    assert_eq!(
+        ctx.get(&readable_path, Some(&token)).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        ctx.get(
+            &format!("{readable_path}?include_secret_values=true"),
+            Some(&token)
+        )
+        .await?
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sensor_rule_lists_keep_generation_members_and_project_trigger_configuration() -> Result<()>
+{
+    use attune_common::{
+        auth::jwt::{generate_sensor_token, generate_sensor_token_with_workload_fence},
+        models::enums::{WorkerStatus, WorkerType},
+        repositories::{
+            component_lifecycle::PackProjectionIds,
+            identity::CreateIdentityInput,
+            runtime::{CreateRuntimeInput, CreateWorkerInput, RuntimeRepository, WorkerRepository},
+            sensor_schema::SensorSchemaRepository,
+            sensor_workload::{
+                AcquireSensorWorkloadInput, AcquireSensorWorkloadOutcome, SensorWorkloadRepository,
+            },
+            trigger::{CreateSensorInput, CreateTriggerInput, SensorRepository, TriggerRepository},
+        },
+    };
+
+    let ctx = TestContext::new().await?;
+    let pack = create_test_pack(&ctx.pool, "sensor_rule_scope").await?;
+    let runtime = RuntimeRepository::create(
+        &ctx.pool,
+        CreateRuntimeInput {
+            r#ref: "sensor_rule_scope.runtime".into(),
+            pack: Some(pack.id),
+            pack_ref: Some(pack.r#ref.clone()),
+            name: "Sensor runtime".into(),
+            description: None,
+            aliases: vec![],
+            distributions: json!({}),
+            installation: None,
+            execution_config: json!({}),
+            auto_detected: false,
+            detection_config: json!({}),
+        },
+    )
+    .await?;
+    let sensor = SensorRepository::create(
+        &ctx.pool,
+        CreateSensorInput {
+            r#ref: "sensor_rule_scope.sensor".into(),
+            pack: Some(pack.id),
+            pack_ref: Some(pack.r#ref.clone()),
+            label: "Sensor".into(),
+            description: None,
+            entrypoint: "sensor.py".into(),
+            runtime: runtime.id,
+            runtime_ref: runtime.r#ref.clone(),
+            runtime_version_constraint: None,
+            enabled: true,
+            param_schema: None,
+            config: None,
+            worker_selector: json!({}),
+            worker_tolerations: json!([]),
+            worker_affinity: json!({}),
+            log_retention_policy: None,
+            log_retention_limit: None,
+            artifact_retention_policy: None,
+            artifact_retention_limit: None,
+        },
+    )
+    .await?;
+    let trigger = TriggerRepository::create(
+        &ctx.pool,
+        CreateTriggerInput {
+            r#ref: "sensor_rule_scope.trigger".into(),
+            pack: Some(pack.id),
+            pack_ref: Some(pack.r#ref.clone()),
+            label: "Trigger".into(),
+            description: None,
+            enabled: true,
+            param_schema: Some(json!({"interval": {"type": "integer", "default": 30}})),
+            event_config_schema: None,
+            out_schema: None,
+            sensor: Some(sensor.id),
+            sensor_ref: Some(sensor.r#ref.clone()),
+            is_adhoc: false,
+            reference_visibility: Default::default(),
+            reference_allowed_pack_refs: vec![],
+        },
+    )
+    .await?;
+    let other_trigger =
+        create_test_trigger(&ctx.pool, pack.id, "sensor_rule_scope.other_trigger").await?;
+    let action =
+        create_test_action(&ctx.pool, pack.id, &pack.r#ref, "sensor_rule_scope.run").await?;
+    activate_test_pack_release_with_projections(
+        &ctx.pool,
+        &pack,
+        &PackProjectionIds {
+            runtimes: vec![runtime.id],
+            sensors: vec![sensor.id],
+            triggers: vec![trigger.id],
+            ..Default::default()
+        },
+    )
+    .await?;
+    let worker = WorkerRepository::create(
+        &ctx.pool,
+        CreateWorkerInput {
+            name: "sensor-rule-list-worker".into(),
+            worker_type: WorkerType::Local,
+            runtime: None,
+            host: None,
+            port: None,
+            status: Some(WorkerStatus::Active),
+            capabilities: None,
+            meta: None,
+        },
+    )
+    .await?;
+    let lease = match SensorWorkloadRepository::acquire_or_renew(
+        &ctx.pool,
+        AcquireSensorWorkloadInput {
+            sensor_id: sensor.id,
+            worker_id: worker.id,
+            worker_instance: uuid::Uuid::new_v4(),
+            lease_seconds: 300,
+        },
+    )
+    .await?
+    {
+        AcquireSensorWorkloadOutcome::Acquired(lease) => lease,
+        other => panic!("expected a sensor workload lease, got {other:?}"),
+    };
+    let owned = SensorWorkloadRepository::begin_process(&ctx.pool, lease)
+        .await?
+        .expect("owned workload");
+    let mut tx = ctx.pool.begin().await?;
+    SensorSchemaRepository::admit(
+        &mut tx,
+        &owned,
+        ctx.state.config.security.encryption_key.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut rules = Vec::new();
+    for suffix in ["a", "b", "detached"] {
+        rules.push(
+            RuleRepository::create(
+                &ctx.pool,
+                CreateRuleInput {
+                    r#ref: format!("sensor_rule_scope.{suffix}"),
+                    pack: pack.id,
+                    pack_ref: pack.r#ref.clone(),
+                    label: "Rule".into(),
+                    description: Some("Action description".into()),
+                    action: action.id,
+                    action_ref: action.r#ref.clone(),
+                    trigger: trigger.id,
+                    trigger_ref: trigger.r#ref.clone(),
+                    conditions: json!({}),
+                    action_params: json!({"message": "action input"}),
+                    trigger_params: json!({}),
+                    trace_tag_template: Some("fixture-trace".into()),
+                    permission_set_refs: None,
+                    enabled: true,
+                    is_adhoc: false,
+                    owner_identity: None,
+                },
+            )
+            .await?,
+        );
+    }
+    sqlx::query("UPDATE rule SET trigger = NULL WHERE id = $1")
+        .bind(rules[2].id)
+        .execute(&ctx.pool)
+        .await?;
+
+    let identity = IdentityRepository::create(
+        &ctx.pool,
+        CreateIdentityInput {
+            login: format!("sensor:{}", sensor.r#ref),
+            display_name: None,
+            password_hash: None,
+            attributes: json!({}),
+        },
+    )
+    .await?;
+    let allowed_triggers = vec![trigger.r#ref.clone(), other_trigger.r#ref.clone()];
+    let token = generate_sensor_token_with_workload_fence(
+        identity.id,
+        &sensor.r#ref,
+        allowed_triggers.clone(),
+        owned.fence(),
+        &ctx.state.jwt_config,
+        Some(600),
+    )?;
+    let unfenced = generate_sensor_token(
+        identity.id,
+        &sensor.r#ref,
+        allowed_triggers,
+        &ctx.state.jwt_config,
+        Some(600),
+    )?;
+    let paths = [
+        format!("/api/v1/rules?trigger_ref={}&page_size=1", trigger.r#ref),
+        format!("/api/v1/triggers/{}/rules?page_size=1", trigger.r#ref),
+    ];
+    for path in &paths {
+        assert_eq!(
+            ctx.get(path, Some(&unfenced)).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for (index, rule) in rules[..2].iter().enumerate() {
+            let response = ctx
+                .get(&format!("{path}&page={}", index + 1), Some(&token))
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await?;
+            assert_eq!(body["pagination"]["total_items"], 2);
+            assert_eq!(body["pagination"]["has_next"], index == 0);
+            assert_eq!(body["items"][0]["id"], rule.id);
+            assert_eq!(body["items"][0]["trigger_params"], json!({"interval": 30}));
+            assert_eq!(body["items"][0]["action_params"], json!({}));
+            assert!(body["items"][0]["trace_tag_template"].is_null());
+        }
+    }
+    for path in [
+        format!("/api/v1/rules?trigger_ref={}", other_trigger.r#ref),
+        format!("/api/v1/triggers/{}/rules", other_trigger.r#ref),
+    ] {
+        assert_eq!(
+            ctx.get(&path, Some(&token)).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    let human = register_scoped_user(
+        &ctx,
+        "human_rule_list",
+        json!([{"resource":"rules","actions":["read"]}]),
+    )
+    .await?;
+    let body: serde_json::Value = ctx.get(&paths[0], Some(&human)).await?.json().await?;
+    assert_eq!(
+        body["items"][0]["action_params"],
+        json!({"message": "action input"})
+    );
+    assert_eq!(body["items"][0]["trigger_params"], json!({}));
+    assert_eq!(body["items"][0]["trace_tag_template"], "fixture-trace");
+    assert!(SensorWorkloadRepository::release(&ctx.pool, owned.fence()).await?);
+    for path in &paths {
+        assert_eq!(
+            ctx.get(path, Some(&token)).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    ctx.cleanup().await?;
+    Ok(())
 }

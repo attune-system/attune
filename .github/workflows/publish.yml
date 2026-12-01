@@ -260,6 +260,7 @@ jobs:
       - name: Recheck release scripts
         run: |
           bash -n docker/run-migrations.sh scripts/build-linux-packages.sh scripts/sign-arch-packages.sh scripts/verify-arch-package-signatures.sh scripts/test-arch-package-signatures.sh scripts/upload-release-asset.sh scripts/test-upload-release-asset.sh scripts/verify-release-assets.sh scripts/test-verify-release-assets.sh
+          bash scripts/test-verified-downloads.sh
           bash scripts/test-arch-package-signatures.sh
           bash scripts/test-upload-release-asset.sh
           bash scripts/test-verify-release-assets.sh
@@ -1321,19 +1322,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          NFPM_VERSION="2.41.1"
-          case "$(uname -m)" in
-            x86_64) NFPM_ARCH="x86_64" ;;
-            aarch64) NFPM_ARCH="arm64" ;;
-          esac
-          curl -sLo /tmp/nfpm.tar.gz \
-            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${NFPM_ARCH}.tar.gz"
-          tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
-          sudo mv /tmp/nfpm /usr/local/bin/nfpm
-          rm -f /tmp/nfpm.tar.gz
+          tool_dir="$(mktemp -d "$RUNNER_TEMP/attune-nfpm.XXXXXX")"
+          bash scripts/install-nfpm.sh "$tool_dir"
+          printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
           sudo apt-get update
           sudo apt-get install -y libarchive-tools rpm zstd
-          nfpm --version
+          "$tool_dir/nfpm" --version
 
       - name: Resolve version
         id: version

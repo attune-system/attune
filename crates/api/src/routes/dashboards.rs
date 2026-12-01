@@ -140,6 +140,8 @@ enum SourcePrimaryRefKind {
     Trigger,
     Rule,
     Queue,
+    Inquiry,
+    Worker,
 }
 
 impl SourcePrimaryRefKind {
@@ -155,6 +157,8 @@ impl SourcePrimaryRefKind {
             "event_count" | "event_timeseries" | "last_event" => Some(Self::Trigger),
             "enforcement_count" | "enforcement_timeseries" | "last_enforcement" => Some(Self::Rule),
             "queue_backlog" | "queue_throughput" | "queue_dispatch_stats" => Some(Self::Queue),
+            "inquiry_backlog" | "inquiry_sla" => Some(Self::Inquiry),
+            "worker_health" | "worker_status" => Some(Self::Worker),
             _ => None,
         }
     }
@@ -165,6 +169,8 @@ impl SourcePrimaryRefKind {
             Self::Trigger => "trigger_refs",
             Self::Rule => "rule_refs",
             Self::Queue => "queue_refs",
+            Self::Inquiry => "inquiry_refs",
+            Self::Worker => "worker_refs",
         }
     }
 }
@@ -1385,7 +1391,10 @@ async fn execute_source_data(
     let started = Instant::now();
     // Local scopes depend on current structural target rows. A ref-only data
     // cache cannot preserve those bindings across deletion or ownership change.
-    let cacheable = source_scope.structural.is_none() && source.source_type != "key_value";
+    let cacheable = source_scope.structural.is_none()
+        && source.source_type != "key_value"
+        && !(source_scope.primary_ref_kind == Some(SourcePrimaryRefKind::Worker)
+            && source_scope.authorization_mode == DashboardAuthorizationMode::IdentityFiltered);
     let cache_key = build_source_cache_key(
         state.cache_namespace,
         dashboard,
@@ -2593,6 +2602,7 @@ fn resolve_source_query_scope(
         SourcePrimaryRefKind::Trigger => request_scope.trigger_refs.clone(),
         SourcePrimaryRefKind::Rule => request_scope.rule_refs.clone(),
         SourcePrimaryRefKind::Queue => request_scope.queue_refs.clone(),
+        SourcePrimaryRefKind::Inquiry | SourcePrimaryRefKind::Worker => None,
     });
 
     let source_primary = primary_ref_kind.and_then(|kind| match kind {
@@ -2600,6 +2610,7 @@ fn resolve_source_query_scope(
         SourcePrimaryRefKind::Trigger => source_params_scope.trigger_refs.clone(),
         SourcePrimaryRefKind::Rule => source_params_scope.rule_refs.clone(),
         SourcePrimaryRefKind::Queue => source_params_scope.queue_refs.clone(),
+        SourcePrimaryRefKind::Inquiry | SourcePrimaryRefKind::Worker => None,
     });
 
     let requested_pack_refs = intersect_ref_sets(
@@ -2626,6 +2637,41 @@ fn resolve_source_query_scope(
                 grant.resource == required.resource && grant.actions.contains(&required.action)
             })
             .collect::<Vec<_>>();
+        if matches!(required.resource, Resource::Inquiries | Resource::Workers) {
+            if matching.is_empty() {
+                return Err(ApiError::Forbidden(
+                    "Not authorized to read this source".into(),
+                ));
+            }
+            let unrestricted = super::visibility::has_unconstrained_resource_action(
+                effective_grants,
+                required.resource,
+                required.action,
+            );
+            // Keep each grant intact for SQL or per-worker evaluation. A union of
+            // selectors is only an additional bound when every grant has one.
+            let union =
+                |select: fn(&attune_common::rbac::GrantConstraints) -> Option<&Vec<String>>| {
+                    matching
+                        .iter()
+                        .map(|grant| select(grant.constraints.as_ref()?))
+                        .collect::<Option<Vec<_>>>()
+                        .map(|refs| refs.into_iter().flatten().cloned().collect())
+                };
+            return Ok(SourceQueryScope {
+                structural: (!unrestricted && required.resource == Resource::Inquiries)
+                    .then_some((required.resource, required.action)),
+                identity_attributes: HashMap::new(),
+                authorization_mode: if unrestricted {
+                    DashboardAuthorizationMode::OperatorGlobal
+                } else {
+                    DashboardAuthorizationMode::IdentityFiltered
+                },
+                pack_refs: intersect_ref_sets(requested_pack_refs, union(|c| c.pack_refs.as_ref())),
+                primary_ref_kind,
+                primary_refs: union(|c| c.refs.as_ref()),
+            });
+        }
         if matching.iter().any(|grant| {
             grant
                 .constraints
@@ -3217,6 +3263,32 @@ async fn execute_source_handler(
         since: effective_time_range.start,
         until: effective_time_range.end,
     };
+    match source.source_type.as_str() {
+        "inquiry_backlog" => {
+            meta.unit_hints = json_object([("pending_count", "count"), ("overdue_count", "count")]);
+            meta.ordering = vec!["pack_ref".to_string(), "assigned_to".to_string()];
+        }
+        "inquiry_sla" => {
+            meta.bucket_size = Some(
+                resolve_source_param_bucket_size(source, request_filters)?
+                    .unwrap_or_else(|| "1h".to_string()),
+            );
+            meta.unit_hints = json_object([
+                ("sla_target_seconds", "seconds"),
+                ("total_inquiries", "count"),
+                ("within_sla_count", "count"),
+                ("breached_count", "count"),
+                ("open_count", "count"),
+                ("compliance_rate", "ratio"),
+            ]);
+            meta.ordering = vec![
+                "bucket_start".to_string(),
+                "pack_ref".to_string(),
+                "assigned_to".to_string(),
+            ];
+        }
+        _ => {}
+    }
 
     if let Some((resource, action)) = source_scope.structural {
         meta.freshness_mode = DashboardFreshnessMode::RawOnly;
@@ -3598,8 +3670,6 @@ async fn execute_source_handler(
         }
         "inquiry_backlog" => {
             meta.freshness_mode = DashboardFreshnessMode::RawOnly;
-            meta.unit_hints = json_object([("pending_count", "count"), ("overdue_count", "count")]);
-            meta.ordering = vec!["pack_ref".to_string(), "assigned_to".to_string()];
             let assigned_to = resolve_source_param_i64(source, request_filters, "assigned_to")?;
             let rows = AnalyticsRepository::dashboard_inquiry_backlog_rows(
                 &state.db,
@@ -3611,23 +3681,6 @@ async fn execute_source_handler(
         }
         "inquiry_sla" => {
             meta.freshness_mode = DashboardFreshnessMode::RawOnly;
-            meta.bucket_size = Some(
-                resolve_source_param_bucket_size(source, request_filters)?
-                    .unwrap_or_else(|| "1h".to_string()),
-            );
-            meta.unit_hints = json_object([
-                ("sla_target_seconds", "seconds"),
-                ("total_inquiries", "count"),
-                ("within_sla_count", "count"),
-                ("breached_count", "count"),
-                ("open_count", "count"),
-                ("compliance_rate", "ratio"),
-            ]);
-            meta.ordering = vec![
-                "bucket_start".to_string(),
-                "pack_ref".to_string(),
-                "assigned_to".to_string(),
-            ];
             let assigned_to = resolve_source_param_i64(source, request_filters, "assigned_to")?;
             let sla_target_seconds =
                 resolve_source_param_i64(source, request_filters, "sla_target_seconds")?
@@ -3662,6 +3715,23 @@ async fn execute_source_handler(
             let _requested_history =
                 resolve_optional_source_bool_param(source, request_filters, "history")?;
             let mut rows = WorkerRepository::list(&state.db).await?;
+            if source_scope.authorization_mode == DashboardAuthorizationMode::IdentityFiltered {
+                let mut caller =
+                    AuthorizationContext::new(user.identity_id().map_err(|_| {
+                        ApiError::Unauthorized("Invalid dashboard identity".into())
+                    })?);
+                caller.identity_attributes = source_scope.identity_attributes.clone();
+                rows.retain(|row| {
+                    caller.target_id = Some(row.id);
+                    caller.target_ref = Some(row.name.clone());
+                    AuthorizationService::is_allowed(
+                        effective_grants,
+                        Resource::Workers,
+                        RbacAction::Read,
+                        &caller,
+                    )
+                });
+            }
             rows.retain(|row| {
                 let status = row.status.map(worker_status_label).unwrap_or("unknown");
                 let role = worker_role_label(row.worker_role);

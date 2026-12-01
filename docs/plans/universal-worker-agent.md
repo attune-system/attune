@@ -686,53 +686,15 @@ agent:
 )]
 ```
 
-**Authentication**: This endpoint should be **unauthenticated** or use a simple shared token, since the agent needs to download the binary before it can authenticate. Alternatively, require basic auth or a bootstrap token passed via environment variable.
+**Authentication**: The endpoint requires the configured bootstrap token in
+the `X-Agent-Token` header.
 
 #### 5.2 Bootstrap Wrapper Script
 
-Provide `scripts/attune-agent-wrapper.sh` for use as a container entrypoint:
-
-```bash
-#!/bin/sh
-# attune-agent-wrapper.sh — Bootstrap the Attune agent in any container
-set -e
-
-AGENT_DIR="${ATTUNE_AGENT_DIR:-/opt/attune/agent}"
-AGENT_BIN="$AGENT_DIR/attune-agent"
-AGENT_URL="${ATTUNE_AGENT_URL:-http://attune-api:8080/api/v1/agent/binary}"
-
-# Use volume-mounted binary if available, otherwise download
-if [ ! -x "$AGENT_BIN" ]; then
-  echo "[attune] Agent binary not found at $AGENT_BIN, downloading from $AGENT_URL..."
-  mkdir -p "$AGENT_DIR"
-  if command -v wget >/dev/null 2>&1; then
-    wget -q -O "$AGENT_BIN" "$AGENT_URL"
-  elif command -v curl >/dev/null 2>&1; then
-    curl -sL "$AGENT_URL" -o "$AGENT_BIN"
-  else
-    echo "[attune] ERROR: Neither wget nor curl available. Cannot download agent." >&2
-    exit 1
-  fi
-  chmod +x "$AGENT_BIN"
-  echo "[attune] Agent binary downloaded successfully."
-fi
-
-echo "[attune] Starting agent..."
-exec "$AGENT_BIN" "$@"
-```
-
-Usage:
-
-```yaml
-# In docker-compose or K8s — when volume mount isn't available
-worker-remote:
-  image: python:3.12-slim
-  entrypoint: ["/opt/attune/scripts/attune-agent-wrapper.sh"]
-  volumes:
-    - ./scripts/attune-agent-wrapper.sh:/opt/attune/scripts/attune-agent-wrapper.sh:ro
-  environment:
-    ATTUNE_AGENT_URL: http://attune-api:8080/api/v1/agent/binary
-```
+Use [`scripts/attune-agent-wrapper.sh`](../../scripts/attune-agent-wrapper.sh)
+as the container entrypoint when bootstrapping over the network. See
+[network bootstrap for agent workers](../QUICKREF-agent-workers.md#network-bootstrap)
+for token, transport, and digest configuration.
 
 ---
 

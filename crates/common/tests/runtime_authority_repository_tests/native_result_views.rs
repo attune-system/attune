@@ -10,6 +10,8 @@ use attune_common::repositories::{
     },
     native_input_snapshot::{NativeInputSnapshotRepository as Snapshots, NativeStorageParent},
     schema_contract::{BindingOwner, SchemaContractRepository as Schemas},
+    schema_type::SchemaTypeRepository,
+    work_queue::WorkQueueItemRepository,
     workflow::{
         CreateWorkflowDefinitionInput, CreateWorkflowExecutionInput, WorkflowDefinitionRepository,
         WorkflowExecutionRepository,
@@ -20,42 +22,47 @@ use serde_json::Value;
 
 #[tokio::test]
 async fn genuine_stdout_view_records_authored_output_and_replays_after_raw_child_gc() {
-    result_view_case(false, false, false, false, false, false).await;
+    result_view_case(false, false, false, false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn genuine_failure_metadata_has_native_recipe_and_retained_original_children() {
-    result_view_case(true, false, false, false, false, false).await;
+    result_view_case(true, false, false, false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn native_failure_and_result_view_expire_at_the_actual_last_workflow_row_wait() {
-    result_view_case(true, true, false, false, false, false).await;
+    result_view_case(true, true, false, false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn pending_value_to_with_items_control_must_publish_before_item_receipt_and_first_seal() {
-    result_view_case(false, false, true, false, false, false).await;
+    result_view_case(false, false, true, false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn pending_iteration_control_keeps_original_approval_deadline_across_actual_target_wait() {
-    result_view_case(false, true, true, false, false, false).await;
+    result_view_case(false, true, true, false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn prospective_result_conditions_and_whole_publication_require_each_real_release() {
-    result_view_case(false, false, false, true, false, false).await;
+    result_view_case(false, false, false, true, false, false, false).await;
 }
 
 #[tokio::test]
 async fn public_result_sibling_remains_selectable_after_unrelated_origin_admission_revocation() {
-    result_view_case(false, false, false, false, true, false).await;
+    result_view_case(false, false, false, false, true, false, false).await;
 }
 
 #[tokio::test]
 async fn public_result_sibling_remains_selectable_after_secret_input_key_source_removal() {
-    result_view_case(false, false, false, false, false, true).await;
+    result_view_case(false, false, false, false, false, true, false).await;
+}
+
+#[tokio::test]
+async fn retained_result_view_requires_its_live_queue_item_origin() {
+    result_view_case(false, false, false, false, false, false, true).await;
 }
 
 async fn result_view_case(
@@ -65,6 +72,7 @@ async fn result_view_case(
     private_results: bool,
     revoked_origin: bool,
     removed_key: bool,
+    queue_source: bool,
 ) {
     let (db, fixture) = if expires {
         fixture_with_approval_lifetime(None, None, Some(Duration::seconds(30))).await
@@ -411,6 +419,66 @@ async fn result_view_case(
                 .unwrap();
         }
     }
+    let queue_item = if queue_source {
+        use attune_common::repositories::work_queue::CreateWorkQueueItemInput;
+        let queue = owned_queue(&mut tx, owner, leaf.id, &leaf.r#ref).await;
+        let item = WorkQueueItemRepository::create_pinned(
+            &mut *tx,
+            CreateWorkQueueItemInput {
+                queue: queue.id,
+                queue_ref: queue.r#ref.clone(),
+                item_key: None,
+                priority: 0,
+                status: attune_common::models::WorkQueueItemStatus::Queued,
+                payload: json!({}),
+                metadata: json!({}),
+                trace_tag: None,
+                enqueue_source: "fixture".into(),
+                requested_by_identity: Some(fixture.human_id),
+                requested_by_execution: None,
+                requested_by_enforcement: None,
+                leased_execution: None,
+                lease_token: None,
+                lease_expires_at: None,
+                attempt_count: 0,
+                last_error: None,
+                ack_summary: None,
+            },
+            &snapshots[&leaf.r#ref],
+        )
+        .await
+        .unwrap();
+        let set = PermissionSetRepository::create(&mut *tx, CreatePermissionSetInput {
+            r#ref: "fixture.result_queue_source".into(), pack: None, pack_ref: None,
+            label: None, description: None,
+            grants: json!([
+                {"resource":"queues","actions":["read","decrypt"],"constraints":{"ids":[queue.id]}},
+                {"resource":"queue_items","actions":["read","decrypt"],"constraints":{"ids":[item.id]}}
+            ]),
+        }).await.unwrap();
+        PermissionAssignmentRepository::create(
+            &mut *tx,
+            CreatePermissionAssignmentInput {
+                identity: fixture.human_id,
+                permset: set.id,
+            },
+        )
+        .await
+        .unwrap();
+        attune_common::repositories::recorded_input_authority::RecordedInputAuthorityRepository::capture_human(
+            &mut tx, "execution", child.id, fixture.human_id,
+        ).await.unwrap();
+        source_origins.origins.push(SecretOrigin::QueueItem {
+            queue_id: queue.id,
+            queue_ref: queue.r#ref,
+            pack_ref: queue.pack_ref,
+            item_id: item.id,
+            path: String::new(),
+        });
+        Some(item.id)
+    } else {
+        None
+    };
     let classified = attune_common::output_classification::classify_action_output(
         json!({"data":{"token":literal,"status":"public-ok"},"stdout":serde_json::to_string(&json!({"token":literal,"status":"public-ok"})).unwrap()}),
         binding.output.as_ref(),binding.output_format,binding.output_policy,child.id,&source_origins,
@@ -704,6 +772,36 @@ async fn result_view_case(
     let view = Inputs::prepare_native_result_view(&mut tx, root.id, child.id, key)
         .await
         .unwrap();
+    if let Some(item) = queue_item {
+        assert_eq!(view.value()["token"], json!(literal));
+        view.finalize(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        assert_eq!(
+            Inputs::replay_native_result_view(&mut tx, root.id, view.snapshot(), key)
+                .await
+                .unwrap()
+                .value()["token"],
+            json!(literal)
+        );
+        tx.commit().await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        SchemaTypeRepository::lock_reclamation(&mut tx)
+            .await
+            .unwrap();
+        assert!(WorkQueueItemRepository::delete(&mut *tx, item)
+            .await
+            .unwrap());
+        tx.commit().await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        assert!(matches!(
+            Inputs::replay_native_result_view(&mut tx, root.id, view.snapshot(), key).await,
+            Err(attune_common::Error::PermissionDenied(_))
+        ));
+        tx.rollback().await.unwrap();
+        db.cleanup().await.unwrap();
+        return;
+    }
     if revoked_origin || removed_key {
         assert_eq!(view.value()["status"], "public-ok");
         assert!(attune_common::secret_values::is_redaction_marker(

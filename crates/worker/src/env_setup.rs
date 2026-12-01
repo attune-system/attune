@@ -429,9 +429,13 @@ pub async fn prepare_python_test_runtime(
         })?;
     let pack_dir = packs_base_dir.join(pack_ref);
     let runtime_name = normalize_runtime_name(&runtime.name);
-    let env_dir = runtime_envs_dir.join(pack_ref).join(&runtime_name);
+    let env_dir = attune_common::runtime_paths::pack_environment_path(
+        runtime_envs_dir,
+        pack_ref,
+        &runtime_name,
+    )?;
     let exec_config = runtime.parsed_execution_config();
-    let manifest_checksum = dependency_manifest_checksum(&exec_config, &pack_dir).await;
+    let manifest_checksum = exec_config.dependency_manifest_checksum(&pack_dir).await?;
     let process_runtime = ProcessRuntime::new(
         runtime_name.clone(),
         exec_config.clone(),
@@ -480,31 +484,24 @@ pub async fn prepare_python_candidate_test_runtime(
     let attempt_root = runtime_envs_dir
         .join(".pack-test-attempts")
         .join(attempt_id.to_string());
-    prepare_python_for_pack_test(
-        &runtime,
-        pack_dir,
-        runtime_envs_dir,
-        &attempt_root,
-        child_environment,
-    )
-    .await
+    prepare_python_for_pack_test(&runtime, pack_dir, &attempt_root, child_environment).await
 }
 
 pub(crate) async fn prepare_python_for_pack_test(
     runtime: &Runtime,
     pack_dir: &Path,
-    runtime_envs_dir: &Path,
     attempt_root: &Path,
     child_environment: &ChildProcessEnvironment,
 ) -> attune_common::error::Result<PathBuf> {
     let runtime_name = normalize_runtime_name(&runtime.name);
     let exec_config = runtime.parsed_execution_config();
-    let env_dir = attempt_root.join("envs").join(&runtime_name);
+    let env_dir =
+        attune_common::runtime_paths::pack_environment_path(attempt_root, "envs", &runtime_name)?;
     let process_runtime = ProcessRuntime::new(
         runtime_name,
         exec_config.clone(),
         pack_dir.to_path_buf(),
-        runtime_envs_dir.to_path_buf(),
+        attempt_root.to_path_buf(),
     )
     .with_child_environment(child_environment.clone());
 
@@ -705,8 +702,17 @@ async fn process_runtime_for_pack(
 ) {
     let exec_config = rt.parsed_execution_config();
 
+    let manifest_checksum = match exec_config.dependency_manifest_checksum(pack_dir).await {
+        Ok(checksum) => checksum,
+        Err(error) => {
+            pack_result
+                .errors
+                .push(format!("Runtime {rt_name} for pack {pack_ref}: {error}"));
+            return;
+        }
+    };
     // Check if this runtime actually needs an environment
-    if exec_config.environment.is_none() && !exec_config.has_dependencies(pack_dir) {
+    if exec_config.environment.is_none() && manifest_checksum.is_none() {
         debug!(
             "Runtime '{}' has no environment config, skipping for pack '{}'",
             rt_name, pack_ref,
@@ -715,7 +721,6 @@ async fn process_runtime_for_pack(
         return;
     }
 
-    let manifest_checksum = dependency_manifest_checksum(&exec_config, pack_dir).await;
     let env_dir = runtime_environment_path(
         runtime_envs_dir,
         release_digest,
@@ -723,7 +728,19 @@ async fn process_runtime_for_pack(
         rt_name,
         "default",
     )
-    .unwrap_or_else(|| runtime_envs_dir.join(pack_ref).join(rt_name));
+    .map(Ok)
+    .unwrap_or_else(|| {
+        attune_common::runtime_paths::pack_environment_path(runtime_envs_dir, pack_ref, rt_name)
+    });
+    let env_dir = match env_dir {
+        Ok(path) => path,
+        Err(error) => {
+            pack_result
+                .errors
+                .push(format!("Runtime {rt_name} for pack {pack_ref}: {error}"));
+            return;
+        }
+    };
     let runtime_supported = runtime_filter
         .map(|filter| runtime_aliases_match_filter(&rt.aliases, filter))
         .unwrap_or(true);
@@ -805,9 +822,20 @@ async fn setup_version_environments_from_list(
     for version in &qualifying_versions {
         let version_exec_config = version.parsed_execution_config();
 
-        if version_exec_config.environment.is_none()
-            && !version_exec_config.has_dependencies(pack_dir)
+        let version_env_suffix = format!("{}-{}", rt_name, version.version);
+        let manifest_checksum = match version_exec_config
+            .dependency_manifest_checksum(pack_dir)
+            .await
         {
+            Ok(checksum) => checksum,
+            Err(error) => {
+                pack_result.errors.push(format!(
+                    "Runtime {version_env_suffix} for pack {pack_ref}: {error}"
+                ));
+                continue;
+            }
+        };
+        if version_exec_config.environment.is_none() && manifest_checksum.is_none() {
             debug!(
                 "Version '{}' {} has no environment config, skipping for pack '{}'",
                 version.runtime_ref, version.version, pack_ref,
@@ -815,8 +843,6 @@ async fn setup_version_environments_from_list(
             continue;
         }
 
-        let version_env_suffix = format!("{}-{}", rt_name, version.version);
-        let manifest_checksum = dependency_manifest_checksum(&version_exec_config, pack_dir).await;
         let version_env_dir = runtime_environment_path(
             runtime_envs_dir,
             release_digest,
@@ -824,7 +850,23 @@ async fn setup_version_environments_from_list(
             rt_name,
             &version.version,
         )
-        .unwrap_or_else(|| runtime_envs_dir.join(pack_ref).join(&version_env_suffix));
+        .map(Ok)
+        .unwrap_or_else(|| {
+            attune_common::runtime_paths::pack_environment_path(
+                runtime_envs_dir,
+                pack_ref,
+                &version_env_suffix,
+            )
+        });
+        let version_env_dir = match version_env_dir {
+            Ok(path) => path,
+            Err(error) => {
+                pack_result.errors.push(format!(
+                    "Runtime {version_env_suffix} for pack {pack_ref}: {error}"
+                ));
+                continue;
+            }
+        };
         let worker_can_claim = !advertised_versions.is_empty()
             && version_matches_worker(version, &advertised_versions);
 
@@ -1089,23 +1131,6 @@ fn target_needs_reinstall(
     }
 
     false
-}
-
-async fn dependency_manifest_checksum(
-    exec_config: &attune_common::models::runtime::RuntimeExecutionConfig,
-    pack_dir: &Path,
-) -> Option<String> {
-    use sha2::{Digest, Sha256};
-
-    let manifest_file = exec_config.dependencies.as_ref()?.manifest_file.as_str();
-    let manifest_path = pack_dir.join(manifest_file);
-    let data = tokio::fs::read(manifest_path).await.ok()?;
-    Some(
-        Sha256::digest(&data)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    )
 }
 
 fn runtime_environment_path(

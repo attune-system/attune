@@ -427,6 +427,57 @@ impl RuntimeTargetRepository {
         Self::resolve_after_graph_selection(connection, target, sponsor_identity).await
     }
 
+    /// Retain both live disclosure targets for an immutable queue origin.
+    pub async fn resolve_recorded_queue_item(
+        conn: &mut PgConnection,
+        sponsor: Id,
+        origin: &crate::secret_provenance::SecretOrigin,
+    ) -> Result<Option<[ResolvedRuntimeTarget; 2]>> {
+        use crate::secret_provenance::SecretOrigin;
+
+        let SecretOrigin::QueueItem {
+            queue_id,
+            queue_ref,
+            pack_ref,
+            item_id,
+            ..
+        } = origin
+        else {
+            return Err(Error::validation("Expected a recorded queue item origin"));
+        };
+        super::schema_type::SchemaTypeRepository::lock_selection(conn).await?;
+        let parent: Option<Id> =
+            sqlx::query_scalar("SELECT queue FROM work_queue_item WHERE id=$1 FOR SHARE")
+                .bind(item_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if parent != Some(*queue_id) {
+            return Ok(None);
+        }
+        let Some(item) =
+            Self::resolve_after_graph_selection(conn, RuntimeTarget::QueueItem(*item_id), sponsor)
+                .await?
+        else {
+            return Ok(None);
+        };
+        let Some(queue) = Self::resolve_after_graph_selection(
+            conn,
+            RuntimeTarget::Component(ComponentTarget::Queue, *queue_id),
+            sponsor,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if item.context().target_ref.as_ref() != Some(queue_ref)
+            || queue.context().target_ref.as_ref() != Some(queue_ref)
+            || queue.context().pack_ref != *pack_ref
+        {
+            return Ok(None);
+        }
+        Ok(Some([item, queue]))
+    }
+
     /// Resolve on the same transaction that already acquired shared graph
     /// admission, typically before taking IAM locks.
     pub async fn resolve_after_graph_selection(

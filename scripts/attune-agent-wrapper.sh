@@ -4,7 +4,7 @@
 # This script provides a simple way to start the Attune universal worker agent
 # in containers where the agent binary isn't available via a shared volume.
 # It first checks for a volume-mounted binary, then falls back to downloading
-# it from the Attune API.
+# a pinned copy from the Attune API.
 #
 # Usage:
 #   As a container entrypoint:
@@ -18,22 +18,23 @@
 #   ATTUNE_AGENT_DIR   - Directory for the agent binary (default: /opt/attune/agent)
 #   ATTUNE_AGENT_URL   - URL to download the agent binary from
 #                        (default: http://attune-api:8080/api/v1/agent/binary)
-#   ATTUNE_AGENT_TOKEN - Bootstrap token for authenticated downloads. REQUIRED
-#                        unless the agent binary is already volume-mounted at
-#                        $ATTUNE_AGENT_DIR/attune-agent. The Attune API
-#                        refuses anonymous downloads (returns HTTP 503) and
-#                        rejects invalid tokens (HTTP 401).
+#   ATTUNE_AGENT_TOKEN - Bootstrap token required by the Attune API.
+#   ATTUNE_AGENT_SHA256 - Trusted SHA-256 of the exact binary, required for
+#                         downloads. Obtain it independently of the download.
 #   ATTUNE_AGENT_ARCH  - Target architecture (default: auto-detected via uname -m)
 #
-set -e
+set -eu
 
 AGENT_DIR="${ATTUNE_AGENT_DIR:-/opt/attune/agent}"
 AGENT_BIN="$AGENT_DIR/attune-agent"
 AGENT_URL="${ATTUNE_AGENT_URL:-http://attune-api:8080/api/v1/agent/binary}"
-# SECURITY: The default URL uses plain HTTP, which is fine for internal Docker
-# networking. For cross-network or production deployments, set ATTUNE_AGENT_URL
-# to an HTTPS endpoint and consider setting ATTUNE_AGENT_TOKEN to authenticate.
 AGENT_TOKEN="${ATTUNE_AGENT_TOKEN:-}"
+AGENT_SHA256="${ATTUNE_AGENT_SHA256:-}"
+
+fail() {
+    printf '[attune] ERROR: %s\n' "$1" >&2
+    exit 1
+}
 
 sanitize_url_origin() {
     url=$1
@@ -72,50 +73,97 @@ sanitize_url_origin() {
     printf '%s://%s\n' "$scheme" "$authority"
 }
 
-AGENT_URL_ORIGIN=$(sanitize_url_origin "$AGENT_URL")
+matches_agent_digest() {
+    [ -s "$1" ] || return 1
+    actual=$(sha256sum < "$1") || return 1
+    [ "${actual%% *}" = "$AGENT_SHA256" ]
+}
 
-# Auto-detect architecture if not specified
-if [ -z "$ATTUNE_AGENT_ARCH" ]; then
-    MACHINE=$(uname -m)
-    case "$MACHINE" in
-        x86_64|amd64)  ATTUNE_AGENT_ARCH="x86_64" ;;
-        aarch64|arm64) ATTUNE_AGENT_ARCH="aarch64" ;;
-        *)
-            echo "[attune] WARNING: Unknown architecture '$MACHINE', defaulting to x86_64" >&2
-            ATTUNE_AGENT_ARCH="x86_64"
-            ;;
+if [ -n "$AGENT_SHA256" ]; then
+    case "$AGENT_SHA256" in
+        *[!0123456789abcdefABCDEF]*) fail "ATTUNE_AGENT_SHA256 must contain 64 hexadecimal digits." ;;
     esac
+    [ "${#AGENT_SHA256}" -eq 64 ] || fail "ATTUNE_AGENT_SHA256 must contain 64 hexadecimal digits."
+    command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required to verify the agent binary."
+    AGENT_SHA256=$(printf '%s' "$AGENT_SHA256" | tr 'A-F' 'a-f')
 fi
 
-# Use volume-mounted binary if available
-if [ -x "$AGENT_BIN" ]; then
+# Reserve this path for the operator-supplied binary. Downloaded copies use
+# digest-specific paths so a restart cannot treat them as pre-mounted binaries.
+if [ -f "$AGENT_BIN" ] && [ -x "$AGENT_BIN" ]; then
+    if [ -n "$AGENT_SHA256" ]; then
+        matches_agent_digest "$AGENT_BIN" || fail "Existing agent binary does not match ATTUNE_AGENT_SHA256."
+    elif [ -n "$AGENT_TOKEN" ] || [ -n "${ATTUNE_AGENT_URL:-}" ]; then
+        # Older wrappers cached network downloads at the pre-mounted path.
+        fail "Set ATTUNE_AGENT_SHA256 when configuring network bootstrap."
+    fi
     echo "[attune] Agent binary found at $AGENT_BIN"
     exec "$AGENT_BIN" "$@"
 fi
 
-# Download the agent binary
-echo "[attune] Agent binary not found at $AGENT_BIN, downloading..."
-echo "[attune]   URL origin: $AGENT_URL_ORIGIN"
-echo "[attune]   Architecture: $ATTUNE_AGENT_ARCH"
-
-# SECURITY: The API requires a bootstrap token for the binary download
-# endpoint (see agent.bootstrap_token in the API config). Without one,
-# the API returns 503 and the download below will fail. Warn early so
-# the operator can see the cause in the logs.
-if [ -z "$AGENT_TOKEN" ]; then
-    echo "[attune] WARNING: ATTUNE_AGENT_TOKEN is not set." >&2
-    echo "[attune]   The Attune API refuses anonymous agent binary downloads." >&2
-    echo "[attune]   Set ATTUNE_AGENT_TOKEN to the value of agent.bootstrap_token" >&2
-    echo "[attune]   configured on the API, or volume-mount the binary at $AGENT_BIN." >&2
+[ -n "$AGENT_SHA256" ] || fail "Set ATTUNE_AGENT_SHA256 to a trusted digest or mount the agent binary at $AGENT_BIN."
+AGENT_BIN="$AGENT_DIR/attune-agent-sha256-$AGENT_SHA256"
+if [ -f "$AGENT_BIN" ] && [ -x "$AGENT_BIN" ]; then
+    matches_agent_digest "$AGENT_BIN" || fail "Cached agent binary does not match ATTUNE_AGENT_SHA256."
+    echo "[attune] Verified cached agent binary."
+    exec "$AGENT_BIN" "$@"
 fi
 
-DOWNLOAD_URL="${AGENT_URL}?arch=${ATTUNE_AGENT_ARCH}"
-mkdir -p "$AGENT_DIR"
+case "${ATTUNE_AGENT_ARCH:-$(uname -m)}" in
+    x86_64|amd64)  AGENT_ARCH=x86_64 ;;
+    aarch64|arm64) AGENT_ARCH=aarch64 ;;
+    *) fail "Unsupported agent architecture. Use x86_64 or aarch64." ;;
+esac
 
-# Build auth header if token is provided
-AUTH_HEADER=""
-if [ -n "$AGENT_TOKEN" ]; then
-    AUTH_HEADER="X-Agent-Token: $AGENT_TOKEN"
+case "$AGENT_URL" in
+    http://*|https://*) ;;
+    *) fail "ATTUNE_AGENT_URL must use HTTP or HTTPS." ;;
+esac
+AGENT_URL_ORIGIN=$(sanitize_url_origin "$AGENT_URL")
+download_base=${AGENT_URL%%\#*}
+case "$download_base" in
+    *\?*) DOWNLOAD_URL="${download_base}&arch=$AGENT_ARCH" ;;
+    *) DOWNLOAD_URL="${download_base}?arch=$AGENT_ARCH" ;;
+esac
+
+if command -v curl >/dev/null 2>&1; then
+    downloader=curl
+elif wget --no-config --max-redirect=0 --version >/dev/null 2>&1; then
+    downloader=wget
+else
+    fail "Install curl or GNU wget, or mount the agent binary via volume."
+fi
+
+mkdir -p -- "$AGENT_DIR"
+stage_dir=$(mktemp -d "$AGENT_DIR/.attune-agent.XXXXXX")
+trap 'rm -rf -- "$stage_dir"' EXIT
+trap 'exit 1' HUP INT TERM
+staged_agent="$stage_dir/attune-agent"
+
+download_agent() {
+    # Use the configured origin directly so the bootstrap token is never sent
+    # to a redirect destination. The digest check is required on either scheme.
+    if [ "$downloader" = curl ]; then
+        set -- -q -fsS --globoff --proto '=http,https' --retry 3 --retry-delay 2
+        if [ -n "$AGENT_TOKEN" ]; then
+            set -- "$@" -H "X-Agent-Token: $AGENT_TOKEN"
+        fi
+        status=$(curl "$@" -w '%{http_code}' -o "$staged_agent" -- "$DOWNLOAD_URL") || return 1
+        [ "$status" = 200 ]
+    else
+        set -- --no-config --max-redirect=0 --tries=1 -q
+        if [ -n "$AGENT_TOKEN" ]; then
+            set -- "$@" --header="X-Agent-Token: $AGENT_TOKEN"
+        fi
+        wget "$@" -O "$staged_agent" -- "$DOWNLOAD_URL"
+    fi
+}
+
+echo "[attune] Downloading pinned agent binary..."
+echo "[attune]   URL origin: $AGENT_URL_ORIGIN"
+echo "[attune]   Architecture: $AGENT_ARCH"
+if [ -z "$AGENT_TOKEN" ]; then
+    echo "[attune] WARNING: The Attune API requires ATTUNE_AGENT_TOKEN for downloads." >&2
 fi
 
 # Download with retries (agent might start before API is ready)
@@ -123,54 +171,20 @@ MAX_RETRIES=10
 RETRY_DELAY=5
 ATTEMPT=0
 
-while [ $ATTEMPT -lt $MAX_RETRIES ]; do
+until download_agent 2>/dev/null; do
     ATTEMPT=$((ATTEMPT + 1))
-
-    if command -v curl >/dev/null 2>&1; then
-        if [ -n "$AUTH_HEADER" ]; then
-            if curl -fsSL --retry 3 --retry-delay 2 -o "$AGENT_BIN" -H "$AUTH_HEADER" "$DOWNLOAD_URL" 2>/dev/null; then
-                break
-            fi
-        else
-            if curl -fsSL --retry 3 --retry-delay 2 -o "$AGENT_BIN" "$DOWNLOAD_URL" 2>/dev/null; then
-                break
-            fi
-        fi
-    elif command -v wget >/dev/null 2>&1; then
-        if [ -n "$AUTH_HEADER" ]; then
-            if wget -q -O "$AGENT_BIN" --header="$AUTH_HEADER" "$DOWNLOAD_URL" 2>/dev/null; then
-                break
-            fi
-        else
-            if wget -q -O "$AGENT_BIN" "$DOWNLOAD_URL" 2>/dev/null; then
-                break
-            fi
-        fi
-    else
-        echo "[attune] ERROR: Neither curl nor wget available. Cannot download agent." >&2
-        echo "[attune] Install curl or wget, or mount the agent binary via volume." >&2
-        exit 1
+    if [ "$ATTEMPT" -ge "$MAX_RETRIES" ]; then
+        fail "Failed to download the agent binary after $MAX_RETRIES attempts. Check the API URL and bootstrap token."
     fi
-
-    if [ $ATTEMPT -lt $MAX_RETRIES ]; then
-        echo "[attune] Download attempt $ATTEMPT/$MAX_RETRIES failed, retrying in ${RETRY_DELAY}s..."
-        sleep $RETRY_DELAY
-    else
-        echo "[attune] ERROR: Failed to download agent binary after $MAX_RETRIES attempts." >&2
-        echo "[attune] Check that the API is running and ATTUNE_AGENT_URL is correct." >&2
-        exit 1
-    fi
+    rm -f -- "$staged_agent"
+    echo "[attune] Download attempt $ATTEMPT/$MAX_RETRIES failed, retrying in ${RETRY_DELAY}s..."
+    sleep "$RETRY_DELAY"
 done
 
-chmod +x "$AGENT_BIN"
-
-# Verify the binary works
-if ! "$AGENT_BIN" --version >/dev/null 2>&1; then
-    echo "[attune] WARNING: Downloaded binary may not be compatible with this system." >&2
-    echo "[attune]   Architecture: $ATTUNE_AGENT_ARCH ($(uname -m))" >&2
-    echo "[attune]   File type: $(file "$AGENT_BIN" 2>/dev/null || echo 'unknown')" >&2
-fi
-
-echo "[attune] Agent binary downloaded successfully ($(wc -c < "$AGENT_BIN") bytes)."
-echo "[attune] Starting agent..."
+matches_agent_digest "$staged_agent" || fail "Downloaded agent binary does not match ATTUNE_AGENT_SHA256."
+chmod 0755 "$staged_agent"
+mv -fT -- "$staged_agent" "$AGENT_BIN"
+rmdir -- "$stage_dir"
+trap - EXIT HUP INT TERM
+echo "[attune] Verified and installed agent binary. Starting agent..."
 exec "$AGENT_BIN" "$@"

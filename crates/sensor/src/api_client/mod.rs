@@ -186,6 +186,18 @@ impl ApiClient {
         }
     }
 
+    pub(crate) fn artifact_transport(
+        &self,
+        token: &str,
+        local_dir: &str,
+    ) -> Result<attune_common::artifact_transport::ApiTransport> {
+        Ok(attune_common::artifact_transport::ApiTransport::new(
+            &self.base_url,
+            token,
+            local_dir,
+        )?)
+    }
+
     /// Create a sensor token via the API
     ///
     /// This is used internally by the sensor service to provision tokens

@@ -23,12 +23,15 @@ use attune_common::repositories::{
     action::ActionRepository,
     pack::PackRepository,
     rule::{
-        CreateRuleInput, RuleRepository, RuleSearchFilters, RuleSensorPlacementInput,
-        UpdateRuleInput,
+        CreateRuleInput, RuleRepository, RuleSearchFilters, RuleSearchResult,
+        RuleSensorPlacementInput, UpdateRuleInput,
     },
+    schema_type::SchemaTypeRepository,
     sensor_admission::{
         SensorAdmissionFailure, SensorAdmissionRepository, SensorAdmissionRequirement,
     },
+    sensor_schema::SensorSchemaRepository,
+    sensor_workload::SensorWorkloadRepository,
     trigger::{SensorRepository, TriggerRepository},
     Delete, FindByRef, Patch, Update,
 };
@@ -52,6 +55,7 @@ use crate::{
     },
 };
 use attune_common::repositories::event::VisibilityReadScope;
+use attune_common::sensor_schema::SensorGenerationBinding;
 
 fn format_sensor_trigger_scope(allowed_trigger_refs: &[String]) -> String {
     if allowed_trigger_refs.is_empty() {
@@ -167,6 +171,99 @@ async fn rule_read_visibility(
     )))
 }
 
+async fn list_sensor_rules(
+    state: &AppState,
+    user: &crate::auth::middleware::AuthenticatedUser,
+    mut filters: RuleSearchFilters,
+) -> ApiResult<RuleSearchResult> {
+    let trigger_ref = filters.trigger_ref.as_deref().ok_or_else(|| {
+        ApiError::Forbidden("Sensor rule listing requires a trigger reference".into())
+    })?;
+    let fence = user
+        .sensor_workload_fence()
+        .map_err(|_| ApiError::Forbidden("Sensor workload fence is unavailable".into()))?;
+    let sensor_ref = user
+        .claims
+        .sensor_ref()
+        .map_err(|_| ApiError::Forbidden("Sensor scope is unavailable".into()))?;
+
+    let mut tx = state.db.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    SensorAdmissionRepository::lock_workload_checks(&mut tx).await?;
+    let sensor = SensorRepository::find_by_ref(&mut *tx, sensor_ref)
+        .await?
+        .filter(|sensor| sensor.enabled && sensor.retired_at.is_none())
+        .ok_or_else(|| ApiError::Forbidden("Sensor owner is unavailable".into()))?;
+    if !SensorWorkloadRepository::lock_current_fence(&mut tx, sensor.id, fence).await? {
+        return Err(ApiError::Forbidden(
+            "Sensor workload assignment is stale or expired".into(),
+        ));
+    }
+    let (generation_id, binding, _) =
+        SensorSchemaRepository::find(&mut *tx, fence.workload_id, fence.generation)
+            .await?
+            .filter(|(_, binding, _)| binding.executable.sensor.id == sensor.id)
+            .ok_or_else(|| {
+                ApiError::Forbidden("Sensor generation binding is unavailable".into())
+            })?;
+    let trigger_id = admitted_rule_trigger(&binding, trigger_ref)
+        .ok_or_else(|| ApiError::Forbidden("Trigger is outside the sensor generation".into()))?;
+    TriggerRepository::find_by_id_for_share(&mut tx, trigger_id)
+        .await?
+        .filter(|trigger| {
+            trigger.r#ref == trigger_ref
+                && trigger.sensor == Some(sensor.id)
+                && trigger.retired_at.is_none()
+        })
+        .ok_or_else(|| ApiError::Forbidden("Sensor generation trigger is unavailable".into()))?;
+
+    // Count and paginate only rules with both parts of the admitted trigger identity.
+    filters.trigger = Some(trigger_id);
+    let mut result = RuleRepository::list_search_on(&mut tx, &filters).await?;
+    for rule in &mut result.rows {
+        rule.trigger_params =
+            sensor_rule_trigger_params(state, &mut tx, generation_id, &binding, rule).await?;
+        rule.action_params = serde_json::json!({});
+        rule.sensor_worker_selector = serde_json::json!({});
+        rule.sensor_worker_tolerations = serde_json::json!([]);
+        rule.sensor_worker_affinity = serde_json::json!({});
+        rule.trace_tag_template = None;
+        rule.permission_set_refs = None;
+    }
+    SensorWorkloadRepository::recheck_locked_fence(&mut tx, sensor.id, fence).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+fn admitted_rule_trigger(binding: &SensorGenerationBinding, trigger_ref: &str) -> Option<i64> {
+    binding.triggers.get(trigger_ref)?.event.trigger_id
+}
+
+async fn sensor_rule_trigger_params(
+    state: &AppState,
+    connection: &mut sqlx::PgConnection,
+    generation_id: i64,
+    binding: &SensorGenerationBinding,
+    rule: &attune_common::models::Rule,
+) -> ApiResult<serde_json::Value> {
+    if rule.trigger.is_none() || admitted_rule_trigger(binding, &rule.trigger_ref) != rule.trigger {
+        return Err(ApiError::Forbidden(
+            "Sensor rule delivery owner mismatch".into(),
+        ));
+    }
+    if !rule.enabled {
+        return Ok(serde_json::json!({}));
+    }
+    Ok(SensorSchemaRepository::capture_rule_delivery(
+        connection,
+        generation_id,
+        binding,
+        rule,
+        state.config.security.encryption_key.as_deref(),
+    )
+    .await?)
+}
+
 /// List all rules with pagination
 #[utoipa::path(
     get,
@@ -206,7 +303,11 @@ pub async fn list_rules(
         offset,
     };
 
-    let result = RuleRepository::list_search(&state.db, &filters).await?;
+    let result = if user.claims.token_type == TokenType::Sensor {
+        list_sensor_rules(&state, &user, filters).await?
+    } else {
+        RuleRepository::list_search(&state.db, &filters).await?
+    };
 
     let paginated_rules: Vec<RuleSummary> =
         result.rows.into_iter().map(RuleSummary::from).collect();
@@ -390,26 +491,22 @@ pub async fn list_rules_by_trigger(
     ensure_sensor_trigger_scope_for_rule_listing(&user, Some(trigger_ref.as_str()))?;
     let visibility = rule_read_visibility(&state, &user).await?;
 
-    // Verify trigger exists
-    let trigger = TriggerRepository::find_by_ref(&state.db, &trigger_ref)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Trigger '{}' not found", trigger_ref)))?;
-
-    let filters = RuleSearchFilters {
-        pack: None,
-        pack_ref: None,
-        action: None,
-        action_ref: None,
-        trigger: Some(trigger.id),
-        trigger_ref: None,
-        enabled: None,
-        query: None,
+    let mut filters = RuleSearchFilters {
         visibility,
         limit: pagination.limit(),
         offset: pagination.offset(),
+        ..Default::default()
     };
-
-    let result = RuleRepository::list_search(&state.db, &filters).await?;
+    let result = if user.claims.token_type == TokenType::Sensor {
+        filters.trigger_ref = Some(trigger_ref);
+        list_sensor_rules(&state, &user, filters).await?
+    } else {
+        let trigger = TriggerRepository::find_by_ref(&state.db, &trigger_ref)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Trigger '{}' not found", trigger_ref)))?;
+        filters.trigger = Some(trigger.id);
+        RuleRepository::list_search(&state.db, &filters).await?
+    };
 
     let paginated_rules: Vec<RuleSummary> =
         result.rows.into_iter().map(RuleSummary::from).collect();
@@ -475,22 +572,13 @@ pub async fn get_rule(
             .ok_or_else(|| {
                 ApiError::Forbidden("Sensor generation binding is unavailable".into())
             })?;
-        if binding.executable.sensor.id != sensor.id
-            || !binding
-                .triggers
-                .get(&rule.trigger_ref)
-                .is_some_and(|trigger| trigger.event.trigger_id == rule.trigger)
-        {
+        if binding.executable.sensor.id != sensor.id {
             return Err(ApiError::Forbidden(
                 "Sensor rule delivery owner mismatch".into(),
             ));
         }
-        if rule.enabled {
-            rule.trigger_params = attune_common::repositories::sensor_schema::SensorSchemaRepository::capture_rule_delivery(
-                &mut tx, generation_id, &binding, &rule, state.config.security.encryption_key.as_deref()).await?;
-        } else {
-            rule.trigger_params = serde_json::json!({});
-        }
+        rule.trigger_params =
+            sensor_rule_trigger_params(&state, &mut tx, generation_id, &binding, &rule).await?;
         // Managed sensors consume trigger-instance settings, not the rule's
         // action inputs or conditions, which may contain unrelated credentials.
         rule.action_params = serde_json::json!({});
@@ -617,9 +705,10 @@ pub async fn create_rule(
     // Attribute future executions to the already authorized active owner.
     let owner_identity = Some(identity_id);
     let trace_tag_template = request.trace_tag_template.clone();
-    let authorized_component_ids = (pack.id, action.id, trigger.id);
+    let authorized_component_ids = (pack.id, action.id, action.pack, trigger.id);
     let mut tx = state.db.begin().await?;
     attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
+    PackRepository::acquire_mutation_lock(&mut tx, &action.pack_ref).await?;
     SensorAdmissionRepository::lock_mutations(&mut tx).await?;
     if RuleRepository::find_by_ref(&mut *tx, &request.r#ref)
         .await?
@@ -641,7 +730,7 @@ pub async fn create_rule(
         .ok_or_else(|| {
             ApiError::NotFound(format!("Trigger '{}' not found", request.trigger_ref))
         })?;
-    if (pack.id, action.id, trigger.id) != authorized_component_ids {
+    if (pack.id, action.id, action.pack, trigger.id) != authorized_component_ids {
         return Err(ApiError::Conflict(
             "A rule component changed while creation was being authorized".to_string(),
         ));
@@ -910,6 +999,7 @@ pub async fn update_rule(
     let mut tx = state.db.begin().await?;
     attune_common::repositories::schema_type::SchemaTypeRepository::lock_reclamation(&mut tx)
         .await?;
+    PackRepository::acquire_mutation_lock(&mut tx, &action.pack_ref).await?;
     SensorAdmissionRepository::lock_mutations(&mut tx).await?;
     let existing_rule = RuleRepository::find_by_id_for_share(&mut tx, authorized_rule_id)
         .await?
@@ -957,6 +1047,7 @@ pub async fn update_rule(
         .unwrap_or(&existing_rule.action_ref);
     let action = ActionRepository::find_by_ref(&mut *tx, action_ref)
         .await?
+        .filter(|current| current.id == action.id && current.pack == action.pack)
         .ok_or_else(|| ApiError::NotFound(format!("Action '{}' not found", action_ref)))?;
     let trigger_ref = request
         .trigger_ref

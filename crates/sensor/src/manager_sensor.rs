@@ -35,8 +35,8 @@ use uuid::Uuid;
 use crate::sensor_manager::{
     apply_notifier_env, apply_runtime_env_vars, build_recipe_sensor_command, build_sensor_command,
     configure_sensor_process, deliver_sensor_bootstrap, parse_sensor_token_expiry,
-    sandbox_sensor_command, sensor_restart_backoff_delay, sensor_token_rotation_delay,
-    terminate_sensor_child, SensorManager, StartupProcessGuard,
+    resolve_sensor_script, sandbox_sensor_command, sensor_restart_backoff_delay,
+    sensor_token_rotation_delay, terminate_sensor_child, SensorManager, StartupProcessGuard,
 };
 
 type Session = watch::Receiver<Arc<ManagerSession>>;
@@ -406,9 +406,6 @@ async fn launch_sensor(
         _ = stop.cancelled() => return Ok(()),
         result = pack_result => result?,
     };
-    let script = pack
-        .join("sensors")
-        .join(ValidatedRelativePath::new(&sensor.entrypoint)?.as_path());
     let runtime = executable.runtime;
     let config = launch
         .version
@@ -421,6 +418,21 @@ async fn launch_sensor(
             .as_ref()
             .is_some_and(|ready| ready.scope.is_object_backed()),
     );
+    let script = if config.lifecycle.is_some() {
+        pack.join("sensors")
+            .join(ValidatedRelativePath::new(&sensor.entrypoint)?.as_path())
+    } else {
+        attune_common::runtime_detection::require_legacy_sensor_runtime(
+            &runtime.r#ref,
+            launch
+                .version
+                .as_ref()
+                .map(|version| version.version.as_str()),
+            &config,
+            &environment,
+        )?;
+        resolve_sensor_script(&pack, &sensor.entrypoint)?
+    };
     let target = if let Some(recipe) = &config.lifecycle {
         Some(match &launch.prepared {
             Some(ready) => {
@@ -450,17 +462,16 @@ async fn launch_sensor(
         let env_dir = if let Some(target) = &target {
             target.generation.clone()
         } else {
-            let dependency_digest = match config.dependencies.as_ref() {
-                Some(dep) => sha256_bytes(&tokio::fs::read(pack.join(&dep.manifest_file)).await.unwrap_or_default()),
-                None => sha256_bytes(&[]),
-            };
+            let dependency_digest = config.dependency_manifest_checksum(&pack).await?
+                .unwrap_or_else(|| sha256_bytes(&[]));
             let cache = RuntimeCacheKey::new(&release.digest, &dependency_digest, &runtime_name,
                 launch.version.as_ref().map_or("default", |version| &version.version), env!("CARGO_PKG_VERSION"))?;
             let dir = cache.path(&local.runtimes);
             tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
-                result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &dir, &cache) => result?,
+                result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &local.runtimes, &dir, &cache) => result?,
             };
+            attune_common::runtime_paths::validate_environment_path(&local.runtimes, &dir)?;
             if cache.is_ready(&dir) {
                 cache.write_pack_ref_marker(&dir, pack_ref)?;
             }

@@ -104,6 +104,25 @@ class CoreCompositionTests(unittest.TestCase):
         self.assertFalse(bootstrap.get("volumes"))
         self.assertNotIn("core-1.0.3", manifest.read_text())
 
+    def test_only_source_compose_supplies_a_development_jwt_default(self):
+        def environments(path):
+            return {name: service.get("environment", {}) for name, service in
+                    yaml.safe_load(path.read_text())["services"].items()}
+
+        bundle = ROOT / "docker/distributable"
+        key = "ATTUNE__SECURITY__JWT_SECRET"
+        consumers = {name: env[key] for name, env in
+                     environments(bundle / "docker-compose.yaml").items() if key in env}
+        self.assertEqual(set(consumers), {
+            "api", "executor", "notifier", "supervisor", "worker-shell", "worker-python",
+            "worker-node", "worker-full", "sensor", "pack-release-upgrade",
+        })
+        for name, expression in consumers.items():
+            self.assertRegex(expression, r"^\$\{JWT_SECRET:\?[^}]+\}$", name)
+        security = yaml.safe_load((bundle / "config.docker.yaml").read_text())["security"]
+        self.assertNotIn("jwt_secret", security)
+        self.assertIn("${JWT_SECRET:-", environments(ROOT / "docker-compose.yaml")["api"][key])
+
     def test_build_metadata_derives_version_and_includes_real_native_binary_inputs(self):
         workflow = (ROOT / ".github/workflows/publish.yml").read_text()
         self.assertIn('core_pack_version=$(awk -F', workflow)

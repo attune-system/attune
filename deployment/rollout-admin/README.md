@@ -34,8 +34,12 @@ inventory. Do not infer them from Compose or a test fixture.
 DBA driver `scripts/provision-rollout-admin.py`. Driver dependency: psycopg 3 and
 Linux. Install that dependency into a DBA-managed environment; the API image and
 service do not run it. Use a minimal environment and an explicit regular,
-single-link, owner-0600 credential file containing only `database_url` (explicit
-user/password/host/database; optional sslmode). No credential in argv/env. The
+single-link, owner-0600 credential file containing only `database_url`. Include an
+explicit TCP host/user/password/database and exactly one `sslmode=verify-full`.
+Make the CA PEM available through libpq's trust configuration, or add one
+`sslrootcert` URL parameter with its absolute path. The server certificate
+must match the URL host. The driver requires certificate-verified TLS even
+where GSS encryption is available. No credential in argv/env. The
 DBA session must be a direct superuser session, never SET ROLE. Inputs have
 bounded no-follow FD checks; errors are fixed redacted codes. No helper processes
 or role creation occur. A lost commit acknowledgement is an unknown outcome;
@@ -86,7 +90,9 @@ Standalone `compose.yaml` has only profile `offline-rollout`, no dependencies,
 no service environment, no automatic migration, healthcheck disabled and no
 restart/retry. Supply an immutable API image digest; do not use the default
 shared-owner Compose database credentials. Run on an existing SQLx-ledger
-installation reachable through its explicit network URL. The bind sources must
+installation reachable through its explicit network URL with verified TLS.
+With a private CA, place its PEM in the read-only input bind and reference
+`/private/ca.pem` in the credential URL. The bind sources must
 already exist: input directory UID1000 mode0700 containing regular UID1000 0600
 `database.json` and `manifest.json`; separate receipt custody UID1000 mode0700.
 Bind source auto-creation is disabled. No operator credential is mounted in an
@@ -111,8 +117,10 @@ restartPolicyNever and 120s deadline; automatic retry is unsafe for lost ACKs.
 No service account token or service-link environment is mounted. UID1000,
 dropALL, no privilege escalation, read-only root and RuntimeDefault apply.
 
-The Secret holds `database.json` and `manifest.json`. A bounded nonroot init
-container using the same immutable API image copies the projected files with
+The Secret holds `database.json` and `manifest.json`. For a private CA, add
+`ca.pem` to that Secret and set `sslrootcert=/private/ca.pem` in the credential
+URL. A bounded nonroot init container using the same immutable API image copies
+the projected files with
 `install -m 600` into private memory-backed emptyDir/input mode0700. Only init
 mounts projection; main mounts the regular private copies read-only, never the
 projected symlinks. Init cannot access receipts. The main directly starts only

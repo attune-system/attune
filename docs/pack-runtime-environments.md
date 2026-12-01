@@ -48,7 +48,7 @@ Stores instructions for creating pack-specific environments:
 
 ```json
 {
-  "base_path_template": "/opt/attune/packenvs/{pack_ref}/{runtime_name_lower}",
+  "base_path_template": "{pack_ref}/{runtime_name_lower}",
   "installers": [
     {
       "name": "create_venv",
@@ -130,6 +130,10 @@ Installer commands support template variable substitution:
 ## Runtime-Specific Configuration
 
 ### Python
+
+Legacy installer destinations resolve below `runtime_envs_dir` within the
+owning pack's directory. Environment creation and removal reject symlinked
+destinations. Dependency manifests use regular, pack-relative files.
 
 **Installer Actions:**
 1. Create virtual environment: `python3 -m venv {env_path}`

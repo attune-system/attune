@@ -214,10 +214,16 @@ impl ToolPolicy {
     }
 }
 
-/// Local denial contains only a registered tool name, never arguments or API data.
+/// Local denials contain only static text and registered tool names.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
-#[error("Tool '{0}' is disabled by MCP access policy")]
-struct ToolPolicyDenied(&'static str);
+enum ToolAccessDenied {
+    #[error("Tool '{0}' is disabled by MCP access policy")]
+    Policy(&'static str),
+    #[error("Tool 'executions_export' is available only over local stdio")]
+    ExecutionExportRequiresStdio,
+    #[error("Tool 'packs_check' is unavailable: HTTP filesystem access requires at least one --packs-check-root")]
+    PacksCheckRequiresRoot,
+}
 
 #[derive(Clone)]
 struct ToolDef {
@@ -239,6 +245,7 @@ struct LoginCredentials {
 struct McpServer {
     client: ApiClient,
     profile: String,
+    transport: Transport,
     /// Stored credentials for automatic re-login (None for execution token mode).
     credentials: Option<LoginCredentials>,
     cache_refreshes: HashMap<String, CacheRefreshMetadata>,
@@ -274,12 +281,14 @@ impl McpServer {
     fn new(
         client: ApiClient,
         profile: String,
+        transport: Transport,
         credentials: Option<LoginCredentials>,
         packs_check_access: PacksCheckAccess,
     ) -> Self {
         Self {
             client,
             profile,
+            transport,
             credentials,
             cache_refreshes: HashMap::new(),
             cache_refresh_order: VecDeque::new(),
@@ -288,13 +297,19 @@ impl McpServer {
         }
     }
 
-    fn tool_allowed(&self, tool: &ToolDef) -> bool {
-        self.tool_policy.allows(tool)
-            && (tool.name != "packs_check" || self.packs_check_available())
-    }
-
-    fn packs_check_available(&self) -> bool {
-        !matches!(self.packs_check_access, PacksCheckAccess::Disabled)
+    fn check_tool_access(&self, tool: &ToolDef) -> std::result::Result<(), ToolAccessDenied> {
+        if !self.tool_policy.allows(tool) {
+            return Err(ToolAccessDenied::Policy(tool.name));
+        }
+        match tool.name {
+            "executions_export" if !matches!(self.transport, Transport::Stdio) => {
+                Err(ToolAccessDenied::ExecutionExportRequiresStdio)
+            }
+            "packs_check" if matches!(self.packs_check_access, PacksCheckAccess::Disabled) => {
+                Err(ToolAccessDenied::PacksCheckRequiresRoot)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn remember_cache_refresh(&mut self, key: String, metadata: CacheRefreshMetadata) {
@@ -356,7 +371,7 @@ impl McpServer {
             "tools/list" => {
                 let tools = tool_defs()
                     .iter()
-                    .filter(|tool| self.tool_allowed(tool))
+                    .filter(|tool| self.check_tool_access(tool).is_ok())
                     .map(|tool| {
                         json!({
                             "name": tool.name,
@@ -412,7 +427,7 @@ impl McpServer {
         let result = self.call_tool_with_reauth_inner(tool_name, args).await;
         if tool_name == "executions_export" {
             result.map_err(|error| {
-                if let Some(denied) = error.downcast_ref::<ToolPolicyDenied>() {
+                if let Some(denied) = error.downcast_ref::<ToolAccessDenied>() {
                     // Reconstruct only the local denial, excluding any context.
                     anyhow::Error::new(*denied)
                 } else {
@@ -450,7 +465,7 @@ impl McpServer {
 
     /// Permission denials are normal tool results, never a reason to re-login.
     fn is_auth_error(err: &anyhow::Error) -> bool {
-        if err.is::<ToolPolicyDenied>() {
+        if err.is::<ToolAccessDenied>() {
             return false;
         }
         if let Some(error) = err.downcast_ref::<attune_cli::client::ApiRequestError>() {
@@ -466,9 +481,7 @@ impl McpServer {
             .iter()
             .find(|tool| tool.name == tool_name)
             .ok_or_else(|| anyhow!("Unknown tool '{tool_name}'"))?;
-        if !self.tool_policy.allows(tool) {
-            return Err(ToolPolicyDenied(tool.name).into());
-        }
+        self.check_tool_access(tool)?;
         match tool_name {
             "info_get" => serde_json::to_value(
                 attune_cli::info::get_info("attune-mcp", &self.profile, &mut self.client).await,
@@ -872,11 +885,6 @@ impl McpServer {
                     .map(Value::Array)
             }
             "packs_check" => {
-                if !self.packs_check_available() {
-                    anyhow::bail!(
-                        "Tool 'packs_check' is unavailable: HTTP filesystem access requires at least one --packs-check-root"
-                    );
-                }
                 let path = required_string(args, "path")?;
                 let path = PathBuf::from(path);
                 let access = self.packs_check_access.clone();
@@ -1536,13 +1544,13 @@ fn tool_defs() -> &'static [ToolDef] {
         ToolDef {
             name: "executions_get", read_only: true,
             title: "Get execution",
-            description: "Execution completion reports the action result; log_delivery may still be finalizing. Fetch a single execution by numeric ID with secrets redacted. Use executions_export with an explicit output_file for authorized decryption to a private file.",
+            description: "Execution completion reports the action result; log_delivery may still be finalizing. Fetch a single execution by numeric ID with secrets redacted. Over local stdio, use executions_export with an explicit output_file for authorized decryption to a private file.",
             input_schema: id_schema,
         },
         ToolDef {
             name: "executions_export", read_only: false,
             title: "Export execution to private file",
-            description: "Explicitly request authorized secret execution values and write the full execution payload to output_file on the MCP server filesystem. Includes config, result, and separately revealed original output channels. Returns only absolute filepath, byte count and status; never puts secret payloads into tool content. Requires existing parent directory, a new file path, and API execution decrypt/source permissions. No overwrite or temporary-file fallback. Private-file export is supported on Unix hosts; other platforms reject before plaintext fetch.",
+            description: "Over local stdio, explicitly request authorized secret execution values and write the full execution payload to output_file on the MCP server filesystem. Includes config, result, and separately revealed original output channels. Returns only absolute filepath, byte count and status; never puts secret payloads into tool content. Requires existing parent directory, a new file path, and API execution decrypt/source permissions. No overwrite or temporary-file fallback. Private-file export is supported on Unix hosts; other platforms reject before plaintext fetch.",
             input_schema: executions_export_schema,
         },
         ToolDef {
@@ -2888,6 +2896,7 @@ async fn build_server(cli: &Cli) -> Result<McpServer> {
         let mut server = McpServer::new(
             client,
             "http-caller".into(),
+            Transport::Http,
             None,
             http_packs_check_access(&cli.packs_check_roots)?,
         );
@@ -2942,42 +2951,12 @@ async fn build_server(cli: &Cli) -> Result<McpServer> {
         "Starting Attune MCP server"
     );
 
-    let packs_check_access = match cli.transport {
-        Transport::Stdio => PacksCheckAccess::Unrestricted,
-        Transport::Http if cli.packs_check_roots.is_empty() => PacksCheckAccess::Disabled,
-        Transport::Http => {
-            let roots = cli.packs_check_roots.clone();
-            let roots = tokio::task::spawn_blocking(move || {
-                roots
-                    .into_iter()
-                    .map(|root| {
-                        let canonical = root.canonicalize().with_context(|| {
-                            format!(
-                                "Configured packs_check root '{}' does not exist or is invalid",
-                                root.display()
-                            )
-                        })?;
-                        if !canonical.is_dir() {
-                            anyhow::bail!(
-                                "Configured packs_check root '{}' is not a directory",
-                                canonical.display()
-                            );
-                        }
-                        Ok(canonical)
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .await
-            .context("Failed to canonicalize packs_check roots")??;
-            PacksCheckAccess::Allowlisted(roots)
-        }
-    };
-
     let mut server = McpServer::new(
         ApiClient::from_config(&config, &cli.api_url)?,
         config.current_profile.clone(),
+        Transport::Stdio,
         credentials,
-        packs_check_access,
+        PacksCheckAccess::Unrestricted,
     );
     server.tool_policy = tool_policy;
     Ok(server)
@@ -3084,7 +3063,13 @@ async fn http_mcp(
     if client.get::<Value>("/auth/me").await.is_err() {
         return denied(StatusCode::UNAUTHORIZED);
     }
-    let mut server = McpServer::new(client, "http-caller".into(), None, state.packs_check_access);
+    let mut server = McpServer::new(
+        client,
+        "http-caller".into(),
+        Transport::Http,
+        None,
+        state.packs_check_access,
+    );
     server.tool_policy = state.tool_policy;
     let response = match server.handle_request(&request).await {
         Ok(Some(response)) => response,
@@ -3999,6 +3984,10 @@ mod tests {
         let mut server = McpServer::new(
             ApiClient::from_config(&config, &None).unwrap(),
             config.current_profile.clone(),
+            match packs_check_access {
+                PacksCheckAccess::Unrestricted => Transport::Stdio,
+                _ => Transport::Http,
+            },
             None,
             packs_check_access,
         );
@@ -4043,6 +4032,7 @@ mod tests {
         let mut server = McpServer::new(
             ApiClient::from_config(&config, &None).unwrap(),
             config.current_profile.clone(),
+            Transport::Stdio,
             None,
             PacksCheckAccess::Unrestricted,
         );

@@ -503,10 +503,13 @@ parameters do not classify emitted payloads or transport metadata.
 Current pack metadata never substitutes for a missing historical binding.
 
 Queue-derived execution values record the original queue ID, ref, pack ref, item
-ID, and path. Plaintext disclosure requires read and decrypt rights on that
-recorded queue in addition to execution visibility and decrypt authority. Payload
-updates do not change historical origins. Locally supplied queue values may still
-flow through unattributed batches without granting Key or execution API rights.
+ID, and path. Recorded execution credentials need read and decrypt authority on
+both the surviving item and its recorded parent queue, in addition to execution
+visibility and decrypt authority. Payload updates do not change historical
+origins. Accepted input receipts retain their original buffers and purpose
+authority through independent source retention. Locally supplied queue values
+may still flow through unattributed batches without granting Key or execution
+API rights.
 
 Schema definitions are non-sensitive metadata available to any authenticated
 caller. Type visibility governs pack references, not schema inspection or Key

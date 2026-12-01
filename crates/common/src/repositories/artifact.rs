@@ -1006,7 +1006,7 @@ fn push_artifact_read_predicate<'a>(
     artifact_alias: &str,
 ) {
     query.push("(");
-    push_artifact_grants_predicate(query, read_ctx, artifact_alias, true);
+    push_scoped_artifact_grants_predicate(query, read_ctx, artifact_alias);
     query.push(" OR ");
     query.push("(");
     query.push("EXISTS (SELECT 1 FROM artifact_version av_link WHERE av_link.artifact = ");
@@ -1043,7 +1043,7 @@ fn push_owner_path_read_predicate<'a>(
     query
         .push(artifact_alias)
         .push(".visibility = 'private' AND (");
-    push_artifact_grants_predicate(query, read_ctx, artifact_alias, true);
+    push_scoped_artifact_grants_predicate(query, read_ctx, artifact_alias);
     query.push(" OR (");
     query.push(artifact_alias).push(".scope = 'identity' AND ");
     query.push(artifact_alias).push(".owner = ");
@@ -1076,11 +1076,10 @@ fn can_apply_artifact_grant(grant: &Grant) -> bool {
         && constraints.encrypted.is_none()
 }
 
-fn push_artifact_grants_predicate<'a>(
+fn push_scoped_artifact_grants_predicate<'a>(
     query: &mut QueryBuilder<'a, Postgres>,
     read_ctx: &ArtifactReadContext,
     artifact_alias: &str,
-    require_constraints: bool,
 ) {
     let grants: Vec<&Grant> = read_ctx
         .grants
@@ -1089,7 +1088,7 @@ fn push_artifact_grants_predicate<'a>(
             grant.resource == Resource::Artifacts
                 && grant.actions.contains(&Action::Read)
                 && grant_attributes_match(grant, &read_ctx.identity_attributes)
-                && (!require_constraints || grant.constraints.is_some())
+                && grant.has_artifact_scope()
         })
         .collect();
 
@@ -1540,7 +1539,7 @@ fn push_artifact_version_read_predicate<'a>(
     version_alias: &str,
 ) {
     query.push("(");
-    push_artifact_grants_predicate(query, read_ctx, artifact_alias, true);
+    push_scoped_artifact_grants_predicate(query, read_ctx, artifact_alias);
     query.push(" OR ");
     query.push("(");
     query.push("EXISTS (SELECT 1 FROM artifact_version av_link WHERE av_link.artifact = ");
@@ -2818,10 +2817,11 @@ impl ArtifactVersionRepository {
             .map_err(Into::into)
     }
 
-    /// Find all file-backed versions for artifacts owned by a specific scope/owner.
+    /// Find staged files for artifacts owned by a specific scope/owner.
     /// Used by standalone sensor agents to copy locally staged sensor artifacts
     /// back to the API-accessible artifact transport when a sensor process exits.
-    pub async fn find_file_versions_by_scope_and_owner<'e, E>(
+    /// Runtime logs use their own append and seal protocol.
+    pub async fn find_staged_files_by_scope_and_owner<'e, E>(
         executor: E,
         scope: OwnerType,
         owner: &str,
@@ -2835,7 +2835,8 @@ impl ArtifactVersionRepository {
              JOIN artifact a ON a.id = av.artifact \
              WHERE av.file_path IS NOT NULL \
                AND a.scope = $1 \
-               AND a.owner = $2",
+               AND a.owner = $2 \
+               AND a.classification <> 'runtime_log'",
             Self::select_columns_with_alias("av")
         );
         sqlx::query_as::<_, ArtifactVersion>(&query)

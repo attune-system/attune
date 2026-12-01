@@ -3684,6 +3684,134 @@ async fn delegated_fixture_execution(
 }
 
 #[tokio::test]
+async fn delegated_workflow_restore_requires_live_key_and_active_owner() {
+    use attune_common::repositories::{
+        delegated_execution::DelegatedExecutionRepository as Delegated,
+        key::{CreateKeyInput, KeyRepository},
+    };
+    use attune_common::secret_values::{
+        prepare_secret_values, redaction_marker, SecretValueInput, ENTITY_EXECUTION_CONFIG,
+    };
+    let (db, snapshot, _, owner) = fixture().await;
+    let key = KeyRepository::create(
+        &db,
+        CreateKeyInput {
+            local_ref: "workflow_input".into(),
+            owner_type: attune_common::models::OwnerType::System,
+            owner_identity: None,
+            owner_pack: None,
+            owner_pack_ref: None,
+            owner_action: None,
+            owner_action_ref: None,
+            owner_sensor: None,
+            owner_sensor_ref: None,
+            name: "Workflow input".into(),
+            encrypted: false,
+            encryption_key_hash: None,
+            value: json!("fixture"),
+        },
+    )
+    .await
+    .unwrap();
+    assign_input_grants(
+        &db,
+        owner,
+        "workflow_restore",
+        json!([
+            {"resource":"keys","actions":["read"],"constraints":{"refs":[key.r#ref]}}
+        ]),
+    )
+    .await;
+
+    let encryption_key = "owned-workflow-restore-fixture-only";
+    let config = json!({"input":redaction_marker()});
+    let mut tx = db.begin().await.unwrap();
+    let execution = delegated_fixture_execution(&mut tx, &snapshot, owner, vec![], None).await;
+    Delegated::select(&mut tx, execution.id, None)
+        .await
+        .unwrap();
+    let provenance = attune_common::secret_provenance::SecretProvenance::key(
+        attune_common::key_access::key_origin(&key),
+    );
+    let fields = prepare_secret_values(
+        vec![SecretValueInput {
+            json_path: "/input".into(),
+            value: key.value.clone(),
+            source_kind: "provenance".into(),
+            source_ref: Some(serde_json::to_string(&provenance).unwrap()),
+        }],
+        encryption_key,
+    )
+    .unwrap();
+    ExecutionRepository::initialize_config_with_conn(
+        &mut tx,
+        execution.id,
+        None,
+        &snapshot,
+        Some(config.clone()),
+        &fields,
+    )
+    .await
+    .unwrap();
+    let (restored, _) = Delegated::restore_workflow_value(
+        &mut tx,
+        execution.id,
+        ENTITY_EXECUTION_CONFIG,
+        execution.id,
+        config.clone(),
+        Some(encryption_key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored["input"], key.value);
+    tx.commit().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    <KeyRepository as attune_common::repositories::Delete>::delete(&mut *tx, key.id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Delegated::restore_workflow_value(
+            &mut tx,
+            execution.id,
+            ENTITY_EXECUTION_CONFIG,
+            execution.id,
+            config.clone(),
+            Some(encryption_key)
+        )
+        .await,
+        Err(attune_common::Error::PermissionDenied(_))
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    attune_common::repositories::identity::IdentityRepository::update(
+        &mut *tx,
+        owner,
+        attune_common::repositories::identity::UpdateIdentityInput {
+            frozen: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        Delegated::restore_workflow_value(
+            &mut tx,
+            execution.id,
+            ENTITY_EXECUTION_CONFIG,
+            execution.id,
+            config,
+            Some(encryption_key)
+        )
+        .await,
+        Err(attune_common::Error::PermissionDenied(_))
+    ));
+    tx.rollback().await.unwrap();
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn delegated_authority_is_explicit_immutable_and_attempt_fenced() {
     attune_common::auth::crypto_provider::install();
     use attune_common::{

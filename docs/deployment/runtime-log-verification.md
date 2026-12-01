@@ -21,6 +21,11 @@ deployment without a writable shared volume, set `artifacts.transport: api` on
 workers and configure every API replica with the same S3 or GCS bucket and
 prefix.
 
+The database-connected sensor service uses the sensor's current workload
+credential to append and seal its log segments and upload its staged files.
+Ordinary Worker credentials can publish files allocated to an execution assigned
+to that worker. Artifact reads use identity, execution, or sensor authorization.
+
 S3 buckets must have versioning enabled. Attune records each returned version ID
 and pins later reads and deletes to that version. API replicas may use separate
 provider clients, but they must use the same bucket, prefix, credentials policy,

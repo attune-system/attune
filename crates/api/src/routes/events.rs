@@ -670,7 +670,11 @@ pub async fn list_events(
     ) = if let Some(ref grants) = grants {
         let global_event_read =
             has_unconstrained_resource_action(grants, Resource::Events, RbacAction::Read);
-        let visibility = event_visibility_filter_from_grants(grants, include_public_trigger_scope);
+        let visibility = event_visibility_filter_from_grants(
+            grants,
+            RbacAction::Read,
+            include_public_trigger_scope,
+        );
         let include_execution_context = global_event_read
             && has_unconstrained_resource_action(grants, Resource::Executions, RbacAction::Read);
         (
@@ -808,19 +812,10 @@ pub async fn get_event(
     } else {
         None
     };
-    let mut event_visibility_cache: Option<bool> = None;
     let include_public_trigger_scope =
         allows_public_trigger_event_read_without_resource_grant(&user, RbacAction::Read);
 
-    authorize_event_access(
-        &state,
-        &user,
-        &event,
-        RbacAction::Read,
-        grants.as_deref(),
-        &mut event_visibility_cache,
-    )
-    .await?;
+    authorize_event_access(&state, &user, &event, RbacAction::Read, grants.as_deref()).await?;
     let (rule_read_scope, trigger_read_scope, global_event_read) = if let Some(ref grants) = grants
     {
         (
@@ -856,7 +851,6 @@ pub async fn get_event(
             &event,
             RbacAction::Decrypt,
             grants.as_deref(),
-            &mut event_visibility_cache,
         )
         .await?;
         let mut paths = redacted_paths(&event.payload.clone().unwrap_or(serde_json::Value::Null))
@@ -1058,7 +1052,7 @@ pub async fn list_enforcements(
     ) = if let Some(ref grants) = grants {
         let global_enforcement_read =
             has_unconstrained_resource_action(grants, Resource::Enforcements, RbacAction::Read);
-        let visibility = enforcement_visibility_filter_from_grants(grants);
+        let visibility = enforcement_visibility_filter_from_grants(grants, RbacAction::Read);
         let trigger_scope =
             build_visibility_read_scope(grants, Resource::Triggers, RbacAction::Read, false);
         let include_execution_context = global_enforcement_read
@@ -1228,11 +1222,14 @@ fn allows_public_trigger_event_read_without_resource_grant(
     user.claims.token_type == TokenType::Access && action == RbacAction::Read
 }
 
-pub(crate) fn event_visibility_filter_from_grants(
+fn event_visibility_filter_from_grants(
     grants: &[Grant],
+    action: RbacAction,
     include_public_trigger_scope: bool,
 ) -> EventVisibilityFilter {
     EventVisibilityFilter {
+        event_scope: resource_action_grant_exists(grants, Resource::Events, action)
+            .then(|| build_visibility_read_scope(grants, Resource::Events, action, false)),
         rule_scope: build_visibility_read_scope(grants, Resource::Rules, RbacAction::Read, false),
         trigger_scope: build_visibility_read_scope(
             grants,
@@ -1243,8 +1240,13 @@ pub(crate) fn event_visibility_filter_from_grants(
     }
 }
 
-fn enforcement_visibility_filter_from_grants(grants: &[Grant]) -> EnforcementVisibilityFilter {
+fn enforcement_visibility_filter_from_grants(
+    grants: &[Grant],
+    action: RbacAction,
+) -> EnforcementVisibilityFilter {
     EnforcementVisibilityFilter {
+        enforcement_scope: resource_action_grant_exists(grants, Resource::Enforcements, action)
+            .then(|| build_visibility_read_scope(grants, Resource::Enforcements, action, false)),
         rule_scope: build_visibility_read_scope(grants, Resource::Rules, RbacAction::Read, false),
     }
 }
@@ -1415,13 +1417,12 @@ fn apply_enforcement_response_visibility(
     }
 }
 
-pub(crate) async fn authorize_event_access(
+async fn authorize_event_access(
     state: &Arc<AppState>,
     user: &AuthenticatedUser,
     event: &attune_common::models::event::Event,
     action: RbacAction,
     grants: Option<&[Grant]>,
-    visibility_cache: &mut Option<bool>,
 ) -> Result<(), ApiError> {
     let Some(grants) = grants else {
         return Ok(());
@@ -1430,27 +1431,10 @@ pub(crate) async fn authorize_event_access(
     let Some(filter) = event_action_visibility_filter(user, grants, action)? else {
         return Ok(());
     };
-    let visible = match *visibility_cache {
-        Some(visible) => visible,
-        None => {
-            let result = EventRepository::search(
-                &state.db,
-                &EventSearchFilters {
-                    id: Some(event.id),
-                    include_total: false,
-                    limit: 1,
-                    offset: 0,
-                    visibility: Some(filter),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            let visible = !result.rows.is_empty();
-            *visibility_cache = Some(visible);
-            visible
-        }
-    };
-    if !visible {
+    if EventRepository::visible_identities(&state.db, &[(event.id, event.created)], &filter)
+        .await?
+        .is_empty()
+    {
         return Err(ApiError::Forbidden(
             "Insufficient permissions: events visibility".into(),
         ));
@@ -1478,6 +1462,7 @@ pub(crate) fn event_action_visibility_filter(
 
     Ok(Some(event_visibility_filter_from_grants(
         grants,
+        action,
         allow_public_trigger_read,
     )))
 }
@@ -1580,15 +1565,12 @@ pub async fn get_enforcement(
     } else {
         None
     };
-    let mut enforcement_visibility_cache: Option<bool> = None;
-
     authorize_enforcement_access(
         &state,
         &user,
         &enforcement,
         RbacAction::Read,
         grants.as_deref(),
-        &mut enforcement_visibility_cache,
     )
     .await?;
     let (rule_read_scope, trigger_read_scope, global_enforcement_read, include_execution_context) =
@@ -1628,7 +1610,6 @@ pub async fn get_enforcement(
             &enforcement,
             RbacAction::Decrypt,
             grants.as_deref(),
-            &mut enforcement_visibility_cache,
         )
         .await?;
         redacted_paths(
@@ -1710,7 +1691,6 @@ async fn authorize_enforcement_access(
     enforcement: &attune_common::models::event::Enforcement,
     action: RbacAction,
     grants: Option<&[Grant]>,
-    visibility_cache: &mut Option<bool>,
 ) -> Result<(), ApiError> {
     let Some(grants) = grants else {
         return Ok(());
@@ -1735,27 +1715,13 @@ async fn authorize_enforcement_access(
         return Ok(());
     }
 
-    // The rule visibility predicate below does not depend on `action`, so it
-    // is computed at most once per enforcement per request and reused across
-    // the Read/Decrypt checks instead of re-running the same search query.
-    let visible = match *visibility_cache {
-        Some(visible) => visible,
-        None => {
-            let filters = EnforcementSearchFilters {
-                id: Some(enforcement.id),
-                include_total: false,
-                limit: 1,
-                offset: 0,
-                visibility: Some(enforcement_visibility_filter_from_grants(grants)),
-                ..Default::default()
-            };
-            let result = EnforcementRepository::search(&state.db, &filters).await?;
-            let visible = !result.rows.is_empty();
-            *visibility_cache = Some(visible);
-            visible
-        }
-    };
-    if !visible {
+    if !EnforcementRepository::is_visible(
+        &state.db,
+        enforcement.id,
+        &enforcement_visibility_filter_from_grants(grants, action),
+    )
+    .await?
+    {
         return Err(ApiError::Forbidden(
             "Insufficient permissions: enforcements visibility".to_string(),
         ));

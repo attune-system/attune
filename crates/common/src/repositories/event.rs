@@ -155,12 +155,16 @@ pub struct VisibilityReadScope {
 
 #[derive(Debug, Clone, Default)]
 pub struct EventVisibilityFilter {
+    /// When present, direct event selectors must also match the derived-visible row.
+    pub event_scope: Option<VisibilityReadScope>,
     pub rule_scope: VisibilityReadScope,
     pub trigger_scope: VisibilityReadScope,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct EnforcementVisibilityFilter {
+    /// When present, direct enforcement selectors must also match the rule-visible row.
+    pub enforcement_scope: Option<VisibilityReadScope>,
     pub rule_scope: VisibilityReadScope,
 }
 
@@ -261,13 +265,28 @@ pub(crate) fn push_visibility_scope_predicate(
 fn push_event_visibility_predicate(
     qb: &mut QueryBuilder<'_, Postgres>,
     visibility: &EventVisibilityFilter,
-    exact_identity: bool,
 ) {
-    let enforcement_link = if exact_identity {
-        "ea.event = event.id AND (ea.event_created IS NULL OR ea.event_created = event.created)"
-    } else {
-        "ea.event = event.id"
-    };
+    if let Some(scope) = &visibility.event_scope {
+        push_visibility_scope_predicate(
+            qb,
+            scope,
+            "event.id",
+            "event.trigger_ref",
+            "(SELECT t.pack_ref FROM trigger t WHERE t.id = event.trigger AND t.ref = event.trigger_ref)",
+            &format!(
+                "(SELECT {} FROM trigger t WHERE t.id = event.trigger AND t.ref = event.trigger_ref)",
+                super::iam_ownership::component_pack("t")
+            ),
+            None,
+        );
+        qb.push(" AND ");
+    }
+    // Legacy ID-only links are ambiguous if more than one partition row
+    // survives. Qualified links always refer to the exact event timestamp.
+    qb.push("NOT (EXISTS(SELECT 1 FROM enforcement ea WHERE ea.event=event.id AND ea.event_created IS NULL) \
+        AND (SELECT count(*) FROM (SELECT 1 FROM event twin WHERE twin.id=event.id LIMIT 2) twins)>1) AND ");
+    let enforcement_link =
+        "ea.event = event.id AND (ea.event_created IS NULL OR ea.event_created = event.created)";
     qb.push("(")
         .push("EXISTS (")
         .push("SELECT 1 FROM enforcement ea ")
@@ -308,6 +327,21 @@ fn push_enforcement_visibility_predicate(
     qb: &mut QueryBuilder<'_, Postgres>,
     visibility: &EnforcementVisibilityFilter,
 ) {
+    if let Some(scope) = &visibility.enforcement_scope {
+        push_visibility_scope_predicate(
+            qb,
+            scope,
+            "enforcement.id",
+            "enforcement.rule_ref",
+            "(SELECT r.pack_ref FROM rule r WHERE r.id = enforcement.rule AND r.ref = enforcement.rule_ref)",
+            &format!(
+                "(SELECT {} FROM rule r WHERE r.id = enforcement.rule AND r.ref = enforcement.rule_ref)",
+                super::iam_ownership::component_pack("r")
+            ),
+            None,
+        );
+        qb.push(" AND ");
+    }
     qb.push("EXISTS (")
         .push("SELECT 1 FROM rule r ")
         .push("WHERE r.id = enforcement.rule AND ");
@@ -499,25 +533,6 @@ impl EventRepository {
             .map_err(Into::into)
     }
 
-    pub async fn visible_ids<'e, E>(
-        executor: E,
-        ids: &[Id],
-        visibility: &EventVisibilityFilter,
-    ) -> Result<Vec<Id>>
-    where
-        E: Executor<'e, Database = Postgres> + 'e,
-    {
-        let mut query =
-            QueryBuilder::<Postgres>::new("SELECT DISTINCT id FROM event WHERE id = ANY(");
-        query.push_bind(ids.to_vec()).push(") AND ");
-        push_event_visibility_predicate(&mut query, visibility, false);
-        query
-            .build_query_scalar()
-            .fetch_all(executor)
-            .await
-            .map_err(Into::into)
-    }
-
     /// Retain exact event identities when applying ordinary endpoint visibility.
     /// A visible partition twin must not authorize a different physical event.
     pub async fn visible_identities<'e, E>(
@@ -539,11 +554,7 @@ impl EventRepository {
             .push("::BIGINT[],")
             .push_bind(identities.iter().map(|(_, created)| *created).collect::<Vec<_>>())
             .push("::TIMESTAMPTZ[]) q(id,created) ON event.id=q.id AND event.created=q.created WHERE ");
-        // Only legacy links can be ambiguous between surviving partition twins.
-        // Qualified links match their recorded timestamp even after retention.
-        query.push("NOT (EXISTS(SELECT 1 FROM enforcement ea WHERE ea.event=event.id AND ea.event_created IS NULL) \
-            AND (SELECT count(*) FROM (SELECT 1 FROM event twin WHERE twin.id=event.id LIMIT 2) twins)>1) AND ");
-        push_event_visibility_predicate(&mut query, visibility, true);
+        push_event_visibility_predicate(&mut query, visibility);
         query
             .build_query_as()
             .fetch_all(executor)
@@ -765,8 +776,8 @@ impl EventRepository {
                 qb.push(" AND ");
                 count_qb.push(" AND ");
             }
-            push_event_visibility_predicate(&mut qb, visibility, false);
-            push_event_visibility_predicate(&mut count_qb, visibility, false);
+            push_event_visibility_predicate(&mut qb, visibility);
+            push_event_visibility_predicate(&mut count_qb, visibility);
         }
 
         // Suppress unused-assignment warning from the macro's last expansion.

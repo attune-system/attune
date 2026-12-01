@@ -1459,7 +1459,137 @@ async fn wait_for_rule_request(ctx: &TestContext, blocker: i32) -> Result<()> {
             if waiting { return Ok::<_, sqlx::Error>(()); }
             tokio::task::yield_now().await;
         }
-    }).await.map_err(|_| format!("Rule PUT did not wait on owned backend {blocker}"))??;
+    }).await.map_err(|_| format!("Request did not wait on owned backend {blocker}"))??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn action_visibility_update_checks_rule_committed_while_waiting() -> Result<()> {
+    use attune_common::repositories::{
+        action::ActionRepository, pack::PackRepository, schema_type::SchemaTypeRepository, FindById,
+    };
+    use axum::{body::Body, http::Request};
+
+    let ctx = TestContext::new_without_authorization_metadata_cache()
+        .await?
+        .with_auth()
+        .await?;
+    assign_rule_update(&ctx, ctx.user.as_ref().unwrap().id, "test.action_visibility_writer", json!([
+        {"resource":"actions","actions":["update"],"constraints":{"refs":["rule_visibility_target.run"]}}
+    ])).await?;
+    let (rule_ref, _) = seed_rule_and_identity(&ctx, "visibility_race").await?;
+    let rule = RuleRepository::get_by_ref(&ctx.pool, &rule_ref).await?;
+    let pack = create_test_pack(&ctx.pool, "rule_visibility_target").await?;
+    let action = create_test_action(
+        &ctx.pool,
+        pack.id,
+        &pack.r#ref,
+        "rule_visibility_target.run",
+    )
+    .await?;
+
+    let mut reference_writer = ctx.pool.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut reference_writer).await?;
+    PackRepository::acquire_mutation_lock(&mut reference_writer, &pack.r#ref).await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reference_writer)
+        .await?;
+    let app = ctx.app.clone();
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/v1/actions/{}", action.r#ref))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", ctx.token().unwrap()))
+        .body(Body::from(r#"{"reference_visibility":"private"}"#))?;
+    let mut requests = tokio::task::JoinSet::new();
+    requests.spawn(async move { app.oneshot(request).await.unwrap().status() });
+    let reference_committed: Result<()> = async {
+        wait_for_rule_request(&ctx, pid).await?;
+        RuleRepository::update(
+            &mut *reference_writer,
+            rule.id,
+            UpdateRuleInput {
+                action: Some(action.id),
+                action_ref: Some(action.r#ref.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        reference_writer.commit().await?;
+        Ok(())
+    }
+    .await;
+    if reference_committed.is_err() {
+        requests.abort_all();
+    }
+    let joined = tokio::time::timeout(Duration::from_secs(20), requests.join_next()).await;
+    if joined.is_err() {
+        requests.abort_all();
+        while requests.join_next().await.is_some() {}
+    }
+    let current = ActionRepository::get_by_id(&ctx.pool, action.id).await;
+    ctx.cleanup().await?;
+    reference_committed?;
+    assert_eq!(
+        joined?.ok_or("Action PUT task disappeared")??,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(current?.reference_visibility, action.reference_visibility);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rule_action_rebind_takes_the_target_pack_mutation_lock() -> Result<()> {
+    use attune_common::repositories::pack::PackRepository;
+    use axum::{body::Body, http::Request};
+
+    let ctx = TestContext::new_without_authorization_metadata_cache()
+        .await?
+        .with_auth()
+        .await?;
+    let (rule_ref, _) = seed_rule_and_identity(&ctx, "visibility_pack_lock").await?;
+    assign_rule_update(&ctx, ctx.user.as_ref().unwrap().id, "test.rule_reference_writer", json!([
+        {"resource":"rules","actions":["update"],"constraints":{"refs":[rule_ref]}},
+        {"resource":"actions","actions":["execute"],"constraints":{"refs":["rule_visibility_target.run"]}}
+    ])).await?;
+    let pack = create_test_pack(&ctx.pool, "rule_visibility_target").await?;
+    let action = create_test_action(
+        &ctx.pool,
+        pack.id,
+        &pack.r#ref,
+        "rule_visibility_target.run",
+    )
+    .await?;
+    let mut blocker = ctx.pool.begin().await?;
+    PackRepository::acquire_mutation_lock(&mut blocker, &pack.r#ref).await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    let app = ctx.app.clone();
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/v1/rules/{rule_ref}"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", ctx.token().unwrap()))
+        .body(Body::from(json!({"action_ref":action.r#ref}).to_string()))?;
+    let mut requests = tokio::task::JoinSet::new();
+    requests.spawn(async move { app.oneshot(request).await.unwrap().status() });
+    let waited = wait_for_rule_request(&ctx, pid).await;
+    let rollback = blocker.rollback().await;
+    if waited.is_err() || rollback.is_err() {
+        requests.abort_all();
+    }
+    let joined = tokio::time::timeout(Duration::from_secs(20), requests.join_next()).await;
+    if joined.is_err() {
+        requests.abort_all();
+        while requests.join_next().await.is_some() {}
+    }
+    let current = RuleRepository::get_by_ref(&ctx.pool, &rule_ref).await;
+    ctx.cleanup().await?;
+    waited?;
+    rollback?;
+    assert_eq!(joined?.ok_or("Rule PUT task disappeared")??, StatusCode::OK);
+    assert_eq!(current?.action, Some(action.id));
     Ok(())
 }
 

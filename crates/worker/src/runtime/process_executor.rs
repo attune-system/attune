@@ -544,7 +544,7 @@ pub async fn execute_streaming_recipe(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_streaming_with_ownership(
+pub(super) async fn execute_streaming_with_ownership(
     mut cmd: Command,
     _secrets: &HashMap<String, serde_json::Value>,
     parameters_stdin: Option<&str>,
@@ -1088,11 +1088,14 @@ pub(crate) async fn run_command_output_owned(
     configure_child_process(&mut command)?;
     command
         .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let child = command.spawn()?;
     #[cfg(unix)]
     let mut process_group_guard = KillProcessGroupOnDrop(child.id());
+    #[cfg(windows)]
+    let _process_tree = WindowsProcessTree::assign(&child)?;
 
     let output = child.wait_with_output().await;
     #[cfg(unix)]

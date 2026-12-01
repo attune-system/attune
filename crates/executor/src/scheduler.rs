@@ -168,22 +168,17 @@ fn cache_iteration_authorization_context(
 
 fn standard_cache_read_allowed(
     has_standard: bool,
-    task_action_ref: &str,
-    workflow_action_ref: &str,
-    owner_type: OwnerType,
-    owner_ref: Option<&str>,
+    permitted_owners: impl IntoIterator<Item = (i64, i64)>,
+    owner: &CacheOwnerScope,
 ) -> bool {
     has_standard
-        && match (owner_type, owner_ref) {
-            (OwnerType::Action, Some(reference)) => {
-                reference == task_action_ref || reference == workflow_action_ref
-            }
-            (OwnerType::Pack, Some(reference)) => [task_action_ref, workflow_action_ref]
-                .iter()
-                .filter_map(|action_ref| action_ref.split_once('.').map(|(pack, _)| pack))
-                .any(|pack| pack == reference),
-            _ => false,
-        }
+        && permitted_owners
+            .into_iter()
+            .any(|(action, pack)| match owner.owner_type {
+                OwnerType::Action => owner.owner_action == Some(action),
+                OwnerType::Pack => owner.owner_pack == Some(pack),
+                _ => false,
+            })
 }
 
 fn named_cache_permission_refs_are_delegated(requested: &[String], delegated: &[String]) -> bool {
@@ -3007,25 +3002,9 @@ impl ExecutionScheduler {
                 transaction.commit().await?;
                 return Ok(restored);
             }
-            let secrets = ExecutionSecretValueRepository::find_stored_by_entity(
-                &mut *transaction,
-                entity_type,
-                entity_id,
-            )
-            .await?;
-            if secrets.is_empty() {
-                transaction.commit().await?;
-                return Ok(redacted_value);
-            }
-
-            let encryption_key = encryption_key.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Cannot restore secret {} {} without security.encryption_key",
-                    entity_type,
-                    entity_id
-                )
-            })?;
-            let restored = restore_secret_values(redacted_value, &secrets, encryption_key)?;
+            let (restored, _) = attune_common::repositories::delegated_execution::DelegatedExecutionRepository::restore_workflow_value(
+                &mut transaction, consumer, entity_type, entity_id, redacted_value, encryption_key,
+            ).await?;
             transaction.commit().await?;
             Ok(restored)
         })
@@ -3072,37 +3051,40 @@ impl ExecutionScheduler {
             } else {
                 None
             };
-            let mut secrets = ExecutionSecretValueRepository::find_stored_by_entity(
-                &mut *conn,
-                attune_common::secret_values::ENTITY_WORKFLOW_VARIABLES,
-                parent.id,
-            )
-            .await?;
-            secrets.retain(|secret| {
-                variables
-                    .pointer(&secret.json_path)
-                    .is_some_and(attune_common::secret_values::is_redaction_marker)
-            });
-            if secrets.is_empty() {
-                if let Some(prepared) = &prepared {
+            let entity_type = attune_common::secret_values::ENTITY_WORKFLOW_VARIABLES;
+            let (restored, secrets) = if let Some(prepared) = &prepared {
+                let mut secrets = ExecutionSecretValueRepository::find_stored_by_entity(
+                    &mut *conn,
+                    entity_type,
+                    parent.id,
+                )
+                .await?;
+                secrets.retain(|secret| {
+                    variables
+                        .pointer(&secret.json_path)
+                        .is_some_and(attune_common::secret_values::is_redaction_marker)
+                });
+                if secrets.is_empty() {
                     prepared.ensure_fresh_on(conn).await?;
+                    return Ok((variables.clone(), Vec::new()));
                 }
-                return Ok((variables.clone(), Vec::new()));
-            }
-            let key = encryption_key
-                .ok_or_else(|| anyhow::anyhow!("Workflow variable decryption is not configured"))?;
-            let restored = if let Some(prepared) = &prepared {
-                prepared
+                let restored = prepared
                     .restore_prepared(
                         conn,
-                        attune_common::secret_values::ENTITY_WORKFLOW_VARIABLES,
+                        entity_type,
                         parent.id,
                         variables.clone(),
-                        Some(key),
+                        encryption_key,
                     )
-                    .await?
+                    .await?;
+                (restored, secrets)
             } else {
-                restore_secret_values(variables.clone(), &secrets, key)?
+                let mut transaction = sqlx::Connection::begin(conn).await?;
+                let restored = attune_common::repositories::delegated_execution::DelegatedExecutionRepository::restore_workflow_value(
+                    &mut transaction, parent.id, entity_type, parent.id, variables.clone(), encryption_key,
+                ).await?;
+                transaction.commit().await?;
+                restored
             };
             let sources = secrets
                 .into_iter()
@@ -3577,17 +3559,20 @@ impl ExecutionScheduler {
         conn: &mut PgConnection,
         parent_execution: &Execution,
         task_action: &Action,
-        owner_type: OwnerType,
+        owner: &CacheOwnerScope,
         owner_ref: Option<&str>,
         namespace: &str,
         refs: &[String],
     ) -> CacheIterationInitializationResult<()> {
-        let identity_id =
-            parent_execution
-                .executor
-                .ok_or(CacheIterationInitializationError::Logical(
-                    CacheIterationInitializationFailure::NotAuthorized,
-                ))?;
+        let selection = attune_common::repositories::delegated_execution::DelegatedExecutionRepository::validate(conn, parent_execution.id).await.map_err(|error| match error {
+            attune_common::Error::PermissionDenied(_) | attune_common::Error::AuthenticationFailed(_) => CacheIterationInitializationError::Logical(CacheIterationInitializationFailure::NotAuthorized),
+            other => CacheIterationInitializationError::infrastructure(other),
+        })?;
+        let identity_id = selection
+            .owner
+            .ok_or(CacheIterationInitializationError::Logical(
+                CacheIterationInitializationFailure::NotAuthorized,
+            ))?;
         let identity = IdentityRepository::find_by_id_for_share(&mut *conn, identity_id)
             .await
             .map_err(CacheIterationInitializationError::infrastructure)?
@@ -3640,7 +3625,7 @@ impl ExecutionScheduler {
         let context = cache_iteration_authorization_context(
             identity_id,
             identity.attributes,
-            owner_type,
+            owner.owner_type,
             owner_ref,
             namespace,
         );
@@ -3652,10 +3637,15 @@ impl ExecutionScheduler {
             refs.iter().any(|reference| {
                 reference == attune_common::auth::jwt::STANDARD_EXECUTION_ACCESS_REF
             }),
-            &task_action.r#ref,
-            &parent_execution.action_ref,
-            owner_type,
-            owner_ref,
+            std::iter::once(task_action)
+                .chain(
+                    parent_execution
+                        .executable_snapshot
+                        .as_ref()
+                        .map(|snapshot| &snapshot.executable.action),
+                )
+                .map(|action| (action.id, action.pack)),
+            owner,
         );
 
         if named_allowed || standard_allowed {
@@ -5529,8 +5519,8 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             Self::authorize_cache_iteration_read(
                 conn,
                 parent_execution,
-                task_action,
-                owner_scope.owner_type,
+                &task_snapshot.executable.action,
+                &owner_scope,
                 owner_ref.as_deref(),
                 &namespace_name,
                 &permission_set_refs,
@@ -14251,40 +14241,36 @@ true,
 
     #[test]
     fn standard_cache_read_is_scoped_and_fail_closed() {
+        let pinned_actions_and_packs = [(10, 1), (20, 2)];
         assert!(standard_cache_read_allowed(
             true,
-            "child.process",
-            "workflow.run",
-            OwnerType::Pack,
-            Some("child"),
+            pinned_actions_and_packs,
+            &CacheOwnerScope::pack(1, Some("child".into())),
         ));
         assert!(standard_cache_read_allowed(
             true,
-            "child.process",
-            "workflow.run",
-            OwnerType::Action,
-            Some("workflow.run"),
+            pinned_actions_and_packs,
+            &CacheOwnerScope::action(20, Some("workflow.run".into())),
         ));
         assert!(!standard_cache_read_allowed(
             true,
-            "child.process",
-            "workflow.run",
-            OwnerType::Pack,
-            Some("other"),
+            pinned_actions_and_packs,
+            &CacheOwnerScope::pack(3, Some("child".into())),
+        ));
+        assert!(!standard_cache_read_allowed(
+            true,
+            pinned_actions_and_packs,
+            &CacheOwnerScope::action(30, Some("workflow.run".into())),
         ));
         assert!(!standard_cache_read_allowed(
             false,
-            "child.process",
-            "workflow.run",
-            OwnerType::Action,
-            Some("child.process"),
+            pinned_actions_and_packs,
+            &CacheOwnerScope::action(10, Some("child.process".into())),
         ));
         assert!(!standard_cache_read_allowed(
             true,
-            "child.process",
-            "workflow.run",
-            OwnerType::System,
-            None,
+            pinned_actions_and_packs,
+            &CacheOwnerScope::system(),
         ));
     }
 

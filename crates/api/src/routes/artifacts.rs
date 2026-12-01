@@ -237,6 +237,7 @@ pub async fn list_artifacts(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ArtifactQueryParams>,
 ) -> ApiResult<impl IntoResponse> {
+    require_identity_artifact_credential(&user)?;
     query.validate().map_err(ApiError::BadRequest)?;
     let filters = ArtifactSearchFilters {
         scope: query.scope,
@@ -601,6 +602,13 @@ pub async fn update_artifact(
         }
     } else {
         authorize_artifact_action(&state, &user, Action::Update, &artifact).await?;
+        if user.claims.token_type == TokenType::Sensor {
+            authorize_sensor_artifact_owner(
+                &user,
+                request.scope.unwrap_or(artifact.scope),
+                request.owner.as_deref().unwrap_or(&artifact.owner),
+            )?;
+        }
     }
     if let Some(visibility) = request.visibility {
         validate_runtime_log_visibility(artifact.classification, visibility)?;
@@ -635,13 +643,12 @@ pub async fn update_artifact(
         }),
     };
 
-    let mut updated = match recorded_tx.as_mut() {
+    let updated = match recorded_tx.as_mut() {
         Some(tx) => ArtifactRepository::update(&mut **tx, id, input).await?,
         None => ArtifactRepository::update(&state.db, id, input).await?,
     };
     if let Some(tx) = recorded_tx {
         tx.commit().await?;
-        crate::recorded_consumers::redact_mutation(&mut updated);
     }
 
     emit_artifact_audit(
@@ -662,7 +669,7 @@ pub async fn update_artifact(
     Ok((
         StatusCode::OK,
         Json(ApiResponse::with_message(
-            ArtifactResponse::from(updated),
+            ArtifactResponse::mutation(updated),
             "Artifact updated successfully",
         )),
     ))
@@ -812,6 +819,7 @@ pub async fn list_artifacts_by_execution(
     Path(execution_id): Path<i64>,
     Query(query): Query<ExecutionArtifactQueryParams>,
 ) -> ApiResult<impl IntoResponse> {
+    require_identity_artifact_credential(&user)?;
     query.validate().map_err(ApiError::BadRequest)?;
     let filters = ArtifactSearchFilters {
         r#type: query.r#type,
@@ -873,19 +881,18 @@ pub async fn append_progress(
         )));
     }
 
-    let mut updated = match recorded_tx.as_mut() {
+    let updated = match recorded_tx.as_mut() {
         Some(tx) => ArtifactRepository::append_progress(&mut **tx, id, &request.entry).await?,
         None => ArtifactRepository::append_progress(&state.db, id, &request.entry).await?,
     };
     if let Some(tx) = recorded_tx {
         tx.commit().await?;
-        crate::recorded_consumers::redact_mutation(&mut updated);
     }
 
     Ok((
         StatusCode::OK,
         Json(ApiResponse::with_message(
-            ArtifactResponse::from(updated),
+            ArtifactResponse::mutation(updated),
             "Progress entry appended",
         )),
     ))
@@ -931,19 +938,18 @@ pub async fn set_artifact_data(
         ));
     }
 
-    let mut updated = match recorded_tx.as_mut() {
+    let updated = match recorded_tx.as_mut() {
         Some(tx) => ArtifactRepository::set_data(&mut **tx, id, &request.data).await?,
         None => ArtifactRepository::set_data(&state.db, id, &request.data).await?,
     };
     if let Some(tx) = recorded_tx {
         tx.commit().await?;
-        crate::recorded_consumers::redact_mutation(&mut updated);
     }
 
     Ok((
         StatusCode::OK,
         Json(ApiResponse::with_message(
-            ArtifactResponse::from(updated),
+            ArtifactResponse::mutation(updated),
             "Artifact data updated",
         )),
     ))
@@ -972,6 +978,7 @@ pub async fn list_versions(
     Path(id): Path<i64>,
     Query(query): Query<ArtifactPageParams>,
 ) -> ApiResult<impl IntoResponse> {
+    require_identity_artifact_credential(&user)?;
     query.validate().map_err(ApiError::BadRequest)?;
     // Invalid browse state is a request error even when the target is absent;
     // reject it before database selection, just like invalid page sizes.
@@ -1165,22 +1172,7 @@ pub async fn create_version_json(
             "Recorded file bodies must use the file upload endpoints".into(),
         ));
     }
-    let execution = if recorded_tx.is_some() {
-        let execution = user
-            .execution_id()
-            .ok_or_else(|| ApiError::Forbidden("Execution attribution unavailable".into()))?;
-        if request
-            .execution
-            .is_some_and(|claimed| claimed != execution)
-        {
-            return Err(ApiError::Forbidden(
-                "Recorded artifact versions cannot impersonate another execution".into(),
-            ));
-        }
-        Some(execution)
-    } else {
-        request.execution
-    };
+    let execution = crate::recorded_files::execution_attribution(&user, request.execution)?;
 
     let input = CreateArtifactVersionInput {
         artifact: id,
@@ -1808,7 +1800,7 @@ fn verified_body_sse(response: axum::response::Response) -> axum::response::Resp
     Sse::new(stream).into_response()
 }
 
-fn authorize_selected_artifact_version<'a>(
+pub(crate) fn authorize_selected_artifact_version<'a>(
     state: &'a Arc<AppState>,
     user: &'a AuthenticatedUser,
     artifact: &'a attune_common::models::artifact::Artifact,
@@ -1868,22 +1860,33 @@ async fn authorize_artifact_delivery_with_receipts(
     if crate::recorded_consumers::is_recorded(user)? || selected.artifact != artifact.id {
         return Err(denied());
     }
-    if user.claims.token_type == TokenType::Access {
-        return crate::artifact_reads::ArtifactReads::authorize_selected_version_with_receipts(
-            state, user, artifact, selected,
-        )
-        .await;
+    match user.claims.token_type {
+        TokenType::Access => {
+            return crate::artifact_reads::ArtifactReads::authorize_selected_version_with_receipts(
+                state, user, artifact, selected,
+            )
+            .await;
+        }
+        TokenType::Execution => {}
+        TokenType::Sensor => {
+            authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner)?
+        }
+        _ => return Err(denied()),
     }
     let guard = if let Some((binding, _)) =
         SensorSchemaRepository::find_log_generation(&state.db, selected.id).await?
     {
-        let sensor_ref = SensorSchemaRepository::find_by_binding_id(&state.db, binding)
-            .await?
-            .ok_or_else(denied)?
-            .0
-            .executable
-            .sensor
-            .r#ref;
+        let sensor_ref = if user.claims.token_type == TokenType::Sensor {
+            user.claims.sensor_ref().map_err(|_| denied())?.to_owned()
+        } else {
+            SensorSchemaRepository::find_by_binding_id(&state.db, binding)
+                .await?
+                .ok_or_else(denied)?
+                .0
+                .executable
+                .sensor
+                .r#ref
+        };
         let receipts = crate::secret_disclosure::authorize_sensor_runtime_log_with_receipts(
             state,
             user,
@@ -1915,6 +1918,14 @@ async fn authorize_artifact_delivery_with_receipts(
         }
     };
     let mut held = guard.lock().await;
+    let sensor_deadline = if user.claims.token_type == TokenType::Sensor {
+        let fence = user.sensor_workload_fence().map_err(|_| denied())?;
+        Some(attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_deadline(
+            held.connection(), fence,
+        ).await?)
+    } else {
+        None
+    };
     let pinned = ArtifactVersionRepository::find_pinned_for_share(held.connection(), selected.id)
         .await?
         .ok_or_else(denied)?;
@@ -1929,6 +1940,9 @@ async fn authorize_artifact_delivery_with_receipts(
                 || pinned.sha256 != selected.sha256
                 || pinned.size_bytes != selected.size_bytes))
     {
+        return Err(denied());
+    }
+    if sensor_deadline.is_some_and(|deadline| deadline <= chrono::Utc::now()) {
         return Err(denied());
     }
     drop(held);
@@ -2723,7 +2737,7 @@ async fn authorize_file_chunk(
     Ok(())
 }
 
-fn guard_selected_log_download<'a>(
+pub(crate) fn guard_selected_log_download<'a>(
     state: &'a Arc<AppState>,
     user: &'a AuthenticatedUser,
     artifact: &'a attune_common::models::artifact::Artifact,
@@ -2946,6 +2960,9 @@ pub async fn upload_version_by_ref(
     mut multipart: Multipart,
 ) -> ApiResult<impl IntoResponse> {
     validate_artifact_ref_request(&artifact_ref)?;
+    if user.claims.token_type != TokenType::Sensor {
+        require_identity_artifact_credential(&user)?;
+    }
     // 50 MB limit
     const MAX_FILE_SIZE: usize = 50 * 1024 * 1024;
 
@@ -3035,13 +3052,15 @@ pub async fn upload_version_by_ref(
     })?;
 
     // Parse execution ID
-    let execution_id: Option<i64> = match &execution {
-        Some(s) if !s.is_empty() => Some(
-            s.parse::<i64>()
-                .map_err(|_| ApiError::BadRequest(format!("Invalid execution ID: '{}'", s)))?,
-        ),
-        _ => user.execution_id(),
-    };
+    let execution_id = crate::recorded_files::execution_attribution(
+        &user,
+        execution
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| ApiError::BadRequest("Invalid execution ID".into()))?,
+    )?;
 
     if crate::recorded_consumers::is_recorded(&user)? {
         let parse_enum = |value: Option<String>| -> ApiResult<Option<serde_json::Value>> {
@@ -3293,7 +3312,7 @@ pub async fn allocate_file_version_by_ref(
             )),
         ));
     }
-    let execution = request.execution.or_else(|| user.execution_id());
+    let execution = crate::recorded_files::execution_attribution(&user, request.execution)?;
 
     // Upsert: find existing artifact or create a new one
     let artifact = match ArtifactRepository::find_by_ref(&state.db, &artifact_ref).await? {
@@ -3653,12 +3672,11 @@ pub(crate) async fn artifact_read_context_for_user(
         // into this human-IAM SQL projection.
         return Ok(None);
     }
-    if !matches!(
-        user.claims.token_type,
-        TokenType::Access | TokenType::Execution
-    ) {
+    if user.claims.token_type == TokenType::Sensor {
+        // Exact sensor selection uses its signed owner and workload fence.
         return Ok(None);
     }
+    require_identity_artifact_credential(user)?;
 
     let identity_id = user
         .identity_id()
@@ -3706,14 +3724,19 @@ async fn authorize_artifact_action(
             "Recorded artifact writes require their effect transaction".into(),
         ));
     }
-    // Sensor / Refresh tokens are not subject to identity-RBAC artifact checks
-    // (they have dedicated scope checks at their entry points).
-    if !matches!(
-        user.claims.token_type,
-        TokenType::Access | TokenType::Execution
-    ) {
-        return Ok(());
+    if user.claims.token_type == TokenType::Sensor {
+        if action == Action::Decrypt
+            || action != Action::Read
+                && (artifact.classification == ArtifactClassification::RuntimeLog
+                    || is_runtime_log_artifact_ref(&artifact.r#ref))
+        {
+            return Err(ApiError::Forbidden(
+                "Sensor runtime logs require their dedicated delivery endpoints".into(),
+            ));
+        }
+        return authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner);
     }
+    require_identity_artifact_credential(user)?;
 
     // Cross-pack write guard for execution tokens (writes only).
     if action != Action::Read {
@@ -3758,15 +3781,10 @@ async fn authorize_artifact_action(
     // permitted paths in order.
     let grants = authz.effective_grants(user).await?;
 
-    // (a) Constrained `artifacts:<action>` grant. Only grants with explicit
-    //     `constraints` count — an unconstrained grant is treated as a
-    //     "public-only" baseline and does not unlock private artifacts.
-    let constrained_match = grants.iter().any(|g| {
-        g.resource == Resource::Artifacts
-            && g.actions.contains(&action)
-            && g.constraints.is_some()
-            && g.allows(Resource::Artifacts, action, &ctx)
-    });
+    // (a) A matching `artifacts:<action>` grant with an artifact target selector.
+    let constrained_match = grants
+        .iter()
+        .any(|g| g.has_artifact_scope() && g.allows(Resource::Artifacts, action, &ctx));
     if constrained_match {
         return Ok(());
     }
@@ -3810,12 +3828,15 @@ async fn authorize_artifact_create(
     owner: &str,
     visibility: ArtifactVisibility,
 ) -> Result<(), ApiError> {
-    if !matches!(
-        user.claims.token_type,
-        TokenType::Access | TokenType::Execution
-    ) {
-        return Ok(());
+    if user.claims.token_type == TokenType::Sensor {
+        if is_runtime_log_artifact_ref(artifact_ref) {
+            return Err(ApiError::Forbidden(
+                "Sensor runtime logs require their dedicated delivery endpoints".into(),
+            ));
+        }
+        return authorize_sensor_artifact_owner(user, scope, owner);
     }
+    require_identity_artifact_credential(user)?;
 
     // Execution-token cross-pack guard for new artifacts. Standard access can
     // create artifacts scoped to the executing action/pack or workflow
@@ -3891,12 +3912,9 @@ async fn authorize_artifact_create(
     // Private artifact creation: same constrained-grant rule as reads.
     let grants = authz.effective_grants(user).await?;
 
-    let constrained_match = grants.iter().any(|g| {
-        g.resource == Resource::Artifacts
-            && g.actions.contains(&Action::Create)
-            && g.constraints.is_some()
-            && g.allows(Resource::Artifacts, Action::Create, &ctx)
-    });
+    let constrained_match = grants
+        .iter()
+        .any(|g| g.has_artifact_scope() && g.allows(Resource::Artifacts, Action::Create, &ctx));
     if constrained_match {
         return Ok(());
     }
@@ -3925,6 +3943,32 @@ async fn authorize_artifact_create(
     }
 
     Err(denied())
+}
+
+fn require_identity_artifact_credential(user: &AuthenticatedUser) -> ApiResult<()> {
+    match user.claims.token_type {
+        TokenType::Access | TokenType::Execution => Ok(()),
+        _ => Err(ApiError::Forbidden(
+            "This artifact operation requires an identity or execution credential".into(),
+        )),
+    }
+}
+
+fn authorize_sensor_artifact_owner(
+    user: &AuthenticatedUser,
+    scope: OwnerType,
+    owner: &str,
+) -> ApiResult<()> {
+    if scope != OwnerType::Sensor
+        || user.claims.sensor_ref().ok() != Some(owner)
+        || user.claims.sensor_pack_ref().ok().is_none()
+        || user.claims.exp <= chrono::Utc::now().timestamp()
+    {
+        return Err(ApiError::Forbidden(
+            "Artifact is outside the sensor credential scope".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn artifact_authorization_context(

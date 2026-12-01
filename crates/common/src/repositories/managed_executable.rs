@@ -390,11 +390,24 @@ impl ManagedExecutableRepository {
                 .bind(release).bind(action_id).bind(&digest).fetch_one(&mut *connection).await?
         };
         let mut policy = current.policy.0;
-        let mut sets = policy
+        let binding = InvocationBinding::Action {
+            action_ref: reference.clone(),
+        };
+        let direct = policy
             .invocations
-            .iter()
-            .flat_map(|entry| entry.permission_sets.clone())
-            .collect::<BTreeMap<_, _>>();
+            .iter_mut()
+            .find(|entry| entry.binding == binding)
+            .filter(|entry| {
+                entry.source_id == Some(action_id)
+                    && entry.target_release_id == release
+                    && entry.target_release_digest == policy.release_digest
+            })
+            .ok_or_else(|| {
+                Error::PermissionDenied("Managed action has no matching direct admission".into())
+            })?;
+        // Retain approved bodies only from this exact Action binding. A ref
+        // selected by a rule, queue or task is independent admission evidence.
+        let mut sets = direct.permission_sets.clone();
         let named = snapshot
             .action
             .default_execution_permission_set_refs
@@ -444,16 +457,14 @@ impl ManagedExecutableRepository {
             executable: snapshot,
             pack_executables: BTreeMap::new(),
         };
+        let selection = InvocationPolicy::from_executable(binding, &executable, None, &sets)?;
+        direct.permission_sets = selection.permission_sets;
+        direct.standard_access = selection.standard_access;
         for invocation in &mut policy.invocations {
-            if invocation.binding.action_ref() == reference {
-                if matches!(invocation.binding, InvocationBinding::Action { .. }) {
-                    *invocation = InvocationPolicy::from_executable(
-                        invocation.binding.clone(),
-                        &executable,
-                        None,
-                        &sets,
-                    )?;
-                }
+            if invocation.binding.action_ref() == reference
+                && invocation.target_release_id == release
+                && invocation.target_release_digest == executable.release.digest
+            {
                 invocation.metadata_revision = Some(metadata);
             }
         }

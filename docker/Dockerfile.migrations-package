@@ -7,4 +7,6 @@ COPY docker/init-roles.sql /docker/init-roles.sql
 
 RUN chmod +x /run-migrations.sh /seed-standard-pack-index.sh
 
+USER postgres
+
 CMD ["/bin/sh", "/run-migrations.sh"]
