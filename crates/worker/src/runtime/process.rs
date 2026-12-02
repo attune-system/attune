@@ -3203,6 +3203,77 @@ printf done
         assert_eq!(result.exit_code, 0);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keyed_legacy_setup_cancel_keeps_private_directory_unpublished() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("runtime");
+        let runtime = ProcessRuntime::new(
+            "test".into(),
+            make_atomic_test_config(
+                r#"mkdir -p "$1/bin" && printf '%s' "$$" > "$1/started" && exec sleep 60"#,
+            ),
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        let key = RuntimeCacheKey::new(
+            &"a".repeat(64),
+            &sha256_bytes(&[]),
+            "test",
+            "1",
+            "worker-v1",
+        )
+        .unwrap();
+        let destination = key.path(&runtime_root);
+        let parent = destination.parent().unwrap();
+        let readiness = async {
+            loop {
+                for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    if let Some(pid) = std::fs::read_to_string(path.join("started"))
+                        .ok()
+                        .and_then(|value| value.parse::<i32>().ok())
+                    {
+                        return (path, pid);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let tracker = tokio_util::task::TaskTracker::new();
+        let (private, pid) = process_executor::track_runtime_tasks(tracker.clone(), async {
+            tokio::select! {
+                result = runtime.setup_pack_environment_with_key(&pack, &destination, Some(&key), Some("pack")) =>
+                    panic!("setup ended before cancellation: {result:?}"),
+                result = tokio::time::timeout(std::time::Duration::from_secs(5), readiness) =>
+                    result.expect("setup readiness marker"),
+            }
+        }).await;
+        assert!(!destination.exists());
+        let temporary_name = private.file_name().unwrap().to_string_lossy();
+        assert!(temporary_name.starts_with(".runtime.") && temporary_name.ends_with(".tmp"));
+        assert!(!key.is_ready(&private));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if unsafe { libc::kill(pid, 0) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped setup child did not exit");
+        tracker.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("runtime cleanup did not finish");
+        assert!(!destination.exists());
+    }
+
     #[test]
     fn runtime_setup_errors_exclude_stderr_content() {
         let error = runtime_setup_error(

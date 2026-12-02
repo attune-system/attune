@@ -1137,8 +1137,13 @@ pub mod runtime {
 
         /// Check whether the pack directory has a dependency manifest file.
         pub fn has_dependencies(&self, pack_dir: &Path) -> bool {
-            self.dependency_manifest_path(pack_dir)
-                .is_ok_and(|path| path.is_some())
+            match self.dependency_manifest_path(pack_dir) {
+                Ok(path) => path.is_some(),
+                Err(error) => {
+                    tracing::warn!(%error, "Ignoring an invalid runtime dependency manifest");
+                    false
+                }
+            }
         }
 
         pub fn dependency_manifest_path(&self, pack_dir: &Path) -> crate::Result<Option<PathBuf>> {

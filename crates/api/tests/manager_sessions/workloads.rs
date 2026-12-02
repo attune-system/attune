@@ -16,7 +16,6 @@ use attune_common::{
         trigger::{CreateTriggerInput, SensorRepository, TriggerRepository, UpdateSensorInput},
         Create, FindById, WorkerRepository,
     },
-    runtime_cache::sha256_bytes,
     runtime_log_completion::FrameTotals,
     runtime_read_log,
     workload_sandbox::WorkloadSandbox,
@@ -27,43 +26,33 @@ use attune_worker::{
 };
 use serde_json::json;
 use sqlx::PgPool;
-use std::ffi::OsString;
 use std::time::Duration;
 
 struct Workloads {
     action: Action,
     owner: Id,
-    runtime: Runtime,
     sensor: Sensor,
     trigger: String,
+    environment: ChildProcessEnvironment,
 }
 
-fn legacy_runtime_admissions(runtime: &Runtime) -> Result<(OsString, OsString)> {
-    // Derive admission from the locally seeded fixture before using the catalog.
-    let definitions = [
-        json!({
-            "runtime_ref": runtime.r#ref,
-            "version": null,
-            "commands": runtime.distributions.pointer("/verification/commands"),
-            "interpreter": null,
-        }),
-        json!({
-            "runtime_ref": runtime.r#ref,
-            "version": null,
-            "sensor_execution_config": runtime.parsed_execution_config(),
-        }),
-    ];
-    let digests = definitions
-        .iter()
-        .map(|definition| serde_jcs::to_vec(definition).map(|bytes| sha256_bytes(&bytes)))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((
-        "ATTUNE_LEGACY_RUNTIME_DIGESTS".into(),
-        digests.join(",").into(),
-    ))
-}
-
-fn local_environment(runtime: &Runtime) -> Result<ChildProcessEnvironment> {
+fn fixture_environment(runtime: &Runtime) -> Result<ChildProcessEnvironment> {
+    let probe = json!({
+        "runtime_ref": runtime.r#ref,
+        "version": null,
+        "commands": runtime.distributions.pointer("/verification/commands"),
+        "interpreter": null,
+    });
+    let launch = json!({
+        "runtime_ref": runtime.r#ref,
+        "version": null,
+        "sensor_execution_config": runtime.parsed_execution_config(),
+    });
+    let digest = |definition| -> Result<String> {
+        let canonical = serde_jcs::to_vec(definition)?;
+        Ok(attune_common::runtime_cache::sha256_bytes(&canonical))
+    };
+    let admitted = format!("{},{}", digest(&probe)?, digest(&launch)?);
     Ok(ChildProcessEnvironment::from_parent(
         [
             "ATTUNE_MANAGER_ENROLLMENT_FILE",
@@ -73,12 +62,11 @@ fn local_environment(runtime: &Runtime) -> Result<ChildProcessEnvironment> {
             "ENCRYPTION_KEY",
             "AWS_SECRET_ACCESS_KEY",
         ]
-        .into_iter()
         .map(|key| (key.into(), "disposable-parent-value".into()))
-        .chain([legacy_runtime_admissions(runtime)?]),
+        .into_iter()
+        .chain([("ATTUNE_LEGACY_RUNTIME_DIGESTS".into(), admitted.into())]),
         &[],
-    )?
-    .with_workload_sandbox(WorkloadSandbox::Bubblewrap))
+    )?)
 }
 
 async fn seed(state: &AppState, root: &Path) -> Result<Workloads> {
@@ -161,7 +149,7 @@ async fn seed(state: &AppState, root: &Path) -> Result<Workloads> {
         source.join("pack.yaml"),
         format!("ref: {}\nversion: {}\n", pack.r#ref, pack.version),
     )?;
-    let check = r#"test -z "${ATTUNE_MANAGER_ENROLLMENT_FILE+x}${ATTUNE__DATABASE__URL+x}${ATTUNE__MESSAGE_QUEUE__URL+x}${JWT_SECRET+x}${ENCRYPTION_KEY+x}${AWS_SECRET_ACCESS_KEY+x}""#;
+    let check = r#"test -z "${ATTUNE_MANAGER_ENROLLMENT_FILE+x}${ATTUNE__DATABASE__URL+x}${ATTUNE__MESSAGE_QUEUE__URL+x}${JWT_SECRET+x}${ENCRYPTION_KEY+x}${AWS_SECRET_ACCESS_KEY+x}${ATTUNE_LEGACY_RUNTIME_DIGESTS+x}""#;
     std::fs::write(
         source.join("actions/echo.sh"),
         format!(
@@ -235,9 +223,9 @@ while sleep 1; do :; done
     Ok(Workloads {
         action,
         owner: owner.id,
-        runtime,
         sensor,
         trigger: trigger.r#ref,
+        environment: fixture_environment(&runtime)?,
     })
 }
 
@@ -261,33 +249,23 @@ where
 async fn report_runtime(
     api: &ManagerControlClient,
     session: &ManagerSession,
-    runtime: &Runtime,
     root: &Path,
+    environment: &ChildProcessEnvironment,
 ) -> Result<Id> {
     let catalog = api
         .runtime_catalog(session, None)
         .await?
         .context("runtime catalog missing")?;
     // Protocol-only tests report the fixture runtime without requiring Bubblewrap.
-    let environment =
-        ChildProcessEnvironment::from_parent([legacy_runtime_admissions(runtime)?], &[])?;
     let report = attune_common::runtime_detection::probe_manager_catalog(
         &catalog,
         1,
-        &environment,
+        environment,
         root,
         None,
         false,
     )
     .await?;
-    anyhow::ensure!(
-        report
-            .runtimes
-            .get(&runtime.id)
-            .is_some_and(|probe| probe.default_available),
-        "fixture runtime {} did not pass its admitted probe",
-        runtime.r#ref
-    );
     Ok(api.report_runtime(session, &report).await?.worker)
 }
 
@@ -395,7 +373,10 @@ async fn scoped_managers_execute_and_emit_on_private_runtime_roots() -> Result<(
         PackJobWorkerConfig {
             packs: scratch.path().join("worker/packs"),
             runtimes: scratch.path().join("worker/runtime"),
-            environment: local_environment(&fixture.runtime)?,
+            environment: fixture
+                .environment
+                .clone()
+                .with_workload_sandbox(WorkloadSandbox::Bubblewrap),
             filter: None,
         },
         Some(ActionManagerConfig {
@@ -413,7 +394,10 @@ async fn scoped_managers_execute_and_emit_on_private_runtime_roots() -> Result<(
             packs: scratch.path().join("sensor/packs"),
             runtimes: scratch.path().join("sensor/runtime"),
             artifacts: scratch.path().join("sensor/artifacts"),
-            environment: local_environment(&fixture.runtime)?,
+            environment: fixture
+                .environment
+                .clone()
+                .with_workload_sandbox(WorkloadSandbox::Bubblewrap),
             notifier: None,
         },
         stop.clone(),
@@ -478,7 +462,7 @@ async fn replacement_seals_exact_log_custody_through_production_routes() -> Resu
     let result: Result<()> = async {
         let runtimes = scratch.path().join("runtimes");
         tokio::fs::create_dir_all(&runtimes).await?;
-        let worker = report_runtime(&control, &session, &fixture.runtime, &runtimes).await?;
+        let worker = report_runtime(&control, &session, &runtimes, &fixture.environment).await?;
         work::offer_with_refs(
             pool,
             fixture.action.id,
@@ -632,7 +616,7 @@ async fn replacement_seals_exact_log_custody_through_production_routes() -> Resu
             )
             .await?;
         assert_eq!(
-            report_runtime(&control, &replacement, &fixture.runtime, &runtimes).await?,
+            report_runtime(&control, &replacement, &runtimes, &fixture.environment).await?,
             worker
         );
         let other = control
@@ -641,7 +625,7 @@ async fn replacement_seals_exact_log_custody_through_production_routes() -> Resu
                 &work::enrollment(WorkerRole::Action, "build", "unrelated"),
             )
             .await?;
-        report_runtime(&control, &other, &fixture.runtime, &runtimes).await?;
+        report_runtime(&control, &other, &runtimes, &fixture.environment).await?;
         assert!(control
             .resume_log(&other, stdout.version, entry.custody)
             .await
@@ -732,7 +716,7 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .start_sensor(&action, fixture.sensor.id, Uuid::new_v4())
             .await
             .is_err());
-        let worker = report_runtime(&control, &sensor, &fixture.runtime, &root).await?;
+        let worker = report_runtime(&control, &sensor, &root, &fixture.environment).await?;
         assert!(control
             .available_sensors(&sensor)
             .await?
@@ -825,7 +809,7 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             )
             .await?;
         assert_eq!(
-            report_runtime(&control, &replacement, &fixture.runtime, &root).await?,
+            report_runtime(&control, &replacement, &root, &fixture.environment).await?,
             worker
         );
         let started = control

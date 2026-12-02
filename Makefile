@@ -369,12 +369,12 @@ db-reset: db-drop db-create db-migrate
 
 # Test database operations
 db-test-create:
-	psql $(TEST_DB_ADMIN_URL) -c "CREATE DATABASE attune_test" || true
-	psql $(TEST_DB_URL) -c "CREATE SCHEMA IF NOT EXISTS attune; ALTER DATABASE attune_test SET search_path TO attune, public;" || true
+	psql "$(TEST_DB_ADMIN_URL)" -c "CREATE DATABASE attune_test" || true
+	psql "$(TEST_DB_URL)" -c "CREATE SCHEMA IF NOT EXISTS attune; ALTER DATABASE attune_test SET search_path TO attune, public;" || true
 
 db-test-migrate:
 	@for attempt in 1 2 3; do \
-		DATABASE_URL=$(TEST_DB_URL) sqlx migrate run && exit 0; \
+		DATABASE_URL="$(TEST_DB_URL)" sqlx migrate run && exit 0; \
 		if [ $$attempt -eq 3 ]; then exit 1; fi; \
 		echo "Test database migration failed; retrying in $$attempt second(s)..."; \
 		sleep $$attempt; \

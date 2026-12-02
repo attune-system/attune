@@ -322,6 +322,8 @@ impl<'a> PackComponentLoader<'a> {
             crate::repositories::cache::CacheTransactionMode::Write,
         )
         .await?;
+        crate::repositories::pack::PackRepository::acquire_mutation_lock(tx, &self.pack_ref)
+            .await?;
         let mut loader = TransactionalPackComponentLoader {
             acknowledge_incompatible_rollout: self.acknowledge_incompatible_rollout,
             authority: self.authority.clone(),
@@ -1794,6 +1796,13 @@ impl TransactionalPackComponentLoader<'_> {
                     .await?
             {
                 ensure_existing_owner("action", &action_ref, Some(existing.pack), self.pack_id)?;
+                ActionRepository::ensure_reference_visibility_update(
+                    self.connection,
+                    &existing,
+                    Some(reference_visibility),
+                    Some(&reference_allowed_pack_refs),
+                )
+                .await?;
                 ComponentLifecycleRepository::reactivate_pack_component(
                     &mut *self.connection,
                     ManagedComponentKind::Action,

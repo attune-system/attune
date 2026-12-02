@@ -7,13 +7,14 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::{collections::BTreeSet, path::PathBuf};
 use validator::Validate;
 
 use attune_common::repositories::{
     action::{ActionRepository, CreateActionInput, UpdateActionInput},
     pack::PackRepository,
+    schema_type::SchemaTypeRepository,
     workflow::{
         CreateWorkflowDefinitionInput, UpdateWorkflowDefinitionInput, WorkflowDefinitionRepository,
         WorkflowSearchFilters,
@@ -550,7 +551,7 @@ pub async fn get_workflow(
         (status = 201, description = "Workflow created successfully", body = inline(ApiResponse<WorkflowResponse>)),
         (status = 400, description = "Validation error"),
         (status = 404, description = "Pack not found"),
-        (status = 409, description = "Workflow with same ref already exists")
+        (status = 409, description = "Workflow reference exists or a referenced pack is being modified")
     ),
     security(("bearer_auth" = []))
 )]
@@ -577,7 +578,19 @@ pub async fn create_workflow(
     let pack = PackRepository::find_by_ref(&state.db, &request.pack_ref)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pack '{}' not found", request.pack_ref)))?;
+    super::lifecycle_authorization::preflight_create(
+        &state,
+        &user,
+        Resource::Actions,
+        &request.r#ref,
+        &pack.r#ref,
+    )
+    .await?;
     let mut tx = state.db.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    let references =
+        lock_workflow_reference_packs(&mut tx, &pack.r#ref, &request.r#ref, &request.definition)
+            .await?;
     super::lifecycle_authorization::create(
         &state,
         &mut tx,
@@ -587,8 +600,7 @@ pub async fn create_workflow(
         Some((&pack.r#ref, pack.id)),
     )
     .await?;
-    validate_workflow_action_references(&state, &pack.r#ref, &request.r#ref, &request.definition)
-        .await?;
+    validate_workflow_action_references(&mut tx, &pack.r#ref, &request.r#ref, references).await?;
 
     // Create workflow input
     let workflow_input = CreateWorkflowDefinitionInput {
@@ -646,7 +658,8 @@ pub async fn create_workflow(
     responses(
         (status = 200, description = "Workflow updated successfully", body = inline(ApiResponse<WorkflowResponse>)),
         (status = 400, description = "Validation error"),
-        (status = 404, description = "Workflow not found")
+        (status = 404, description = "Workflow not found"),
+        (status = 409, description = "Workflow changed during the request or a referenced pack is being modified")
     ),
     security(("bearer_auth" = []))
 )]
@@ -665,23 +678,28 @@ pub async fn update_workflow(
         .ok_or_else(|| ApiError::NotFound(format!("Workflow '{}' not found", workflow_ref)))?;
     let authorized_companion =
         authorize_workflow_action(&state, &user, &existing_workflow, Action::Update).await?;
-    if let Some(definition) = &request.definition {
-        validate_workflow_action_references(
-            &state,
-            &existing_workflow.pack_ref,
-            &existing_workflow.r#ref,
-            definition,
-        )
-        .await?;
-    }
-
     let metadata_changed = request.definition.is_some()
         || request.param_schema.is_some()
         || request.out_schema.is_some()
         || request.output_policy.is_some();
     let mut tx = state.db.begin().await?;
-    attune_common::repositories::schema_type::SchemaTypeRepository::lock_reclamation(&mut tx)
+    SchemaTypeRepository::lock_reclamation(&mut tx).await?;
+    if let Some(definition) = &request.definition {
+        let references = lock_workflow_reference_packs(
+            &mut tx,
+            &existing_workflow.pack_ref,
+            &workflow_ref,
+            definition,
+        )
         .await?;
+        validate_workflow_action_references(
+            &mut tx,
+            &existing_workflow.pack_ref,
+            &workflow_ref,
+            references,
+        )
+        .await?;
+    }
     let current = WorkflowDefinitionRepository::find_by_ref(&mut *tx, &workflow_ref)
         .await?
         .ok_or_else(|| ApiError::Conflict("Workflow changed during authorization".into()))?;
@@ -847,7 +865,7 @@ pub async fn delete_workflow(
         (status = 201, description = "Workflow file saved and synced", body = inline(ApiResponse<WorkflowResponse>)),
         (status = 400, description = "Validation error"),
         (status = 404, description = "Pack not found"),
-        (status = 409, description = "Workflow with same ref already exists"),
+        (status = 409, description = "Workflow reference exists or a referenced pack is being modified"),
         (status = 500, description = "Failed to write workflow file")
     ),
     security(("bearer_auth" = []))
@@ -891,7 +909,20 @@ async fn save_workflow_file_owned(
         .ok_or_else(|| ApiError::NotFound(format!("Pack '{}' not found", pack_ref)))?;
 
     let workflow_ref = format!("{}.{}", pack_ref, request.name);
+    super::lifecycle_authorization::preflight_create(
+        &state,
+        &user,
+        Resource::Actions,
+        &workflow_ref,
+        &pack.r#ref,
+    )
+    .await?;
     let mut tx = state.db.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    validate_reference_visibility_request(&request)?;
+    let references =
+        lock_workflow_reference_packs(&mut tx, &pack.r#ref, &workflow_ref, &request.definition)
+            .await?;
     super::lifecycle_authorization::create(
         &state,
         &mut tx,
@@ -901,12 +932,10 @@ async fn save_workflow_file_owned(
         Some((&pack.r#ref, pack.id)),
     )
     .await?;
-    validate_reference_visibility_request(&request)?;
-    validate_workflow_action_references(&state, &pack.r#ref, &workflow_ref, &request.definition)
-        .await?;
+    validate_workflow_action_references(&mut tx, &pack.r#ref, &workflow_ref, references).await?;
 
     // Check if workflow already exists
-    if WorkflowDefinitionRepository::find_by_ref(&state.db, &workflow_ref)
+    if WorkflowDefinitionRepository::find_by_ref(&mut *tx, &workflow_ref)
         .await?
         .is_some()
     {
@@ -1010,6 +1039,7 @@ async fn save_workflow_file_owned(
         (status = 200, description = "Workflow file updated and synced", body = inline(ApiResponse<WorkflowResponse>)),
         (status = 400, description = "Validation error"),
         (status = 404, description = "Workflow not found"),
+        (status = 409, description = "Workflow changed during the request or a referenced pack is being modified"),
         (status = 500, description = "Failed to write workflow file")
     ),
     security(("bearer_auth" = []))
@@ -1041,16 +1071,17 @@ pub async fn update_workflow_file(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pack '{}' not found", request.pack_ref)))?;
     validate_reference_visibility_request(&request)?;
-    validate_workflow_action_references(&state, &pack.r#ref, &workflow_ref, &request.definition)
-        .await?;
 
     // Publish files only after database admission commits. Never write into an
     // immutable release content directory.
     let packs_base_dir = PathBuf::from(&state.config.packs_base_dir);
     let file_request = request.clone();
     let mut tx = state.db.begin().await?;
-    attune_common::repositories::schema_type::SchemaTypeRepository::lock_reclamation(&mut tx)
-        .await?;
+    SchemaTypeRepository::lock_reclamation(&mut tx).await?;
+    let references =
+        lock_workflow_reference_packs(&mut tx, &pack.r#ref, &workflow_ref, &request.definition)
+            .await?;
+    validate_workflow_action_references(&mut tx, &pack.r#ref, &workflow_ref, references).await?;
     let current = WorkflowDefinitionRepository::find_by_ref(&mut *tx, &workflow_ref)
         .await?
         .ok_or_else(|| ApiError::Conflict("Workflow changed during authorization".into()))?;
@@ -1487,12 +1518,12 @@ async fn create_companion_action(
     Ok(())
 }
 
-async fn validate_workflow_action_references(
-    state: &Arc<AppState>,
+async fn lock_workflow_reference_packs(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pack_ref: &str,
     workflow_ref: &str,
     definition: &serde_json::Value,
-) -> Result<(), ApiError> {
+) -> ApiResult<Vec<(String, Option<(i64, i64)>)>> {
     attune_common::pack_registry::runtime_policy::CandidateRuntimePolicyPlan::validate_workflow_targets(definition, pack_ref, workflow_ref, "api/workflows")?;
     let errors =
         attune_common::execution_env::component_environment_errors("workflows", definition);
@@ -1507,9 +1538,41 @@ async fn validate_workflow_action_references(
             ))
         })?;
 
+    let mut foreign_packs = BTreeSet::new();
+    let mut references = Vec::new();
     for action_ref in collect_workflow_action_refs(&workflow) {
-        let action = ActionRepository::find_by_ref(&state.db, &action_ref)
+        let action = ActionRepository::find_by_ref(&mut **transaction, &action_ref).await?;
+        if let Some(action) = &action {
+            ensure_action_reference_allowed(action, Some(pack_ref), "workflow", workflow_ref)?;
+            if action.pack_ref != pack_ref {
+                foreign_packs.insert(action.pack_ref.clone());
+            }
+        }
+        references.push((action_ref, action.map(|action| (action.id, action.pack))));
+    }
+    // Only the destination lock may wait. Take it before holding any foreign
+    // locks so an edit holding the graph lock cannot queue behind a foreign writer.
+    PackRepository::acquire_mutation_lock(transaction, pack_ref).await?;
+    for pack in foreign_packs {
+        if !PackRepository::try_acquire_reference_lock(transaction, &pack).await? {
+            return Err(ApiError::Conflict(format!(
+                "Referenced pack '{pack}' is being modified. Retry the workflow edit."
+            )));
+        }
+    }
+    Ok(references)
+}
+
+async fn validate_workflow_action_references(
+    connection: &mut sqlx::PgConnection,
+    pack_ref: &str,
+    workflow_ref: &str,
+    references: Vec<(String, Option<(i64, i64)>)>,
+) -> ApiResult<()> {
+    for (action_ref, identity) in references {
+        let action = ActionRepository::find_by_ref(&mut *connection, &action_ref)
             .await?
+            .filter(|action| Some((action.id, action.pack)) == identity)
             .ok_or_else(|| {
                 ApiError::BadRequest(format!(
                     "Workflow '{}' references unknown action '{}'",
@@ -1543,6 +1606,13 @@ async fn update_companion_action(
         })?;
 
     if let Some(action) = existing_action {
+        ActionRepository::ensure_reference_visibility_update(
+            db,
+            &action,
+            update.reference_visibility,
+            update.reference_allowed_pack_refs,
+        )
+        .await?;
         let update_input = UpdateActionInput {
             launch: None,
             label: update.label.map(|s| s.to_string()),

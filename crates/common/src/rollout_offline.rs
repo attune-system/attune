@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{postgres::PgConnectOptions, ConnectOptions, Connection};
 #[cfg(unix)]
 use std::os::unix::{
     fs::{MetadataExt, OpenOptionsExt},
@@ -39,6 +39,40 @@ struct Credentials {
 fn identifier(s: &str) -> bool {
     !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
+
+fn database_options(database_url: &str) -> SafeResult<PgConnectOptions> {
+    const INVALID: &str = "invalid_credentials_file";
+    let url = url::Url::parse(database_url).map_err(|_| INVALID)?;
+    if !matches!(url.scheme(), "postgres" | "postgresql")
+        || url.host_str().is_none()
+        || !identifier(url.username())
+        || url.password().is_none_or(str::is_empty)
+        || url.path().trim_start_matches('/').is_empty()
+        || url.fragment().is_some()
+    {
+        return Err(INVALID);
+    }
+    let mut verify_full = false;
+    let mut root_cert = false;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "sslmode" if value == "verify-full" && !verify_full => verify_full = true,
+            "sslrootcert" if !value.is_empty() && !root_cert => root_cert = true,
+            _ => return Err(INVALID),
+        }
+    }
+    if !verify_full {
+        return Err(INVALID);
+    }
+    let options = crate::db::ConnectionIdentity::for_process("rollout-admin", "offline")
+        .connect_options(database_url)
+        .map_err(|_| INVALID)?;
+    if options.get_socket().is_some() {
+        return Err(INVALID);
+    }
+    Ok(options)
+}
+
 #[cfg(unix)]
 fn private_metadata(m: &std::fs::Metadata, uid: u32, max: u64) -> bool {
     m.is_file() && m.mode() & 0o7777 == 0o600 && m.uid() == uid && m.nlink() == 1 && m.len() <= max
@@ -277,20 +311,7 @@ async fn database_command(a: Args) -> SafeResult<Value> {
     {
         return Err("invalid_credentials_file");
     }
-    let url = url::Url::parse(&credentials.database_url).map_err(|_| "invalid_credentials_file")?;
-    if !matches!(url.scheme(), "postgres" | "postgresql")
-        || url.host_str().is_none()
-        || !identifier(url.username())
-        || url.password().is_none()
-        || url.path().len() <= 1
-        || url.fragment().is_some()
-        || url.query_pairs().any(|(k, _)| k != "sslmode")
-    {
-        return Err("invalid_credentials_file");
-    }
-    let options = crate::db::ConnectionIdentity::for_process("rollout-admin", "offline")
-        .connect_options(&credentials.database_url)
-        .map_err(|_| "invalid_credentials_file")?
+    let options = database_options(&credentials.database_url)?
         .options([
             (
                 "search_path",
@@ -309,7 +330,7 @@ async fn database_command(a: Args) -> SafeResult<Value> {
     .map_err(|_| "database_connection_denied")?
     .map_err(|_| "database_connection_denied")?;
     let result = tokio::time::timeout(Duration::from_secs(20), async {
-        Repo::assert_identity(&mut conn, url.username())
+        Repo::assert_identity(&mut conn, options.get_username())
             .await
             .map_err(|_| "installation_denied")?;
         Repo::assert_trusted_schema(&mut conn, &credentials.installation_schema)
@@ -456,6 +477,43 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn database_options_require_one_explicit_verified_tls_mode() {
+        let authority = "postgresql://operator:fixture-password@db.example.test/attune";
+        for query in [
+            "",
+            "?sslmode=disable",
+            "?sslmode=allow",
+            "?sslmode=prefer",
+            "?sslmode=require",
+            "?sslmode=verify-ca",
+            "?sslmode=verify-full&sslmode=verify-full",
+            "?sslmode=verify-full&sslmode=disable",
+            "?sslmode=verify-full&sslrootcert=",
+            "?sslmode=verify-full&sslrootcert=/ca.pem&sslrootcert=/other.pem",
+            "?sslmode=verify-full&host=/tmp",
+        ] {
+            assert_eq!(
+                database_options(&format!("{authority}{query}")).err(),
+                Some("invalid_credentials_file"),
+                "{query}"
+            );
+        }
+        assert!(database_options(
+            "postgresql://operator:fixture-password@%2Ftmp/attune?sslmode=verify-full"
+        )
+        .is_err());
+        let options = database_options(&format!(
+            "{authority}?sslmode=verify-full&sslrootcert=/ca.pem"
+        ))
+        .unwrap();
+        assert!(matches!(
+            options.get_ssl_mode(),
+            sqlx::postgres::PgSslMode::VerifyFull
+        ));
+    }
+
     #[test]
     #[cfg(unix)]
     fn private_fd_and_output_boundaries() {

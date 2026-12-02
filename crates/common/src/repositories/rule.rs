@@ -5,7 +5,7 @@
 use crate::models::{rule::*, Id};
 use crate::repositories::event::{push_visibility_scope_predicate, VisibilityReadScope};
 use crate::{Error, Result};
-use sqlx::{Executor, Postgres, QueryBuilder};
+use sqlx::{Executor, PgConnection, Postgres, QueryBuilder};
 
 use super::{
     text_search_patterns, Create, Delete, FindById, FindByRef, List, Patch, Repository, Update,
@@ -533,10 +533,18 @@ impl RuleRepository {
     /// Search rules with all filters pushed into SQL.
     ///
     /// All filter fields are combinable (AND). Pagination is server-side.
-    pub async fn list_search<'e, E>(db: E, filters: &RuleSearchFilters) -> Result<RuleSearchResult>
-    where
-        E: Executor<'e, Database = Postgres> + Copy + 'e,
-    {
+    pub async fn list_search(
+        db: &sqlx::PgPool,
+        filters: &RuleSearchFilters,
+    ) -> Result<RuleSearchResult> {
+        let mut connection = db.acquire().await?;
+        Self::list_search_on(&mut connection, filters).await
+    }
+
+    pub async fn list_search_on(
+        connection: &mut PgConnection,
+        filters: &RuleSearchFilters,
+    ) -> Result<RuleSearchResult> {
         let select_cols = SELECT_COLUMNS;
 
         let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
@@ -659,7 +667,10 @@ impl RuleRepository {
         let _ = has_where;
 
         // Count
-        let total: i64 = count_qb.build_query_scalar().fetch_one(db).await?;
+        let total: i64 = count_qb
+            .build_query_scalar()
+            .fetch_one(&mut *connection)
+            .await?;
         let total = total.max(0) as u64;
 
         // Data query
@@ -669,7 +680,7 @@ impl RuleRepository {
         qb.push(" OFFSET ");
         qb.push_bind(filters.offset as i64);
 
-        let rows: Vec<Rule> = qb.build_query_as().fetch_all(db).await?;
+        let rows: Vec<Rule> = qb.build_query_as().fetch_all(&mut *connection).await?;
 
         Ok(RuleSearchResult { rows, total })
     }

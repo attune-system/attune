@@ -128,6 +128,7 @@ services:
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
       ATTUNE_API_URL: http://attune-api:8080
+      ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN: http://attune-api:8080
       ATTUNE__PACKS__TRANSPORT: api
       ATTUNE__ARTIFACTS__TRANSPORT: api
       ATTUNE__PACKS_BASE_DIR: /opt/attune/packs

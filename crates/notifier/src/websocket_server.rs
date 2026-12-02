@@ -1193,6 +1193,8 @@ fn event_visibility_filter_from_grants(
     include_public_trigger_scope: bool,
 ) -> EventVisibilityFilter {
     EventVisibilityFilter {
+        event_scope: resource_action_grant_exists(grants, Resource::Events, Action::Read)
+            .then(|| build_visibility_read_scope(grants, Resource::Events, Action::Read, false)),
         rule_scope: build_visibility_read_scope(grants, Resource::Rules, Action::Read, false),
         trigger_scope: build_visibility_read_scope(
             grants,
@@ -1205,6 +1207,12 @@ fn event_visibility_filter_from_grants(
 
 fn enforcement_visibility_filter_from_grants(grants: &[Grant]) -> EnforcementVisibilityFilter {
     EnforcementVisibilityFilter {
+        enforcement_scope: resource_action_grant_exists(
+            grants,
+            Resource::Enforcements,
+            Action::Read,
+        )
+        .then(|| build_visibility_read_scope(grants, Resource::Enforcements, Action::Read, false)),
         rule_scope: build_visibility_read_scope(grants, Resource::Rules, Action::Read, false),
     }
 }

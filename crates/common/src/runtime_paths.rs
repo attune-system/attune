@@ -38,7 +38,7 @@ pub fn pack_file(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
             "Runtime input must be a relative pack path",
         ));
     }
-    let root = std::path::absolute(root).map_err(|error| Error::io(error.to_string()))?;
+    let root = absolute_runtime_root(root)?;
     let path = root.join(relative);
     if !checked_path_exists(&root, &path)? {
         return Ok(None);
@@ -91,9 +91,17 @@ fn absolute_paths(root: &Path, destination: &Path) -> Result<(PathBuf, PathBuf)>
         ));
     }
     Ok((
-        std::path::absolute(root).map_err(io_error)?,
+        absolute_runtime_root(root)?,
         std::path::absolute(destination).map_err(io_error)?,
     ))
+}
+
+pub(crate) fn absolute_runtime_root(root: &Path) -> Result<PathBuf> {
+    // Drop a trailing separator without resolving a possible symlink.
+    Ok(std::path::absolute(root)
+        .map_err(io_error)?
+        .components()
+        .collect())
 }
 
 fn confined_environment_path_exists(root: &Path, destination: &Path) -> Result<bool> {
@@ -178,7 +186,7 @@ fn open_parent_beneath(
 ) -> Result<(rustix::fd::OwnedFd, std::ffi::OsString)> {
     use rustix::fs::{open, openat, Mode, OFlags};
 
-    let root = std::path::absolute(root).map_err(io_error)?;
+    let root = absolute_runtime_root(root)?;
     let path = std::path::absolute(path).map_err(io_error)?;
     let relative = path
         .strip_prefix(&root)
@@ -999,6 +1007,21 @@ mod tests {
         remove_environment_directory(root.path(), &environment).unwrap();
         assert!(!environment.exists());
         assert!(outside.path().is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_destination_rejects_a_symlinked_root_with_or_without_separator() {
+        let fixture = tempfile::tempdir().unwrap();
+        let real = fixture.path().join("environments");
+        std::fs::create_dir_all(real.join("pack/python")).unwrap();
+        let link = fixture.path().join("linked");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let slash_link = PathBuf::from(format!("{}/", link.display()));
+        for root in [link, slash_link] {
+            assert!(validate_environment_path(&root, &root.join("pack/python")).is_err());
+        }
+        assert!(validate_environment_path(&real.join(""), &real.join("pack/python")).is_ok());
     }
 
     #[cfg(unix)]

@@ -27,7 +27,7 @@ use attune_common::runtime_log_mirror::{RuntimeLogMirror, RuntimeLogSource, Runt
 use attune_common::runtime_paths::{RuntimeEnvironmentExecution, RuntimeEnvironmentReader};
 use attune_common::runtime_setup_process::{ActionLeaderState, SetupProcessTree};
 #[cfg(windows)]
-use attune_common::runtime_windows_process::WindowsProcessTree;
+use attune_common::runtime_windows_process::{resume_suspended_setup_thread, WindowsProcessTree};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -1083,9 +1083,17 @@ impl StreamingAction {
             });
         }
 
-        let mut child = command.spawn()?;
         #[cfg(windows)]
-        let tree = WindowsProcessTree::assign(&child)?;
+        let (mut child, tree) = {
+            let (child, tree) = WindowsProcessTree::spawn_suspended_setup(command)?;
+            let pid = child
+                .id()
+                .ok_or_else(|| io::Error::other("No suspended action process ID"))?;
+            resume_suspended_setup_thread(pid, None)?;
+            (child, tree)
+        };
+        #[cfg(not(windows))]
+        let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout not captured");
         let stderr = child.stderr.take().expect("stderr not captured");

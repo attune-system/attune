@@ -11,7 +11,9 @@
 //! - Monitoring sensor health and restarting failed sensors
 
 use anyhow::{anyhow, Result};
-use attune_common::artifact_transport::{sync_local_file_to_transport, ArtifactFileTransport};
+use attune_common::artifact_transport::{
+    sync_local_file_to_transport, ApiTransport, ArtifactFileTransport,
+};
 use attune_common::auth::WorkerTokenProvider;
 use attune_common::models::{
     enums::OwnerType, runtime::RuntimeExecutionConfig, Id, OwnedSensorWorkload, Sensor,
@@ -74,6 +76,7 @@ const SENSOR_TOKEN_ROTATION_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 const SENSOR_WORKLOAD_LEASE_SECONDS: i64 = 120;
 const SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS: i64 = 900;
 const SENSOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(840);
+const SENSOR_EXIT_ARTIFACT_TIMEOUT: Duration = Duration::from_secs(30);
 const SENSOR_WORKLOAD_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 const SENSOR_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(2);
 const SENSOR_RECONCILIATION_MAX_ATTEMPTS: u32 = 3;
@@ -694,6 +697,7 @@ pub struct SensorManagerConfig {
     pub worker_token_provider: Option<Arc<WorkerTokenProvider>>,
     pub notifier_ws_url: String,
     pub allow_insecure_notifier_ws: bool,
+    pub insecure_artifact_http_origin: Option<String>,
     pub mq_url: String,
     pub log_level: String,
     pub log_format: String,
@@ -807,7 +811,8 @@ impl SensorManager {
             .map(|provider| provider.instance_id())
             .unwrap_or_else(uuid::Uuid::new_v4);
         // Create API client for token provisioning via authenticated internal endpoint.
-        let api_client = ApiClient::new(config.api_url.clone(), None, config.worker_token_provider);
+        let api_client = ApiClient::new(config.api_url.clone(), None, config.worker_token_provider)
+            .with_insecure_artifact_http_origin(config.insecure_artifact_http_origin);
 
         Self {
             inner: Arc::new(SensorManagerInner {
@@ -1168,9 +1173,24 @@ impl SensorManager {
             return Ok(());
         }
 
-        if self.sensor_instance_running(sensor.id).await {
-            info!("Sensor {} is already running, skipping start", sensor.r#ref);
-            return Ok(());
+        let previous_status = self
+            .inner
+            .sensors
+            .read()
+            .await
+            .get(&sensor.id)
+            .map(|instance| instance.status.clone());
+        if let Some(status) = previous_status {
+            // The monitor removes the reaped child before its exit handler
+            // attempts the final artifact sync and releases the generation.
+            // Keep the current fence in place until that handler finishes.
+            if status.read().await.running {
+                debug!(
+                    "Sensor {} is running or finishing exit cleanup, skipping start",
+                    sensor.r#ref
+                );
+                return Ok(());
+            }
         }
 
         let pack_ref = sensor
@@ -1299,7 +1319,8 @@ impl SensorManager {
         if !*self.inner.running.read().await {
             instance.cancel_token_rotation();
             instance.stop().await;
-            self.sync_sensor_file_artifacts(&sensor).await;
+            self.sync_sensor_file_artifacts(&sensor, &instance.artifact_transport)
+                .await;
             self.persist_sensor_process_stopped(&sensor).await;
             let _ = SensorWorkloadRepository::release(&self.inner.db, workload.fence()).await;
             debug!(
@@ -1316,7 +1337,6 @@ impl SensorManager {
         if let Some(mut replaced) = replaced {
             replaced.cancel_token_rotation();
             replaced.stop().await;
-            self.sync_sensor_file_artifacts(&replaced.sensor).await;
         }
         self.schedule_sensor_token_rotation(
             sensor.id,
@@ -1375,6 +1395,10 @@ impl SensorManager {
             .await
             .map_err(|e| anyhow!("Failed to provision sensor token: {}", e))?;
         let token_expires_at = parse_sensor_token_expiry(&token_response.expires_at)?;
+        let artifact_transport = Arc::new(self.inner.api_client.artifact_transport(
+            &token_response.token,
+            self.inner.artifact_transport.base_dir(),
+        )?);
 
         info!(
             "Token provisioned for sensor {} (expires: {})",
@@ -1803,7 +1827,7 @@ impl SensorManager {
         let stdout_handle = crate::sensor_log::spawn_stdout_log_task(
             stdout,
             sensor.r#ref.clone(),
-            self.inner.artifact_transport.clone(),
+            artifact_transport.clone(),
             log_config.clone(),
             self.inner.db.clone(),
             log_artifacts.stdout,
@@ -1812,7 +1836,7 @@ impl SensorManager {
         let stderr_handle = crate::sensor_log::spawn_stderr_log_task(
             stderr,
             sensor.r#ref.clone(),
-            self.inner.artifact_transport.clone(),
+            artifact_transport.clone(),
             log_config.clone(),
             self.inner.db.clone(),
             log_artifacts.stderr,
@@ -1841,7 +1865,7 @@ impl SensorManager {
             sensor,
             child,
             (stdout_handle, stderr_handle),
-            token_expires_at,
+            (token_expires_at, artifact_transport),
             workload,
             launch_revision,
         );
@@ -2064,6 +2088,7 @@ impl SensorManager {
         &self,
         sensor_ref: &str,
         expected_binding: i64,
+        transport: &ApiTransport,
     ) -> Option<String> {
         use attune_common::repositories::sensor_schema::SensorSchemaRepository;
         use attune_common::repositories::{
@@ -2093,12 +2118,7 @@ impl SensorManager {
             );
         }
         let path = version.file_path.as_deref()?;
-        read_sensor_stderr_excerpt_from_transport(
-            self.inner.artifact_transport.as_ref(),
-            sensor_ref,
-            path,
-        )
-        .await
+        read_sensor_stderr_excerpt_from_transport(transport, sensor_ref, path).await
     }
 
     async fn sensor_instance_running(&self, sensor_id: Id) -> bool {
@@ -2127,12 +2147,12 @@ impl SensorManager {
             .clone()
     }
 
-    async fn sync_sensor_file_artifacts(&self, sensor: &Sensor) {
+    async fn sync_sensor_file_artifacts(&self, sensor: &Sensor, transport: &ApiTransport) {
         if self.inner.artifact_transport.transport_mode() == "volume" {
             return;
         }
 
-        let versions = match ArtifactVersionRepository::find_file_versions_by_scope_and_owner(
+        let versions = match ArtifactVersionRepository::find_staged_files_by_scope_and_owner(
             &self.inner.db,
             OwnerType::Sensor,
             &sensor.r#ref,
@@ -2160,10 +2180,9 @@ impl SensorManager {
             let Some(file_path) = version.file_path.as_deref() else {
                 continue;
             };
-
             let staged_size = match sync_local_file_to_transport(
                 artifacts_dir,
-                self.inner.artifact_transport.as_ref(),
+                transport,
                 file_path,
                 version.content_type.as_deref(),
             )
@@ -2185,7 +2204,7 @@ impl SensorManager {
                 continue;
             };
 
-            let size = match self.inner.artifact_transport.complete_file(file_path).await {
+            let size = match transport.complete_file(file_path).await {
                 Ok(Some(size)) => size as i64,
                 Ok(None) => staged_size as i64,
                 Err(e) => {
@@ -2825,7 +2844,8 @@ impl SensorManager {
         let old_fence = old_instance.workload.fence();
         old_instance.cancel_token_rotation();
         old_instance.stop().await;
-        self.sync_sensor_file_artifacts(&old_instance.sensor).await;
+        self.sync_sensor_file_artifacts(&old_instance.sensor, &old_instance.artifact_transport)
+            .await;
         self.persist_sensor_process_stopped(&old_instance.sensor)
             .await;
         SensorWorkloadRepository::release(&self.inner.db, old_fence).await?;
@@ -2905,7 +2925,8 @@ impl SensorManager {
             let workload_fence = instance.workload.fence();
             instance.cancel_token_rotation();
             instance.stop().await;
-            self.sync_sensor_file_artifacts(&sensor).await;
+            self.sync_sensor_file_artifacts(&sensor, &instance.artifact_transport)
+                .await;
             self.persist_sensor_process_stopped(&sensor).await;
             if let Err(error) =
                 SensorWorkloadRepository::release(&self.inner.db, workload_fence).await
@@ -2940,26 +2961,89 @@ impl SensorManager {
             return;
         }
 
-        let workload_fence = {
+        let (workload_fence, artifact_transport) = {
             let sensors = self.inner.sensors.read().await;
-            sensors
-                .get(&exited.sensor.id)
-                .filter(|instance| Arc::ptr_eq(&instance.token_rotation, &exited.instance_identity))
-                .map(|instance| {
-                    instance.cancel_token_rotation();
-                    instance.workload.fence()
-                })
+            let Some(instance) = sensors.get(&exited.sensor.id).filter(|instance| {
+                Arc::ptr_eq(&instance.token_rotation, &exited.instance_identity)
+            }) else {
+                return;
+            };
+            instance.cancel_token_rotation();
+            (
+                instance.workload.fence(),
+                instance.artifact_transport.clone(),
+            )
         };
-        if let Some(fence) = workload_fence {
-            if let Err(error) = SensorWorkloadRepository::release(&self.inner.db, fence).await {
-                warn!(
-                    "Failed to release workload {} after sensor {} exited: {}",
-                    fence.workload_id, exited.sensor.r#ref, error
-                );
+        let exit_io = async {
+            self.sync_sensor_file_artifacts(&exited.sensor, &artifact_transport)
+                .await;
+            if !*self.inner.running.read().await {
+                None
+            } else if exited
+                .instance_identity
+                .sensitive_logs
+                .load(Ordering::Acquire)
+            {
+                Some("Sensor diagnostics are protected; inspect its authorized runtime logs".into())
+            } else {
+                self.read_sensor_stderr_excerpt(
+                    &exited.sensor.r#ref,
+                    exited
+                        .instance_identity
+                        .generation_binding
+                        .load(Ordering::Acquire),
+                    &artifact_transport,
+                )
+                .await
             }
+        };
+        let stderr_excerpt = match timeout(SENSOR_EXIT_ARTIFACT_TIMEOUT, exit_io).await {
+            Ok(excerpt) => excerpt,
+            Err(_) => {
+                warn!(
+                    sensor_ref = %exited.sensor.r#ref,
+                    budget_secs = SENSOR_EXIT_ARTIFACT_TIMEOUT.as_secs(),
+                    "Sensor exit artifact sync or diagnostics exceeded the deadline"
+                );
+                None
+            }
+        };
+        if let Err(error) = SensorWorkloadRepository::release(&self.inner.db, workload_fence).await
+        {
+            warn!(
+                "Failed to release workload {} after sensor {} exited: {}",
+                workload_fence.workload_id, exited.sensor.r#ref, error
+            );
         }
 
-        let manager_running = *self.inner.running.read().await;
+        let count_active_rules = *self.inner.running.read().await;
+        let active_rule_count = if count_active_rules {
+            match self.sensor_active_rule_count(exited.sensor.id).await {
+                Ok(count) => active_rule_count_i32(count),
+                Err(e) => {
+                    warn!(
+                        "Failed to count active rules after sensor {} exited: {}",
+                        exited.sensor.r#ref, e
+                    );
+                    0
+                }
+            }
+        } else {
+            0
+        };
+        let running = self.inner.running.read().await;
+        if !*running {
+            drop(running);
+            debug!(
+                "Sensor {} exited while manager is stopping; treating as intentional stop",
+                exited.sensor.r#ref
+            );
+            self.persist_sensor_process_stopped(&exited.sensor).await;
+            self.forget_sensor_instance_if_current(exited.sensor.id, &exited.instance_identity)
+                .await;
+            return;
+        }
+
         {
             let mut status = exited.status.write().await;
             status.running = false;
@@ -2968,35 +3052,11 @@ impl SensorManager {
             status.last_poll = Some(Utc::now());
         }
 
-        if !manager_running {
-            debug!(
-                "Sensor {} exited while manager is stopping; treating as intentional stop",
-                exited.sensor.r#ref
-            );
-            self.sync_sensor_file_artifacts(&exited.sensor).await;
-            self.persist_sensor_process_stopped(&exited.sensor).await;
-            self.forget_sensor_instance_if_current(exited.sensor.id, &exited.instance_identity)
-                .await;
-            return;
-        }
-
-        let active_rule_count = match self.sensor_active_rule_count(exited.sensor.id).await {
-            Ok(count) => active_rule_count_i32(count),
-            Err(e) => {
-                warn!(
-                    "Failed to count active rules after sensor {} exited: {}",
-                    exited.sensor.r#ref, e
-                );
-                0
-            }
-        };
-
         if active_rule_count <= 0 && !exited.sensor.has_transport_demand() {
             info!(
                 "Sensor {} exited without rule or transport demand; marking stopped and not restarting",
                 exited.sensor.r#ref
             );
-            self.sync_sensor_file_artifacts(&exited.sensor).await;
             self.persist_sensor_process_stopped(&exited.sensor).await;
             self.forget_sensor_instance_if_current(exited.sensor.id, &exited.instance_identity)
                 .await;
@@ -3026,24 +3086,6 @@ impl SensorManager {
         .unwrap_or(1);
         let backoff_delay = sensor_restart_backoff_delay(current_failure_count);
         let next_restart_at = Utc::now() + duration_to_chrono(backoff_delay);
-        self.sync_sensor_file_artifacts(&exited.sensor).await;
-        let stderr_excerpt = if exited
-            .instance_identity
-            .sensitive_logs
-            .load(Ordering::Acquire)
-        {
-            Some("Sensor diagnostics are protected; inspect its authorized runtime logs".into())
-        } else {
-            self.read_sensor_stderr_excerpt(
-                &exited.sensor.r#ref,
-                exited
-                    .instance_identity
-                    .generation_binding
-                    .load(Ordering::Acquire),
-            )
-            .await
-        };
-
         let process = match SensorProcessRepository::mark_failed_or_backoff(
             &self.inner.db,
             MarkSensorProcessFailedInput {
@@ -3070,6 +3112,9 @@ impl SensorManager {
             }
         };
 
+        self.schedule_sensor_restart(exited.sensor.id, exited.instance_identity, backoff_delay);
+        drop(running);
+
         if let Some(process) = process.as_ref() {
             self.maybe_emit_sensor_failure_alert(
                 &exited.sensor,
@@ -3079,8 +3124,6 @@ impl SensorManager {
             )
             .await;
         }
-
-        self.schedule_sensor_restart(exited.sensor.id, exited.instance_identity, backoff_delay);
     }
 
     fn schedule_sensor_restart(
@@ -4006,6 +4049,7 @@ struct SensorInstance {
     stderr_handle: Option<JoinHandle<()>>,
     stdout_handle: Option<JoinHandle<()>>,
     token_expires_at: DateTime<Utc>,
+    artifact_transport: Arc<ApiTransport>,
     token_rotation: Arc<SensorTokenRotation>,
     workload: OwnedSensorWorkload,
     launch_revision: SensorLaunchRevision,
@@ -4017,7 +4061,7 @@ impl SensorInstance {
         sensor: Sensor,
         child_process: Child,
         output_handles: (JoinHandle<()>, JoinHandle<()>),
-        token_expires_at: DateTime<Utc>,
+        artifact_credential: (DateTime<Utc>, Arc<ApiTransport>),
         workload: OwnedSensorWorkload,
         launch_revision: SensorLaunchRevision,
     ) -> Self {
@@ -4036,7 +4080,8 @@ impl SensorInstance {
             child_process: Some(child_process),
             stderr_handle: Some(stderr_handle),
             stdout_handle: Some(stdout_handle),
-            token_expires_at,
+            token_expires_at: artifact_credential.0,
+            artifact_transport: artifact_credential.1,
             token_rotation: Arc::new(SensorTokenRotation::default()),
             workload,
             launch_revision,
@@ -4458,6 +4503,80 @@ mod tests {
             pack_release_digest: None,
             executable_snapshot: None,
         }
+    }
+
+    #[tokio::test]
+    async fn sensor_start_defers_replacement_until_exit_cleanup_finishes() {
+        use attune_common::{
+            artifact_transport::VolumeTransport, pack_transport::VolumePackTransport,
+        };
+
+        let db = PgPool::connect_lazy("postgresql://localhost/fixture").unwrap();
+        db.close().await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        let api_url = "https://api.example";
+        let manager = SensorManager::new(
+            db,
+            SensorManagerConfig {
+                encryption_key: None,
+                child_environment: ChildProcessEnvironment::from_parent([], &[]).unwrap(),
+                api_url: api_url.into(),
+                worker_token_provider: None,
+                notifier_ws_url: String::new(),
+                allow_insecure_notifier_ws: false,
+                insecure_artifact_http_origin: None,
+                mq_url: String::new(),
+                log_level: String::new(),
+                log_format: String::new(),
+                packs_base_dir: path.into(),
+                runtime_envs_dir: path.into(),
+                pack_transport: Arc::new(VolumePackTransport::new(path)),
+                artifact_transport: Arc::new(VolumeTransport::new(path)),
+                sensor_log_config: Default::default(),
+                mirror_runtime_stdout_to_stdio: false,
+                mirror_runtime_stderr_to_stdio: false,
+                worker_name: "fixture".into(),
+            },
+        );
+        *manager.inner.running.write().await = true;
+        let workload = test_owned_workload();
+        let mut sensor = test_stoppable_sensor(Utc::now());
+        sensor.id = workload.sensor_id;
+        let status = Arc::new(RwLock::new(SensorStatus {
+            running: true,
+            ..Default::default()
+        }));
+        manager.inner.sensors.write().await.insert(
+            sensor.id,
+            SensorInstance {
+                prepared_target: None,
+                sensor: sensor.clone(),
+                sensor_ref: sensor.r#ref.clone(),
+                status: status.clone(),
+                child_process: None,
+                stderr_handle: None,
+                stdout_handle: None,
+                token_expires_at: workload.lease_expires_at,
+                artifact_transport: Arc::new(ApiTransport::new(api_url, "fixture", path).unwrap()),
+                token_rotation: Arc::new(SensorTokenRotation::default()),
+                workload,
+                launch_revision: SensorLaunchRevision {
+                    definition_updated: sensor.updated,
+                    release: 1,
+                    metadata_revision: None,
+                },
+            },
+        );
+
+        // The monitor has removed the child. The exit handler has yet to
+        // release the fence and mark the instance stopped.
+        assert!(!manager.sensor_instance_running(sensor.id).await);
+        manager.start_sensor(sensor.clone(), false).await.unwrap();
+
+        status.write().await.running = false;
+        let error = manager.start_sensor(sensor, false).await.unwrap_err();
+        assert!(error.to_string().contains("has no pack_ref"));
     }
 
     fn test_trigger(trigger_ref: &str, enabled: bool) -> Trigger {
@@ -5014,7 +5133,10 @@ mod tests {
             test_sensor,
             child,
             (stdout_handle, stderr_handle),
-            Utc::now() + chrono::Duration::hours(1),
+            (
+                Utc::now() + chrono::Duration::hours(1),
+                Arc::new(ApiTransport::new("http://localhost", "fixture", "/tmp").unwrap()),
+            ),
             test_owned_workload(),
             SensorLaunchRevision {
                 definition_updated,
@@ -5125,7 +5247,10 @@ mod tests {
             test_sensor,
             child,
             (stdout_handle, stderr_handle),
-            Utc::now() + chrono::Duration::hours(1),
+            (
+                Utc::now() + chrono::Duration::hours(1),
+                Arc::new(ApiTransport::new("http://localhost", "fixture", "/tmp").unwrap()),
+            ),
             test_owned_workload(),
             SensorLaunchRevision {
                 definition_updated,

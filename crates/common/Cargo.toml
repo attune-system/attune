@@ -99,6 +99,7 @@ url = { workspace = true }
 [dev-dependencies]
 argon2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26", default-features = false }
 mockall = { workspace = true }
 tempfile = { workspace = true }
 

@@ -133,6 +133,62 @@ async fn setup_runtime_fixture() -> (
     )
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_environment_rebuilds_under_new_root_and_honors_the_installer_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let (pool, temp, pack, runtime, _, _, _) = setup_runtime_fixture().await;
+    let pack_path = temp.path().join("pack");
+    std::fs::create_dir(&pack_path).unwrap();
+    let command = pack_path.join("fixture-bootstrap");
+    std::fs::write(
+        &command,
+        "#!/bin/sh\nprintf 'ready' > \"$1/fixture-marker\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+    sqlx::query("UPDATE runtime SET installers = $2 WHERE id = $1")
+        .bind(runtime.id)
+        .bind(json!({"installers":[{
+            "name":"bootstrap", "command":"fixture-bootstrap",
+            "args":["{env_path}"], "env":{"PATH":"{pack_path}"}
+        }]}))
+        .execute(&*pool)
+        .await
+        .unwrap();
+    let original = PackEnvironmentManager::with_base_path(pool.clone(), temp.path().join("old"));
+    let replacement = PackEnvironmentManager::with_base_path(pool.clone(), temp.path().join("new"));
+    let old = original
+        .ensure_environment(pack.id, &pack.r#ref, runtime.id, &runtime.r#ref, &pack_path)
+        .await
+        .unwrap();
+    let old_marker = std::path::Path::new(&old.env_path).join("fixture-marker");
+    assert_eq!(std::fs::read_to_string(&old_marker).unwrap(), "ready");
+    assert!(!replacement
+        .verify_environment(pack.id, runtime.id)
+        .await
+        .unwrap());
+    let new = replacement
+        .ensure_environment(pack.id, &pack.r#ref, runtime.id, &runtime.r#ref, &pack_path)
+        .await
+        .unwrap();
+    assert_ne!(new.env_path, old.env_path);
+    assert_eq!(new.status, PackEnvironmentStatus::Ready);
+    assert!(replacement
+        .verify_environment(pack.id, runtime.id)
+        .await
+        .unwrap());
+    assert_eq!(std::fs::read_to_string(&old_marker).unwrap(), "ready");
+    original
+        .delete_environment(pack.id, runtime.id)
+        .await
+        .unwrap();
+    assert!(std::path::Path::new(&new.env_path)
+        .join("fixture-marker")
+        .is_file());
+    pool.cleanup().await.unwrap();
+}
+
 #[tokio::test]
 async fn coordinated_environment_claims_single_owner_and_retrys_after_failure() {
     let (pool, temp_dir, pack, runtime, runtime_version, worker_a, worker_b) =

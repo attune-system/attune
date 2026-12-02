@@ -563,21 +563,31 @@ impl PackEnvironmentManager {
         // Check if directory exists
         let env_path = PathBuf::from(&env.env_path);
         if !env.env_path.is_empty() {
+            if !absolute_installer_path(&env_path)?
+                .starts_with(absolute_installer_path(&self.base_path)?)
+            {
+                return Ok(false);
+            }
             self.validate_legacy_destination(&env.pack_ref, &env_path)?;
         }
         if !env_path.exists() {
             warn!("Environment path does not exist: {}", env.env_path);
-            self.mark_environment_outdated(env.id).await?;
+            self.mark_environment_outdated(&env).await?;
             return Ok(false);
         }
 
         // Update last_verified timestamp
-        sqlx::query("UPDATE pack_environment SET last_verified = NOW() WHERE id = $1")
-            .bind(env.id)
-            .execute(&self.pool)
-            .await?;
-
-        Ok(true)
+        let result = sqlx::query(
+            "UPDATE pack_environment SET last_verified = NOW() \
+             WHERE id = $1 AND status = 'ready' AND env_path = $2 \
+               AND installed_at IS NOT DISTINCT FROM $3",
+        )
+        .bind(env.id)
+        .bind(&env.env_path)
+        .bind(env.installed_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// List all environments for a pack
@@ -1182,11 +1192,17 @@ impl PackEnvironmentManager {
         Ok(true)
     }
 
-    async fn mark_environment_outdated(&self, env_id: i64) -> Result<()> {
-        sqlx::query("UPDATE pack_environment SET status = 'outdated' WHERE id = $1")
-            .bind(env_id)
-            .execute(&self.pool)
-            .await?;
+    async fn mark_environment_outdated(&self, env: &PackEnvironment) -> Result<()> {
+        sqlx::query(
+            "UPDATE pack_environment SET status = 'outdated' \
+             WHERE id = $1 AND status = 'ready' AND env_path = $2 \
+               AND installed_at IS NOT DISTINCT FROM $3",
+        )
+        .bind(env.id)
+        .bind(&env.env_path)
+        .bind(env.installed_at)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

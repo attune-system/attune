@@ -1,6 +1,7 @@
 use crate::runtime_paths::{
-    checked_path_exists, lock_legacy_install, lock_legacy_namespace_for_removal,
-    remove_runtime_directory, rename_runtime_directory, RuntimeEnvironmentLock,
+    absolute_runtime_root, checked_path_exists, lock_legacy_install,
+    lock_legacy_namespace_for_removal, remove_runtime_directory, rename_runtime_directory,
+    RuntimeEnvironmentLock,
 };
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -216,21 +217,16 @@ fn validated_pack_runtime_paths(
     recorded_paths: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
     crate::schema::RefValidator::validate_pack_ref(pack_ref)?;
+    let root = absolute_runtime_root(root)?;
     if !root.exists() {
         return Ok(Vec::new());
     }
-    if fs::symlink_metadata(root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+    if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(Error::validation(
             "Refusing to purge a symlinked runtime environment root",
         ));
     }
 
-    let root = std::path::absolute(root).map_err(|error| {
-        Error::io(format!(
-            "Failed to resolve runtime environment root {}: {error}",
-            root.display()
-        ))
-    })?;
     let mut candidates = Vec::with_capacity(recorded_paths.len() + 1);
     if !matches!(pack_ref, "sha256" | "lifecycle-generations") {
         candidates.push((root.join(pack_ref), true));

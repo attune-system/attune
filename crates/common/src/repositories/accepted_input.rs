@@ -34,6 +34,17 @@ struct Field {
     source_kind: String,
     source_ref: Option<String>,
 }
+impl From<StoredSecretValue> for Field {
+    fn from(field: StoredSecretValue) -> Self {
+        Self {
+            json_path: field.json_path,
+            encrypted_value: field.encrypted_value,
+            encryption_key_hash: field.encryption_key_hash,
+            source_kind: field.source_kind,
+            source_ref: field.source_ref,
+        }
+    }
+}
 impl Field {
     fn stored(&self) -> StoredSecretValue {
         StoredSecretValue {
@@ -766,6 +777,51 @@ impl AcceptedInputRepository {
         })
     }
 
+    /// An aggregate receipt need not appear on each original config field.
+    /// Authenticate the exact buffers being restored against their individual
+    /// accepted fields, including the canonical first-delivery substitutions.
+    pub(crate) async fn matches_receipt_buffers(
+        conn: &mut PgConnection,
+        receipt: Id,
+        site: &InputSite,
+        raw: &Value,
+        secrets: &[StoredSecretValue],
+        key: &str,
+    ) -> Result<bool> {
+        if site.kind != InputEntityKind::ExecutionConfig || site.purpose != InputSitePurpose::Value
+        {
+            return Ok(false);
+        }
+        let row: Option<(Id, Value, String, String)> = sqlx::query_as(
+            "SELECT a.id,a.body,a.body_digest,a.encryption_key_hash \
+             FROM runtime_input_receipt_accepted r JOIN runtime_accepted_input a ON a.id=r.accepted \
+             WHERE r.receipt=$1 AND a.execution=$2",
+        )
+        .bind(receipt)
+        .bind(site.execution)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((id, body, expected, key_hash)) = row else {
+            return Ok(false);
+        };
+        validate_saved(&body, &expected, &key_hash, key)?;
+        let body: Body = serde_json::from_value(body)?;
+        if body.execution != site.execution || &body.config != raw {
+            return Err(denied());
+        }
+        let mut live = secrets.iter().cloned().map(Field::from).collect::<Vec<_>>();
+        normalize_delivered(conn, site.execution, body.admission, &mut live).await?;
+        if fields(conn, ENTITY_ACCEPTED_INPUT, id).await? != body.fields
+            || !live.iter().eq(body
+                .fields
+                .iter()
+                .filter(|field| overlaps(&field.json_path, &site.path)))
+        {
+            return Err(denied());
+        }
+        Ok(true)
+    }
+
     /// Keyless public reads may prove only that the source has no controls.
     pub(crate) async fn require_no_input_controls(
         conn: &mut PgConnection,
@@ -931,16 +987,7 @@ async fn fields(conn: &mut PgConnection, kind: &str, id: Id) -> Result<Vec<Field
     if values.len() > 256 {
         return Err(denied());
     }
-    Ok(values
-        .into_iter()
-        .map(|field| Field {
-            json_path: field.json_path,
-            encrypted_value: field.encrypted_value,
-            encryption_key_hash: field.encryption_key_hash,
-            source_kind: field.source_kind,
-            source_ref: field.source_ref,
-        })
-        .collect())
+    Ok(values.into_iter().map(Field::from).collect())
 }
 async fn contributors(
     conn: &mut PgConnection,

@@ -2,9 +2,17 @@
 
 > **TL;DR**: Inject the `attune-agent` binary into _any_ container image to turn it into an Attune worker. No Dockerfiles. No Rust compilation. ~12 lines of YAML.
 
-## ⚠️ Required: Bootstrap Token
+## Network bootstrap
 
-The API endpoint that serves the agent binary (`GET /api/v1/agent/binary`) **requires** a bootstrap token. The API will refuse to start if `agent.binary_dir` is configured without a corresponding `agent.bootstrap_token`, and any download request without (or with an invalid) token is rejected with HTTP 503/401.
+For network bootstrap, use `scripts/attune-agent-wrapper.sh` as the worker
+container's entrypoint. The wrapper requires `sha256sum` and either `curl` or
+GNU `wget`. The standard Compose deployment mounts the agent binary read-only
+from `agent_bin` and runs it directly.
+
+The API endpoint that serves the agent binary (`GET /api/v1/agent/binary`)
+requires a bootstrap token. The API refuses to start if `agent.binary_dir` is
+configured without a corresponding `agent.bootstrap_token`. The wrapper sends
+the token in the `X-Agent-Token` header.
 
 ```bash
 # 1. Generate a strong token
@@ -21,12 +29,47 @@ export AGENT_BOOTSTRAP_TOKEN=<paste-token-here>
 
 # 3. Pass the same token to every agent worker as ATTUNE_AGENT_TOKEN
 #    so attune-agent-wrapper.sh can authenticate when downloading the binary.
+
+# 4. Pin the exact agent binary from your trusted build or package.
+sha256sum /path/to/trusted/attune-agent
+#    Set ATTUNE_AGENT_SHA256 in the worker to the 64-digit hash.
 ```
 
 Raw Attune YAML does not interpolate `${TOKEN}` placeholders. Set the literal
 value securely or use the corresponding `ATTUNE__...` environment override.
 
-If your agent workers mount the `agent_bin` volume directly (the default in `docker-compose.agent.yaml`), they don't need the token — the volume mount bypasses the API endpoint. The token is only required when bootstrapping over HTTP via `attune-agent-wrapper.sh`.
+Derive `ATTUNE_AGENT_SHA256` from the exact architecture and build served by
+your API. For a matching release, verify the `attune-agent` Arch package and its
+detached signature using
+[`verify-arch-package-signatures.sh`](../scripts/verify-arch-package-signatures.sh)
+and the [checked-in package key](../packaging/keys/attune-arch-package-keyring.asc),
+then hash the extracted `usr/bin/attune-agent`. For a locally built image,
+hash the agent binary from that trusted build. The token authorizes access to
+the download endpoint. The independently configured digest authenticates the
+downloaded bytes.
+
+The wrapper's default URL uses HTTP for internal Compose development. For
+production, set `ATTUNE_AGENT_URL` to the final HTTPS endpoint and configure
+the container to trust its certificate. The wrapper declines redirects and
+verifies the digest over either transport.
+
+The wrapper verifies downloaded files before installing them at
+`$ATTUNE_AGENT_DIR/attune-agent-sha256-<digest>` and rechecks the digest on
+reuse. If verification fails, the wrapper downloads a fresh copy and replaces
+the cached file only after the replacement passes verification. Set a new
+digest when changing the binary served by the API. Reserve
+`$ATTUNE_AGENT_DIR/attune-agent` for an operator-provided binary, ideally
+on a read-only mount. With a digest configured, the wrapper skips a binary at
+that path if it has a different digest and uses the verified cache or downloads
+the pinned version. This lets a network-bootstrap worker upgrade with an older
+download still present at that path.
+
+For mount-only use without a digest, leave `ATTUNE_AGENT_TOKEN` and
+`ATTUNE_AGENT_URL` unset or put the agent on a separate read-only mount. The
+wrapper uses `awk` and Linux `/proc` mount information to recognize a read-only
+file or volume mount when download settings are present. With those settings
+present, a writable mount requires a digest because older wrappers saved
+downloads at the same path used for an operator-provided binary.
 
 ## How It Works
 

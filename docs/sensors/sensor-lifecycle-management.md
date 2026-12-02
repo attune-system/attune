@@ -63,6 +63,33 @@ rule.trigger → trigger.id
 
 ### Active Rule Query
 
+Trigger-scoped sensor pages reuse matching bootstrap proof and deliver public
+configuration without creating a delivery record. A changed protected
+configuration requires a retained delivery. A rule whose configuration
+cannot be delivered is omitted from the page. Pagination still advances
+through all candidate rules, including unavailable ones. Both trigger-scoped
+rule list endpoints return HTTP 409 for an incomplete page unless the client
+sends `X-Attune-Accept-Partial-Sensor-Rules: true`. A rejected page discards its
+new delivery records and returns no rule configurations. Opted-in clients can
+continue with `pagination.has_next` and preserve the existing state for the
+comma-separated rule IDs in these headers:
+
+- `X-Attune-Sensor-Rule-Delivery-Exhausted` identifies rules omitted because the
+  generation reached its 1,024-delivery limit. Restart the managed sensor to
+  get a new generation and bootstrap the current rule configurations.
+- `X-Attune-Sensor-Rule-Delivery-Unavailable` identifies rules whose
+  configuration could not be delivered. Correct persistent configuration or
+  authorization failures and rescan.
+
+The core timer applies available configurations, keeps the existing timers for
+unavailable rule IDs, and continues listening for rule updates. An unavailable
+rule without a timer can start one after its configuration becomes available.
+On an API-first upgrade, older clients that abort the refresh on HTTP 409 keep
+their current schedules until a later successful refresh. A committed page
+retains proof and spends capacity even if the response is lost, a later page
+fails, or the timer cannot install the configuration. An exact retry reuses the
+proof without spending another slot.
+
 To determine if a sensor should be running:
 
 ```sql
@@ -127,6 +154,15 @@ STOPPED <──(token revoked)──< STOPPING <──(rule disabled/deleted)─
    - Add token to revocation table
 5. Remove from running sensors registry
 6. Log shutdown event
+
+For API-backed standalone sensor artifacts, the manager attempts final file
+synchronization while the departing generation still owns its workload. The
+same manager waits for exit cleanup before admitting a replacement. On an
+unexpected exit, the final sync and stderr read share a 30-second budget. The
+manager logs a warning on timeout and proceeds with workload release and cleanup.
+If a lease expires or the workload is reclaimed first, the API rejects the old
+credential. The manager has no durable retry for unsynchronized files. Runtime
+log segments use their own append and seal protocol.
 
 #### `handle_rule_change(trigger_id)`
 

@@ -792,6 +792,120 @@ async fn recorded_standard_does_not_imply_execution_or_queue_operations() -> Res
 }
 
 #[tokio::test]
+async fn recorded_queue_item_origin_requires_item_and_queue_disclosure_grants() -> Result<()> {
+    use attune_common::{
+        models::WorkQueueItemStatus,
+        repositories::work_queue::{CreateWorkQueueItemInput, WorkQueueItemRepository},
+        secret_provenance::{SecretOrigin, SecretProvenance},
+        secret_values::ENTITY_EXECUTION_RESULT,
+    };
+
+    for (item_grant, queue_grant) in [(false, true), (true, false), (true, true)] {
+        let mut grants = vec![json!({"resource":"executions","actions":["read","decrypt"]})];
+        if queue_grant {
+            grants.push(json!({"resource":"queues","actions":["read","decrypt"]}));
+        }
+        if item_grant {
+            grants.push(json!({"resource":"queue_items","actions":["read","decrypt"]}));
+        }
+        let fixture = fixture_with_additional_grants(false, false, &[], &[], &grants).await?;
+        let queue = managed_queue(&fixture, "recorded_emitter.origin_queue").await?;
+        let execution = fixture.credential.execution_id;
+        let mut tx = fixture.ctx.pool.begin().await?;
+        let item = WorkQueueItemRepository::create(
+            &mut *tx,
+            CreateWorkQueueItemInput {
+                queue: queue.id,
+                queue_ref: queue.r#ref.clone(),
+                item_key: None,
+                priority: 0,
+                status: WorkQueueItemStatus::Queued,
+                payload: json!({"message":"fixture"}),
+                metadata: json!({}),
+                trace_tag: None,
+                enqueue_source: "fixture".into(),
+                requested_by_identity: Some(fixture.requester),
+                requested_by_execution: None,
+                requested_by_enforcement: None,
+                leased_execution: None,
+                lease_token: None,
+                lease_expires_at: None,
+                attempt_count: 0,
+                last_error: None,
+                ack_summary: None,
+            },
+        )
+        .await?;
+        let origin = SecretProvenance {
+            origins: vec![SecretOrigin::QueueItem {
+                queue_id: queue.id,
+                queue_ref: queue.r#ref,
+                pack_ref: queue.pack_ref,
+                item_id: item.id,
+                path: "/message".into(),
+            }],
+            templates: vec![],
+        };
+        let fields = prepare_secret_values(
+            vec![SecretValueInput {
+                json_path: "/data".into(),
+                value: json!("fixture"),
+                source_kind: "provenance".into(),
+                source_ref: Some(serde_json::to_string(&origin)?),
+            }],
+            fixture
+                .ctx
+                .state
+                .config
+                .security
+                .encryption_key
+                .as_deref()
+                .unwrap(),
+        )?;
+        let user = attune_api::auth::middleware::AuthenticatedUser {
+            claims: attune_common::auth::jwt::validate_token(
+                &fixture.token,
+                &fixture.ctx.state.jwt_config,
+            )?,
+        };
+        ExecutionRepository::update(
+            &mut *tx,
+            execution,
+            UpdateExecutionInput {
+                result: Some(json!({"data":attune_common::secret_values::redaction_marker()})),
+                ..Default::default()
+            },
+        )
+        .await?;
+        ExecutionSecretValueRepository::upsert_many_with_conn(
+            &mut tx,
+            ENTITY_EXECUTION_RESULT,
+            execution,
+            &fields,
+        )
+        .await?;
+        let result = attune_api::recorded_consumers::authorize_execution_content_with_key(
+            &mut tx,
+            &user,
+            execution,
+            fixture.ctx.state.config.security.encryption_key.as_deref(),
+        )
+        .await;
+        if item_grant && queue_grant {
+            result?;
+        } else {
+            assert!(matches!(
+                result,
+                Err(attune_api::middleware::ApiError::Forbidden(_))
+            ));
+        }
+        tx.rollback().await?;
+        fixture.ctx.cleanup().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn recorded_queue_metadata_grants_do_not_authorize_item_operations() -> Result<()> {
     let fixture = fixture_with_additional_grants(
         false,
