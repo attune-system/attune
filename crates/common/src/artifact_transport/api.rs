@@ -100,8 +100,37 @@ impl ApiTransport {
         Ok(())
     }
     pub fn new(api_url: &str, auth_token: &str, artifacts_dir: &str) -> Result<Self> {
+        Self::new_static(
+            api_url,
+            auth_token,
+            artifacts_dir,
+            reqwest::redirect::Policy::default,
+        )
+    }
+
+    pub fn new_without_redirects(
+        api_url: &str,
+        auth_token: &str,
+        artifacts_dir: &str,
+    ) -> Result<Self> {
+        Self::new_static(
+            api_url,
+            auth_token,
+            artifacts_dir,
+            reqwest::redirect::Policy::none,
+        )
+    }
+
+    fn new_static(
+        api_url: &str,
+        auth_token: &str,
+        artifacts_dir: &str,
+        redirect: fn() -> reqwest::redirect::Policy,
+    ) -> Result<Self> {
         let client = crate::http_client::build_http_client(|| {
-            Client::builder().timeout(std::time::Duration::from_secs(300))
+            Client::builder()
+                .timeout(std::time::Duration::from_secs(300))
+                .redirect(redirect())
         })
         .map_err(|error| {
             Error::configuration(format!("Failed to build artifact HTTP client: {error}"))

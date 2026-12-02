@@ -3917,10 +3917,18 @@ pub(crate) async fn check_file(
         ) {
             return Err(StatusCode::NOT_FOUND);
         }
-        if let Some(stream) = LogStreamRepository::find_by_artifact_version(&state.db, version.id)
+        let stream = LogStreamRepository::find_by_artifact_version(&state.db, version.id)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        {
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some(artifact) = &log {
+            // HEAD never polls a guarded response body.
+            crate::routes::artifacts::authorize_selected_artifact_version(
+                &state, &user, artifact, &version,
+            )
+            .await
+            .map_err(|error| error.status_code())?;
+        }
+        if let Some(stream) = stream {
             if log.is_some() && !stream.sealed {
                 return Err(StatusCode::CONFLICT);
             }

@@ -26,9 +26,14 @@ credential to append and seal its log segments. For general staged files, the
 registered manager uses a separate delivery credential bound to the exact
 file version and current workload generation. Verify drain after disablement
 through the manager's file delivery and the published version's ready state.
-An eligible manager tries staging recovery for up to 30 seconds before
-starting the child and bounds each shutdown drain to 30 seconds. After
-disablement, publication also requires time remaining on the existing lease.
+The manager snapshots existing staging before starting the child and retries
+those versions in the background under its current lease. Shutdown drain has
+a 30-second limit. After disablement, publication also requires time remaining
+on the existing lease.
+The database-connected sensor API client requires HTTPS for non-loopback URLs.
+Private networks that deliberately use HTTP can set
+`sensor.allow_insecure_api_http: true` or `ATTUNE__SENSOR__ALLOW_INSECURE_API_HTTP=true`.
+The included Compose sensor services opt in for their internal HTTP endpoints.
 Upgrade API replicas and database-connected sensor managers together for staged
 file delivery. A dedicated JWT audience confines the new credential to
 supporting API endpoints. Older replicas reject it and leave staged files

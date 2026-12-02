@@ -18,6 +18,32 @@ pub struct ApiClient {
     /// Optional admin token for authentication (if available)
     admin_token: Option<String>,
     worker_token_provider: Option<Arc<WorkerTokenProvider>>,
+    allow_insecure_api_http: bool,
+}
+
+pub(crate) fn validate_sensor_api_url(value: &str, allow_insecure: bool) -> Result<()> {
+    let url = reqwest::Url::parse(value).context("Invalid sensor API URL")?;
+    let host = url.host_str().context("Sensor API URL requires a host")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        anyhow::bail!("Sensor API URL must omit credentials, query, and fragment");
+    }
+    let loopback = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if allow_insecure || loopback => Ok(()),
+        "http" => anyhow::bail!(
+            "Non-loopback sensor API URLs require HTTPS or sensor.allow_insecure_api_http=true"
+        ),
+        _ => anyhow::bail!("Sensor API URLs require HTTPS or HTTP"),
+    }
 }
 
 /// Request to create a sensor token
@@ -161,10 +187,19 @@ impl ApiClient {
     ) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: Client::new(),
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("build sensor API client"),
             admin_token,
             worker_token_provider,
+            allow_insecure_api_http: false,
         }
+    }
+
+    pub(crate) fn with_insecure_api_http(mut self, allowed: bool) -> Self {
+        self.allow_insecure_api_http = allowed;
+        self
     }
 
     fn authorization_token(&self) -> Result<String> {
@@ -191,11 +226,14 @@ impl ApiClient {
         token: &str,
         local_dir: &str,
     ) -> Result<attune_common::artifact_transport::ApiTransport> {
-        Ok(attune_common::artifact_transport::ApiTransport::new(
-            &self.base_url,
-            token,
-            local_dir,
-        )?)
+        validate_sensor_api_url(&self.base_url, self.allow_insecure_api_http)?;
+        Ok(
+            attune_common::artifact_transport::ApiTransport::new_without_redirects(
+                &self.base_url,
+                token,
+                local_dir,
+            )?,
+        )
     }
 
     pub(crate) fn staged_file_transport(
@@ -220,6 +258,7 @@ impl ApiClient {
         scope: &SensorTokenScope,
         ttl_seconds: Option<i64>,
     ) -> Result<SensorTokenResponse> {
+        validate_sensor_api_url(&self.base_url, self.allow_insecure_api_http)?;
         scope.validate()?;
         let url = format!("{}/auth/internal/sensor-token", self.base_url);
 
@@ -314,6 +353,33 @@ mod tests {
             worker_id: 20,
             worker_instance: uuid::Uuid::nil(),
             generation: 3,
+        }
+    }
+
+    #[test]
+    fn artifact_bearers_require_https_loopback_or_explicit_http() {
+        let remote = ApiClient::new("http://sensor-api.example.test".into(), None, None);
+        assert!(remote
+            .artifact_transport("test-credential", "/tmp")
+            .is_err());
+        assert!(remote
+            .with_insecure_api_http(true)
+            .artifact_transport("test-credential", "/tmp")
+            .is_ok());
+        for url in [
+            "https://sensor-api.example.test",
+            "http://localhost:8080",
+            "http://127.0.0.1",
+            "http://[::1]:8080",
+        ] {
+            assert!(validate_sensor_api_url(url, false).is_ok());
+        }
+        for url in [
+            "ftp://sensor-api.example.test",
+            "https://identity@sensor-api.example.test",
+            "https://sensor-api.example.test?query=true",
+        ] {
+            assert!(validate_sensor_api_url(url, true).is_err());
         }
     }
 

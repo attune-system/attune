@@ -116,6 +116,14 @@ impl SensorService {
                     .is_some_and(|secret| !secret.trim().is_empty()),
             )?;
         }
+        let api_url = configured_api_url
+            .clone()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.server.port));
+        let allow_insecure_api_http = config
+            .sensor
+            .as_ref()
+            .is_some_and(|sensor| sensor.allow_insecure_api_http);
+        crate::api_client::validate_sensor_api_url(&api_url, allow_insecure_api_http)?;
 
         // Connect to database
         info!("Connecting to database...");
@@ -171,9 +179,6 @@ impl SensorService {
         info!("Creating service components...");
 
         // Initialize pack file transport
-        let api_url = configured_api_url
-            .clone()
-            .unwrap_or_else(|| format!("http://{}:{}", config.server.host, config.server.port));
         let mq_url = std::env::var("ATTUNE_MQ_URL").unwrap_or_else(|_| {
             config
                 .message_queue
@@ -255,6 +260,7 @@ impl SensorService {
                 encryption_key: config.security.encryption_key.clone(),
                 child_environment,
                 api_url,
+                allow_insecure_api_http,
                 worker_token_provider: Some(worker_token_provider),
                 notifier_ws_url,
                 allow_insecure_notifier_ws,

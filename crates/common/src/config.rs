@@ -836,6 +836,10 @@ pub struct SensorConfig {
     #[serde(default)]
     pub allow_insecure_notifier_ws: bool,
 
+    /// Allow non-loopback HTTP for the database-connected sensor's API client.
+    #[serde(default)]
+    pub allow_insecure_api_http: bool,
+
     /// Sensor worker name/identifier (optional, defaults to hostname)
     pub worker_name: Option<String>,
 

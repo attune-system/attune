@@ -785,6 +785,7 @@ services:
       ATTUNE_API_URL: http://attune-api:8080
       ATTUNE_NOTIFIER_WS_URL: ws://notifier:8081/ws # nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- Explicit plaintext endpoint on the internal Docker network.
       ATTUNE__SENSOR__ALLOW_INSECURE_NOTIFIER_WS: "true"
+      ATTUNE__SENSOR__ALLOW_INSECURE_API_HTTP: "true"
       ATTUNE_MQ_URL: amqp://attune:attune@rabbitmq:5672
       ATTUNE_PACKS_BASE_DIR: /opt/attune/packs
       ATTUNE__SENSOR__WORKER_NAME: sensor-primary-01
