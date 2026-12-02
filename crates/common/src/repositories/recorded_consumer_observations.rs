@@ -274,9 +274,8 @@ impl RecordedConsumerObservations {
             .await?)
     }
 
-    /// Rights used by dispatch, native workflow effects and protected item
-    /// completion. The subscription proof is verified independently in the
-    /// executor that runs those paths.
+    /// Rights used by rule admission, dispatch, native workflow effects and
+    /// protected item completion. The executor verifies subscriptions separately.
     pub async fn executor_access_available(connection: &mut PgConnection) -> Result<bool> {
         let tables_available: bool = sqlx::query_scalar(
             "SELECT NOT EXISTS (
@@ -284,6 +283,12 @@ impl RecordedConsumerObservations {
                 FROM (
                     VALUES
                       ('execution', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
+                      ('enforcement', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
+                      ('enforcement_recorded_authority', ARRAY['SELECT'], FALSE),
+                      ('rule', ARRAY['SELECT'], TRUE),
+                      ('rule_runtime_authority_current', ARRAY['SELECT'], FALSE),
+                      ('rule_runtime_authority_revision', ARRAY['SELECT'], FALSE),
+                      ('runtime_input_authority', ARRAY['SELECT','INSERT'], FALSE),
                       ('execution_authority_selection', ARRAY['SELECT','INSERT'], TRUE),
                       ('runtime_authority_admission', ARRAY['SELECT','INSERT'], TRUE),
                       ('runtime_accepted_batch_manifest', ARRAY['SELECT','INSERT'], FALSE),
@@ -316,6 +321,7 @@ impl RecordedConsumerObservations {
                 connection,
                 &[
                     "execution",
+                    "enforcement",
                     "runtime_authority_admission",
                     "execution_secret_value",
                     "workflow_execution",

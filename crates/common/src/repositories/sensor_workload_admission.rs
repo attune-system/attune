@@ -62,6 +62,8 @@ impl SensorWorkloadAdmissionRepository {
         let outcome = SensorWorkloadRepository::acquire_or_renew_with_conn(&mut tx, input).await?;
         let outcome = match outcome {
             AcquireSensorWorkloadOutcome::Acquired(lease) => {
+                SensorWorkloadRepository::refresh_default_with_conn(&mut tx, input.sensor_id)
+                    .await?;
                 match SensorWorkloadRepository::begin_process_with_conn(&mut tx, lease).await? {
                     Some(workload) => {
                         super::sensor_schema::SensorSchemaRepository::admit(

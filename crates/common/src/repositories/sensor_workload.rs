@@ -41,6 +41,13 @@ pub enum AcquireSensorWorkloadOutcome {
     HeldByOther(SensorWorkloadAssignment),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct SensorLaunchRevision {
+    pub definition_updated: DateTime<Utc>,
+    pub release: Id,
+    pub metadata_revision: Option<Id>,
+}
+
 pub struct SensorWorkloadRepository;
 
 impl SensorWorkloadRepository {
@@ -94,6 +101,29 @@ impl SensorWorkloadRepository {
         let workload = Self::ensure_default_with_conn(&mut tx, sensor_id).await?;
         tx.commit().await?;
         Ok(workload)
+    }
+
+    /// The desired launch source comes from the live projection. The default
+    /// workload can still hold the previous pin after a pack is republished.
+    pub async fn current_launch_revision<'e, E>(
+        executor: E,
+        sensor: Id,
+    ) -> Result<Option<SensorLaunchRevision>>
+    where
+        E: Executor<'e, Database = Postgres> + 'e,
+    {
+        Ok(sqlx::query_as(
+            "SELECT s.updated AS definition_updated, s.managed_release AS release,
+                    revision.id AS metadata_revision
+             FROM sensor s
+             LEFT JOIN managed_sensor_metadata_current current ON current.sensor = s.id
+             LEFT JOIN managed_sensor_metadata_revision revision
+               ON revision.id = current.revision AND revision.release = s.managed_release
+             WHERE s.id = $1 AND s.retired_at IS NULL AND s.managed_release IS NOT NULL",
+        )
+        .bind(sensor)
+        .fetch_optional(executor)
+        .await?)
     }
 
     pub async fn find_assignment(
@@ -208,7 +238,7 @@ impl SensorWorkloadRepository {
         let mut owned = sqlx::query_as::<_, OwnedSensorWorkload>(
             "UPDATE sensor_workload_assignment AS assignment \
               SET generation = generation + 1, renewed_at = clock_timestamp() \
-             FROM sensor_workload AS workload \
+             FROM sensor_workload AS workload JOIN sensor ON sensor.id = workload.sensor \
              WHERE assignment.workload = $1 \
                AND assignment.workload = workload.id \
                AND assignment.worker = $2 \
@@ -217,7 +247,7 @@ impl SensorWorkloadRepository {
                AND assignment.lease_expires_at > clock_timestamp() \
              RETURNING assignment.workload AS workload_id, workload.sensor AS sensor_id, \
                        assignment.worker AS worker_id, assignment.worker_instance, \
-                        assignment.generation, assignment.lease_expires_at, workload.pack_release, \
+                        assignment.generation, assignment.lease_expires_at, sensor.updated AS definition_updated, workload.pack_release, \
                         workload.pack_release_digest, workload.executable_snapshot",
         )
         .bind(lease.workload_id)
@@ -255,7 +285,7 @@ impl SensorWorkloadRepository {
             "UPDATE sensor_workload_assignment AS assignment \
              SET lease_expires_at = clock_timestamp() + make_interval(secs => $5::double precision), \
                  renewed_at = clock_timestamp() \
-             FROM sensor_workload AS workload \
+             FROM sensor_workload AS workload JOIN sensor ON sensor.id = workload.sensor \
              WHERE assignment.workload = $1 \
                AND assignment.workload = workload.id \
                AND assignment.worker = $2 \
@@ -264,7 +294,7 @@ impl SensorWorkloadRepository {
                AND assignment.lease_expires_at > clock_timestamp() \
              RETURNING assignment.workload AS workload_id, workload.sensor AS sensor_id, \
                        assignment.worker AS worker_id, assignment.worker_instance, \
-                        assignment.generation, assignment.lease_expires_at, workload.pack_release, \
+                        assignment.generation, assignment.lease_expires_at, sensor.updated AS definition_updated, workload.pack_release, \
                         workload.pack_release_digest, workload.executable_snapshot",
         )
         .bind(input.fence.workload_id)

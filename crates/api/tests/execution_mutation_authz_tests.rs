@@ -441,7 +441,6 @@ async fn edited_rule_retains_sponsor_without_borrowing_editor_authority_through_
     };
     use attune_executor::{
         enforcement_processor::EnforcementProcessor, event_processor::EventProcessor,
-        ExecutionQueueManager, PolicyEnforcer, QueueConfig,
     };
     use futures::FutureExt;
     use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
@@ -727,14 +726,14 @@ async fn edited_rule_retains_sponsor_without_borrowing_editor_authority_through_
         publisher.clone(),
         consumers[0].clone(),
         ctx.state.config.security.encryption_key.clone(),
+        None,
     );
     let enforcement_processor = EnforcementProcessor::new(
         ctx.pool.clone(),
         publisher.clone(),
         consumers[1].clone(),
-        Arc::new(PolicyEnforcer::new(ctx.pool.clone())),
-        Arc::new(ExecutionQueueManager::new(QueueConfig::default())),
         ctx.state.config.security.encryption_key.clone(),
+        None,
     );
     let event_task = tokio::spawn(async move { event_processor.start().await });
     let enforcement_task = tokio::spawn(async move { enforcement_processor.start().await });

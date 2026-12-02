@@ -22,7 +22,7 @@ use attune_common::models::{
 use attune_common::mq::{Connection, Publisher, PublisherConfig};
 use attune_common::pack_transport::PackFileTransport;
 use attune_common::repositories::sensor_workload::{
-    AcquireSensorWorkloadInput, SensorWorkloadLeaseInput,
+    AcquireSensorWorkloadInput, SensorLaunchRevision, SensorWorkloadLeaseInput,
 };
 use attune_common::repositories::sensor_workload_admission::{
     AcquireEligibleSensorWorkloadOutcome, RenewEligibleSensorWorkloadOutcome,
@@ -1256,7 +1256,6 @@ impl SensorManager {
             let pack_revision = self
                 .ensure_required_pack_local(pack_ref, release_id, release_digest)
                 .await?;
-            let definition_updated = sensor.updated;
             let mut connection = self.inner.db.acquire().await?;
             let generation = SensorSchemaRepository::find_with_read_time(
                 &mut *connection,
@@ -1277,6 +1276,11 @@ impl SensorManager {
             let mut sensor = generation.binding.executable.sensor.clone();
             sensor.config = Some(config);
             let token_trigger_types = generation.binding.triggers.keys().cloned().collect();
+            let launch_revision = SensorLaunchRevision {
+                definition_updated: workload.definition_updated,
+                release: generation.binding.executable.release.id,
+                metadata_revision: generation.binding.metadata_revision,
+            };
             let sensor_ref = sensor.r#ref.clone();
             let instance = timeout(
                 SENSOR_STARTUP_TIMEOUT,
@@ -1286,7 +1290,7 @@ impl SensorManager {
                     reset_failure_count,
                     workload.clone(),
                     pack_revision,
-                    definition_updated,
+                    launch_revision,
                     Some(generation.binding.executable),
                 ),
             )
@@ -1370,7 +1374,7 @@ impl SensorManager {
         reset_failure_count: bool,
         workload: OwnedSensorWorkload,
         pack_revision: PackRevision,
-        definition_updated: DateTime<Utc>,
+        launch_revision: SensorLaunchRevision,
         executable_snapshot: Option<attune_common::models::SensorExecutableSnapshot>,
     ) -> Result<SensorInstance> {
         info!("Starting standalone sensor: {}", sensor.r#ref);
@@ -1889,8 +1893,7 @@ impl SensorManager {
             (stdout_handle, stderr_handle),
             (token_expires_at, artifact_transport),
             workload,
-            pack_revision,
-            definition_updated,
+            launch_revision,
         );
         instance.prepared_target = prepared_target;
         instance
@@ -2468,7 +2471,11 @@ impl SensorManager {
 
         match select_best_version(&local_versions, constraint) {
             Some(selected) => {
-                let version_config = selected.parsed_execution_config();
+                let version_config = crate::sensor_worker_registration::sensor_version_config(
+                    selected,
+                    &self.inner.child_environment,
+                )
+                .await?;
                 let rt_name = runtime.name.to_lowercase();
                 let env_suffix = format!("{}-{}", rt_name, selected.version);
                 info!(
@@ -2939,7 +2946,7 @@ impl SensorManager {
 
         let latest = SensorRepository::find_by_id(&self.inner.db, sensor_id)
             .await?
-            .filter(|sensor| sensor.enabled && sensor.updated == provisioned_sensor.updated);
+            .filter(|sensor| sensor.enabled);
         let Some(latest) = latest else {
             debug!(
                 "Discarding rotated token for sensor {} because its definition changed",
@@ -2947,6 +2954,18 @@ impl SensorManager {
             );
             return Ok(());
         };
+        let desired =
+            SensorWorkloadRepository::current_launch_revision(&self.inner.db, sensor_id).await?;
+        if !self
+            .inner
+            .sensors
+            .read()
+            .await
+            .get(&sensor_id)
+            .is_some_and(|instance| Some(instance.launch_revision) == desired)
+        {
+            return Ok(());
+        }
 
         if !matches!(self.sensor_should_run(&latest).await, Ok(true))
             || !matches!(self.sensor_matches_this_worker(&latest).await, Ok(true))
@@ -3819,6 +3838,9 @@ impl SensorManager {
         };
 
         for sensor in sensors {
+            let _lifecycle_guard = self.inner.lifecycle_gate.read().await;
+            let sensor_lock = self.sensor_lifecycle_lock(sensor.id).await;
+            let _sensor_guard = sensor_lock.lock().await;
             let is_running = self.sensor_instance_running(sensor.id).await;
             let admission = eligibility_by_sensor.get(&sensor.id).ok_or_else(|| {
                 anyhow!(
@@ -3829,54 +3851,24 @@ impl SensorManager {
             })?;
             let should_run = admission.active_rule_count > 0 || sensor.has_transport_demand();
 
-            let definition_changed = if is_running {
-                let instances = self.inner.sensors.read().await;
-                instances
-                    .get(&sensor.id)
-                    .is_some_and(|instance| instance.definition_updated != sensor.updated)
-            } else {
-                false
-            };
-            if definition_changed {
-                SensorWorkloadRepository::refresh_default_for_sensor(&self.inner.db, sensor.id)
-                    .await?;
-            }
-            let pack_revision_changed = if is_running && should_run {
-                let pack_ref = sensor
-                    .pack_ref
-                    .as_deref()
-                    .ok_or_else(|| anyhow!("Sensor {} has no pack_ref", sensor.r#ref))?;
-                let workload =
-                    SensorWorkloadRepository::ensure_default_for_sensor(&self.inner.db, sensor.id)
+            if is_running && should_run && admission.eligible {
+                let desired =
+                    SensorWorkloadRepository::current_launch_revision(&self.inner.db, sensor.id)
                         .await?;
-                let release_id = workload.pack_release.ok_or_else(|| {
-                    anyhow!("Sensor workload {} has no pinned pack release", workload.id)
-                })?;
-                let release_digest = workload.pack_release_digest.as_deref().ok_or_else(|| {
-                    anyhow!(
-                        "Sensor workload {} has no pinned release digest",
-                        workload.id
-                    )
-                })?;
-                let desired = self
-                    .ensure_required_pack_local(pack_ref, release_id, release_digest)
-                    .await?;
-                let instances = self.inner.sensors.read().await;
-                instances
+                let definition_changed = self
+                    .inner
+                    .sensors
+                    .read()
+                    .await
                     .get(&sensor.id)
-                    .is_some_and(|instance| instance.pack_revision != desired)
-            } else {
-                false
-            };
-
-            if is_running && should_run && (definition_changed || pack_revision_changed) {
-                info!(
-                    "Restarting sensor {} during lifecycle reconciliation because its PostgreSQL definition or pack revision changed",
-                    sensor.r#ref
-                );
-                self.stop_sensor(sensor.id).await?;
-                if admission.eligible {
-                    self.start_sensor(sensor, true).await?;
+                    .is_some_and(|instance| Some(instance.launch_revision) != desired);
+                if definition_changed {
+                    info!(
+                        "Restarting sensor {} during lifecycle reconciliation because its launch revision changed",
+                        sensor.r#ref
+                    );
+                    self.stop_sensor_locked(sensor.id).await?;
+                    self.start_sensor_locked(sensor, true).await?;
                 }
                 continue;
             }
@@ -3902,29 +3894,27 @@ impl SensorManager {
                         "Starting sensor {} during lifecycle reconciliation",
                         sensor.r#ref
                     );
-                    self.start_sensor(sensor, true).await?;
+                    self.start_sensor_locked(sensor, true).await?;
                 }
                 (true, false) => {
                     info!(
                         "Stopping sensor {} during lifecycle reconciliation - no rule or transport demand",
                         sensor.r#ref
                     );
-                    if let Err(e) = self.stop_sensor(sensor.id).await {
+                    if let Err(e) = self.stop_sensor_locked(sensor.id).await {
                         error!("Failed to stop sensor during reconciliation: {}", e);
                     }
                 }
                 (true, true) => {
-                    if !admission.eligible {
-                        info!(
-                            "Stopping sensor {} during lifecycle reconciliation because placement no longer matches",
-                            sensor.r#ref
+                    info!(
+                        "Stopping sensor {} during lifecycle reconciliation because placement no longer matches",
+                        sensor.r#ref
+                    );
+                    if let Err(e) = self.stop_sensor_locked(sensor.id).await {
+                        error!(
+                            "Failed to stop placement-mismatched sensor during reconciliation: {}",
+                            e
                         );
-                        if let Err(e) = self.stop_sensor(sensor.id).await {
-                            error!(
-                                "Failed to stop placement-mismatched sensor during reconciliation: {}",
-                                e
-                            );
-                        }
                     }
                 }
                 (false, false) => {}
@@ -4225,8 +4215,7 @@ struct SensorInstance {
     // Rotation stops with the child; renewal can continue through staged file delivery.
     workload_renewal: CancellationToken,
     workload: OwnedSensorWorkload,
-    pack_revision: PackRevision,
-    definition_updated: DateTime<Utc>,
+    launch_revision: SensorLaunchRevision,
 }
 
 impl SensorInstance {
@@ -4237,8 +4226,7 @@ impl SensorInstance {
         output_handles: (JoinHandle<()>, JoinHandle<()>),
         artifact_credential: (DateTime<Utc>, Arc<ApiTransport>),
         workload: OwnedSensorWorkload,
-        pack_revision: PackRevision,
-        definition_updated: DateTime<Utc>,
+        launch_revision: SensorLaunchRevision,
     ) -> Self {
         let sensor_ref = sensor.r#ref.clone();
         let (stdout_handle, stderr_handle) = output_handles;
@@ -4261,8 +4249,7 @@ impl SensorInstance {
             token_rotation: Arc::new(SensorTokenRotation::default()),
             workload_renewal: CancellationToken::new(),
             workload,
-            pack_revision,
-            definition_updated,
+            launch_revision,
         }
     }
 
@@ -4658,6 +4645,7 @@ mod tests {
             worker_instance: uuid::Uuid::nil(),
             generation: 3,
             lease_expires_at: Utc::now() + chrono::Duration::minutes(2),
+            definition_updated: Utc::now(),
             pack_release: None,
             pack_release_digest: None,
             executable_snapshot: None,
@@ -4982,12 +4970,11 @@ mod tests {
                     Arc::new(ApiTransport::new("http://127.0.0.1:1", "fixture", base_dir).unwrap()),
                 ),
                 test_owned_workload(),
-                PackRevision {
-                    release_id: 1,
-                    digest: String::new(),
-                    path: directory.path().to_owned(),
+                SensorLaunchRevision {
+                    definition_updated: Utc::now(),
+                    release: 1,
+                    metadata_revision: None,
                 },
-                Utc::now(),
             );
             statuses.push(instance.status.clone());
             manager.inner.sensors.write().await.insert(id, instance);
@@ -5551,16 +5538,21 @@ mod tests {
                 Arc::new(ApiTransport::new("http://localhost", "fixture", "/tmp").unwrap()),
             ),
             test_owned_workload(),
-            PackRevision {
-                release_id: 1,
-                digest: "a".repeat(64),
-                path: std::path::PathBuf::from("/tmp/test-pack"),
+            SensorLaunchRevision {
+                definition_updated,
+                release: 1,
+                metadata_revision: None,
             },
-            definition_updated,
         );
         instance.prepared_target = Some(target);
-        assert_eq!(instance.definition_updated, definition_updated);
-        assert_ne!(instance.sensor.updated, instance.definition_updated);
+        assert_eq!(
+            instance.launch_revision.definition_updated,
+            definition_updated
+        );
+        assert_ne!(
+            instance.sensor.updated,
+            instance.launch_revision.definition_updated
+        );
         instance.stop().await;
 
         assert!(instance.stdout_handle.is_none());
@@ -5660,15 +5652,20 @@ mod tests {
                 Arc::new(ApiTransport::new("http://localhost", "fixture", "/tmp").unwrap()),
             ),
             test_owned_workload(),
-            PackRevision {
-                release_id: 1,
-                digest: "a".repeat(64),
-                path: std::path::PathBuf::from("/tmp/test-pack"),
+            SensorLaunchRevision {
+                definition_updated,
+                release: 1,
+                metadata_revision: None,
             },
-            definition_updated,
         );
-        assert_eq!(instance.definition_updated, definition_updated);
-        assert_ne!(instance.sensor.updated, instance.definition_updated);
+        assert_eq!(
+            instance.launch_revision.definition_updated,
+            definition_updated
+        );
+        assert_ne!(
+            instance.sensor.updated,
+            instance.launch_revision.definition_updated
+        );
         let renewal = instance.workload_renewal.clone();
         let (ready, recovery_started) = tokio::sync::oneshot::channel();
         let (lifetime, recovery_finished) = tokio::sync::oneshot::channel::<()>();
