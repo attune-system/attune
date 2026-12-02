@@ -24,13 +24,18 @@ use attune_common::output_policy::{
     OutputPolicy, OutputVisibility, ResolvedOutputPolicy, StdoutPolicy,
 };
 use attune_common::runtime_log_mirror::{RuntimeLogMirror, RuntimeLogSource, RuntimeLogStream};
+use attune_common::runtime_paths::{RuntimeEnvironmentExecution, RuntimeEnvironmentReader};
+use attune_common::runtime_setup_process::{ActionLeaderState, SetupProcessTree};
+#[cfg(windows)]
+use attune_common::runtime_windows_process::{resume_suspended_setup_thread, WindowsProcessTree};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration, Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn, Instrument};
@@ -46,7 +51,7 @@ pub(crate) async fn track_runtime_tasks<F: Future>(
     RUNTIME_TASKS.scope(tracker, future).await
 }
 
-fn spawn_capture<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+pub(crate) fn spawn_runtime_task<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -312,167 +317,6 @@ where
     }
 }
 
-#[cfg(windows)]
-pub(crate) struct WindowsProcessTree {
-    job: usize,
-}
-
-#[cfg(windows)]
-impl WindowsProcessTree {
-    fn resume_assigned_child(&self, pid: u32) -> io::Result<()> {
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-        use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-        };
-        use windows_sys::Win32::System::Threading::{
-            GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
-            THREAD_SUSPEND_RESUME,
-        };
-
-        // std closes the primary thread handle returned by CreateProcess.
-        // A freshly suspended child must have exactly one thread.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let entry_size = std::mem::size_of::<THREADENTRY32>() as u32;
-        let mut entry = THREADENTRY32 {
-            dwSize: entry_size,
-            ..Default::default()
-        };
-        let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
-        let mut thread_id = None;
-        while found != 0 {
-            if entry.dwSize == entry_size
-                && entry.th32OwnerProcessID == pid
-                && thread_id.replace(entry.th32ThreadID).is_some()
-            {
-                return Err(io::Error::other(
-                    "Suspended runtime child has multiple threads",
-                ));
-            }
-            entry.dwSize = entry_size;
-            found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
-            return Err(error);
-        }
-        let thread_id =
-            thread_id.ok_or_else(|| io::Error::other("Suspended runtime thread is unavailable"))?;
-        let thread = unsafe {
-            OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
-                0,
-                thread_id,
-            )
-        };
-        if thread.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-        if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != pid {
-            return Err(io::Error::other("Suspended runtime thread changed"));
-        }
-        if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
-            return Err(io::Error::other(
-                "Could not resume suspended runtime thread",
-            ));
-        }
-        Ok(())
-    }
-
-    fn assign_and_resume(child: &mut tokio::process::Child) -> io::Result<Self> {
-        let result = Self::assign(child).and_then(|job| {
-            let pid = child
-                .id()
-                .ok_or_else(|| io::Error::other("Suspended runtime child is unavailable"))?;
-            job.resume_assigned_child(pid)?;
-            Ok(job)
-        });
-        if result.is_err() {
-            let _ = child.start_kill();
-        }
-        result
-    }
-
-    pub(crate) fn assign(child: &tokio::process::Child) -> io::Result<Self> {
-        use std::mem::size_of;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-        };
-
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &limits as *const _ as *const _,
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        } == 0
-        {
-            let error = io::Error::last_os_error();
-            unsafe { CloseHandle(job) };
-            return Err(error);
-        }
-
-        let process = match child.id() {
-            Some(pid) => unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) },
-            None => std::ptr::null_mut(),
-        };
-        if process.is_null() {
-            let error = io::Error::last_os_error();
-            unsafe { CloseHandle(job) };
-            return Err(error);
-        }
-
-        let assigned = unsafe { AssignProcessToJobObject(job, process) } != 0;
-        unsafe { CloseHandle(process) };
-        if !assigned {
-            let error = io::Error::last_os_error();
-            unsafe { CloseHandle(job) };
-            return Err(error);
-        }
-
-        Ok(Self { job: job as usize })
-    }
-
-    pub(crate) fn terminate(&self) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-
-        if unsafe { TerminateJobObject(self.job as _, 1) } == 0 {
-            warn!(
-                "Failed to terminate Windows process tree: {}",
-                io::Error::last_os_error()
-            );
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WindowsProcessTree {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-
-        unsafe { CloseHandle(self.job as _) };
-    }
-}
-
 /// Execute a subprocess command with streaming output capture.
 ///
 /// This is the core execution function used by all runtime implementations.
@@ -573,6 +417,7 @@ pub async fn execute_streaming_cancellable(
         stderr_log_writer,
         false,
         None,
+        None,
     )
     .await
 }
@@ -617,6 +462,7 @@ pub async fn execute_streaming_recipe(
         stdout_log_writer,
         stderr_log_writer,
         true,
+        None,
         Some(deadline),
     )
     .await
@@ -639,6 +485,7 @@ pub(super) async fn execute_streaming_with_ownership(
     stdout_log_writer: Option<BoundedLogFileWriter>,
     stderr_log_writer: Option<BoundedLogFileWriter>,
     require_group_exit: bool,
+    environment_reader: Option<RuntimeEnvironmentReader>,
     deadline_override: Option<TokioInstant>,
 ) -> RuntimeResult<ExecutionResult> {
     let start = Instant::now();
@@ -667,7 +514,13 @@ pub(super) async fn execute_streaming_with_ownership(
         .max()
         .unwrap_or(1_000);
 
-    configure_child_process(&mut cmd)?;
+    if environment_reader.is_none() {
+        configure_child_process(&mut cmd)?;
+    }
+    let mut environment_use = environment_reader
+        .map(RuntimeEnvironmentReader::reserve_execution)
+        .transpose()
+        .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
 
     // Spawn process with piped I/O. Native executables can briefly return
     // ETXTBSY after installation, so keep the existing bounded retry here.
@@ -675,17 +528,15 @@ pub(super) async fn execute_streaming_with_ownership(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut last_spawn_error = None;
-    let mut child = None;
-    let interrupted = |reason: ExecutionInterrupt| {
-        let timed_out = matches!(reason, ExecutionInterrupt::TimedOut);
-        let message = if timed_out {
-            format!(
-                "Execution timed out after {} seconds",
-                timeout_secs.unwrap_or_default()
-            )
-        } else {
-            "Execution cancelled".into()
+    let interrupted = |reason| {
+        let (message, timed_out) = match reason {
+            ExecutionInterrupt::Cancelled => ("Execution cancelled".to_string(), false),
+            ExecutionInterrupt::TimedOut => (
+                timeout_secs
+                    .map(|seconds| format!("Execution timed out after {seconds} seconds"))
+                    .unwrap_or_else(|| "Execution deadline exceeded".to_string()),
+                true,
+            ),
         };
         let mut result = ExecutionResult::failure(
             -1,
@@ -696,7 +547,13 @@ pub(super) async fn execute_streaming_with_ownership(
         result.timed_out = timed_out;
         result
     };
-    for attempt in 0..ETXTBSY_RETRY_ATTEMPTS {
+    let mut attempt = 0;
+    let StreamingAction {
+        mut process,
+        stdin,
+        stdout,
+        stderr,
+    } = loop {
         if cancel_token
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
@@ -706,15 +563,15 @@ pub(super) async fn execute_streaming_with_ownership(
         if execution_deadline.is_some_and(|deadline| deadline <= TokioInstant::now()) {
             return Ok(interrupted(ExecutionInterrupt::TimedOut));
         }
-        match cmd.spawn() {
-            Ok(process) => {
-                child = Some(process);
-                break;
-            }
-            Err(error)
-                if error.raw_os_error() == Some(26) && attempt + 1 < ETXTBSY_RETRY_ATTEMPTS =>
-            {
-                last_spawn_error = Some(error);
+        attempt += 1;
+        match StreamingAction::spawn(
+            &mut cmd,
+            &mut environment_use,
+            cancel_token.as_ref(),
+            execution_deadline,
+        ) {
+            Ok(process) => break process,
+            Err(error) if error.raw_os_error() == Some(26) && attempt < ETXTBSY_RETRY_ATTEMPTS => {
                 if let Err(reason) = await_execution(
                     tokio::time::sleep(Duration::from_millis(ETXTBSY_RETRY_DELAY_MS)),
                     cancel_token.as_ref(),
@@ -727,26 +584,17 @@ pub(super) async fn execute_streaming_with_ownership(
             }
             Err(error) => return Err(error.into()),
         }
-    }
-    let mut child = child.ok_or_else(|| {
-        last_spawn_error.unwrap_or_else(|| io::Error::other("process spawn retry exhausted"))
-    })?;
+    };
 
     #[cfg(unix)]
-    let mut process_group_guard = KillProcessGroupOnDrop(child.id());
-
-    // A Job Object makes Windows cancellation/timeout apply to the action's
-    // entire process tree, not just its interpreter wrapper.
-    #[cfg(windows)]
-    let process_tree = WindowsProcessTree::assign_and_resume(&mut child)?;
+    let mut process_group_guard = KillProcessGroupOnDrop(match &process {
+        ActionProcess::Direct { child, .. } => child.id(),
+        ActionProcess::Reserved { .. } => None,
+    });
 
     // Create bounded writers
     let stdout_writer = BoundedLogWriter::new_stdout(max_stdout_bytes);
     let stderr_writer = BoundedLogWriter::new_stderr(max_stderr_bytes);
-
-    // Take stdout and stderr streams
-    let stdout = child.stdout.take().expect("stdout not captured");
-    let stderr = child.stderr.take().expect("stderr not captured");
 
     // Create buffered readers
     let stdout_reader = BufReader::new(stdout);
@@ -757,7 +605,7 @@ pub(super) async fn execute_streaming_with_ownership(
     let stdout_cancel = output_cancel.clone();
     let stderr_cancel = output_cancel.clone();
 
-    let stdout_task = spawn_capture(
+    let stdout_task = spawn_runtime_task(
         capture_pipe(
             stdout_reader,
             stdout_writer,
@@ -772,7 +620,7 @@ pub(super) async fn execute_streaming_with_ownership(
             stream = "stdout"
         )),
     );
-    let stderr_task = spawn_capture(
+    let stderr_task = spawn_runtime_task(
         capture_pipe(
             stderr_reader,
             stderr_writer,
@@ -790,7 +638,7 @@ pub(super) async fn execute_streaming_with_ownership(
 
     // Stdin delivery is part of the action's execution budget. Output capture
     // starts first so a child that writes before reading stdin cannot deadlock.
-    let stdin_result = if let Some(stdin) = child.stdin.take() {
+    let stdin_result = if let Some(stdin) = stdin {
         await_execution(
             write_parameters_to_stdin(stdin, parameters_stdin),
             cancel_token.as_ref(),
@@ -801,71 +649,91 @@ pub(super) async fn execute_streaming_with_ownership(
         Ok(None)
     };
 
-    // Build the wait future that handles timeout, cancellation, and normal completion.
-    //
-    // The result is a tuple: (exit_status, was_cancelled, was_timed_out)
-    let wait = match stdin_result {
-        Ok(stdin_write_error) => {
-            match await_execution(child.wait(), cancel_token.as_ref(), execution_deadline).await {
-                Ok(result) => (result, false, false, stdin_write_error),
-                Err(ExecutionInterrupt::Cancelled) => {
-                    output_cancel.cancel();
-                    #[cfg(windows)]
-                    process_tree.terminate();
-                    terminate_process(&mut child, "cancel");
-                    (
-                        wait_for_terminated_child(&mut child).await,
-                        true,
-                        false,
-                        stdin_write_error,
-                    )
+    // After the reserved leader reports, log delivery can begin while the
+    // owner settles the tree and retains the environment reader.
+    let (settlement, leader_finished_at, mut was_cancelled, was_timed_out, stdin_write_error) =
+        if let ActionProcess::Reserved {
+            leader,
+            owner,
+            cancellation,
+        } = &mut process
+        {
+            let ((state, observed_at), stdin_write_error) =
+                observe_reserved_action(leader, cancellation, stdin_result).await;
+            (
+                ActionSettlement::Reserved(owner),
+                Some(observed_at),
+                state == ActionLeaderState::Cancelled,
+                state == ActionLeaderState::TimedOut,
+                stdin_write_error,
+            )
+        } else {
+            let (status, was_cancelled, was_timed_out, stdin_write_error) = match stdin_result {
+                Ok(stdin_write_error) => {
+                    match await_execution(process.wait(), cancel_token.as_ref(), execution_deadline)
+                        .await
+                    {
+                        Ok(result) => (result, false, false, stdin_write_error),
+                        Err(ExecutionInterrupt::Cancelled) => {
+                            output_cancel.cancel();
+                            (
+                                process.terminate_and_wait("cancel").await,
+                                true,
+                                false,
+                                stdin_write_error,
+                            )
+                        }
+                        Err(ExecutionInterrupt::TimedOut) => {
+                            output_cancel.cancel();
+                            warn!(
+                                "Process timed out after {} seconds, terminating",
+                                timeout_secs.unwrap()
+                            );
+                            (
+                                process.terminate_and_wait("timeout").await,
+                                false,
+                                true,
+                                stdin_write_error,
+                            )
+                        }
+                    }
                 }
-                Err(ExecutionInterrupt::TimedOut) => {
+                Err(interrupt) => {
                     output_cancel.cancel();
-                    warn!(
-                        "Process timed out after {} seconds, terminating",
-                        timeout_secs.unwrap()
-                    );
-                    #[cfg(windows)]
-                    process_tree.terminate();
-                    terminate_process(&mut child, "timeout");
+                    let (was_cancelled, was_timed_out, reason) = match interrupt {
+                        ExecutionInterrupt::Cancelled => (true, false, "cancel"),
+                        ExecutionInterrupt::TimedOut => {
+                            warn!("Process timed out during stdin delivery");
+                            (false, true, "timeout")
+                        }
+                    };
                     (
-                        wait_for_terminated_child(&mut child).await,
-                        false,
-                        true,
-                        stdin_write_error,
+                        process.terminate_and_wait(reason).await,
+                        was_cancelled,
+                        was_timed_out,
+                        None,
                     )
-                }
-            }
-        }
-        Err(interrupt) => {
-            output_cancel.cancel();
-            let (was_cancelled, was_timed_out, reason) = match interrupt {
-                ExecutionInterrupt::Cancelled => (true, false, "cancel"),
-                ExecutionInterrupt::TimedOut => {
-                    warn!("Process timed out during stdin delivery");
-                    (false, true, "timeout")
                 }
             };
-            #[cfg(windows)]
-            process_tree.terminate();
-            terminate_process(&mut child, reason);
             (
-                wait_for_terminated_child(&mut child).await,
+                ActionSettlement::Direct(status),
+                None,
                 was_cancelled,
                 was_timed_out,
-                None,
+                stdin_write_error,
             )
-        }
-    };
-    // Freeze process timing before any post-exit pipe or remote log settlement.
-    let process_duration = start.elapsed();
+        };
+    let wait_elapsed = start.elapsed();
+    // Freeze process timing at leader exit, before teardown or log settlement.
+    let process_duration = leader_finished_at
+        .map(|observed_at| observed_at.saturating_duration_since(start))
+        .unwrap_or(wait_elapsed);
     let duration_ms = process_duration.as_millis() as u64;
-    let process_wait_elapsed_us = process_duration.as_micros() as u64;
+    let process_wait_elapsed_us = wait_elapsed.as_micros() as u64;
     info!(
         duration_ms,
-        cancelled = wait.1,
-        timed_out = wait.2,
+        cancelled = was_cancelled,
+        timed_out = was_timed_out,
         "Process wait finished"
     );
     let settlement_started = Instant::now();
@@ -874,8 +742,6 @@ pub(super) async fn execute_streaming_with_ownership(
         elapsed_us = process_wait_elapsed_us,
         "Worker lifecycle phase"
     );
-    let (wait_result, mut was_cancelled, was_timed_out, stdin_write_error) = wait;
-
     let output_results = async {
         let (stdout, stderr) = tokio::join!(stdout_task, stderr_task);
         let stdout = stdout.map_err(|error| {
@@ -896,53 +762,58 @@ pub(super) async fn execute_streaming_with_ownership(
     tokio::pin!(output_results);
     let mut logs_incomplete = false;
     let finalization_started = TokioInstant::now();
-    let outputs = if was_cancelled || was_timed_out {
-        output_cancel.cancel();
-        output_results.await?
-    } else {
-        let finalization_deadline = TokioInstant::now()
-            .checked_add(Duration::from_millis(log_finalization_timeout_ms))
-            .unwrap_or_else(TokioInstant::now);
-        let effective_deadline = execution_deadline
-            .map(|deadline| deadline.min(finalization_deadline))
-            .unwrap_or(finalization_deadline);
-        let drain_deadline = finalization_started + POST_EXIT_PIPE_DRAIN_TIMEOUT;
-        let mut drain_expired = false;
-        loop {
-            tokio::select! {
-                result = &mut output_results => break result?,
-                _ = tokio::time::sleep_until(drain_deadline), if !drain_expired => {
-                    drain_expired = true;
-                    pipe_drain.cancel();
-                },
-                _ = async {
-                    if let Some(token) = cancel_token.as_ref() {
-                        token.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
+    let finalize_logs = async {
+        let outputs = if was_cancelled || was_timed_out {
+            output_cancel.cancel();
+            output_results.await
+        } else {
+            let finalization_deadline = TokioInstant::now()
+                .checked_add(Duration::from_millis(log_finalization_timeout_ms))
+                .unwrap_or_else(TokioInstant::now);
+            let effective_deadline = execution_deadline
+                .map(|deadline| deadline.min(finalization_deadline))
+                .unwrap_or(finalization_deadline);
+            let drain_deadline = finalization_started + POST_EXIT_PIPE_DRAIN_TIMEOUT;
+            let mut drain_expired = false;
+            loop {
+                tokio::select! {
+                    result = &mut output_results => break result,
+                    _ = tokio::time::sleep_until(drain_deadline), if !drain_expired => {
+                        drain_expired = true;
+                        pipe_drain.cancel();
+                    },
+                    _ = async {
+                        if let Some(token) = cancel_token.as_ref() {
+                            token.cancelled().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        was_cancelled = true;
+                        logs_incomplete = true;
+                        output_cancel.cancel();
+                        break output_results.await
                     }
-                } => {
-                    was_cancelled = true;
-                    logs_incomplete = true;
-                    output_cancel.cancel();
-                    break output_results.await?
-                }
-                _ = tokio::time::sleep_until(effective_deadline) => {
-                    // The process has already exited. A delivery deadline cannot
-                    // retroactively turn its successful exit into a runtime timeout.
-                    let action_deadline_reached = execution_deadline.is_some_and(|deadline| deadline <= effective_deadline);
-                    logs_incomplete = true;
-                    warn!(budget_ms = log_finalization_timeout_ms, action_deadline_reached,
-                        "Runtime log finalization deadline exceeded; remote outcome may be unknown");
-                    output_cancel.cancel();
-                    break output_results.await?
+                    _ = tokio::time::sleep_until(effective_deadline) => {
+                        // The process has already exited. A delivery deadline cannot
+                        // retroactively turn its successful exit into a runtime timeout.
+                        let action_deadline_reached = execution_deadline.is_some_and(|deadline| deadline <= effective_deadline);
+                        logs_incomplete = true;
+                        warn!(budget_ms = log_finalization_timeout_ms, action_deadline_reached,
+                            "Runtime log finalization deadline exceeded; remote outcome may be unknown");
+                        output_cancel.cancel();
+                        break output_results.await
+                    }
                 }
             }
-        }
+        };
+        (outputs, finalization_started.elapsed())
     };
-    let (stdout_output, stderr_output) = outputs;
+    let (wait_result, (outputs, finalization_elapsed)) =
+        settlement.finish_with_logs(finalize_logs).await;
+    let (stdout_output, stderr_output) = outputs?;
     info!(
-        elapsed_ms = finalization_started.elapsed().as_millis() as u64,
+        elapsed_ms = finalization_elapsed.as_millis() as u64,
         budget_ms = log_finalization_timeout_ms,
         interrupted = logs_incomplete,
         stdout_incomplete = stdout_output.logs_incomplete,
@@ -1160,6 +1031,179 @@ fn mirror_delayed_action_output(source: RuntimeLogSource, stream: RuntimeLogStre
     }
 }
 
+struct StreamingAction {
+    process: ActionProcess,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+}
+
+impl StreamingAction {
+    fn spawn(
+        command: &mut Command,
+        environment_use: &mut Option<RuntimeEnvironmentExecution>,
+        cancel_token: Option<&CancellationToken>,
+        deadline: Option<TokioInstant>,
+    ) -> io::Result<Self> {
+        if environment_use.is_some() {
+            let mut tree = SetupProcessTree::spawn_streaming(command)?;
+            let mut environment_use = environment_use.take().expect("action reservation");
+            environment_use.started();
+            let (stdin, stdout, stderr) = tree.take_stdio();
+            let cancellation = cancel_token
+                .map(CancellationToken::child_token)
+                .unwrap_or_default();
+            let token = cancellation.clone();
+            let (report_leader, leader) = oneshot::channel();
+            let owner = spawn_runtime_task(async move {
+                let (status, stopped) = tree
+                    .finish_action(&token, deadline, |state| {
+                        let _ = report_leader.send((state, Instant::now()));
+                    })
+                    .await;
+                if stopped {
+                    let cleanup = environment_use.confirm_shutdown().map_err(io::Error::other);
+                    status.and_then(|status| cleanup.map(|()| status))
+                } else {
+                    warn!("Retained runtime environment fence after unconfirmed action shutdown");
+                    status.and(Err(io::Error::other(
+                        "Action process-tree shutdown could not be confirmed",
+                    )))
+                }
+            });
+            return Ok(Self {
+                process: ActionProcess::Reserved {
+                    leader,
+                    owner,
+                    cancellation,
+                },
+                stdin,
+                stdout,
+                stderr,
+            });
+        }
+
+        #[cfg(windows)]
+        let (mut child, tree) = {
+            let (child, tree) = WindowsProcessTree::spawn_suspended_setup(command)?;
+            let pid = child
+                .id()
+                .ok_or_else(|| io::Error::other("No suspended action process ID"))?;
+            resume_suspended_setup_thread(pid, None)?;
+            (child, tree)
+        };
+        #[cfg(not(windows))]
+        let mut child = command.spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("stdout not captured");
+        let stderr = child.stderr.take().expect("stderr not captured");
+        Ok(Self {
+            process: ActionProcess::Direct {
+                child: Box::new(child),
+                #[cfg(windows)]
+                tree,
+            },
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+type ActionLeaderReport = (ActionLeaderState, Instant);
+
+enum ActionSettlement<'a> {
+    Direct(io::Result<std::process::ExitStatus>),
+    Reserved(&'a mut tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>),
+}
+
+impl ActionSettlement<'_> {
+    async fn finish_with_logs<T>(
+        self,
+        finalize_logs: impl Future<Output = T>,
+    ) -> (io::Result<std::process::ExitStatus>, T) {
+        let wait = async {
+            match self {
+                Self::Direct(status) => status,
+                Self::Reserved(owner) => owner.await.map_err(io::Error::other).flatten(),
+            }
+        };
+        tokio::join!(wait, finalize_logs)
+    }
+}
+
+enum ActionProcess {
+    Direct {
+        child: Box<Child>,
+        #[cfg(windows)]
+        tree: WindowsProcessTree,
+    },
+    Reserved {
+        leader: oneshot::Receiver<ActionLeaderReport>,
+        owner: tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>,
+        cancellation: CancellationToken,
+    },
+}
+
+async fn observe_reserved_action(
+    leader: &mut oneshot::Receiver<ActionLeaderReport>,
+    cancellation: &CancellationToken,
+    stdin_result: Result<Option<String>, ExecutionInterrupt>,
+) -> (ActionLeaderReport, Option<String>) {
+    let (stdin_write_error, interrupted) = match stdin_result {
+        Ok(error) => (error, None),
+        Err(reason) => {
+            cancellation.cancel();
+            let state = match reason {
+                ExecutionInterrupt::Cancelled => ActionLeaderState::Cancelled,
+                ExecutionInterrupt::TimedOut => ActionLeaderState::TimedOut,
+            };
+            (None, Some((state, Instant::now())))
+        }
+    };
+    let report = leader
+        .await
+        .unwrap_or_else(|_| (ActionLeaderState::Exited, Instant::now()));
+    (interrupted.unwrap_or(report), stdin_write_error)
+}
+
+impl ActionProcess {
+    async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Direct { child, .. } => child.wait().await,
+            Self::Reserved { owner, .. } => owner.await.map_err(io::Error::other)?,
+        }
+    }
+
+    async fn terminate_and_wait(&mut self, reason: &str) -> io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Direct {
+                child,
+                #[cfg(windows)]
+                tree,
+            } => {
+                #[cfg(windows)]
+                tree.terminate();
+                terminate_process(child, reason);
+                wait_for_terminated_child(child).await
+            }
+            Self::Reserved { cancellation, .. } => {
+                cancellation.cancel();
+                self.wait().await
+            }
+        }
+    }
+}
+
+impl Drop for ActionProcess {
+    fn drop(&mut self) {
+        if let Self::Reserved { cancellation, .. } = self {
+            // The tracked owner retains the reader and its marker through teardown.
+            cancellation.cancel();
+        }
+    }
+}
+
 /// Parse stdout content according to the specified output format.
 pub(crate) fn configure_child_process(cmd: &mut Command) -> io::Result<()> {
     #[cfg(unix)]
@@ -1177,10 +1221,7 @@ pub(crate) fn configure_child_process(cmd: &mut Command) -> io::Result<()> {
         }
     }
 
-    #[cfg(windows)]
-    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
-
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let _ = cmd;
 
     Ok(())
@@ -1198,33 +1239,46 @@ impl Drop for KillProcessGroupOnDrop {
     }
 }
 
-/// Run setup/install commands so dropping the future kills their whole process
-/// group, not only the direct shell or package-manager child.
+pub(crate) type SetupProcessCompletion = tokio::sync::oneshot::Receiver<bool>;
+
+struct CancelSetupOnDrop {
+    cancelled: CancellationToken,
+    armed: bool,
+}
+
+impl Drop for CancelSetupOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.cancel();
+        }
+    }
+}
+
+/// Run setup/install commands with a tracked owner that can reap the process
+/// after its caller is cancelled. A cleanup receipt also covers descendants.
 pub(crate) async fn run_command_output_owned(
-    mut command: Command,
+    command: Command,
+    cleanup_receipt: Option<&mut Option<SetupProcessCompletion>>,
 ) -> io::Result<std::process::Output> {
-    configure_child_process(&mut command)?;
-    command
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let child = command.spawn()?;
-    #[cfg(unix)]
-    let mut process_group_guard = KillProcessGroupOnDrop(child.id());
-    #[cfg(windows)]
-    let (child, _process_tree) = {
-        let mut child = child;
-        let tree = WindowsProcessTree::assign_and_resume(&mut child)?;
-        (child, tree)
+    let tree = SetupProcessTree::spawn(command)?;
+    let (finished, receipt) = tokio::sync::oneshot::channel();
+    if let Some(cleanup_receipt) = cleanup_receipt {
+        *cleanup_receipt = Some(receipt);
+    }
+    let cancelled = CancellationToken::new();
+    let mut cancel_on_drop = CancelSetupOnDrop {
+        cancelled: cancelled.clone(),
+        armed: true,
     };
 
-    let output = child.wait_with_output().await;
-    #[cfg(unix)]
-    if output.is_ok() {
-        process_group_guard.0 = None;
-    }
-    output
+    let owner = spawn_runtime_task(async move {
+        let (result, exit) = tree.collect(&cancelled).await;
+        let _ = finished.send(exit.shutdown_confirmed());
+        result
+    });
+    let result = owner.await.map_err(io::Error::other);
+    cancel_on_drop.armed = false;
+    result?
 }
 
 pub(crate) async fn wait_for_terminated_child(
@@ -1428,16 +1482,250 @@ const KILL_SIGNAL: i32 = libc::SIGKILL;
 #[cfg(unix)]
 const TERM_SIGNAL: i32 = libc::SIGTERM;
 
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_setup_fast_command_reports_output_and_confirmed_job_shutdown() {
+    let mut command = Command::new("cmd.exe");
+    command.args(["/d", "/c", "echo setup-complete"]);
+    let mut receipt = None;
+    let output = timeout(
+        Duration::from_secs(15),
+        run_command_output_owned(command, Some(&mut receipt)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "setup-complete"
+    );
+    assert!(receipt.unwrap().await.unwrap());
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_setup_expired_reserved_action_is_never_resumed() {
+    let mut command = Command::new("cmd.exe");
+    command.args(["/d", "/c", "exit 37"]);
+    let tree = SetupProcessTree::spawn(command).unwrap();
+    let mut leader = None;
+    let (status, stopped) = timeout(
+        Duration::from_secs(15),
+        tree.finish_action(
+            &CancellationToken::new(),
+            Some(TokioInstant::now() - Duration::from_millis(1)),
+            |state| leader = Some(state),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(leader, Some(ActionLeaderState::TimedOut));
+    assert!(stopped);
+    assert_eq!(status.unwrap().code(), Some(1));
+}
+
+#[cfg(all(test, windows))]
+const WINDOWS_SETUP_FIXTURE_DIR: &str = "ATTUNE_WINDOWS_SETUP_FIXTURE_DIR";
+
+#[cfg(all(test, windows))]
+const WINDOWS_SETUP_FIXTURE_DESCENDANT: &str = "ATTUNE_WINDOWS_SETUP_FIXTURE_DESCENDANT";
+
+#[cfg(all(test, windows))]
+const WINDOWS_SETUP_FIXTURE_KEEP_STDOUT: &str = "ATTUNE_WINDOWS_SETUP_FIXTURE_KEEP_STDOUT";
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_setup_child_fixture() {
+    let Some(root) = std::env::var_os(WINDOWS_SETUP_FIXTURE_DIR) else {
+        return;
+    };
+    if std::env::var_os(WINDOWS_SETUP_FIXTURE_DESCENDANT).is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+
+    let root = Path::new(&root);
+    let stdout = if std::env::var_os(WINDOWS_SETUP_FIXTURE_KEEP_STDOUT).is_some() {
+        std::process::Stdio::inherit()
+    } else {
+        std::process::Stdio::null()
+    };
+    let mut descendant = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::process_executor::windows_setup_child_fixture",
+        ])
+        .env(WINDOWS_SETUP_FIXTURE_DESCENDANT, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let release = root.join("release");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let announce = std::fs::write(root.join("pid"), descendant.id().to_string());
+    if announce.is_ok() {
+        while !release.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if release.is_file() {
+            // The parent test holds a handle to this descendant and can check
+            // that the setup owner has stopped it before returning a receipt.
+            std::process::exit(0);
+        }
+    }
+
+    let _ = descendant.kill();
+    let _ = descendant.wait();
+    panic!("Could not synchronize with the setup test");
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_setup_receipt_waits_until_descendant_exits() {
+    for inherit_stdout in [false, true] {
+        check_windows_setup_descendant(inherit_stdout).await;
+    }
+}
+
+#[cfg(all(test, windows))]
+async fn check_windows_setup_descendant(inherit_stdout: bool) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "runtime::process_executor::windows_setup_child_fixture",
+        ])
+        .env(WINDOWS_SETUP_FIXTURE_DIR, root.path())
+        .env_remove(WINDOWS_SETUP_FIXTURE_DESCENDANT);
+    command.env_remove(WINDOWS_SETUP_FIXTURE_KEEP_STDOUT);
+    if inherit_stdout {
+        command.env(WINDOWS_SETUP_FIXTURE_KEEP_STDOUT, "1");
+    }
+    let mut receipt = None;
+    let observe_descendant = async {
+        let handle = timeout(Duration::from_secs(5), async {
+            let pid = loop {
+                if let Ok(value) = std::fs::read_to_string(root.path().join("pid")) {
+                    if let Ok(pid) = value.parse::<u32>() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+            if unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+                return Err(io::Error::other("Fixture descendant was not running"));
+            }
+            Ok(handle)
+        })
+        .await;
+        std::fs::write(root.path().join("release"), b"").unwrap();
+        handle
+    };
+    let (output, descendant) = tokio::join!(
+        timeout(
+            Duration::from_secs(15),
+            run_command_output_owned(command, Some(&mut receipt))
+        ),
+        observe_descendant,
+    );
+    let error = output.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let descendant = descendant.unwrap().unwrap();
+    assert!(receipt.unwrap().await.unwrap());
+    assert_eq!(
+        unsafe { WaitForSingleObject(descendant.as_raw_handle(), 0) },
+        WAIT_OBJECT_0,
+        "descendant still running after receipt (inherited stdout: {inherit_stdout})"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    #[cfg(unix)]
     use tempfile::NamedTempFile;
+    #[cfg(unix)]
     use tokio::fs;
     use tokio::sync::Notify;
     use tokio::time::{sleep, Duration};
+
+    #[tokio::test]
+    async fn reserved_action_leader_exit_allows_delivery_before_cleanup() {
+        let (report, mut leader) = oneshot::channel();
+        let (release, finish_cleanup) = oneshot::channel();
+        let mut owner = tokio::spawn(async {
+            let () = finish_cleanup.await.unwrap();
+            Err(io::Error::other("could not confirm shutdown"))
+        });
+        let cancellation = CancellationToken::new();
+        let observed_at = Instant::now();
+        report
+            .send((ActionLeaderState::Exited, observed_at))
+            .unwrap();
+        let (report, stdin_error) = timeout(
+            Duration::from_secs(1),
+            observe_reserved_action(&mut leader, &cancellation, Ok(None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report, (ActionLeaderState::Exited, observed_at));
+        assert!(stdin_error.is_none());
+        assert!(!cancellation.is_cancelled());
+        assert!(!owner.is_finished());
+
+        // Delivery releases the synthetic cleanup barrier. Waiting for the
+        // owner first would leave delivery blocked until the test deadline.
+        let (status, sealed) = timeout(
+            Duration::from_secs(1),
+            ActionSettlement::Reserved(&mut owner).finish_with_logs(async {
+                release.send(()).unwrap();
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status.unwrap_err().to_string(),
+            "could not confirm shutdown"
+        );
+        assert!(sealed);
+    }
+
+    #[tokio::test]
+    async fn reserved_action_stdin_timeout_overrides_leader_exit() {
+        let (report, mut leader) = oneshot::channel();
+        let cancellation = CancellationToken::new();
+        report
+            .send((ActionLeaderState::Exited, Instant::now()))
+            .unwrap();
+
+        let ((state, _), stdin_error) = observe_reserved_action(
+            &mut leader,
+            &cancellation,
+            Err(ExecutionInterrupt::TimedOut),
+        )
+        .await;
+        assert_eq!(state, ActionLeaderState::TimedOut);
+        assert!(stdin_error.is_none());
+        assert!(cancellation.is_cancelled());
+    }
 
     #[derive(Debug, Default)]
     struct HangingLogTransport {
@@ -1764,7 +2052,7 @@ mod tests {
         );
         command.env("DESCENDANT_PID_FILE", &pid_path);
 
-        let task = tokio::spawn(run_command_output_owned(command));
+        let task = tokio::spawn(run_command_output_owned(command, None));
         let descendant_pid = timeout(Duration::from_secs(2), async {
             loop {
                 if let Ok(contents) = fs::read_to_string(&pid_path).await {
@@ -2542,6 +2830,37 @@ mod tests {
         assert!(result.logs_incomplete);
         assert_eq!(transport.active.load(Ordering::SeqCst), 0);
         assert!(result.duration_ms < 1_000);
+    }
+
+    #[tokio::test]
+    async fn streaming_execution_does_not_spawn_after_cancellation_or_deadline() {
+        for (cancelled, timeout) in [(true, 5), (false, 0)] {
+            let token = CancellationToken::new();
+            if cancelled {
+                token.cancel();
+            }
+            let command = Command::new("/no-such-attune-test-command");
+            let result = execute_streaming_cancellable(
+                command,
+                &HashMap::new(),
+                None,
+                Some(timeout),
+                1024,
+                1024,
+                OutputFormat::Text,
+                ResolvedOutputPolicy::default(),
+                None,
+                Some(token),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a spawn would have failed with a missing executable error");
+            assert_eq!(result.timed_out, !cancelled);
+            assert!(result.error.is_some());
+        }
     }
 
     #[tokio::test]

@@ -127,6 +127,66 @@ Installer commands support template variable substitution:
 
 ---
 
+## Legacy installer execution
+
+A bare command uses an explicitly configured installer `env.PATH` if present.
+Lookup uses absolute entries. The selected executable must be in a directory
+already on the operator's PATH or within the pack or environment directory.
+
+For an installer executable selected from the pack or environment,
+`ATTUNE_INSTALLER_DIR` gives its containing directory. Use this variable for
+sibling inputs, for example `"$ATTUNE_INSTALLER_DIR/config.json"`. On Linux the
+script is opened by descriptor, so shell `$0` may refer to that descriptor.
+The installer's `cwd` remains independently configurable.
+
+Changing `runtime_envs_dir` rebuilds obsolete legacy environments under the new
+root. Removing their records leaves the old directories for operator cleanup.
+Legacy installer actions run outside their database claim transaction. Their
+per-pack filesystem lock remains held until the install and status update
+finish, so a retry or pack removal cannot take over a live installer.
+Legacy installers and workers use the same exclusive filesystem reservation
+for each mutable destination under `runtime_envs_dir/.legacy-setup/`. An action
+using that destination acquires a shared reservation from final interpreter
+selection through process-tree shutdown. Once the action leader exits, the
+worker stops any remaining members of its process group or Windows job.
+A setup that still owns the destination
+causes background setup to defer. A legacy action waits for an active writer
+within its execution deadline and cancellation token. Python pack tests also
+check the local dependency checksum for the manifest in the pinned pack release
+before selecting an interpreter.
+
+Pack removal takes an exclusive reservation for the legacy pack namespace
+through commit or rollback. Active setup and actions in that namespace hold
+shared reservations, so removal returns an error while either operation is
+using the tree. A live setup or retained pending marker also blocks removal of
+its ancestor directories. Readers exclude setup anywhere beneath their
+destination and require confirmed cleanup for any retained descendant marker.
+
+Each legacy installer command has five minutes to run before teardown begins.
+An optional installer may report a normal nonzero exit and let setup continue
+after its process tree finishes and its pipes close. Signal termination and
+forced teardown fail setup even when cleanup succeeds.
+
+Legacy setup records a pending marker that survives a process crash. The owner
+clears the marker after setup completes or after confirmed shutdown and cleanup.
+For example, `demo/python` uses
+`.legacy-setup/children/demo/children/python/pending`. A marker containing
+`staged .runtime.<uuid>.tmp` identifies that specific staging directory next to
+`demo/python`. After confirming all setup processes have stopped, remove the
+identified incomplete staging directory. If setup already published `demo/python`,
+verify its ready marker, interpreter and dependency checksum where applicable,
+preserve the verified publication, and clear the pending marker. An empty marker
+can represent in-place setup or an earlier or interrupted marker write. Keep the
+destination fenced until you can determine which files belong to that attempt.
+Legacy actions record individual markers in the neighboring `active` directory.
+The worker clears an action's marker after it confirms process-tree shutdown.
+If an action is abandoned, confirm that the process tree has stopped before
+clearing its marker. A retained action marker blocks overlapping setup and removal.
+During an upgrade or rollback, stop workers using the older layout before
+sharing the runtime root with workers using reservations. Before rolling back to
+workers that lack these reservations, reconcile all pending and active markers
+on the retained runtime root or use a clean runtime root.
+
 ## Runtime-Specific Configuration
 
 ### Python

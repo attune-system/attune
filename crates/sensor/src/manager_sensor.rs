@@ -413,27 +413,31 @@ async fn launch_sensor(
             .as_ref()
             .is_some_and(|ready| ready.scope.is_object_backed()),
     );
-    let config = match &launch.version {
-        Some(version) => tokio::select! {
-            _ = stop.cancelled() => return Ok(()),
-            result = crate::sensor_worker_registration::sensor_version_config(version, &environment) => result?,
-        },
-        None => runtime.parsed_execution_config(),
-    };
+    let runtime_name = normalize_runtime_name(&runtime.name);
+    let is_native = runtime_name == "native";
+    let version = launch.version.as_ref();
+    let config = version
+        .map(|version| version.parsed_execution_config())
+        .unwrap_or_else(|| runtime.parsed_execution_config());
     let script = if config.lifecycle.is_some() {
         pack.join("sensors")
             .join(ValidatedRelativePath::new(&sensor.entrypoint)?.as_path())
     } else {
         attune_common::runtime_detection::require_legacy_sensor_runtime(
             &runtime.r#ref,
-            launch
-                .version
-                .as_ref()
-                .map(|version| version.version.as_str()),
+            version.map(|version| version.version.as_str()),
             &config,
+            is_native,
             &environment,
         )?;
         resolve_sensor_script(&pack, &sensor.entrypoint)?
+    };
+    let config = match version {
+        Some(version) => tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            result = crate::sensor_worker_registration::select_sensor_version_interpreter(version, config, &environment) => result?,
+        },
+        None => config,
     };
     let target = if let Some(recipe) = &config.lifecycle {
         Some(match &launch.prepared {
@@ -460,18 +464,17 @@ async fn launch_sensor(
         if let (Some(target), Some(version)) = (&target, &launch.version) {
             target.validate_selected_version(&version.version)?;
         }
-        let runtime_name = normalize_runtime_name(&runtime.name);
         let env_dir = if let Some(target) = &target {
             target.generation.clone()
         } else {
             let dependency_digest = config.dependency_manifest_checksum(&pack).await?
                 .unwrap_or_else(|| sha256_bytes(&[]));
-            let cache = RuntimeCacheKey::new(&release.digest, &dependency_digest, &runtime_name,
-                launch.version.as_ref().map_or("default", |version| &version.version), env!("CARGO_PKG_VERSION"))?;
+            let cache = RuntimeCacheKey::for_sensor(&release.digest, &dependency_digest, &runtime_name,
+                launch.version.as_ref().map_or("default", |version| &version.version), env!("CARGO_PKG_VERSION"), &config)?;
             let dir = cache.path(&local.runtimes);
             tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
-                result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &local.runtimes, &dir, &cache) => result?,
+                result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &local.runtimes, &dir, &cache, pack_ref) => result?,
             };
             attune_common::runtime_paths::validate_environment_path(&local.runtimes, &dir)?;
             if cache.is_ready(&dir) {
@@ -482,7 +485,7 @@ async fn launch_sensor(
         let env_dir = env_dir.is_dir().then_some(env_dir.as_path());
         let mut command = match &target {
             Some(target) => build_recipe_sensor_command(target, &environment),
-            None => build_sensor_command(&script.to_string_lossy(), runtime_name == "native", &config,
+            None => build_sensor_command(&script.to_string_lossy(), is_native, &config,
                 &pack, env_dir, &environment).1,
         };
         if stop.is_cancelled() {

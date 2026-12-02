@@ -27,7 +27,8 @@ use attune_common::runtime_cache::{
 };
 use attune_common::runtime_paths::{
     pack_environment_path, quarantine_environment_directory, remove_environment_directory,
-    validate_environment_path,
+    try_read_runtime_environment, try_write_runtime_environment, validate_environment_path,
+    RuntimeEnvironmentReader, RuntimeEnvironmentWriter,
 };
 use std::collections::HashMap;
 use std::env;
@@ -53,29 +54,169 @@ fn get_env_setup_lock(env_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// Unkeyed legacy environments must be created at their final paths. Move
-/// incomplete ones aside before releasing the per-directory setup lock.
+/// Keep incomplete setup paths unavailable until the process owner confirms shutdown.
 struct PendingEnvironment<'a> {
     root: &'a Path,
     path: &'a Path,
-    ready: bool,
-    already_private: bool,
+    reservation: Option<Arc<RuntimeEnvironmentWriter>>,
+    in_place: bool,
+    remove_path: bool,
+    settled: bool,
+    cleanup_receipt: Option<process_executor::SetupProcessCompletion>,
+}
+
+const LEGACY_SETUP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+const DEPENDENCY_CHECKSUM_MARKER: &str = ".attune_deps_installed";
+
+fn setup_busy(path: &Path) -> RuntimeError {
+    RuntimeError::SetupError(format!(
+        "Runtime environment {} is busy or awaiting setup cleanup",
+        path.display()
+    ))
+}
+
+fn content_addressed_environment(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case("sha256")
+            } else {
+                name == "sha256"
+            }
+        })
+}
+
+fn configured_environment_interpreter(
+    environment: &EnvironmentConfig,
+    pack_dir: &Path,
+    env_dir: &Path,
+) -> Option<PathBuf> {
+    let template = environment.interpreter_path.as_deref()?;
+    let vars = HashMap::from([
+        ("env_dir", env_dir.to_string_lossy().into_owned()),
+        ("pack_dir", pack_dir.to_string_lossy().into_owned()),
+    ]);
+    Some(PathBuf::from(RuntimeExecutionConfig::resolve_template(
+        template, &vars,
+    )))
+}
+
+fn environment_is_ready(path: &Path, cache_key: Option<&RuntimeCacheKey>) -> bool {
+    cache_key.map(|key| key.is_ready(path)).unwrap_or_else(|| {
+        read_runtime_marker(&path.join(READY_MARKER)).is_ok_and(|value| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy() == value.trim())
+        })
+    })
+}
+
+impl<'a> PendingEnvironment<'a> {
+    fn in_place(
+        root: &'a Path,
+        path: &'a Path,
+        reservation: Arc<RuntimeEnvironmentWriter>,
+    ) -> RuntimeResult<Self> {
+        reservation
+            .mark_pending()
+            .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
+        Ok(Self {
+            root,
+            path,
+            reservation: Some(reservation),
+            in_place: true,
+            remove_path: false,
+            settled: false,
+            cleanup_receipt: None,
+        })
+    }
+
+    fn staged(
+        root: &'a Path,
+        path: &'a Path,
+        reservation: Option<Arc<RuntimeEnvironmentWriter>>,
+    ) -> RuntimeResult<Self> {
+        if let Some(reservation) = &reservation {
+            reservation
+                .mark_staged_pending(path)
+                .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
+        }
+        Ok(Self {
+            root,
+            path,
+            reservation,
+            in_place: false,
+            remove_path: true,
+            settled: false,
+            cleanup_receipt: None,
+        })
+    }
+
+    async fn complete(mut self, result: RuntimeResult<()>) -> RuntimeResult<()> {
+        if result.is_ok() && self.in_place {
+            return self.finish();
+        }
+        let cleanup = self
+            .start_cleanup()
+            .await
+            .map_err(|error| RuntimeError::CleanupError(error.to_string()));
+        result.and(cleanup.flatten())
+    }
+
+    fn finish(&mut self) -> RuntimeResult<()> {
+        if let Some(reservation) = &self.reservation {
+            reservation
+                .clear_pending()
+                .map_err(|error| RuntimeError::CleanupError(error.to_string()))?;
+        }
+        self.settled = true;
+        Ok(())
+    }
+
+    fn start_cleanup(&mut self) -> tokio::task::JoinHandle<RuntimeResult<()>> {
+        self.settled = true;
+        let root = self.root.to_path_buf();
+        let path = self.path.to_path_buf();
+        let reservation = self.reservation.take();
+        let remove_path = self.remove_path;
+        let receipt = self.cleanup_receipt.take();
+        process_executor::spawn_runtime_task(async move {
+            if let Some(receipt) = receipt {
+                if !receipt.await.unwrap_or(false) {
+                    warn!(path = %path.display(), "Retained incomplete runtime environment because setup shutdown was not confirmed");
+                    return Err(RuntimeError::CleanupError(
+                        "Runtime setup shutdown could not be confirmed".into(),
+                    ));
+                }
+            }
+            let result = tokio::task::spawn_blocking(move || -> attune_common::Result<()> {
+                if remove_path {
+                    remove_environment_directory(&root, &path)?;
+                }
+                if let Some(reservation) = reservation {
+                    reservation.clear_pending()?;
+                }
+                Ok(())
+            })
+            .await;
+            let result = result
+                .map_err(|error| RuntimeError::CleanupError(error.to_string()))
+                .and_then(|result| {
+                    result.map_err(|error| RuntimeError::CleanupError(error.to_string()))
+                });
+            if let Err(error) = &result {
+                warn!(%error, "Failed to clean incomplete runtime environment");
+            }
+            result
+        })
+    }
 }
 
 impl Drop for PendingEnvironment<'_> {
     fn drop(&mut self) {
-        if self.ready {
-            return;
-        }
-        if self.already_private {
-            // This one-use path is already quarantined. Dropping a subprocess
-            // signals its group but does not prove every writer has exited.
-            debug!(path = %self.path.display(), "Preserving an incomplete private setup generation");
-            return;
-        }
-        let result = quarantine_environment_directory(self.root, self.path);
-        if let Err(error) = result {
-            warn!(path = %self.path.display(), %error, "Failed to quarantine incomplete runtime environment");
+        if !self.settled {
+            drop(self.start_cleanup());
         }
     }
 }
@@ -450,7 +591,35 @@ impl ProcessRuntime {
         pack_dir: &Path,
         env_dir: &Path,
     ) -> RuntimeResult<()> {
-        self.setup_pack_environment_with_key(pack_dir, env_dir, None)
+        self.setup_pack_environment_with_key(pack_dir, env_dir, None, None)
+            .await
+    }
+
+    pub(crate) fn uses_legacy_environment_lock(&self, env_dir: &Path) -> bool {
+        self.config
+            .environment
+            .as_ref()
+            .is_some_and(|environment| environment.env_type != "none")
+            && !content_addressed_environment(env_dir)
+    }
+
+    pub(crate) fn try_reserve_environment_setup(
+        &self,
+        env_dir: &Path,
+    ) -> RuntimeResult<Option<Arc<RuntimeEnvironmentWriter>>> {
+        try_write_runtime_environment(&self.runtime_envs_dir, env_dir)
+            .map(|lock| lock.map(Arc::new))
+            .map_err(|error| RuntimeError::SetupError(error.to_string()))
+    }
+
+    pub(crate) async fn setup_pack_environment_for_pack(
+        &self,
+        pack_dir: &Path,
+        env_dir: &Path,
+        pack_ref: &str,
+        reservation: Option<Arc<RuntimeEnvironmentWriter>>,
+    ) -> RuntimeResult<()> {
+        self.setup_pack_environment_reserved(pack_dir, env_dir, None, Some(pack_ref), reservation)
             .await
     }
 
@@ -459,6 +628,54 @@ impl ProcessRuntime {
         pack_dir: &Path,
         env_dir: &Path,
         cache_key: Option<&RuntimeCacheKey>,
+        pack_ref: Option<&str>,
+    ) -> RuntimeResult<()> {
+        let reservation = if self.uses_legacy_environment_lock(env_dir) {
+            Some(
+                self.try_reserve_environment_setup(env_dir)?
+                    .ok_or_else(|| setup_busy(env_dir))?,
+            )
+        } else {
+            None
+        };
+        self.setup_pack_environment_reserved(pack_dir, env_dir, cache_key, pack_ref, reservation)
+            .await
+    }
+
+    async fn setup_pack_environment_for_execution(
+        &self,
+        pack_dir: &Path,
+        env_dir: &Path,
+        cache_key: Option<&RuntimeCacheKey>,
+        pack_ref: &str,
+    ) -> RuntimeResult<()> {
+        let reservation = if self.uses_legacy_environment_lock(env_dir) {
+            loop {
+                if let Some(reservation) = self.try_reserve_environment_setup(env_dir)? {
+                    break Some(reservation);
+                }
+                tokio::time::sleep(LEGACY_SETUP_RETRY_INTERVAL).await;
+            }
+        } else {
+            None
+        };
+        self.setup_pack_environment_reserved(
+            pack_dir,
+            env_dir,
+            cache_key,
+            Some(pack_ref),
+            reservation,
+        )
+        .await
+    }
+
+    async fn setup_pack_environment_reserved(
+        &self,
+        pack_dir: &Path,
+        env_dir: &Path,
+        cache_key: Option<&RuntimeCacheKey>,
+        pack_ref: Option<&str>,
+        reservation: Option<Arc<RuntimeEnvironmentWriter>>,
     ) -> RuntimeResult<()> {
         if self
             .config
@@ -470,30 +687,43 @@ impl ProcessRuntime {
         }
         validate_environment_path(&self.runtime_envs_dir, env_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-        self.config
-            .dependency_manifest_path(pack_dir)
+        let manifest_checksum = self
+            .config
+            .dependency_manifest_checksum(pack_dir)
+            .await
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-        let content_addressed = env_dir
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "sha256");
-        if cache_key.is_none()
-            && !content_addressed
-            && !self.child_environment.uses_workload_sandbox()
+        let content_addressed = content_addressed_environment(env_dir);
+        if self.uses_legacy_environment_lock(env_dir) && reservation.is_none() {
+            return Err(setup_busy(env_dir));
+        }
+        if let Some(reservation) = reservation
+            .as_ref()
+            .filter(|_| !self.child_environment.uses_workload_sandbox())
         {
-            return self
-                .setup_pack_environment_in_place(pack_dir, env_dir, false)
+            let mut pending = PendingEnvironment::in_place(
+                &self.runtime_envs_dir,
+                env_dir,
+                Arc::clone(reservation),
+            )?;
+            let result = self
+                .setup_pack_environment_in_place(pack_dir, env_dir, &mut pending)
                 .await;
+            return pending.complete(result).await;
         }
         let marker = env_dir.file_name().unwrap_or_default().to_string_lossy();
-        let is_ready = |path: &Path| {
-            cache_key.map(|key| key.is_ready(path)).unwrap_or_else(|| {
-                read_runtime_marker(&path.join(READY_MARKER))
-                    .is_ok_and(|value| value.trim() == marker)
-            })
-        };
+        let is_ready = |path: &Path| environment_is_ready(path, cache_key);
         if is_ready(env_dir) {
-            return Ok(());
+            if !Self::environment_needs_setup(&self.config, pack_dir, env_dir)
+                && self.environment_dependencies_ready(env_dir, manifest_checksum.as_deref())
+            {
+                return Ok(());
+            }
+            // The legacy writer owns the published destination across
+            // retirement and staging. Shared content-addressed trees retain
+            // their immutable publication behavior.
+            if reservation.is_some() {
+                self.retire_owned_environment(env_dir).await?;
+            }
         }
         if env_dir.exists() {
             return Err(RuntimeError::SetupError(format!(
@@ -506,28 +736,21 @@ impl ProcessRuntime {
         })?;
         std::fs::create_dir_all(parent)?;
         let temporary = parent.join(format!(".runtime.{}.tmp", uuid::Uuid::new_v4()));
+        let mut pending =
+            PendingEnvironment::staged(&self.runtime_envs_dir, &temporary, reservation)?;
         let result = async {
-            self.setup_pack_environment_in_place(pack_dir, &temporary, true)
+            self.setup_pack_environment_in_place(pack_dir, &temporary, &mut pending)
                 .await?;
-            if let Some(environment) = self.config.environment.as_ref() {
-                if let Some(interpreter_template) = environment.interpreter_path.as_ref() {
-                    let mut vars = HashMap::new();
-                    vars.insert("env_dir", temporary.to_string_lossy().into_owned());
-                    vars.insert("pack_dir", pack_dir.to_string_lossy().into_owned());
-                    let interpreter =
-                        RuntimeExecutionConfig::resolve_template(interpreter_template, &vars);
-                    if !Path::new(&interpreter).exists() {
-                        return Err(RuntimeError::SetupError(format!(
-                            "Runtime environment validation failed: interpreter '{}' is missing",
-                            interpreter
-                        )));
-                    }
-                }
-            }
             validate_environment_path(&self.runtime_envs_dir, &temporary)
                 .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
             validate_environment_path(&self.runtime_envs_dir, env_dir)
                 .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
+            if content_addressed {
+                if let Some(pack_ref) = pack_ref {
+                    RuntimeCacheKey::write_candidate_owner(&temporary, pack_ref)
+                        .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
+                }
+            }
             if let Some(key) = cache_key {
                 key.write_ready_marker(&temporary)?;
                 key.publish(&temporary, env_dir)?;
@@ -542,15 +765,14 @@ impl ProcessRuntime {
             Ok(())
         }
         .await;
-        let _ = self.remove_owned_setup_path(&temporary).await;
-        result
+        pending.complete(result).await
     }
 
     async fn setup_pack_environment_in_place(
         &self,
         pack_dir: &Path,
         env_dir: &Path,
-        already_private: bool,
+        pending: &mut PendingEnvironment<'_>,
     ) -> RuntimeResult<()> {
         let env_cfg = match &self.config.environment {
             Some(cfg) if cfg.env_type != "none" => cfg,
@@ -572,23 +794,27 @@ impl ProcessRuntime {
         }
 
         if !env_dir.exists() {
-            let mut pending = PendingEnvironment {
-                root: &self.runtime_envs_dir,
-                path: env_dir,
-                ready: false,
-                already_private,
-            };
-            // Environment does not exist yet — create it.
-            self.create_environment(env_cfg, pack_dir, env_dir, &vars)
-                .await?;
-            self.install_dependencies(pack_dir, env_dir).await?;
-            pending.ready = true;
-            return Ok(());
+            pending.remove_path = true;
+            self.create_environment(
+                env_cfg,
+                pack_dir,
+                env_dir,
+                &vars,
+                &mut pending.cleanup_receipt,
+            )
+            .await?;
         }
-
-        // Install dependencies if configured and manifest file exists
-        self.install_dependencies(pack_dir, env_dir).await?;
-
+        self.install_dependencies_with_receipt(
+            pack_dir,
+            env_dir,
+            Some(&mut pending.cleanup_receipt),
+        )
+        .await?;
+        if Self::environment_needs_setup(&self.config, pack_dir, env_dir) {
+            return Err(RuntimeError::SetupError(
+                "Runtime setup did not produce a usable environment".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -602,58 +828,51 @@ impl ProcessRuntime {
         pack_dir: &Path,
         env_dir: &Path,
     ) -> bool {
-        let interp_template = match env_cfg.interpreter_path {
-            Some(ref t) => t,
-            None => {
-                debug!(
-                    "Environment already exists at {}, skipping creation \
-                     (no interpreter_path to verify)",
-                    env_dir.display()
-                );
-                return false;
-            }
+        let Some(interpreter) = configured_environment_interpreter(env_cfg, pack_dir, env_dir)
+        else {
+            return false;
         };
-
-        let mut check_vars = std::collections::HashMap::new();
-        check_vars.insert("env_dir", env_dir.to_string_lossy().to_string());
-        check_vars.insert("pack_dir", pack_dir.to_string_lossy().to_string());
-        let resolved = RuntimeExecutionConfig::resolve_template(interp_template, &check_vars);
-        let resolved_path = std::path::PathBuf::from(&resolved);
-
-        if resolved_path.exists() {
-            debug!(
-                "Environment already exists at {} with valid interpreter at {}",
-                env_dir.display(),
-                resolved_path.display(),
-            );
+        if interpreter.is_file() {
             return false;
         }
-
-        // Interpreter not reachable — distinguish broken symlinks for diagnostics
-        let is_broken_symlink = std::fs::symlink_metadata(&resolved_path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-
-        if is_broken_symlink {
-            let target = std::fs::read_link(&resolved_path)
-                .map(|t| t.display().to_string())
-                .unwrap_or_else(|_| "<unreadable>".to_string());
-            warn!(
-                "Environment at {} has broken interpreter symlink: '{}' -> '{}'. \
-                 Removing and recreating...",
-                env_dir.display(),
-                resolved_path.display(),
-                target,
-            );
-        } else {
-            warn!(
-                "Environment at {} exists but interpreter not found at '{}'. \
-                 Removing and recreating...",
-                env_dir.display(),
-                resolved_path.display(),
-            );
-        }
+        warn!(path = %env_dir.display(), interpreter = %interpreter.display(),
+            "Recreating runtime environment with an unusable interpreter");
         true
+    }
+
+    pub(crate) fn environment_needs_setup(
+        config: &RuntimeExecutionConfig,
+        pack_dir: &Path,
+        env_dir: &Path,
+    ) -> bool {
+        config.environment.as_ref().is_some_and(|environment| {
+            environment.env_type != "none"
+                && (!env_dir.is_dir()
+                    || configured_environment_interpreter(environment, pack_dir, env_dir)
+                        .is_some_and(|path| !path.is_file()))
+        })
+    }
+
+    pub(crate) fn environment_dependencies_ready(
+        &self,
+        env_dir: &Path,
+        manifest_checksum: Option<&str>,
+    ) -> bool {
+        manifest_checksum.is_none_or(|checksum| {
+            self.config
+                .environment
+                .as_ref()
+                .is_none_or(|environment| environment.env_type == "none")
+                || self
+                    .config
+                    .dependencies
+                    .as_ref()
+                    .is_none_or(|dependencies| {
+                        dependencies.install_command.is_empty()
+                            || read_runtime_marker(&env_dir.join(DEPENDENCY_CHECKSUM_MARKER))
+                                .is_ok_and(|stored| stored.trim() == checksum)
+                    })
+        })
     }
 
     /// Run the environment create_command to produce a new environment at `env_dir`.
@@ -666,6 +885,7 @@ impl ProcessRuntime {
         pack_dir: &Path,
         env_dir: &Path,
         vars: &std::collections::HashMap<&str, String>,
+        cleanup_receipt: &mut Option<process_executor::SetupProcessCompletion>,
     ) -> RuntimeResult<()> {
         if env_cfg.create_command.is_empty() {
             return Err(RuntimeError::SetupError(format!(
@@ -713,14 +933,17 @@ impl ProcessRuntime {
             pack_dir,
             env_dir,
         )?;
-        let output = process_executor::run_command_output_owned(Command::from(command))
-            .await
-            .map_err(|e| {
-                RuntimeError::SetupError(format!(
-                    "Failed to run environment create command '{}': {}",
-                    program, e
-                ))
-            })?;
+        let output = process_executor::run_command_output_owned(
+            Command::from(command),
+            Some(cleanup_receipt),
+        )
+        .await
+        .map_err(|e| {
+            RuntimeError::SetupError(format!(
+                "Failed to run environment create command '{}': {}",
+                program, e
+            ))
+        })?;
 
         if !output.status.success() {
             return Err(runtime_setup_error(
@@ -749,6 +972,32 @@ impl ProcessRuntime {
     /// * `pack_dir` - Absolute path to the pack directory (for manifest files)
     /// * `env_dir` - Absolute path to the environment directory
     pub async fn install_dependencies(&self, pack_dir: &Path, env_dir: &Path) -> RuntimeResult<()> {
+        if self.config.dependencies.is_none() || content_addressed_environment(env_dir) {
+            return self
+                .install_dependencies_with_receipt(pack_dir, env_dir, None)
+                .await;
+        }
+        let reservation = self
+            .try_reserve_environment_setup(env_dir)?
+            .ok_or_else(|| setup_busy(env_dir))?;
+        let mut pending =
+            PendingEnvironment::in_place(&self.runtime_envs_dir, env_dir, reservation)?;
+        let result = self
+            .install_dependencies_with_receipt(
+                pack_dir,
+                env_dir,
+                Some(&mut pending.cleanup_receipt),
+            )
+            .await;
+        pending.complete(result).await
+    }
+
+    async fn install_dependencies_with_receipt(
+        &self,
+        pack_dir: &Path,
+        env_dir: &Path,
+        cleanup_receipt: Option<&mut Option<process_executor::SetupProcessCompletion>>,
+    ) -> RuntimeResult<()> {
         let dep_cfg = match &self.config.dependencies {
             Some(cfg) => cfg,
             None => {
@@ -788,7 +1037,7 @@ impl ProcessRuntime {
         // manifest content. We store a SHA-256 checksum of the manifest file in a
         // marker file inside env_dir. If the checksum matches, we skip the
         // (potentially expensive) install command.
-        let marker_path = env_dir.join(".attune_deps_installed");
+        let marker_path = env_dir.join(DEPENDENCY_CHECKSUM_MARKER);
 
         if let Ok(stored) = read_runtime_marker(&marker_path) {
             if stored.trim() == current_checksum {
@@ -831,14 +1080,15 @@ impl ProcessRuntime {
             pack_dir,
             env_dir,
         )?;
-        let output = process_executor::run_command_output_owned(Command::from(command))
-            .await
-            .map_err(|e| {
-                RuntimeError::SetupError(format!(
-                    "Failed to run dependency install command '{}': {}",
-                    program, e
-                ))
-            })?;
+        let output =
+            process_executor::run_command_output_owned(Command::from(command), cleanup_receipt)
+                .await
+                .map_err(|e| {
+                    RuntimeError::SetupError(format!(
+                        "Failed to run dependency install command '{}': {}",
+                        program, e
+                    ))
+                })?;
 
         if !output.status.success() {
             return Err(runtime_setup_error(
@@ -862,13 +1112,13 @@ impl ProcessRuntime {
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
 
         // Write the checksum marker so subsequent calls skip the install.
-        if let Err(e) = write_runtime_marker(&marker_path, &current_checksum) {
-            warn!(
-                "Failed to write dependency marker file {}: {}",
+        write_runtime_marker(&marker_path, &current_checksum).map_err(|error| {
+            RuntimeError::SetupError(format!(
+                "Failed to write dependency marker {}: {}",
                 marker_path.display(),
-                e
-            );
-        }
+                error
+            ))
+        })?;
 
         Ok(())
     }
@@ -1021,39 +1271,48 @@ impl ProcessRuntime {
         )
         .with_child_environment(self.child_environment.clone());
         if self.child_environment.uses_workload_sandbox() {
+            if environment_is_ready(env_dir, cache_key)
+                && (cache_key.is_some()
+                    || !Self::environment_needs_setup(effective_config, pack_dir, env_dir))
+            {
+                return Ok(());
+            }
             return setup_runtime
-                .setup_pack_environment_with_key(pack_dir, env_dir, cache_key)
+                .setup_pack_environment_for_execution(
+                    pack_dir,
+                    env_dir,
+                    cache_key,
+                    self.extract_pack_ref(action_ref),
+                )
                 .await;
         }
 
         let broken_interpreter = effective_config
             .environment
             .as_ref()
-            .and_then(|config| config.interpreter_path.as_ref())
-            .is_some_and(|template| {
-                let vars = HashMap::from([
-                    ("env_dir", env_dir.to_string_lossy().into_owned()),
-                    ("pack_dir", pack_dir.to_string_lossy().into_owned()),
-                ]);
-                let path = PathBuf::from(RuntimeExecutionConfig::resolve_template(template, &vars));
-                !path.exists()
-                    && path
-                        .symlink_metadata()
-                        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-            });
-        if env_dir.exists() && broken_interpreter {
+            .and_then(|environment| {
+                configured_environment_interpreter(environment, pack_dir, env_dir)
+            })
+            .is_some_and(|path| !path.is_file() && path.is_symlink());
+        let uses_legacy_lock = setup_runtime.uses_legacy_environment_lock(env_dir);
+        if env_dir.exists() && broken_interpreter && !uses_legacy_lock {
             if let Err(error) = self.retire_owned_environment(env_dir).await {
                 warn!(action_ref, %error, "Failed to retire broken runtime environment");
             }
         }
 
-        if !env_dir.exists() {
-            if let Err(error) = setup_runtime
-                .setup_pack_environment_with_key(pack_dir, env_dir, cache_key)
-                .await
-            {
-                warn!(action_ref, %error, "Failed to set up runtime environment, trying the system interpreter");
-            }
+        if !env_dir.exists()
+            || (uses_legacy_lock
+                && Self::environment_needs_setup(effective_config, pack_dir, env_dir))
+        {
+            setup_runtime
+                .setup_pack_environment_for_execution(
+                    pack_dir,
+                    env_dir,
+                    cache_key,
+                    self.extract_pack_ref(action_ref),
+                )
+                .await?;
         }
         Ok(())
     }
@@ -1076,6 +1335,20 @@ impl ProcessRuntime {
         Ok(())
     }
 
+    async fn read_legacy_environment(
+        &self,
+        env_dir: &Path,
+    ) -> RuntimeResult<RuntimeEnvironmentReader> {
+        loop {
+            if let Some(reader) = try_read_runtime_environment(&self.runtime_envs_dir, env_dir)
+                .map_err(|error| RuntimeError::SetupError(error.to_string()))?
+            {
+                return Ok(reader);
+            }
+            tokio::time::sleep(LEGACY_SETUP_RETRY_INTERVAL).await;
+        }
+    }
+
     async fn prepare_legacy_execution(
         &self,
         context: &ExecutionContext,
@@ -1083,7 +1356,21 @@ impl ProcessRuntime {
         config: &RuntimeExecutionConfig,
         version: Option<&str>,
         env_suffix: Option<&str>,
-    ) -> RuntimeResult<(PathBuf, PathBuf)> {
+    ) -> RuntimeResult<(Option<PathBuf>, PathBuf, Option<RuntimeEnvironmentReader>)> {
+        if config
+            .environment
+            .as_ref()
+            .is_none_or(|environment| environment.env_type == "none")
+        {
+            config
+                .dependency_manifest_path(pack_dir)
+                .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
+            return Ok((
+                None,
+                config.resolve_interpreter_with_env(pack_dir, None),
+                None,
+            ));
+        }
         let dependency_digest = config
             .dependency_manifest_checksum(pack_dir)
             .await
@@ -1115,25 +1402,61 @@ impl ProcessRuntime {
         };
         validate_environment_path(&self.runtime_envs_dir, &env_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-        self.ensure_runtime_environment(
-            &context.action_ref,
-            pack_dir,
-            &env_dir,
-            config,
-            cache_key.as_ref(),
-        )
-        .await?;
+        let setup = || {
+            self.ensure_runtime_environment(
+                &context.action_ref,
+                pack_dir,
+                &env_dir,
+                config,
+                cache_key.as_ref(),
+            )
+        };
+        let read_lock = if cache_key.is_none() {
+            loop {
+                let reader = self.read_legacy_environment(&env_dir).await?;
+                let needs_setup = pack_dir.is_dir()
+                    && (Self::environment_needs_setup(config, pack_dir, &env_dir)
+                        || (self.child_environment.uses_workload_sandbox()
+                            && !environment_is_ready(&env_dir, None)));
+                if !needs_setup {
+                    break Some(reader);
+                }
+                drop(reader);
+                if let Err(error) = setup().await {
+                    if self.child_environment.uses_workload_sandbox() {
+                        return Err(error);
+                    }
+                    warn!(action_ref = %context.action_ref, %error, "Failed to set up runtime environment, trying the system interpreter");
+                    break Some(self.read_legacy_environment(&env_dir).await?);
+                }
+                // Another writer can take ownership before this reader. Verify
+                // what is actually present after the reservation is reacquired.
+            }
+        } else {
+            if let Err(error) = setup().await {
+                if self.child_environment.uses_workload_sandbox() {
+                    return Err(error);
+                }
+                warn!(action_ref = %context.action_ref, %error, "Failed to set up runtime environment, trying the system interpreter");
+            }
+            None
+        };
         validate_environment_path(&self.runtime_envs_dir, &env_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
         if let Some(key) = cache_key.as_ref().filter(|key| key.is_ready(&env_dir)) {
             key.write_pack_ref_marker(&env_dir, pack_ref)
                 .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
         }
-        let interpreter = config.resolve_interpreter_with_env(
-            pack_dir,
-            config.environment.as_ref().map(|_| env_dir.as_path()),
-        );
-        Ok((env_dir, interpreter))
+        let interpreter_env = if cache_key.is_some()
+            && self.child_environment.uses_workload_sandbox()
+            && Self::environment_needs_setup(config, pack_dir, &env_dir)
+        {
+            None
+        } else {
+            Some(env_dir.as_path())
+        };
+        let interpreter = config.resolve_interpreter_with_env(pack_dir, interpreter_env);
+        Ok((Some(env_dir), interpreter, read_lock))
     }
 }
 
@@ -1241,20 +1564,22 @@ impl Runtime for ProcessRuntime {
             let prepare_config = |config, version, suffix| {
                 self.prepare_legacy_execution(&context, &pack_dir, config, version, suffix)
             };
-            let (env_dir, interpreter) =
+            let (env_dir, interpreter, read_lock) =
                 prepare_config(config, version, context.runtime_env_dir_suffix.as_deref()).await?;
             if self.interpreter_is_available(&interpreter) {
-                return Ok((config, version, env_dir, interpreter));
+                return Ok((config, version, env_dir, interpreter, read_lock));
             }
+            drop(read_lock);
             if context.runtime_config_override.is_some() {
                 warn!(
                     action_ref = %context.action_ref,
                     version,
                     "Selected interpreter unavailable, trying the base runtime"
                 );
-                let (env_dir, interpreter) = prepare_config(&self.config, None, None).await?;
+                let (env_dir, interpreter, read_lock) =
+                    prepare_config(&self.config, None, None).await?;
                 if self.interpreter_is_available(&interpreter) {
-                    return Ok((&self.config, None, env_dir, interpreter));
+                    return Ok((&self.config, None, env_dir, interpreter, read_lock));
                 }
             }
             Err(RuntimeError::SetupError(format!(
@@ -1263,7 +1588,7 @@ impl Runtime for ProcessRuntime {
                 context.action_ref,
             )))
         };
-        let (effective_config, selected_runtime_version, env_dir, interpreter) = tokio::select! {
+        let (effective_config, selected_runtime_version, env_dir, interpreter, environment_reader) = tokio::select! {
             biased;
             _ = action_cancelled(context.cancel_token.as_ref()) => {
                 return Ok(interrupted_legacy_execution(started, context.timeout, false));
@@ -1273,16 +1598,15 @@ impl Runtime for ProcessRuntime {
             }
             result = prepare => result?,
         };
-        let env_dir_opt = effective_config
-            .environment
-            .as_ref()
-            .map(|_| env_dir.as_path());
+        let env_dir_opt = env_dir.as_deref();
 
         info!(
             "Resolved interpreter: {} (env_dir: {}, env_exists: {}, pack_dir: {}, version: {})",
             interpreter.display(),
-            env_dir.display(),
-            env_dir.exists(),
+            env_dir_opt
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            env_dir_opt.is_some_and(Path::exists),
             pack_dir.display(),
             selected_runtime_version.unwrap_or("default"),
         );
@@ -1489,6 +1813,7 @@ impl Runtime for ProcessRuntime {
             context.stdout_log_writer,
             context.stderr_log_writer,
             false,
+            environment_reader,
             deadline,
         )
         .await;
@@ -2350,6 +2675,132 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn staged_legacy_environment_retains_fence_if_shutdown_is_unconfirmed() {
+        for confirmed in [true, false] {
+            let root = TempDir::new().unwrap();
+            let destination = root.path().join("example/python");
+            let staging = root
+                .path()
+                .join("example")
+                .join(format!(".runtime.{}.tmp", uuid::Uuid::new_v4()));
+            let writer = try_write_runtime_environment(root.path(), &destination)
+                .unwrap()
+                .unwrap();
+            let mut pending =
+                PendingEnvironment::staged(root.path(), &staging, Some(Arc::new(writer))).unwrap();
+            let marker = root
+                .path()
+                .join(".legacy-setup/children/example/children/python/pending");
+            assert_eq!(
+                std::fs::read_to_string(marker).unwrap(),
+                format!(
+                    "staged {}\n",
+                    staging.file_name().unwrap().to_string_lossy()
+                )
+            );
+            std::fs::create_dir_all(&staging).unwrap();
+            let (receipt, stopped) = tokio::sync::oneshot::channel();
+            pending.cleanup_receipt = Some(stopped);
+            receipt.send(confirmed).unwrap();
+
+            assert_eq!(pending.complete(Ok(())).await.is_ok(), confirmed);
+            assert_eq!(staging.exists(), !confirmed);
+            let removal = attune_common::runtime_cache::stage_pack_runtime_environment_removal(
+                root.path(),
+                "example",
+                &[],
+            );
+            if confirmed {
+                assert!(removal.is_ok());
+            } else {
+                assert!(
+                    matches!(removal, Err(attune_common::Error::InvalidState(ref message))
+                    if message.contains("confirmed setup cleanup"))
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_action_stops_same_group_helpers_before_releasing_environment() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::Duration;
+
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("example");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("envs");
+        let destination = runtime_root.join("example/shell");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::copy("/bin/sh", destination.join("bin/sh")).unwrap();
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            make_atomic_test_config("exit 9"),
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        let inline = r#"
+printf '%s' "$$" > setup-group
+polls=0
+while [ ! -f release ]; do
+    polls=$((polls + 1))
+    [ "$polls" -lt 200 ] || exit 20
+    sleep 0.05
+done
+printf done
+"#;
+        let mut context = ExecutionContext::test_context("example.run".into(), Some(inline.into()));
+        context.timeout = Some(10);
+        let helper = async {
+            let group = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(value) = std::fs::read_to_string(pack.join("setup-group")) {
+                        if let Ok(group) = value.parse::<i32>() {
+                            break group;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+            let helper = Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(group)
+                .kill_on_drop(true)
+                .spawn()?;
+            assert!(try_write_runtime_environment(&runtime_root, &destination)
+                .unwrap()
+                .is_none());
+            std::fs::write(pack.join("release"), b"")?;
+            Ok::<_, std::io::Error>(helper)
+        };
+        let wait_for_helper = |mut helper: tokio::process::Child| async move {
+            tokio::time::timeout(Duration::from_secs(5), helper.wait())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        #[cfg(target_os = "linux")]
+        let (action, helper) = tokio::join!(runtime.execute(context), helper);
+        // Keep the stopped helper unreaped through the Linux action's fence release.
+        #[cfg(target_os = "linux")]
+        let helper_status = wait_for_helper(helper.unwrap()).await;
+        #[cfg(not(target_os = "linux"))]
+        let (action, helper_status) = tokio::join!(runtime.execute(context), async {
+            wait_for_helper(helper.await.unwrap()).await
+        });
+        assert_eq!(helper_status.signal(), Some(libc::SIGKILL));
+        let action = action.unwrap();
+        assert_eq!(action.exit_code, 0);
+        assert_eq!(action.stdout, "done");
+        assert!(try_write_runtime_environment(&runtime_root, &destination)
+            .unwrap()
+            .is_some());
+    }
+
     #[test]
     fn command_log_format_excludes_arguments_and_environment_values() {
         let mut command = Command::new("/usr/bin/example-runtime");
@@ -2442,6 +2893,7 @@ mod tests {
         );
         let env_dir = runtime.env_dir_for_pack("fixture");
         let token = tokio_util::sync::CancellationToken::new();
+        let tracker = tokio_util::task::TaskTracker::new();
         let mut context =
             ExecutionContext::test_context("fixture.action".into(), Some("exit 0".into()));
         context.cancel_token = Some(token.clone());
@@ -2463,11 +2915,12 @@ mod tests {
             token.cancel();
             pid
         };
-        let (result, pid) = tokio::join!(runtime.execute(context), cancel_after_start);
+        let execution =
+            process_executor::track_runtime_tasks(tracker.clone(), runtime.execute(context));
+        let (result, pid) = tokio::join!(execution, cancel_after_start);
         let result = result.unwrap();
         assert!(!result.timed_out);
         assert!(result.error.unwrap().contains("cancelled"));
-        assert!(!env_dir.exists());
         let lock = get_env_setup_lock(&env_dir);
         assert!(lock.try_lock().is_ok());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2482,11 +2935,277 @@ mod tests {
         })
         .await
         .expect("cancelled setup child did not exit");
+        tracker.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("runtime cleanup did not finish");
+        assert!(!env_dir.exists());
+        assert!(std::fs::read_dir(env_dir.parent().unwrap())
+            .unwrap()
+            .next()
+            .is_none());
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn keyed_legacy_setup_drop_keeps_private_directory_unpublished() {
+    async fn cancelling_legacy_setup_before_directory_exists_fences_late_creation() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("envs");
+        let path = runtime_root.join("pack/shell");
+        let config = make_atomic_test_config(r#"mkdir -p "$1/bin" && cp /bin/sh "$1/bin/sh""#);
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config.clone(),
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let reservation = runtime
+            .try_reserve_environment_setup(&path)
+            .unwrap()
+            .unwrap();
+        let (stopped, receipt) = tokio::sync::oneshot::channel();
+        let tracker = tokio_util::task::TaskTracker::new();
+        process_executor::track_runtime_tasks(tracker.clone(), async {
+            let mut pending =
+                PendingEnvironment::in_place(&runtime_root, &path, reservation).unwrap();
+            pending.remove_path = true;
+            pending.cleanup_receipt = Some(receipt);
+            drop(pending);
+        })
+        .await;
+        let context = ExecutionContext::test_context("pack.action".into(), Some("exit 0".into()));
+        let retry = || runtime.prepare_legacy_execution(&context, &pack, &config, None, None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), retry())
+                .await
+                .is_err()
+        );
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("partial"), b"unconfirmed setup").unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), retry())
+                .await
+                .is_err()
+        );
+        let removal = attune_common::runtime_cache::stage_pack_runtime_environment_removal(
+            &runtime_root,
+            "pack",
+            &[],
+        );
+        assert!(
+            matches!(removal, Err(attune_common::Error::InvalidState(ref message))
+            if message.contains("namespace is in use"))
+        );
+        assert!(path.join("partial").is_file());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), retry())
+                .await
+                .is_err(),
+            "a rejected pack removal must leave the setup reservation held"
+        );
+        stopped.send(true).unwrap();
+        tracker.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        let mut removal = attune_common::runtime_cache::stage_pack_runtime_environment_removal(
+            &runtime_root,
+            "pack",
+            &[],
+        )
+        .unwrap();
+        removal.finalize_after_commit().unwrap();
+        drop(removal);
+        retry().await.unwrap();
+        assert!(path.join("bin/sh").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_legacy_dependency_update_preserves_an_existing_environment() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(pack.join("requirements.txt"), b"fixture").unwrap();
+        let runtime_root = root.path().join("envs");
+        let destination = runtime_root.join("pack/shell");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::copy("/bin/sh", destination.join("bin/sh")).unwrap();
+        let mut config = make_atomic_test_config("exit 9");
+        config.dependencies = Some(attune_common::models::runtime::DependencyConfig {
+            manifest_file: "requirements.txt".into(),
+            install_command: vec!["/bin/sh".into(), "-c".into(), "exit 17".into()],
+        });
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config,
+            root.path().into(),
+            runtime_root.clone(),
+        );
+
+        assert!(runtime
+            .setup_pack_environment(&pack, &destination)
+            .await
+            .is_err());
+        assert!(destination.join("bin/sh").is_file());
+        assert!(try_read_runtime_environment(&runtime_root, &destination)
+            .unwrap()
+            .is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_legacy_launch_excludes_in_place_setup() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("envs");
+        let destination = runtime_root.join("pack/shell");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::copy("/bin/sh", destination.join("bin/sh")).unwrap();
+        let config = make_atomic_test_config("exit 9");
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config.clone(),
+            root.path().into(),
+            runtime_root,
+        );
+        let context = ExecutionContext::test_context("pack.action".into(), Some("exit 0".into()));
+
+        let prepared = runtime
+            .prepare_legacy_execution(&context, &pack, &config, None, None)
+            .await
+            .unwrap();
+        assert!(runtime
+            .setup_pack_environment(&pack, &destination)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("busy"));
+        drop(prepared);
+        runtime
+            .setup_pack_environment(&pack, &destination)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_action_waits_for_an_in_place_writer_within_its_budget() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("envs");
+        let destination = runtime_root.join("pack/shell");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::copy("/bin/sh", destination.join("bin/sh")).unwrap();
+        let config = make_atomic_test_config("exit 9");
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config,
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        let write = || {
+            try_write_runtime_environment(&runtime_root, &destination)
+                .unwrap()
+                .unwrap()
+        };
+
+        let writer = write();
+        let context =
+            || ExecutionContext::test_context("pack.action".into(), Some("exit 0".into()));
+        let mut expires = context();
+        expires.timeout = Some(1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), runtime.execute(expires))
+                .await
+                .unwrap()
+                .unwrap()
+                .timed_out
+        );
+
+        let mut waits = context();
+        waits.timeout = Some(5);
+        let action = runtime.execute(waits);
+        tokio::pin!(action);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut action)
+                .await
+                .is_err()
+        );
+        drop(writer);
+        assert_eq!(action.await.unwrap().exit_code, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_action_repairs_the_environment_after_a_failed_writer_releases_it() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("envs");
+        let destination = runtime_root.join("pack/shell");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        let config = make_atomic_test_config(r#"mkdir -p "$1/bin" && cp /bin/sh "$1/bin/sh""#);
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config,
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        let writer = try_write_runtime_environment(&runtime_root, &destination)
+            .unwrap()
+            .unwrap();
+        let mut context =
+            ExecutionContext::test_context("pack.action".into(), Some("exit 0".into()));
+        context.timeout = Some(5);
+        let action = runtime.execute(context);
+        tokio::pin!(action);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut action)
+                .await
+                .is_err()
+        );
+        remove_environment_directory(&runtime_root, &destination).unwrap();
+        drop(writer);
+        assert_eq!(action.await.unwrap().exit_code, 0);
+        assert!(destination.join("bin/sh").is_file());
+
+        std::fs::remove_file(destination.join("bin/sh")).unwrap();
+        std::fs::create_dir(destination.join("bin/sh")).unwrap();
+        runtime
+            .setup_pack_environment(&pack, &destination)
+            .await
+            .unwrap();
+        assert!(destination.join("bin/sh").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_execution_without_environment_ignores_unused_runtime_path() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("fixture");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("envs");
+        std::fs::create_dir(&runtime_root).unwrap();
+        std::os::unix::fs::symlink(&pack, runtime_root.join("fixture")).unwrap();
+        let mut config = make_atomic_test_config("exit 9");
+        config.environment = None;
+        let runtime = ProcessRuntime::new("shell".into(), config, root.path().into(), runtime_root);
+        let context =
+            ExecutionContext::test_context("fixture.action".into(), Some("exit 0".into()));
+        let result = runtime.execute(context).await.unwrap();
+        assert_eq!(result.exit_code, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keyed_legacy_setup_cancel_keeps_private_directory_unpublished() {
         let root = TempDir::new().unwrap();
         let pack = root.path().join("pack");
         std::fs::create_dir(&pack).unwrap();
@@ -2523,12 +3242,15 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         };
-        let (private, pid) = tokio::select! {
-            result = runtime.setup_pack_environment_with_key(&pack, &destination, Some(&key)) =>
-                panic!("setup ended before cancellation: {result:?}"),
-            result = tokio::time::timeout(std::time::Duration::from_secs(5), readiness) =>
-                result.expect("setup readiness marker"),
-        };
+        let tracker = tokio_util::task::TaskTracker::new();
+        let (private, pid) = process_executor::track_runtime_tasks(tracker.clone(), async {
+            tokio::select! {
+                result = runtime.setup_pack_environment_with_key(&pack, &destination, Some(&key), Some("pack")) =>
+                    panic!("setup ended before cancellation: {result:?}"),
+                result = tokio::time::timeout(std::time::Duration::from_secs(5), readiness) =>
+                    result.expect("setup readiness marker"),
+            }
+        }).await;
         assert!(!destination.exists());
         let temporary_name = private.file_name().unwrap().to_string_lossy();
         assert!(temporary_name.starts_with(".runtime.") && temporary_name.ends_with(".tmp"));
@@ -2545,6 +3267,11 @@ mod tests {
         })
         .await
         .expect("dropped setup child did not exit");
+        tracker.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("runtime cleanup did not finish");
+        assert!(!destination.exists());
     }
 
     #[test]
@@ -2584,24 +3311,41 @@ mod tests {
             runtime_root.clone(),
         );
         assert!(failing
-            .setup_pack_environment_with_key(&pack_dir, &destination, Some(&key))
+            .setup_pack_environment_with_key(&pack_dir, &destination, Some(&key), Some("pack"))
             .await
             .is_err());
         assert!(!destination.exists());
 
         let runtime = ProcessRuntime::new(
             "test".to_string(),
-            make_atomic_test_config("mkdir -p \"$1/bin\" && cp /bin/sh \"$1/bin/sh\""),
+            make_atomic_test_config(
+                r#"mkdir -p "$1/bin" && cp /bin/sh "$1/bin/sh" && printf discarded > "$1/.attune-pack-ref""#,
+            ),
             temp.path().to_path_buf(),
             runtime_root,
         );
         let (first, second) = tokio::join!(
-            runtime.setup_pack_environment_with_key(&pack_dir, &destination, Some(&key)),
-            runtime.setup_pack_environment_with_key(&pack_dir, &destination, Some(&key)),
+            runtime.setup_pack_environment_with_key(
+                &pack_dir,
+                &destination,
+                Some(&key),
+                Some("pack")
+            ),
+            runtime.setup_pack_environment_with_key(
+                &pack_dir,
+                &destination,
+                Some(&key),
+                Some("pack")
+            ),
         );
         first.unwrap();
         second.unwrap();
         assert!(key.is_ready(&destination));
+        assert_eq!(
+            read_runtime_marker(&destination.join(attune_common::runtime_cache::PACK_REF_MARKER))
+                .unwrap(),
+            "pack"
+        );
         assert!(destination.join("bin/sh").is_file());
         assert!(std::fs::read_dir(destination.parent().unwrap())
             .unwrap()
@@ -3401,23 +4145,63 @@ mod tests {
         assert!(!env_dir.join(".attune_deps_installed").exists());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keyed_setup_discards_candidate_when_dependency_marker_cannot_be_written() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        let runtime_root = root.path().join("envs");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(pack.join("requirements.txt"), "offline-fixture").unwrap();
+        let mut config = make_dependency_test_config("exit 0");
+        config.environment = make_atomic_test_config(
+            r#"mkdir -p "$1/bin" "$1/.attune_deps_installed" && cp /bin/sh "$1/bin/sh""#,
+        )
+        .environment;
+        let runtime = ProcessRuntime::new(
+            "test".into(),
+            config,
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        let key = RuntimeCacheKey::new(
+            &sha256_bytes(b"release"),
+            &sha256_bytes(b"offline-fixture"),
+            "test",
+            "default",
+            "fixture",
+        )
+        .unwrap();
+        let destination = key.path(&runtime_root);
+
+        let error = runtime
+            .setup_pack_environment_for_execution(&pack, &destination, Some(&key), "pack")
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Failed to write dependency marker"));
+        assert!(!destination.exists());
+        assert!(std::fs::read_dir(destination.parent().unwrap())
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires Linux Bubblewrap and unprivileged namespaces"]
     async fn sandboxed_unkeyed_setup_publishes_only_after_dependencies_succeed() {
         let temp_dir = TempDir::new().unwrap();
         let pack_dir = temp_dir.path().join("pack");
-        let env_dir = temp_dir.path().join("fixture/environment");
+        let runtime_root = temp_dir.path().join("runtime_envs");
+        let env_dir = runtime_root.join("fixture/environment");
         std::fs::create_dir(&pack_dir).unwrap();
         let manifest = pack_dir.join("requirements.txt");
         std::fs::write(&manifest, "waiting").unwrap();
         let mut config = make_dependency_test_config("grep -qx ready \"$1\"");
-        config.environment = Some(EnvironmentConfig {
-            env_type: "fixture".into(),
-            dir_name: "environment".into(),
-            create_command: vec!["/bin/mkdir".into(), "-p".into(), "{env_dir}/bin".into()],
-            interpreter_path: None,
-        });
+        config.environment =
+            make_atomic_test_config(r#"mkdir -p "$1/bin" && cp /bin/sh "$1/bin/sh""#).environment;
         let environment =
             attune_common::child_process_environment::ChildProcessEnvironment::default()
                 .with_workload_sandbox(
@@ -3427,7 +4211,7 @@ mod tests {
             "test".into(),
             config.clone(),
             pack_dir.clone(),
-            temp_dir.path().to_path_buf(),
+            runtime_root,
         )
         .with_child_environment(environment);
 
@@ -3441,11 +4225,77 @@ mod tests {
             .ensure_runtime_environment("fixture.run", &pack_dir, &env_dir, &config, None)
             .await
             .unwrap();
-        assert!(env_dir.join("bin").is_dir());
+        let interpreter = env_dir.join("bin/sh");
+        assert!(interpreter.is_file());
         assert_eq!(
             read_runtime_marker(&env_dir.join(READY_MARKER)).unwrap(),
             "environment"
         );
+
+        std::fs::remove_file(&interpreter).unwrap();
+        runtime
+            .ensure_runtime_environment("fixture.run", &pack_dir, &env_dir, &config, None)
+            .await
+            .unwrap();
+        assert!(interpreter.is_file());
+
+        write_runtime_marker(&env_dir.join(DEPENDENCY_CHECKSUM_MARKER), "stale").unwrap();
+        runtime
+            .setup_pack_environment(&pack_dir, &env_dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_runtime_marker(&env_dir.join(DEPENDENCY_CHECKSUM_MARKER)).unwrap(),
+            sha256_bytes(b"ready")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandboxed_keyed_ready_environment_preserves_interpreter_fallback() {
+        let root = TempDir::new().unwrap();
+        let pack_dir = root.path().join("fixture");
+        std::fs::create_dir(&pack_dir).unwrap();
+        let runtime_root = root.path().join("envs");
+        let config = make_atomic_test_config("exit 9");
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config.clone(),
+            root.path().into(),
+            runtime_root.clone(),
+        )
+        .with_child_environment(
+            attune_common::child_process_environment::ChildProcessEnvironment::default()
+                .with_workload_sandbox(
+                    attune_common::workload_sandbox::WorkloadSandbox::Bubblewrap,
+                ),
+        );
+        let release = sha256_bytes(b"fixture");
+        let key = RuntimeCacheKey::new(
+            &release,
+            &sha256_bytes(&[]),
+            "shell",
+            "default",
+            &std::env::var("ATTUNE_WORKER_IMAGE_FORMAT_VERSION")
+                .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+        )
+        .unwrap();
+        let destination = key.path(&runtime_root);
+        std::fs::create_dir_all(&destination).unwrap();
+        key.write_ready_marker(&destination).unwrap();
+        let mut context = ExecutionContext::test_context("fixture.run".into(), None);
+        context
+            .env
+            .insert("ATTUNE_PACK_RELEASE_DIGEST".into(), release);
+
+        let (env, interpreter, _) = runtime
+            .prepare_legacy_execution(&context, &pack_dir, &config, None, None)
+            .await
+            .unwrap();
+        assert_eq!(env.as_deref(), Some(destination.as_path()));
+        assert_eq!(interpreter, Path::new("/bin/sh"));
+        assert!(key.is_ready(&destination));
+        assert!(!destination.join("bin/sh").exists());
     }
 
     #[tokio::test]

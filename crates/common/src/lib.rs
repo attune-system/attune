@@ -73,6 +73,9 @@ pub mod runtime_log_completion;
 pub mod runtime_log_mirror;
 pub mod runtime_paths;
 pub mod runtime_read_log;
+pub mod runtime_setup_process;
+#[cfg(windows)]
+pub mod runtime_windows_process;
 pub mod scheduling;
 pub mod schema;
 pub mod schema_type;

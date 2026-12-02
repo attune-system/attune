@@ -98,8 +98,13 @@ impl<DB: Database> PoolInner<DB> {
         self.mark_closed();
 
         async move {
-            for permits in 1..=self.options.max_connections {
-                // Close any currently idle connections in the pool.
+            for permits in 0..=self.options.max_connections {
+                if permits != 0 {
+                    drop(self.semaphore.acquire(permits).await);
+                }
+
+                // A connection returning to the pool can enqueue itself before
+                // releasing its permit. Drain again after the final permit wait.
                 while let Some(idle) = self.idle_conns.pop() {
                     let _ = idle.live.float((*self).clone()).close().await;
                 }
@@ -107,9 +112,6 @@ impl<DB: Database> PoolInner<DB> {
                 if self.size() == 0 {
                     break;
                 }
-
-                // Wait for all permits to be released.
-                let _permits = self.semaphore.acquire(permits).await;
             }
         }
     }

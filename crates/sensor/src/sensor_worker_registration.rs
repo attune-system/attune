@@ -528,12 +528,15 @@ impl SensorWorkerRegistration {
     }
 }
 
-pub(crate) async fn sensor_version_config(
+pub(crate) async fn select_sensor_version_interpreter(
     version: &RuntimeVersion,
+    mut config: RuntimeExecutionConfig,
     child_environment: &ChildProcessEnvironment,
 ) -> Result<RuntimeExecutionConfig> {
-    let mut config = version.parsed_execution_config();
-    if version.runtime_ref == "core.nodejs" && config.lifecycle.is_none() {
+    if version.runtime_ref == "core.nodejs"
+        && config.lifecycle.is_none()
+        && !matches!(config.interpreter.binary.as_str(), "" | "native" | "none")
+    {
         // The platform catalog supports both node<major> and node as
         // interpreter names for the same version. Use the locally verified
         // executable while retaining the installed launch arguments.
