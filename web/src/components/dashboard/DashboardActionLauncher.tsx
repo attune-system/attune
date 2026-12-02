@@ -41,31 +41,29 @@ export function DashboardActionLauncher({
   const [missing, setMissing] = useState<string[]>([]);
   const submitting = useRef(false);
   const mutation = useMutation({
-    mutationFn: async (launchTarget: DashboardLauncherTarget) =>
-      (
-        await DashboardsService.executeDashboardLauncher({
-          ref: launchTarget.dashboardRef,
-          cardId: card.id,
-          requestBody: {
-            dashboard_id: launchTarget.dashboardId,
-            expected_revision: launchTarget.revision,
-            parameters: Object.fromEntries(
-              Object.entries(overrides).map(([name, value]) => [
-                name,
-                toJsonValue(value),
-              ]),
-            ),
-          },
-        })
-      ).data,
+    mutationFn: (launchTarget: DashboardLauncherTarget) =>
+      DashboardsService.executeDashboardLauncher({
+        ref: launchTarget.dashboardRef,
+        cardId: card.id,
+        requestBody: {
+          dashboard_id: launchTarget.dashboardId,
+          expected_revision: launchTarget.revision,
+          parameters: Object.fromEntries(
+            Object.entries(overrides).map(([name, value]) => [
+              name,
+              toJsonValue(value),
+            ]),
+          ),
+        },
+      }),
     onSuccess: () => {
       setOverrides({});
       setMissing([]);
       setDialog(null);
-      void queryClient.invalidateQueries({ queryKey: ["executions"] });
     },
     onSettled: () => {
       submitting.current = false;
+      void queryClient.invalidateQueries({ queryKey: ["executions"] });
     },
   });
 
@@ -196,9 +194,17 @@ export function DashboardActionLauncher({
 
   const errors = mutation.error && (
     <p role="alert" className="text-sm text-red-700">
-      {mutation.error instanceof ApiError
-        ? mutation.error.message
-        : "Could not start the action."}
+      {mutation.error instanceof ApiError && mutation.error.status < 500 ? (
+        mutation.error.message
+      ) : (
+        <>
+          Could not confirm the launch. Check{" "}
+          <Link to="/executions" className="underline">
+            execution history
+          </Link>{" "}
+          before trying again.
+        </>
+      )}
     </p>
   );
   const fieldsContent = (
@@ -334,12 +340,17 @@ export function DashboardActionLauncher({
           {mutation.data && (
             <span role="status">
               <Link
-                to={`/executions/${mutation.data.id}`}
+                to={`/executions/${mutation.data.data.id}`}
                 className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline"
               >
                 <Check size={14} aria-hidden="true" /> Execution #
-                {mutation.data.id}
+                {mutation.data.data.id}
               </Link>
+              {mutation.data.message && (
+                <span className="block text-xs text-amber-800">
+                  {mutation.data.message}
+                </span>
+              )}
             </span>
           )}
         </div>

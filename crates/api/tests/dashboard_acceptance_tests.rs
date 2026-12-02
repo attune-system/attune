@@ -2630,6 +2630,10 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
     assert_eq!(status, StatusCode::CREATED, "{started}");
     assert_eq!(started["data"]["action_ref"], action_ref);
     assert_eq!(
+        started["message"],
+        "Queue dispatch is unconfirmed. Check the execution status before trying again."
+    );
+    assert_eq!(
         started["data"]["config"],
         json!({
             "sandbox_name": "qa",

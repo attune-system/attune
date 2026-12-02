@@ -695,11 +695,24 @@ pub(super) async fn admit_execution(
             .with_source("api-service")
             .with_correlation_id(uuid::Uuid::new_v4());
 
-        if let Some(publisher) = state.get_publisher().await {
-            publisher.publish_envelope(&message).await.map_err(|e| {
-                ApiError::InternalServerError(format!("Failed to publish message: {}", e))
-            })?;
-        }
+        let published = if let Some(publisher) = state.get_publisher().await {
+            match publisher.publish_envelope(&message).await {
+                Ok(()) => true,
+                Err(error) if dashboard_launch.is_some() => {
+                    tracing::warn!(execution_id = created_execution.id, %error,
+                        "Could not confirm dispatch for admitted dashboard launch");
+                    false
+                }
+                Err(error) => {
+                    return Err(ApiError::InternalServerError(format!(
+                        "Failed to publish message: {}",
+                        error
+                    )))
+                }
+            }
+        } else {
+            false
+        };
 
         let mut response = ExecutionResponse::from(created_execution);
         response.schema_binding = Some(
@@ -744,7 +757,15 @@ pub(super) async fn admit_execution(
         if let Some(admission) = &admission {
             admission.effect_fence().ensure_fresh()?;
         }
-        Ok((StatusCode::CREATED, Json(ApiResponse::new(response))))
+        let response = if dashboard_launch.is_some() && !published {
+            ApiResponse::with_message(
+                response,
+                "Queue dispatch is unconfirmed. Check the execution status before trying again.",
+            )
+        } else {
+            ApiResponse::new(response)
+        };
+        Ok((StatusCode::CREATED, Json(response)))
     };
     let result: ApiResult<_> = trace.observe(operation).await;
     trace.operation_result(match &result {

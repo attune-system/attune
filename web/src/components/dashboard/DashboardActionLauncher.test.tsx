@@ -48,6 +48,13 @@ const card: DashboardLauncherCardSpec = {
   },
 };
 
+const target = {
+  dashboardRef: "demo.ops",
+  dashboardId: 17,
+  revision: 3,
+  canExecute: true,
+};
+
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(ActionsService.searchActions).mockResolvedValue({
@@ -95,17 +102,13 @@ function renderCard(target?: {
 test("launches with one-run overrides, leaves fixed values on the server, and restores defaults", async () => {
   vi.mocked(DashboardsService.executeDashboardLauncher).mockImplementationOnce(
     () =>
-      Promise.resolve({ data: { id: 42 } }) as ReturnType<
-        typeof DashboardsService.executeDashboardLauncher
-      >,
+      Promise.resolve({
+        data: { id: 42 },
+        message: "Queue dispatch is unconfirmed.",
+      }) as ReturnType<typeof DashboardsService.executeDashboardLauncher>,
   );
   const user = userEvent.setup();
-  renderCard({
-    dashboardRef: "demo.ops",
-    dashboardId: 17,
-    revision: 3,
-    canExecute: true,
-  });
+  renderCard(target);
 
   const sandbox = await screen.findByRole("textbox", { name: "Sandbox name" });
   expect(sandbox).toHaveValue("uat");
@@ -143,8 +146,30 @@ test("launches with one-run overrides, leaves fixed values on the server, and re
   expect(
     await screen.findByRole("link", { name: "Execution #42" }),
   ).toHaveAttribute("href", "/executions/42");
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Queue dispatch is unconfirmed.",
+  );
   expect(sandbox).toHaveValue("uat");
   expect(activate).not.toBeChecked();
+});
+
+test("links to execution history when the launch response is unavailable", async () => {
+  vi.mocked(DashboardsService.executeDashboardLauncher).mockRejectedValueOnce(
+    new Error("Connection lost"),
+  );
+  const user = userEvent.setup();
+  renderCard(target);
+  await screen.findByRole("textbox", { name: "Sandbox name" });
+  await user.click(screen.getByRole("button", { name: "Execute" }));
+  const review = await screen.findByRole("dialog");
+  await user.click(within(review).getByRole("button", { name: "Execute" }));
+
+  const alert = await within(review).findByRole("alert");
+  expect(alert).toHaveTextContent("Could not confirm the launch.");
+  expect(
+    within(alert).getByRole("link", { name: "execution history" }),
+  ).toHaveAttribute("href", "/executions");
+  expect(DashboardsService.executeDashboardLauncher).toHaveBeenCalledTimes(1);
 });
 
 test("disables execution in an unsaved dashboard preview", async () => {

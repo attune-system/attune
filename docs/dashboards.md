@@ -120,8 +120,10 @@ new or changed launcher, re-enabling a dashboard, or changing its visibility
 or access scope validates the affected launcher configurations.
 
 Execution admission is recorded before the API publishes the queue request. If
-publication returns an error, check execution history before retrying the launch.
-Submitting the same dashboard revision again creates a new execution.
+dispatch cannot be confirmed after admission, the card links to the saved
+execution and displays its dispatch warning. If the launch response is unavailable,
+check execution history before retrying. Submitting the same dashboard revision
+again creates a new execution.
 
 When removing an action from a pack, remove or retarget any launcher in that
 pack that still references it, or remove its dashboard from the pack. This
