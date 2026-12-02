@@ -83,6 +83,7 @@ const SENSOR_FILE_RECOVERY_RETRY_INITIAL: Duration = Duration::from_secs(5);
 const SENSOR_FILE_RECOVERY_RETRY_MAX: Duration = Duration::from_secs(60);
 const SENSOR_FILE_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SENSOR_FILE_RECOVERY_CONCURRENCY: usize = 4;
+const SENSOR_SHUTDOWN_DB_CONCURRENCY: usize = 4;
 const SENSOR_EXIT_HANDLING_CONCURRENCY: usize = 4;
 const SENSOR_EXIT_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(5);
 const SENSOR_WORKLOAD_RENEW_INTERVAL: Duration = Duration::from_secs(30);
@@ -1023,30 +1024,9 @@ impl SensorManager {
             }
         }
 
-        let cleanup_slots = tokio::sync::Semaphore::new(SENSOR_FILE_RECOVERY_CONCURRENCY);
-        let mut cleanups = futures::stream::FuturesUnordered::new();
-        for instance in &instances {
-            instance.workload_renewal.cancel();
-            cleanups.push(self.finish_sensor_shutdown(
-                &instance.sensor.r#ref,
-                &instance.workload,
-                Some(&instance.sensor),
-                &cleanup_slots,
-                deadline,
-            ));
-        }
-        for (sensor_ref, workload) in &unstarted {
-            cleanups.push(self.finish_sensor_shutdown(
-                sensor_ref,
-                workload,
-                None,
-                &cleanup_slots,
-                deadline,
-            ));
-        }
-        while let Some(finished) = cleanups.next().await {
-            incomplete |= !finished;
-        }
+        incomplete |= !self
+            .finish_sensor_shutdown(&instances, &unstarted, deadline)
+            .await;
 
         if incomplete {
             return Err(anyhow!("Sensor shutdown did not finish all cleanup"));
@@ -1058,57 +1038,91 @@ impl SensorManager {
 
     async fn finish_sensor_shutdown(
         &self,
-        sensor_ref: &str,
-        workload: &OwnedSensorWorkload,
-        sensor: Option<&Sensor>,
-        cleanup_slots: &tokio::sync::Semaphore,
+        instances: &[SensorInstance],
+        unstarted: &[(String, OwnedSensorWorkload)],
         deadline: Instant,
     ) -> bool {
-        let _slot = cleanup_slots
-            .acquire()
-            .await
-            .expect("shutdown semaphore is never closed");
+        use futures::StreamExt;
+
+        // Keep connection capacity for stopped-state writes even when every
+        // release is blocked in PostgreSQL.
+        let pool_size = self.inner.db.options().get_max_connections().max(1) as usize;
+        let release_limit = SENSOR_SHUTDOWN_DB_CONCURRENCY.min(pool_size.saturating_sub(1));
+        let write_limit = SENSOR_SHUTDOWN_DB_CONCURRENCY.min(pool_size - release_limit);
+        let mut releases = Vec::with_capacity(instances.len() + unstarted.len());
+        let mut writes = Vec::with_capacity(instances.len());
+        for instance in instances {
+            instance.workload_renewal.cancel();
+            releases.push(self.release_shutdown_workload(
+                &instance.sensor.r#ref,
+                &instance.workload,
+                deadline,
+            ));
+            writes.push(self.persist_shutdown_sensor(&instance.sensor, deadline));
+        }
+        for (sensor_ref, workload) in unstarted {
+            releases.push(self.release_shutdown_workload(sensor_ref, workload, deadline));
+        }
+        let write_states = futures::stream::iter(writes)
+            .buffer_unordered(write_limit)
+            .fold(true, |ok, finished| std::future::ready(ok && finished));
+        let release_workloads = futures::stream::iter(releases)
+            .buffer_unordered(release_limit.max(1))
+            .fold(true, |ok, finished| std::future::ready(ok && finished));
+        let (persisted, released) = if release_limit == 0 {
+            // A one-connection pool must finish the status writes before
+            // attempting releases that can hold its only connection.
+            let persisted = write_states.await;
+            (persisted, release_workloads.await)
+        } else {
+            tokio::join!(write_states, release_workloads)
+        };
+        persisted && released
+    }
+
+    async fn release_shutdown_workload(
+        &self,
+        sensor_ref: &str,
+        workload: &OwnedSensorWorkload,
+        deadline: Instant,
+    ) -> bool {
         let fence = workload.fence();
-        let release = async {
-            if Instant::now() < deadline {
-                match timeout_at(
-                    deadline,
-                    SensorWorkloadRepository::release(&self.inner.db, fence),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => return true,
-                    Ok(Err(error)) => {
-                        warn!(sensor_ref, workload = fence.workload_id, %error, "Failed to release sensor workload during shutdown");
-                        return false;
-                    }
-                    Err(_) => {}
+        if Instant::now() < deadline {
+            match timeout_at(
+                deadline,
+                SensorWorkloadRepository::release(&self.inner.db, fence),
+            )
+            .await
+            {
+                Ok(Ok(_)) => return true,
+                Ok(Err(error)) => {
+                    warn!(sensor_ref, workload = fence.workload_id, %error, "Failed to release sensor workload during shutdown");
+                    return false;
                 }
+                Err(_) => {}
             }
-            warn!(
-                sensor_ref,
-                workload = fence.workload_id,
-                "Sensor workload release reached the shutdown deadline"
-            );
-            false
-        };
-        let persist = async {
-            let Some(sensor) = sensor else { return true };
-            if Instant::now() < deadline {
-                if let Ok(persisted) =
-                    timeout_at(deadline, self.persist_sensor_process_stopped(sensor)).await
-                {
-                    return persisted;
-                }
+        }
+        warn!(
+            sensor_ref,
+            workload = fence.workload_id,
+            "Sensor workload release reached the shutdown deadline"
+        );
+        false
+    }
+
+    async fn persist_shutdown_sensor(&self, sensor: &Sensor, deadline: Instant) -> bool {
+        if Instant::now() < deadline {
+            if let Ok(persisted) =
+                timeout_at(deadline, self.persist_sensor_process_stopped(sensor)).await
+            {
+                return persisted;
             }
-            warn!(
-                sensor_ref,
-                "Stopped sensor state write reached the shutdown deadline"
-            );
-            false
-        };
-        let (released, persisted) = tokio::join!(release, persist);
-        released && persisted
+        }
+        warn!(
+            sensor_ref = %sensor.r#ref,
+            "Stopped sensor state write reached the shutdown deadline"
+        );
+        false
     }
 
     /// Load all enabled sensors from the database
@@ -5229,8 +5243,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn shutdown_stops_every_sensor_before_starting_file_drain() {
+    struct ShutdownFixture {
+        database: attune_common::test_database::TestDatabase,
+        _directory: tempfile::TempDir,
+        manager: SensorManager,
+        worker_id: Id,
+        assignments: Vec<(Id, attune_common::models::SensorWorkloadFence)>,
+        statuses: Vec<Arc<RwLock<SensorStatus>>>,
+        child_pids: Vec<libc::pid_t>,
+    }
+
+    #[cfg(unix)]
+    async fn shutdown_fixture(max_connections: u32, sensor_count: usize) -> ShutdownFixture {
         use attune_common::models::{WorkerRole, WorkerType};
         use attune_common::repositories::{
             component_lifecycle::PackProjectionIds,
@@ -5247,7 +5271,7 @@ mod tests {
             "/../../config.test.yaml"
         ))
         .unwrap();
-        config.database.max_connections = 1;
+        config.database.max_connections = max_connections;
         config.database.min_connections = 0;
         let database = attune_common::test_database::TestDatabase::create(&config.database)
             .await
@@ -5313,7 +5337,7 @@ mod tests {
         .unwrap();
         manager.set_worker_id(worker.id);
         let mut sensors = Vec::new();
-        for sequence in 1..=3 {
+        for sequence in 1..=sensor_count {
             let sensor = SensorRepository::create(
                 pool,
                 CreateSensorInput {
@@ -5373,7 +5397,7 @@ mod tests {
         .unwrap();
         tx.commit().await.unwrap();
 
-        let mut owned = Vec::new();
+        let mut assignments = Vec::new();
         let mut statuses = Vec::new();
         let mut child_pids = Vec::new();
         for sensor in sensors {
@@ -5418,7 +5442,7 @@ mod tests {
                     .unwrap();
             assert_eq!(process.status, SensorProcessStatus::Running);
             let id = sensor.id;
-            owned.push((id, workload.fence()));
+            assignments.push((id, workload.fence()));
             let instance = SensorInstance::new_standalone(
                 sensor,
                 child,
@@ -5433,7 +5457,31 @@ mod tests {
             statuses.push(instance.status.clone());
             manager.inner.sensors.write().await.insert(id, instance);
         }
-        let handoff = owned[0].0;
+        ShutdownFixture {
+            database,
+            _directory: directory,
+            manager,
+            worker_id: worker.id,
+            assignments,
+            statuses,
+            child_pids,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_stops_every_sensor_before_starting_file_drain() {
+        let ShutdownFixture {
+            database,
+            _directory,
+            manager,
+            worker_id,
+            assignments,
+            statuses,
+            child_pids,
+        } = shutdown_fixture(1, 3).await;
+        let pool = database.pool();
+        let handoff = assignments[0].0;
         let handoff_renewal = manager.inner.sensors.read().await[&handoff]
             .workload_renewal
             .clone();
@@ -5467,7 +5515,7 @@ mod tests {
         drop(pause_drain);
         timeout_at(deadline, stop).await.unwrap().unwrap().unwrap();
         assert!(handoff_renewal.is_cancelled());
-        for (sensor, fence) in owned {
+        for (sensor, fence) in assignments {
             let assignment = SensorWorkloadRepository::find_assignment(pool, fence.workload_id)
                 .await
                 .unwrap()
@@ -5475,7 +5523,7 @@ mod tests {
             assert_eq!(assignment.generation, fence.generation);
             assert_eq!(assignment.worker, None);
             let process =
-                SensorProcessRepository::find_by_sensor_and_worker(pool, sensor, worker.id)
+                SensorProcessRepository::find_by_sensor_and_worker(pool, sensor, worker_id)
                     .await
                     .unwrap()
                     .unwrap();
@@ -5483,6 +5531,72 @@ mod tests {
             assert_eq!(process.pid, None);
         }
         database.cleanup().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_writes_fifth_sensor_state_while_four_releases_are_blocked() {
+        const BLOCKED_RELEASES: usize = 4;
+        // The lock holder, four release queries, and one available connection
+        // for state writes and observation all use this owned pool.
+        let fixture = shutdown_fixture(6, BLOCKED_RELEASES + 1).await;
+        let pool = fixture.database.pool();
+        // Transfer already stopped children in a known order so the four
+        // blocked assignments are first in the shutdown release queue.
+        fixture.manager.inner.shutdown.lock().await.cancel();
+        for (sensor, _) in &fixture.assignments {
+            fixture.manager.stop_sensor(*sensor).await.unwrap();
+        }
+
+        let mut release_locks = pool.begin().await.unwrap();
+        for &(sensor, fence) in &fixture.assignments[..BLOCKED_RELEASES] {
+            assert!(SensorWorkloadRepository::lock_current_fence(
+                &mut release_locks,
+                sensor,
+                fence
+            )
+            .await
+            .unwrap());
+        }
+
+        let manager = fixture.manager.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stop = tokio::spawn(async move { manager.stop(deadline).await });
+        let (fifth_sensor, _) = fixture.assignments[BLOCKED_RELEASES];
+        let observed = timeout(Duration::from_secs(3), async {
+            loop {
+                let process = SensorProcessRepository::find_by_sensor_and_worker(
+                    pool,
+                    fifth_sensor,
+                    fixture.worker_id,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                if process.status == SensorProcessStatus::Stopped {
+                    break process;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let releases_waiting = !stop.is_finished();
+        release_locks.rollback().await.unwrap();
+        stop.await.unwrap().unwrap();
+
+        let process =
+            observed.expect("fifth sensor state should persist while releases are blocked");
+        assert!(releases_waiting);
+        assert_eq!(process.pid, None);
+        for (_, fence) in &fixture.assignments {
+            let assignment = SensorWorkloadRepository::find_assignment(pool, fence.workload_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(assignment.generation, fence.generation);
+            assert_eq!(assignment.worker, None);
+        }
+        fixture.database.cleanup().await.unwrap();
     }
 
     #[test]
