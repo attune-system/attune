@@ -4020,6 +4020,28 @@ impl TransactionalPackComponentLoader<'_> {
             }
         }
 
+        for dashboard_id in &ids.dashboards {
+            let dashboard = DashboardRepository::find_by_id(&mut *self.connection, *dashboard_id)
+                .await?
+                .ok_or_else(|| {
+                    Error::invalid_state(format!(
+                        "Active pack projection dashboard {dashboard_id} was not found"
+                    ))
+                })?;
+            for launcher in dashboard_launchers(&dashboard.spec) {
+                let launcher = launcher.map_err(Error::validation)?;
+                if ActionRepository::find_by_ref(&mut *self.connection, &launcher.action_ref)
+                    .await?
+                    .is_none()
+                {
+                    return Err(Error::validation(format!(
+                        "Dashboard '{}' references retired action '{}'",
+                        dashboard.r#ref, launcher.action_ref
+                    )));
+                }
+            }
+        }
+
         for workflow_id in &ids.workflows {
             let workflow =
                 WorkflowDefinitionRepository::find_by_id(&mut *self.connection, *workflow_id)

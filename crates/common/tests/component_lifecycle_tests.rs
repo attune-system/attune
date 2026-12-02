@@ -580,3 +580,62 @@ async fn core_action_reduction_retires_only_omitted_actions_and_keeps_release_by
     drop(connection);
     pool.cleanup().await.unwrap();
 }
+
+#[tokio::test]
+async fn loader_rolls_back_retirement_of_a_dashboard_launcher_target() {
+    let pool = create_test_pool().await.unwrap();
+    PlatformCatalogRepository::reconcile(&pool).await.unwrap();
+    let pack = PackFixture::new_unique("launcher-lifecycle")
+        .create(&pool)
+        .await
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let pack_ref = &pack.r#ref;
+    std::fs::write(
+        root.path().join("pack.yaml"),
+        format!("ref: {pack_ref}\nlabel: Launcher fixture\nversion: '1.0.0'\n"),
+    )
+    .unwrap();
+    std::fs::create_dir(root.path().join("actions")).unwrap();
+    std::fs::create_dir(root.path().join("dashboards")).unwrap();
+    let action_ref = format!("{pack_ref}.run");
+    let action_path = root.path().join("actions/run.yaml");
+    std::fs::write(
+        &action_path,
+        format!("ref: {action_ref}\nlabel: Run\nrunner_type: native\nentry_point: run\n"),
+    )
+    .unwrap();
+    let dashboard_path = root.path().join("dashboards/ops.yaml");
+    std::fs::write(
+        &dashboard_path,
+        format!(
+            "ref: {pack_ref}.ops\nlabel: Operations\nlayout:\n  breakpoints:\n    sm: {{columns: 4}}\ndata_sources: {{}}\ncards:\n  - id: run\n    position:\n      sm: {{x: 0, y: 0, w: 4, h: 6}}\n    launcher:\n      action_ref: {action_ref}\n      layout: inline\n      inputs: {{}}\n"
+        ),
+    )
+    .unwrap();
+    let loader = PackComponentLoader::new(
+        &pool,
+        pack.id,
+        pack_ref,
+        &CacheAdmissionConfig::default(),
+        helpers::pack_registration_authority(&pool).await,
+    )
+    .with_absent_metadata_policy(AbsentMetadataPolicy::Remove);
+    let first = loader.load_all(root.path()).await.unwrap();
+    assert_eq!(first.projections.dashboards.len(), 1);
+
+    std::fs::remove_file(action_path).unwrap();
+    let error = loader.load_all(root.path()).await.unwrap_err();
+    assert!(error.to_string().contains("references retired action"));
+    assert!(ActionRepository::find_by_ref(&pool, &action_ref)
+        .await
+        .unwrap()
+        .is_some());
+
+    std::fs::remove_file(dashboard_path).unwrap();
+    loader.load_all(root.path()).await.unwrap();
+    assert!(ActionRepository::find_by_ref(&pool, &action_ref)
+        .await
+        .unwrap()
+        .is_none());
+}

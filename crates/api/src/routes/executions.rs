@@ -639,6 +639,33 @@ pub(super) async fn admit_execution(
         for receipt in &input_receipts {
             receipt.ensure_fresh_on(&mut tx).await?;
         }
+        if let Some(launch) = &dashboard_launch {
+            use attune_common::audit::{
+                event_type::execution::DASHBOARD_LAUNCH_ADMITTED, AuditCategory, AuditEventBuilder,
+                AuditOutcome, AuditRepository,
+            };
+            let mut event = AuditEventBuilder::new(
+                AuditCategory::Execution,
+                DASHBOARD_LAUNCH_ADMITTED,
+                AuditOutcome::Success,
+            )
+            .resource("executions")
+            .resource_id(created_execution.id)
+            .resource_ref(created_execution.action_ref.clone())
+            .actor_login(user.login())
+            .actor_token_type("access")
+            .with_details(serde_json::json!({
+                "dashboard": {
+                    "id": launch.dashboard.id,
+                    "revision": launch.dashboard.revision,
+                    "card_id": launch.card_id,
+                },
+            }));
+            if let Some(identity) = executor_identity {
+                event = event.actor_identity(identity);
+            }
+            AuditRepository::insert(&mut *tx, event.build()).await?;
+        }
         trace.stage("commit");
         tx.commit().await?;
         trace.committed();
@@ -698,19 +725,12 @@ pub(super) async fn admit_execution(
             builder = builder.actor_login(user.login().to_string());
             builder =
                 builder.actor_token_type(format!("{:?}", user.claims.token_type).to_lowercase());
-            let mut details = serde_json::json!({
+            let details = serde_json::json!({
                 "action_ref": response.action_ref,
                 "action_id": action.id,
                 "parent_execution_id": parent_from_token,
                 "executor_identity": executor_identity,
             });
-            if let Some(launch) = &dashboard_launch {
-                details["dashboard"] = serde_json::json!({
-                    "id": launch.dashboard.id,
-                    "revision": launch.dashboard.revision,
-                    "card_id": launch.card_id,
-                });
-            }
             builder = builder.with_details(details);
             state.audit_emitter.emit(builder.build());
         }

@@ -440,7 +440,7 @@ export default function ExecutionDetailPage() {
         <ExecuteActionModal
           action={actionData.data}
           onClose={() => setShowRerunModal(false)}
-          initialParameters={execution.config}
+          initialParameters={execution.config ?? undefined}
           initialPermissionSetRefs={execution.permission_set_refs}
           initialTimeoutSeconds={execution.timeout_seconds}
         />

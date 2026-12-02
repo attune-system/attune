@@ -60,7 +60,8 @@ impl DashboardLauncher {
             .unwrap_or_default();
         let invalid = || format!("Dashboard card '{id}' has an invalid launcher configuration");
         let launcher: Self = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-        if card.get("source").is_some()
+        if id.trim().is_empty()
+            || card.get("source").is_some()
             || card.get("visualization").is_some()
             || RefValidator::validate_component_ref(&launcher.action_ref).is_err()
             || launcher.inputs.iter().any(|(name, binding)| {
@@ -100,12 +101,12 @@ impl DashboardLauncher {
         {
             return Err("Dashboard launchers cannot store secret input values".into());
         }
-        compiled
-            .validate_partial_flat(&saved)
-            .map_err(|error| format!("Invalid launcher preset: {error}"))?;
         let defaulted = compiled
             .apply_defaults(&saved)
             .map_err(|error| error.to_string())?;
+        compiled
+            .validate_partial_flat(&defaulted)
+            .map_err(|error| format!("Invalid launcher preset: {error}"))?;
         if let Some(required) = contract
             .annotated_schema
             .get("required")

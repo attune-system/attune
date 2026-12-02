@@ -21,7 +21,7 @@ use validator::Validate;
 use attune_common::{
     dashboard_spec::{dashboard_launchers, validate_dashboard_spec, DashboardLauncher},
     models::{
-        Dashboard, DashboardScopeType, DashboardVisibility, ExecutionStatus, OwnerType,
+        Action, Dashboard, DashboardScopeType, DashboardVisibility, ExecutionStatus, OwnerType,
         SensorProcessStatus, WorkerRole, WorkerStatus,
     },
     rbac::{Action as RbacAction, AuthorizationContext, Grant, Resource},
@@ -42,7 +42,7 @@ use attune_common::{
         work_queue::{WorkQueueItemRepository, WorkQueueRepository},
         AnalyticsRepository,
     },
-    repositories::{Create, Delete, FindByRef, List, Patch, Update},
+    repositories::{Create, Delete, List, Patch, Update},
     schema::RefValidator,
 };
 use tokio::sync::{Mutex, Notify, Semaphore};
@@ -56,7 +56,7 @@ use crate::{
         jwt::TokenType,
         middleware::{AuthenticatedUser, RequireAuth},
     },
-    authz::{AuthorizationCheck, AuthorizationService},
+    authz::{AuthorizationCheck, AuthorizationService, AuthorizationSnapshot},
     dashboard_data::{ActionResultPathAllowList, SafeRef},
     dto::{
         dashboard::{
@@ -740,8 +740,7 @@ pub async fn create_dashboard(
     let shape = normalize_create_dashboard_request(&user, request)?;
     authorize_dashboard_create(&state, &user, &shape).await?;
 
-    let mut tx = state.db.begin().await?;
-    validate_launcher_presets(&mut tx, &shape.spec).await?;
+    let mut tx = begin_dashboard_authoring(&state, &user, &shape.spec).await?;
     ensure_dashboard_scope_available(
         &mut *tx,
         &shape.r#ref,
@@ -862,8 +861,18 @@ pub async fn update_dashboard(
         ));
     }
 
-    let mut tx = state.db.begin().await?;
-    validate_launcher_presets(&mut tx, &shape.spec).await?;
+    let disabling_without_launcher_changes = dashboard.enabled
+        && !shape.enabled
+        && dashboard.visibility == shape.visibility
+        && dashboard.owner_identity == shape.owner_identity
+        && dashboard.scope_type == shape.scope_type
+        && dashboard.scope_ref == shape.scope_ref
+        && launcher_definitions(&dashboard.spec) == launcher_definitions(&shape.spec);
+    let mut tx = if disabling_without_launcher_changes {
+        state.db.begin().await?
+    } else {
+        begin_dashboard_authoring(&state, &user, &shape.spec).await?
+    };
     ensure_dashboard_scope_available(
         &mut *tx,
         &shape.r#ref,
@@ -975,8 +984,7 @@ pub async fn clone_dashboard(
     let shape = normalize_clone_dashboard_request(&user, &source, request)?;
     authorize_dashboard_create(&state, &user, &shape).await?;
 
-    let mut tx = state.db.begin().await?;
-    validate_launcher_presets(&mut tx, &shape.spec).await?;
+    let mut tx = begin_dashboard_authoring(&state, &user, &shape.spec).await?;
     ensure_dashboard_scope_available(
         &mut *tx,
         &shape.r#ref,
@@ -1047,9 +1055,10 @@ pub async fn preview_dashboard(
     let shape = normalize_create_dashboard_request(&user, request.dashboard)?;
     authorize_dashboard_preview(&state, &user, &shape).await?;
     if dashboard_launchers(&shape.spec).next().is_some() {
-        let mut tx = state.db.begin().await?;
-        validate_launcher_presets(&mut tx, &shape.spec).await?;
-        tx.commit().await?;
+        begin_dashboard_authoring(&state, &user, &shape.spec)
+            .await?
+            .commit()
+            .await?;
     }
 
     let now = Utc::now();
@@ -1127,37 +1136,66 @@ async fn launcher_input_contract(
     )
 }
 
-async fn validate_launcher_presets(
+fn launcher_definitions(spec: &JsonValue) -> BTreeMap<&str, &JsonValue> {
+    spec.get("cards")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|card| Some((card.get("id")?.as_str()?, card.get("launcher")?)))
+        .collect()
+}
+
+async fn readable_launcher_actions(
     connection: &mut sqlx::PgConnection,
-    spec: &JsonValue,
-) -> Result<(), ApiError> {
-    let mut launchers = dashboard_launchers(spec).peekable();
-    if launchers.peek().is_none() {
-        return Ok(());
-    }
+    user: &AuthenticatedUser,
+    snapshot: Option<&AuthorizationSnapshot>,
+    refs: &[String],
+) -> Result<Vec<Action>, ApiError> {
     SchemaTypeRepository::lock_selection(&mut *connection).await?;
+    let actions = ActionRepository::find_by_refs_for_share(&mut *connection, refs).await?;
+    super::actions::filter_api_visible_actions_on(connection, user, snapshot, actions, None).await
+}
+
+async fn begin_dashboard_authoring(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    spec: &JsonValue,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, ApiError> {
+    let launchers = dashboard_launchers(spec)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::UnprocessableEntity)?;
+    if launchers.is_empty() {
+        return Ok(state.db.begin().await?);
+    }
+
+    // IAM snapshot loading uses the pool. Do it before reserving a connection.
+    let snapshot = state.authorization_service().load_snapshot(user).await?;
+    let mut tx = state.db.begin().await?;
+    let refs: Vec<_> = launchers
+        .iter()
+        .map(|launcher| launcher.action_ref.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let actions = readable_launcher_actions(&mut tx, user, snapshot.as_ref(), &refs).await?;
+    if actions.len() != refs.len() {
+        return Err(ApiError::UnprocessableEntity(
+            "Launcher action is unavailable".into(),
+        ));
+    }
     let mut contracts = HashMap::new();
+    for action in actions {
+        contracts.insert(
+            action.r#ref,
+            launcher_input_contract(&mut tx, action.id).await?,
+        );
+    }
     for launcher in launchers {
-        let launcher = launcher.map_err(ApiError::UnprocessableEntity)?;
-        let contract = match contracts.entry(launcher.action_ref.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let action = ActionRepository::find_by_ref(&mut *connection, &launcher.action_ref)
-                    .await?
-                    .ok_or_else(|| {
-                        ApiError::UnprocessableEntity(format!(
-                            "Launcher action '{}' is unavailable",
-                            launcher.action_ref
-                        ))
-                    })?;
-                entry.insert(launcher_input_contract(connection, action.id).await?)
-            }
-        };
         launcher
-            .validate_inputs(contract)
+            .validate_inputs(&contracts[&launcher.action_ref])
             .map_err(ApiError::UnprocessableEntity)?;
     }
-    Ok(())
+    Ok(tx)
 }
 
 #[utoipa::path(
@@ -1176,15 +1214,12 @@ pub async fn get_dashboard_launcher_schema(
     State(state): State<Arc<AppState>>,
     Path(action_ref): Path<String>,
 ) -> ApiResult<Json<ApiResponse<DashboardLauncherSchemaResponse>>> {
-    let unavailable = || ApiError::NotFound("Launcher action is unavailable".into());
-    let action = ActionRepository::find_by_ref(&state.db, &action_ref)
-        .await?
-        .ok_or_else(unavailable)?;
-    if !super::actions::can_access_action_api(&state, &user, &action, None).await? {
-        return Err(unavailable());
-    }
+    let snapshot = state.authorization_service().load_snapshot(&user).await?;
     let mut tx = state.db.begin().await?;
-    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    let action = readable_launcher_actions(&mut tx, &user, snapshot.as_ref(), &[action_ref])
+        .await?
+        .pop()
+        .ok_or_else(|| ApiError::NotFound("Launcher action is unavailable".into()))?;
     let contract = launcher_input_contract(&mut tx, action.id).await?;
     let compiled = attune_common::value_schema::CompiledContract::new(&contract)
         .map_err(|error| ApiError::UnprocessableEntity(error.to_string()))?;

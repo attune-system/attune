@@ -2415,6 +2415,9 @@ async fn cancelled_dashboard_begin_cannot_contaminate_later_api_requests() -> Re
 
 #[tokio::test]
 async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority() -> Result<()> {
+    use attune_common::audit::{
+        event_type::execution::DASHBOARD_LAUNCH_ADMITTED, AuditEventFilters, AuditRepository,
+    };
     use attune_common::repositories::{
         action::{ActionRepository, UpdateActionInput},
         component_lifecycle::PackProjectionIds,
@@ -2432,10 +2435,24 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
                 "sandbox_type": {"type": "string", "enum": ["Developer", "Full"]},
                 "auto_activate": {"type": "boolean", "default": false},
                 "org_credential_key": {"type": "string", "required": true},
+                "settings": {"type": "object", "required": ["region"], "properties": {
+                    "region": {"type": "string", "default": "us"}
+                }},
                 "credentials": {"type": "object", "properties": {
                     "token": {"type": "string", "secret": true}
                 }}
             })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let private_ref = "launcher_test.private";
+    let private = create_test_action(&ctx.pool, pack.id, &pack.r#ref, private_ref).await?;
+    ActionRepository::update(
+        &ctx.pool,
+        private.id,
+        UpdateActionInput {
+            reference_visibility: Some(ActionReferenceVisibility::Private),
             ..Default::default()
         },
     )
@@ -2498,7 +2515,8 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
                 "sandbox_name": {"mode": "primary", "value": "uat"},
                 "sandbox_type": {"mode": "advanced", "value": "Developer"},
                 "auto_activate": {"mode": "advanced", "value": false},
-                "org_credential_key": {"mode": "fixed", "value": "salesforce.ops"}
+                "org_credential_key": {"mode": "fixed", "value": "salesforce.ops"},
+                "settings": {"mode": "advanced", "value": {}}
             }
         }
     }));
@@ -2520,6 +2538,24 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
         .await?;
     assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!rejected.text().await?.contains("do-not-persist"));
+
+    for reference in [private_ref, "launcher_test.missing"] {
+        let mut candidate = spec.clone();
+        candidate["cards"][1]["launcher"]["action_ref"] = json!(reference);
+        let rejected = ctx
+            .post("/api/v1/dashboards", create(&candidate), Some(&author))
+            .await?;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = rejected.json().await?;
+        assert_eq!(body["error"], "Launcher action is unavailable");
+    }
+
+    let mut empty_card_id = spec.clone();
+    empty_card_id["cards"][1]["id"] = json!("");
+    let rejected = ctx
+        .post("/api/v1/dashboards", create(&empty_card_id), Some(&author))
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     let saved = ctx
         .post("/api/v1/dashboards", create(&spec), Some(&author))
@@ -2583,7 +2619,26 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
             "sandbox_name": "qa",
             "sandbox_type": "Full",
             "auto_activate": false,
-            "org_credential_key": "salesforce.ops"
+            "org_credential_key": "salesforce.ops",
+            "settings": {"region": "us"}
+        })
+    );
+    let events = AuditRepository::search(
+        &ctx.pool,
+        &AuditEventFilters {
+            event_type: Some(DASHBOARD_LAUNCH_ADMITTED.into()),
+            resource_id: started["data"]["id"].as_i64(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].details.as_ref().unwrap()["dashboard"],
+        json!({
+            "id": saved["data"]["id"],
+            "revision": saved["data"]["revision"],
+            "card_id": "refresh",
         })
     );
 
@@ -2597,10 +2652,43 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
         )
         .await?;
     assert_eq!(updated.status(), StatusCode::OK);
+    let updated: Value = updated.json().await?;
     let stale = ctx
         .post(&execute_path, launch(json!({})), Some(&author))
         .await?;
     assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+    ActionRepository::update(
+        &ctx.pool,
+        action.id,
+        UpdateActionInput {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let disabled = ctx
+        .put(
+            dashboard_path,
+            json!({
+                "expected_revision": updated["data"]["revision"],
+                "enabled": false,
+                "spec": updated["data"]["spec"]
+            }),
+            Some(&author),
+        )
+        .await?;
+    assert_eq!(disabled.status(), StatusCode::OK);
+    let disabled: Value = disabled.json().await?;
+    assert_eq!(disabled["data"]["enabled"], false);
+    let reenable = ctx
+        .put(
+            dashboard_path,
+            json!({"expected_revision": disabled["data"]["revision"], "enabled": true}),
+            Some(&author),
+        )
+        .await?;
+    assert!(!reenable.status().is_success());
     ctx.cleanup().await?;
     Ok(())
 }

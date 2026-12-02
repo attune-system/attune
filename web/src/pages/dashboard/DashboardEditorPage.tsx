@@ -1148,9 +1148,9 @@ export default function DashboardEditorPage() {
   const layoutCanvasRef = useRef<HTMLDivElement | null>(null);
 
   const resolvedInitKey = isEditing
-    ? `edit:${editingRef}:${loadedMetadata?.revision ?? "pending"}`
+    ? `edit:${editingRef}:${loadedMetadata?.id ?? "pending"}:${loadedMetadata?.revision ?? "pending"}`
     : isCloneMode
-      ? `clone:${cloneRef}:${loadedMetadata?.revision ?? "pending"}`
+      ? `clone:${cloneRef}:${loadedMetadata?.id ?? "pending"}:${loadedMetadata?.revision ?? "pending"}`
       : "new";
 
   useEffect(() => {
@@ -3070,7 +3070,7 @@ export default function DashboardEditorPage() {
                       if (isDashboardLauncherCard(card)) {
                         return (
                           <DashboardLauncherEditor
-                            key={card.id}
+                            key={`${initKey}:${card.id}`}
                             card={card}
                             onClose={() => setActiveCardConfigId(null)}
                             onApply={(next) => {

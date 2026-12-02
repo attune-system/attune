@@ -36,7 +36,7 @@ use attune_common::repositories::{
 
 use crate::{
     auth::middleware::{AuthenticatedUser, RequireAuth},
-    authz::{AuthorizationCheck, AuthorizationService},
+    authz::{AuthorizationCheck, AuthorizationService, AuthorizationSnapshot},
     dto::{
         action::{
             ActionListParams, ActionResponse, ActionSearchHit, ActionSearchParams, ActionSummary,
@@ -859,12 +859,30 @@ async fn filter_api_visible_actions(
 ) -> ApiResult<Vec<ActionModel>> {
     let authz = state.authorization_service();
     let snapshot = authz.load_snapshot(user).await?;
+    filter_api_visible_actions_on(
+        &state.db,
+        user,
+        snapshot.as_ref(),
+        actions,
+        referencing_pack_ref,
+    )
+    .await
+}
+
+pub(super) async fn filter_api_visible_actions_on<'e, E>(
+    executor: E,
+    user: &AuthenticatedUser,
+    snapshot: Option<&AuthorizationSnapshot>,
+    actions: Vec<ActionModel>,
+    referencing_pack_ref: Option<&str>,
+) -> ApiResult<Vec<ActionModel>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let grants = snapshot
-        .as_ref()
         .map(|snapshot| snapshot.grants.as_slice())
         .unwrap_or_default();
     let attributes = snapshot
-        .as_ref()
         .map(|snapshot| snapshot.identity_attributes.clone())
         .unwrap_or_default();
     let ids = actions.iter().map(|action| action.id).collect::<Vec<_>>();
@@ -876,7 +894,7 @@ async fn filter_api_visible_actions(
                 .is_some_and(|scope| scope.managing_pack_id.is_some())
     }) {
         attune_common::repositories::iam_ownership::IamOwnershipRepository::component_packs(
-            &state.db,
+            executor,
             attune_common::repositories::runtime_target::ComponentTarget::Action,
             &ids,
         )
@@ -905,7 +923,7 @@ async fn filter_api_visible_actions(
         .collect())
 }
 
-pub(super) async fn can_access_action_api(
+async fn can_access_action_api(
     state: &Arc<AppState>,
     user: &AuthenticatedUser,
     action: &ActionModel,
