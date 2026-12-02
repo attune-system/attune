@@ -254,6 +254,7 @@ fn is_workflow_log_producer(user: &AuthenticatedUser) -> bool {
         (status = 202, description = "File staged and awaiting publication"),
         (status = 400, description = "Invalid file path"),
         (status = 401, description = "Unauthorized"),
+        (status = 409, description = "File conflicts with its reservation or proxy settlement expired"),
         (status = 413, description = "Payload too large"),
     ),
     security(("bearer_auth" = []))
@@ -412,6 +413,7 @@ pub(crate) async fn upload_file(
         (status = 400, description = "Invalid file path"),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "File not found"),
+        (status = 409, description = "File is awaiting publication"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1337,7 +1339,10 @@ async fn complete_artifact_upload(
             "Upload grant was completed with a different object version".to_string(),
         ));
     }
-    if locked_grant.state != ArtifactUploadGrantState::Issued {
+    if !ArtifactUploadGrantRepository::settlement_is_live(&mut transaction, locked_grant.id)
+        .await
+        .map_err(map_repository_error)?
+    {
         return Err((
             StatusCode::CONFLICT,
             "Artifact upload grant has expired".to_string(),
@@ -3552,8 +3557,7 @@ async fn publish_stream_owned(
         ));
     }
     if let Some(grant) = &locked_grant {
-        if grant.state != ArtifactUploadGrantState::Issued
-            || grant.expected_size != stored.size as i64
+        if grant.expected_size != stored.size as i64
             || grant.expected_sha256 != digest_hex
             || grant.object_key != key.as_str()
         {
@@ -3561,6 +3565,15 @@ async fn publish_stream_owned(
                 StatusCode::CONFLICT,
                 "Artifact upload grant does not match the proxied body".to_string(),
             ));
+        }
+        if grant.state == ArtifactUploadGrantState::Expired {
+            return Err((
+                StatusCode::CONFLICT,
+                attune_common::artifact_transport::PROXY_UPLOAD_SETTLEMENT_EXPIRED.into(),
+            ));
+        }
+        if grant.state != ArtifactUploadGrantState::Issued {
+            return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
         }
     }
     ObjectMaintenanceRepository::record_uploaded(
@@ -3602,7 +3615,7 @@ async fn publish_stream_owned(
         {
             return Err((
                 StatusCode::CONFLICT,
-                "Artifact upload grant changed during proxy completion".to_string(),
+                attune_common::artifact_transport::PROXY_UPLOAD_SETTLEMENT_EXPIRED.into(),
             ));
         }
     }
@@ -3725,19 +3738,14 @@ async fn reserve_proxy_artifact_upload(
                 && grant.content_type == content_type
                 && grant.object_key == object_key =>
         {
-            let reservation_active = if let Some(deadline) = recovery_deadline {
-                ArtifactUploadGrantRepository::extend_settlement(
-                    &mut transaction,
-                    grant.id,
-                    deadline,
-                )
-                .await
-                .map_err(map_repository_error)?
-                .is_some()
-            } else {
-                grant.state == ArtifactUploadGrantState::Issued
-                    && grant.settle_until > chrono::Utc::now()
-            };
+            let reservation_active = ArtifactUploadGrantRepository::extend_settlement(
+                &mut transaction,
+                grant.id,
+                recovery_deadline.unwrap_or(settle_until),
+            )
+            .await
+            .map_err(map_repository_error)?
+            .is_some();
             // A new PUT can explicitly restart a settled reservation for the
             // same bytes. The in-flight renewal endpoint can only extend it.
             if !reservation_active
@@ -4085,6 +4093,7 @@ fn map_blob_error(error: BlobStoreError) -> (StatusCode, String) {
         (status = 400, description = "Invalid file path"),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "File not found"),
+        (status = 409, description = "File is awaiting publication"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -6655,10 +6664,37 @@ mod tests {
         store
             .missing_pinned_version
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_status_error(
-            complete_artifact_upload(&state, &worker, grant_token, None).await,
-            StatusCode::CONFLICT,
-        );
+        let original = ArtifactUploadGrantRepository::find_by_token(&state.db, grant_token)
+            .await
+            .unwrap()
+            .unwrap();
+        for expired in [true, false] {
+            sqlx::query(
+                "UPDATE artifact_upload_grant
+                 SET expires_at = CASE WHEN $2 THEN clock_timestamp() - INTERVAL '2 seconds' ELSE $3 END,
+                     settle_until = CASE WHEN $2 THEN clock_timestamp() - INTERVAL '1 second' ELSE $4 END
+                 WHERE token = $1",
+            )
+            .bind(grant_token)
+            .bind(expired)
+            .bind(original.expires_at)
+            .bind(original.settle_until)
+            .execute(&state.db)
+            .await
+            .unwrap();
+            let error = complete_artifact_upload(&state, &worker, grant_token, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, StatusCode::CONFLICT);
+            assert_eq!(
+                error.1,
+                if expired {
+                    "Artifact upload grant has expired"
+                } else {
+                    "Uploaded object version is unavailable"
+                }
+            );
+        }
         assert_eq!(
             ArtifactVersionRepository::find_by_id(&state.db, version.id)
                 .await

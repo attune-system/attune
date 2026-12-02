@@ -292,6 +292,7 @@ export class ArtifactsService {
    *
    * The caller writes the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}` on the
    * shared volume — no HTTP upload needed.
+   * Identity callers without an execution use the multipart upload endpoint instead.
    * @returns any File version allocated
    * @throws ApiError
    */
@@ -378,7 +379,7 @@ export class ArtifactsService {
       body: requestBody,
       mediaType: "application/json",
       errors: {
-        400: `Invalid request (non-file-backed artifact type)`,
+        400: `Artifact cannot use shared-file allocation`,
       },
     });
   }
@@ -959,16 +960,17 @@ export class ArtifactsService {
    * The endpoint:
    * 1. Streams committed immutable log segments when the version has an
    * object-segment log stream.
-   * 2. Otherwise, waits for the allocated file and tails appended bytes.
-   * 3. When no new bytes have appeared for several consecutive checks **and** the
+   * 2. Streams the immutable published body for ordinary object-backed files.
+   * 3. For eligible shared files, waits for the file and tails appended bytes.
+   * 4. When no new bytes have appeared for several consecutive checks **and** the
    * linked execution (if any) has reached a terminal status, it sends a `done`
    * event and the stream ends.
-   * 4. If the client disconnects the stream is cleaned up automatically.
+   * 5. If the client disconnects the stream is cleaned up automatically.
    *
    * **Event types** (SSE `event:` field):
    * - `content`  – full file content up to the current offset (sent once)
    * - `append`   – incremental bytes appended since the last event
-   * - `waiting`  – file does not exist yet; sent periodically while waiting
+   * - `waiting`  – an eligible shared file has not appeared yet
    * - `done`     – no more data expected; stream will close
    * - `error`    – something went wrong; `data` contains a human-readable message
    * @returns any SSE stream of file content
@@ -1137,6 +1139,7 @@ export class ArtifactsService {
    * receiving the response. The worker finalizes `size_bytes` after execution.
    *
    * Only applicable to file-type artifacts (FileBinary, FileDatatable, FileText, Log).
+   * Identity callers without an execution use the multipart upload endpoint instead.
    * @returns any File version allocated
    * @throws ApiError
    */
@@ -1223,7 +1226,7 @@ export class ArtifactsService {
       body: requestBody,
       mediaType: "application/json",
       errors: {
-        400: `Artifact type is not file-based`,
+        400: `Artifact cannot use shared-file allocation`,
         404: `Artifact not found`,
       },
     });

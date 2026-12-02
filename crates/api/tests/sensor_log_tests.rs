@@ -513,6 +513,26 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     assert_eq!(published.owner, sensor.r#ref);
     assert_eq!(published.visibility, ArtifactVisibility::Private);
     assert_eq!(published.size_bytes, Some(bytes.len() as i64));
+    // Published object-backed content does not depend on the local staged bytes.
+    tokio::fs::remove_file(std::path::Path::new(&ctx.state.config.artifacts_dir).join(path))
+        .await?;
+    let stream = app
+        .clone()
+        .oneshot(
+            Request::get(format!("{artifact_path}/stream"))
+                .header("authorization", format!("Bearer {own_token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let frames = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        axum::body::to_bytes(stream.into_body(), 2048),
+    )
+    .await??;
+    let frames = std::str::from_utf8(&frames)?;
+    assert!(frames.contains("data: sensor file fixture"));
+    assert!(frames.contains("event: done"));
     let reuse = ctx
         .post(endpoint, invalid_retention, Some(&own_token))
         .await?;
@@ -1144,6 +1164,23 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         Ok(result) => result?,
         Err(panic) => std::panic::resume_unwind(panic),
     }
+    let previous_credential = manager.sensor_file_delivery(&SensorFileDelivery {
+        sensor_id: sensor.id,
+        sensor_ref: sensor.r#ref.clone(),
+        fence: workload.fence(),
+        version: staged[1].0,
+    })?;
+    assert_eq!(
+        app.clone()
+            .oneshot(upload(other_path, &previous_credential, true)?)
+            .await?
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let prior_reservation =
+        ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, staged[1].0)
+            .await?
+            .unwrap();
     sqlx::query(
         "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp() - INTERVAL '1 second'
          WHERE workload = $1",
@@ -1193,6 +1230,11 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
             .status(),
         StatusCode::ACCEPTED
     );
+    let recovered_reservation =
+        ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, staged[1].0)
+            .await?
+            .unwrap();
+    assert_eq!(recovered_reservation.token, prior_reservation.token);
     assert_eq!(
         app.oneshot(
             Request::post(format!("/api/v1/internal/artifacts/complete/{other_path}"))

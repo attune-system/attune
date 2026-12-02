@@ -64,6 +64,11 @@ Ordinary artifact data/progress reads retain their existing protected semantics.
 Pending files cannot be downloaded, streamed, or inspected for file size until
 publication completes. Authorized live log streams support streaming before
 their versions are sealed.
+Identity clients without an execution publish files through multipart
+`POST /api/v1/artifacts/{id}/versions/upload` or
+`POST /api/v1/artifacts/ref/{ref}/versions/upload`. The shared-file allocation
+endpoints return 400 for these clients. To recover bytes left in an older
+execution-less allocation, publish them as a new version through multipart.
 Artifact update, progress append, and data replacement return a metadata
 projection. A separate GET retrieves the current data for callers authorized to
 read the artifact. A caller with update permission alone may receive 404 on

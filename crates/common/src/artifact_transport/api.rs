@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     ArtifactFileTransport, BoxAsyncReader, DirectLogSegmentRequest, DirectUploadCompletionRequest,
     DirectUploadRequest, DirectUploadResponse, ValidatedRelativePath,
+    PROXY_UPLOAD_SETTLEMENT_EXPIRED,
 };
 use crate::auth::WorkerTokenProvider;
 use crate::blob_store::{hash_file, hash_file_with_progress};
@@ -28,6 +29,10 @@ use crate::sensor_file_delivery::{
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const STAGED_UPLOAD_RENEW_RETRY: Duration = Duration::from_secs(5);
+
+fn proxy_settlement_expired(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::CONFLICT && body == PROXY_UPLOAD_SETTLEMENT_EXPIRED
+}
 
 #[derive(Debug, Clone)]
 enum AuthTokenSource {
@@ -414,42 +419,49 @@ impl ApiTransport {
         content_type: &str,
     ) -> Result<()> {
         let url = self.file_url(file_path)?;
-        // Minting rounds down to whole seconds. Until the API confirms its
-        // reservation, use a conservative bound from the initial credential.
-        let earliest_expiry = tokio::time::Instant::now() + TOKEN_TTL - Duration::from_secs(1);
-        let token = self.auth_token_source.token()?;
-        let upload = self.send_file(&url, &token, source_path, size, digest, content_type);
-        let mut response = if self.file_recovery.is_some() {
-            tokio::select! {
-                biased;
-                response = upload => response?,
-                renewal = self.renew_staged_upload(file_path, earliest_expiry) => return renewal,
+        let mut retry_settlement = self.file_recovery.is_none();
+        loop {
+            // Minting rounds down to whole seconds. Until the API confirms its
+            // reservation, use a conservative bound from the initial credential.
+            let earliest_expiry = tokio::time::Instant::now() + TOKEN_TTL - Duration::from_secs(1);
+            let token = self.auth_token_source.token()?;
+            let upload = self.send_file(&url, &token, source_path, size, digest, content_type);
+            let mut response = if self.file_recovery.is_some() {
+                tokio::select! {
+                    biased;
+                    response = upload => response?,
+                    renewal = self.renew_staged_upload(file_path, earliest_expiry) => return renewal,
+                }
+            } else {
+                upload.await?
+            };
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED
+                && self.auth_token_source.can_force_refresh()
+            {
+                let token = self.auth_token_source.force_refresh()?;
+                response = self
+                    .send_file(&url, &token, source_path, size, digest, content_type)
+                    .await?;
             }
-        } else {
-            upload.await?
-        };
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            && self.auth_token_source.can_force_refresh()
-        {
-            let token = self.auth_token_source.force_refresh()?;
-            response = self
-                .send_file(&url, &token, source_path, size, digest, content_type)
-                .await?;
-        }
-        if !response.status().is_success()
-            || (self.file_recovery.is_some() && response.status() != reqwest::StatusCode::ACCEPTED)
-        {
             let status = response.status();
+            if status.is_success()
+                && (self.file_recovery.is_none() || status == reqwest::StatusCode::ACCEPTED)
+            {
+                return Ok(());
+            }
             let body = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, response.text())
                 .await
                 .ok()
                 .and_then(std::result::Result::ok)
                 .unwrap_or_default();
+            if retry_settlement && proxy_settlement_expired(status, &body) {
+                retry_settlement = false;
+                continue;
+            }
             return Err(Error::Io(format!(
                 "API streamed upload failed for {file_path}: HTTP {status} - {body}"
             )));
         }
-        Ok(())
     }
 
     async fn renew_staged_upload(
@@ -612,30 +624,36 @@ impl ArtifactFileTransport for ApiTransport {
         let ct = content_type.unwrap_or("application/octet-stream");
         let digest = crate::runtime_cache::sha256_bytes(content);
         let request_error = format!("API write_file request failed for {file_path}");
-        let resp = send_with_auth_retry(
-            &self.client,
-            &self.auth_token_source,
-            |client, token| {
-                client
-                    .put(&url)
-                    .bearer_auth(token)
-                    .header("Content-Type", ct)
-                    .header("Content-Length", content.len())
-                    .header("x-attune-sha256", &digest)
-                    .body(content.to_vec())
-            },
-            &request_error,
-        )
-        .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        let mut retry_settlement = true;
+        loop {
+            let response = send_with_auth_retry(
+                &self.client,
+                &self.auth_token_source,
+                |client, token| {
+                    client
+                        .put(&url)
+                        .bearer_auth(token)
+                        .header("Content-Type", ct)
+                        .header("Content-Length", content.len())
+                        .header("x-attune-sha256", &digest)
+                        .body(content.to_vec())
+                },
+                &request_error,
+            )
+            .await?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let body = response.text().await.unwrap_or_default();
+            if retry_settlement && proxy_settlement_expired(status, &body) {
+                retry_settlement = false;
+                continue;
+            }
             return Err(Error::Io(format!(
                 "API write_file failed for {file_path}: HTTP {status} - {body}"
             )));
         }
-        Ok(())
     }
 
     async fn write_file_from_path(
@@ -1112,6 +1130,43 @@ mod tests {
         assert!(!is_transient_http_status(
             reqwest::StatusCode::UNPROCESSABLE_ENTITY
         ));
+    }
+
+    #[tokio::test]
+    async fn ordinary_proxy_upload_retries_a_settlement_conflict_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let bytes = b"fixture body";
+        let digest = crate::runtime_cache::sha256_bytes(bytes);
+        tokio::fs::write(&source, bytes).await.unwrap();
+        for streamed in [false, true] {
+            let (base, requests, server) = spawn_mock_server(vec![
+                MockResponse::new(409, PROXY_UPLOAD_SETTLEMENT_EXPIRED),
+                MockResponse::new(201, ""),
+            ])
+            .await;
+            let transport =
+                ApiTransport::new(&base, "fixture", directory.path().to_str().unwrap()).unwrap();
+            if streamed {
+                transport
+                    .send_file_through_api(
+                        "file.txt",
+                        &source,
+                        bytes.len() as u64,
+                        &digest,
+                        "text/plain",
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                transport
+                    .write_file("file.txt", bytes, Some("text/plain"))
+                    .await
+                    .unwrap();
+            }
+            server.await.unwrap();
+            assert_eq!(requests.lock().await.len(), 2);
+        }
     }
 
     struct MockResponse {

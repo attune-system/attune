@@ -50,15 +50,16 @@ sensor drains are limited to 30 seconds. After disablement, publication also
 requires time remaining on the existing lease.
 After confirming process teardown, the manager gives stdout and stderr up to
 five seconds within the drain window to reach EOF, flush, and seal. It retains
-the workload through that attempt. A timeout aborts the log tasks and reports
-incomplete shutdown.
+the workload through that attempt. A timeout requests log-task abort. A missed
+join deadline or a failed seal reports incomplete shutdown.
 The manager handles up to four unexpected exits concurrently. A queued exit
 gets its own 30-second drain window once a slot opens. The stderr excerpt can
 use up to five seconds within that window while the workload is held. Fenced
 release has a separate five-second bound. Service shutdown retains its shared
 deadline.
-During shutdown, confirmed stops that arrive after the drain cutoff can use
-the remaining deadline to update process state and release their workload.
+During shutdown, confirmed stops that arrive after the drain cutoff skip the
+log wait and use the remaining time to update process state and release their
+workload.
 The manager runs output-task joins and runtime-directory cleanup alongside
 these operations and waits for local cleanup within the shutdown deadline.
 An unconfirmed stop leaves the existing fence in place until its lease expires.
@@ -71,11 +72,13 @@ reach PostgreSQL. The service
 returns an error if the manager cannot complete shutdown.
 A stopped sensor's drain waits for its previous recovery task to exit within
 the drain deadline. If that wait runs out, the staged files remain for retry.
-Background staged-file recovery streams through the API. The manager reserves
-one of four transfer slots for each file and returns it between files. While an
-upload is in flight, the manager refreshes the storage reservation every minute
-with an exact-version credential. It retries transient renewal failures within the
-confirmed reservation lifetime and stops the upload if renewal is rejected.
+Background staged-file recovery streams through the API. The manager allows
+three concurrent recovery transfers and reserves a fourth slot for stopped
+sensors to drain. Drains can also use idle recovery slots. The manager returns
+the slot between files. While an upload is in flight, the manager refreshes
+the storage reservation every minute with an exact-version credential. It
+retries transient renewal failures within the confirmed reservation lifetime
+and stops the upload if renewal is rejected.
 PostgreSQL checks the settlement deadline when renewing a reservation or
 committing a completed upload.
 An upload can span credential renewals while the workload remains current.
@@ -101,7 +104,9 @@ persistent storage. Standalone Compose uses the container's writable layer for
 this path. Restore any saved files under the same relative paths with the sensor
 service's ownership before starting its replacement.
 Ordinary Worker credentials can publish files allocated to an execution assigned
-to that worker. Artifact reads use identity, execution, or sensor authorization.
+to that worker. If a proxy upload outlasts settlement, the API transport retries
+once with the same size and digest under current delivery authority. Artifact
+reads use identity, execution, or sensor authorization.
 
 S3 buckets must have versioning enabled. Attune records each returned version ID
 and pins later reads and deletes to that version. API replicas may use separate

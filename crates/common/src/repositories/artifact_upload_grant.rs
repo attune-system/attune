@@ -166,6 +166,16 @@ impl ArtifactUploadGrantRepository {
             .map_err(Into::into)
     }
 
+    pub async fn settlement_is_live(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM artifact_upload_grant
+             WHERE id = $1 AND state = 'issued' AND settle_until > clock_timestamp())",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
     pub async fn mark_completed(
         tx: &mut Transaction<'_, Postgres>,
         id: i64,

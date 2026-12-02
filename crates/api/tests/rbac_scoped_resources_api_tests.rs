@@ -940,6 +940,56 @@ mod artifact_authz_tests {
     use attune_common::auth::jwt::{generate_execution_token, JwtConfig};
     use attune_common::repositories::FindById;
 
+    #[tokio::test]
+    async fn identity_without_execution_uses_multipart_file_publication() -> helpers::Result<()> {
+        use attune_common::repositories::{ArtifactVersionRepository, FindByRef};
+        use futures::FutureExt;
+        use tower::ServiceExt;
+        let ctx = TestContext::new().await?;
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let token = register_scoped_user(
+                &ctx,
+                "identity_file_fixture",
+                json!([{"resource":"artifacts","actions":["read","create","update"],
+                    "constraints":{"refs":["identity_file_fixture","unallocated_identity_fixture"]}}]),
+            ).await?;
+            let artifact = create_artifact_row(
+                &ctx, "identity_file_fixture", OwnerType::System, "system", ArtifactVisibility::Private,
+            ).await;
+            let path = format!("/api/v1/artifacts/{}", artifact.id);
+            for route in [
+                format!("{path}/versions/file"),
+                "/api/v1/artifacts/ref/unallocated_identity_fixture/versions/file".into(),
+            ] {
+                assert_eq!(ctx.post(&route, json!({"type":"file_text"}), Some(&token))
+                    .await?.status(), StatusCode::BAD_REQUEST);
+            }
+            assert!(ArtifactRepository::find_by_ref(&ctx.pool, "unallocated_identity_fixture")
+                .await?.is_none());
+            assert!(ArtifactVersionRepository::find_latest(&ctx.pool, artifact.id).await?.is_none());
+            let app = attune_api::server::Server::new(ctx.state.clone()).router();
+            let response = app.oneshot(axum::http::Request::post(format!("{path}/versions/upload"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "multipart/form-data; boundary=fixture")
+                .body(axum::body::Body::from(concat!(
+                    "--fixture\r\n",
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"fixture.txt\"\r\n",
+                    "Content-Type: text/plain\r\n\r\n",
+                    "identity fixture bytes\r\n--fixture--\r\n",
+                )))?).await?;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let version = ArtifactVersionRepository::find_latest(&ctx.pool, artifact.id).await?.unwrap();
+            assert_eq!(version.body_state, Some(attune_common::models::ArtifactBodyState::Ready));
+            assert_eq!(ctx.get(&format!("{path}/download"), Some(&token)).await?.status(), StatusCode::OK);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }).catch_unwind().await;
+        let cleanup = ctx.cleanup().await;
+        match outcome {
+            Ok(result) => result.and(cleanup),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     fn jwt_config() -> JwtConfig {
         JwtConfig {
             secret: "test-secret-for-testing-only-not-secure".to_string(),

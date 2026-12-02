@@ -333,7 +333,7 @@ pub fn spawn_stdout_log_task(
     pool: sqlx::PgPool,
     artifact_target: SensorLogArtifactTarget,
     mirror_source: Option<RuntimeLogSource>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
         let mut mirror = mirror_source
             .map(|source| RuntimeLogMirror::new(source, RuntimeLogStream::Stdout, None));
@@ -374,10 +374,12 @@ pub fn spawn_stdout_log_task(
             }
         }
 
-        if let Err(error) = writer.close().await {
+        let sealed = writer.close().await;
+        if let Err(error) = &sealed {
             warn!("Failed to seal sensor {} stdout log: {}", sensor_ref, error);
         }
         info!("Sensor {} stdout stream closed", sensor_ref);
+        sealed
     })
 }
 
@@ -390,7 +392,7 @@ pub fn spawn_stderr_log_task(
     pool: sqlx::PgPool,
     artifact_target: SensorLogArtifactTarget,
     mirror_source: Option<RuntimeLogSource>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
         let mut mirror = mirror_source
             .map(|source| RuntimeLogMirror::new(source, RuntimeLogStream::Stderr, None));
@@ -431,10 +433,12 @@ pub fn spawn_stderr_log_task(
             }
         }
 
-        if let Err(error) = writer.close().await {
+        let sealed = writer.close().await;
+        if let Err(error) = &sealed {
             warn!("Failed to seal sensor {} stderr log: {}", sensor_ref, error);
         }
         info!("Sensor {} stderr stream closed", sensor_ref);
+        sealed
     })
 }
 

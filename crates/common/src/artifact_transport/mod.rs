@@ -36,6 +36,9 @@ use tokio::io::AsyncRead;
 use crate::auth::WorkerTokenProvider;
 use crate::error::{Error, Result};
 
+/// A fresh PUT of the same bytes can reserve another proxy settlement window.
+pub const PROXY_UPLOAD_SETTLEMENT_EXPIRED: &str = "Proxy upload settlement expired";
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DirectUploadRequest {
     pub size_bytes: u64,

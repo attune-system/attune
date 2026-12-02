@@ -1217,6 +1217,7 @@ pub async fn create_version_json(
 /// receiving the response. The worker finalizes `size_bytes` after execution.
 ///
 /// Only applicable to file-type artifacts (FileBinary, FileDatatable, FileText, Log).
+/// Identity callers without an execution use the multipart upload endpoint instead.
 #[utoipa::path(
     post,
     path = "/api/v1/artifacts/{id}/versions/file",
@@ -1225,7 +1226,7 @@ pub async fn create_version_json(
     request_body = CreateFileVersionRequest,
     responses(
         (status = 201, description = "File version allocated", body = inline(ApiResponse<ArtifactVersionResponse>)),
-        (status = 400, description = "Artifact type is not file-based"),
+        (status = 400, description = "Artifact cannot use shared-file allocation"),
         (status = 404, description = "Artifact not found"),
     ),
     security(("bearer_auth" = []))
@@ -1237,6 +1238,7 @@ pub async fn create_version_file(
     Json(request): Json<CreateFileVersionRequest>,
 ) -> ApiResult<impl IntoResponse> {
     crate::recorded_files::validate_file_descriptors(&user, &request.meta, &request.created_by)?;
+    let execution = shared_file_execution(&user, request.execution)?;
     if !crate::recorded_consumers::is_recorded(&user)? {
         let artifact = ArtifactRepository::find_by_id(&state.db, id)
             .await?
@@ -1267,8 +1269,6 @@ pub async fn create_version_file(
     let content_type = request
         .content_type
         .unwrap_or_else(|| default_content_type_for_artifact(artifact.r#type));
-    let execution = crate::recorded_files::execution_attribution(&user, request.execution)?;
-
     let version = ArtifactVersionRepository::create_file_backed_with_conn(
         &mut tx,
         id,
@@ -3284,6 +3284,7 @@ pub(crate) async fn stage_multipart_file(
 ///
 /// The caller writes the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}` on the
 /// shared volume — no HTTP upload needed.
+/// Identity callers without an execution use the multipart upload endpoint instead.
 #[utoipa::path(
     post,
     path = "/api/v1/artifacts/ref/{ref}/versions/file",
@@ -3294,7 +3295,7 @@ pub(crate) async fn stage_multipart_file(
     request_body = AllocateFileVersionByRefRequest,
     responses(
         (status = 201, description = "File version allocated", body = inline(ApiResponse<ArtifactVersionResponse>)),
-        (status = 400, description = "Invalid request (non-file-backed artifact type)"),
+        (status = 400, description = "Artifact cannot use shared-file allocation"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -3335,7 +3336,7 @@ pub async fn allocate_file_version_by_ref(
             )),
         ));
     }
-    let execution = crate::recorded_files::execution_attribution(&user, request.execution)?;
+    let execution = shared_file_execution(&user, request.execution)?;
 
     // Upsert: find existing artifact or create a new one
     let artifact = match ArtifactRepository::find_by_ref(&state.db, &artifact_ref).await? {
@@ -3455,6 +3456,20 @@ pub async fn allocate_file_version_by_ref(
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn shared_file_execution(
+    user: &AuthenticatedUser,
+    requested: Option<i64>,
+) -> ApiResult<Option<i64>> {
+    let execution = crate::recorded_files::execution_attribution(user, requested)?;
+    if user.claims.token_type == TokenType::Access && execution.is_none() {
+        return Err(ApiError::BadRequest(
+            "An identity without an execution must use the multipart versions/upload endpoint"
+                .into(),
+        ));
+    }
+    Ok(execution)
+}
 
 async fn reserve_sensor_file_by_ref(
     state: &Arc<AppState>,
@@ -4599,16 +4614,17 @@ async fn checked_tail_path(
 /// The endpoint:
 /// 1. Streams committed immutable log segments when the version has an
 ///    object-segment log stream.
-/// 2. Otherwise, waits for the allocated file and tails appended bytes.
-/// 3. When no new bytes have appeared for several consecutive checks **and** the
+/// 2. Streams the immutable published body for ordinary object-backed files.
+/// 3. For eligible shared files, waits for the file and tails appended bytes.
+/// 4. When no new bytes have appeared for several consecutive checks **and** the
 ///    linked execution (if any) has reached a terminal status, it sends a `done`
 ///    event and the stream ends.
-/// 4. If the client disconnects the stream is cleaned up automatically.
+/// 5. If the client disconnects the stream is cleaned up automatically.
 ///
 /// **Event types** (SSE `event:` field):
 /// - `content`  – full file content up to the current offset (sent once)
 /// - `append`   – incremental bytes appended since the last event
-/// - `waiting`  – file does not exist yet; sent periodically while waiting
+/// - `waiting`  – an eligible shared file has not appeared yet
 /// - `done`     – no more data expected; stream will close
 /// - `error`    – something went wrong; `data` contains a human-readable message
 #[utoipa::path(
@@ -4793,6 +4809,27 @@ pub async fn stream_artifact(
     let log_stream = LogStreamRepository::find_by_artifact_version(&state.db, ver.id).await?;
     if log_stream.is_none() {
         require_published_file(&ver)?;
+        if ver.body_state == Some(ArtifactBodyState::Ready) {
+            let response =
+                serve_object_body(&state, &ver, &artifact.r#ref, &HeaderMap::new()).await?;
+            let (parts, body) = response.into_parts();
+            let guarded =
+                crate::recorded_reads::guarded_chunks(body.into_data_stream(), move || {
+                    let (state, user, artifact, ver) =
+                        (state.clone(), user.clone(), artifact.clone(), ver.clone());
+                    async move {
+                        authorize_artifact_stream_frame(&state, &user, &artifact, &ver, None)
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::other("Artifact stream authority unavailable")
+                            })
+                    }
+                });
+            return Ok(verified_body_sse(axum::response::Response::from_parts(
+                parts,
+                Body::from_stream(guarded),
+            )));
+        }
     }
     let selected_version = ver.clone();
     let stream_pin = log_stream
