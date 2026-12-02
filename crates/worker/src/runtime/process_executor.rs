@@ -1544,19 +1544,135 @@ const TERM_SIGNAL: i32 = libc::SIGTERM;
 
 #[cfg(all(test, windows))]
 #[tokio::test]
-async fn windows_fast_setup_reports_output_and_confirmed_job_shutdown() {
+async fn windows_setup_fast_command_reports_output_and_confirmed_job_shutdown() {
     let mut command = Command::new("cmd.exe");
     command.args(["/d", "/c", "echo setup-complete"]);
     let mut receipt = None;
-    let output = run_command_output_owned(command, Some(&mut receipt))
-        .await
-        .unwrap();
+    let output = timeout(
+        Duration::from_secs(15),
+        run_command_output_owned(command, Some(&mut receipt)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         "setup-complete"
     );
     assert!(receipt.unwrap().await.unwrap());
+}
+
+#[cfg(all(test, windows))]
+const WINDOWS_SETUP_FIXTURE_DIR: &str = "ATTUNE_WINDOWS_SETUP_FIXTURE_DIR";
+
+#[cfg(all(test, windows))]
+const WINDOWS_SETUP_FIXTURE_DESCENDANT: &str = "ATTUNE_WINDOWS_SETUP_FIXTURE_DESCENDANT";
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_setup_child_fixture() {
+    let Some(root) = std::env::var_os(WINDOWS_SETUP_FIXTURE_DIR) else {
+        return;
+    };
+    if std::env::var_os(WINDOWS_SETUP_FIXTURE_DESCENDANT).is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+
+    let root = Path::new(&root);
+    let mut descendant = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::process_executor::windows_setup_child_fixture",
+        ])
+        .env(WINDOWS_SETUP_FIXTURE_DESCENDANT, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let release = root.join("release");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let announce = std::fs::write(root.join("pid"), descendant.id().to_string());
+    if announce.is_ok() {
+        while !release.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if release.is_file() {
+            // The parent test holds a handle to this descendant and can check
+            // that the setup owner has stopped it before returning a receipt.
+            std::process::exit(0);
+        }
+    }
+
+    let _ = descendant.kill();
+    let _ = descendant.wait();
+    panic!("Could not synchronize with the setup test");
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_setup_receipt_waits_until_descendant_exits() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "runtime::process_executor::windows_setup_child_fixture",
+        ])
+        .env(WINDOWS_SETUP_FIXTURE_DIR, root.path())
+        .env_remove(WINDOWS_SETUP_FIXTURE_DESCENDANT);
+    let mut receipt = None;
+    let observe_descendant = async {
+        let handle = timeout(Duration::from_secs(5), async {
+            let pid = loop {
+                if let Ok(value) = std::fs::read_to_string(root.path().join("pid")) {
+                    if let Ok(pid) = value.parse::<u32>() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+            if unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+                return Err(io::Error::other("Fixture descendant was not running"));
+            }
+            Ok(handle)
+        })
+        .await;
+        std::fs::write(root.path().join("release"), b"").unwrap();
+        handle
+    };
+    let (output, descendant) = tokio::join!(
+        timeout(
+            Duration::from_secs(15),
+            run_command_output_owned(command, Some(&mut receipt))
+        ),
+        observe_descendant,
+    );
+    let output = output.unwrap().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let descendant = descendant.unwrap().unwrap();
+    assert!(receipt.unwrap().await.unwrap());
+    assert_eq!(
+        unsafe { WaitForSingleObject(descendant.as_raw_handle(), 0) },
+        WAIT_OBJECT_0
+    );
 }
 
 #[cfg(test)]

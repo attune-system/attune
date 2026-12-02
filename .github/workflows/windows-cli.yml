@@ -9,6 +9,7 @@ on:
     paths:
       - "crates/common/**"
       - "crates/cli/**"
+      - "crates/worker/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/windows-cli.yml"
@@ -17,6 +18,7 @@ on:
     paths:
       - "crates/common/**"
       - "crates/cli/**"
+      - "crates/worker/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/windows-cli.yml"
@@ -53,3 +55,7 @@ jobs:
       - name: Verify CLI binaries start
         run: |
           python scripts/test_cli_startup.py --bin-dir target/debug
+      - name: Test Windows runtime setup ownership
+        env:
+          ATTUNE_TEST_RUN_ID: winruntimesetup
+        run: cargo test --locked --package attune-worker --lib windows_setup_ -- --test-threads=4
