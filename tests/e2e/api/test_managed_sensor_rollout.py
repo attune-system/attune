@@ -89,7 +89,7 @@ def test_released_sensor_reconciles_and_runs_managed_rule(client, tmp_path, runt
         });
     '''
     if runtime == "nodejs":
-        sensor.update(entry_point="probe.js", runtime_version_constraint=">=22,<23")
+        sensor.update(entry_point="probe.js", runtime_version=">=22,<23")
     _write(pack / "sensors/probe.yaml", sensor)
     (pack / "sensors" / sensor["entry_point"]).write_text(
         dedent(node_program if runtime == "nodejs" else python_program)

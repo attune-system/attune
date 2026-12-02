@@ -81,6 +81,78 @@ async fn evidence_ready(pool: &PgPool) -> bool {
     }
 }
 
+async fn heartbeat_during_sampling_keeps_the_worker_ready(f: &mut Fixture, worker: i64) {
+    // Use a fresh reader so the evidence statement resolves the fixture clock
+    // when it first plans the query. The clock holds the read after sampling
+    // while a separate transaction commits the new heartbeat.
+    let reader = observer_login(f, false).await;
+    let mut read = reader.begin().await.unwrap();
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *read)
+        .await
+        .unwrap();
+    let schema = f.db.schema();
+    const SAMPLE_LOCK: i64 = 240_118_752;
+    sqlx::query(&format!(
+        "CREATE FUNCTION \"{schema}\".clock_timestamp() RETURNS TIMESTAMPTZ
+         LANGUAGE plpgsql VOLATILE AS $clock$
+         DECLARE sampled TIMESTAMPTZ := pg_catalog.clock_timestamp();
+         BEGIN
+             PERFORM pg_catalog.pg_advisory_xact_lock({SAMPLE_LOCK}::BIGINT);
+             RETURN sampled;
+         END
+         $clock$"
+    ))
+    .execute(&*f.db)
+    .await
+    .unwrap();
+    let mut write = f.db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SAMPLE_LOCK)
+        .execute(&mut *write)
+        .await
+        .unwrap();
+    let sampled = tokio::spawn(async move {
+        let result = Observations::require_current(&mut read).await;
+        read.rollback().await.unwrap();
+        result
+    });
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE pid = $1 AND locktype = 'advisory' AND NOT granted)",
+            )
+            .bind(reader_pid)
+            .fetch_one(&*f.db)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if blocked.is_ok() {
+        sqlx::query(
+            "UPDATE worker SET last_heartbeat = pg_catalog.clock_timestamp() WHERE id = $1",
+        )
+        .bind(worker)
+        .execute(&mut *write)
+        .await
+        .unwrap();
+    }
+    write.commit().await.unwrap();
+    let evidence = sampled.await.unwrap();
+    sqlx::query(&format!("DROP FUNCTION \"{schema}\".clock_timestamp()"))
+        .execute(&*f.db)
+        .await
+        .unwrap();
+    blocked.expect("evidence reader did not reach the sample");
+    evidence.expect("a newly committed heartbeat must not erase visible worker evidence");
+}
+
 async fn exercise(f: &mut Fixture) {
     super::admin_process::provision(f).await;
     let mut install = f.db.begin().await.unwrap();
@@ -305,6 +377,7 @@ async fn exercise(f: &mut Fixture) {
         (&second_process, peer_identity)
     };
     assert!(evidence_ready(&reader).await);
+    heartbeat_during_sampling_keeps_the_worker_ready(f, worker_id).await;
 
     let first_name: String = sqlx::query_scalar("SELECT session_user::TEXT")
         .fetch_one(first_login)

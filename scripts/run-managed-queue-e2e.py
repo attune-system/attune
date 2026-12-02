@@ -394,19 +394,19 @@ with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5, client_encod
                     WHERE binding.role=%s AND observed > clock_timestamp() - INTERVAL '30 seconds'
                 )""", (role,)).fetchone()[0]
 
-            for role, sequence in (
+            for role, sequence_name in (
                 ("api", "work_queue_item_configuration_input_id_seq"),
                 ("executor", "work_queue_dispatch_id_seq"),
                 ("executor", "enforcement_id_seq"),
             ):
-                sequence = sql.Identifier("attune", sequence)
+                sequence = sql.Identifier("attune", sequence_name)
                 login = sql.Identifier(profile[role][0])
                 dba.execute(sql.SQL("REVOKE USAGE ON SEQUENCE {} FROM {}").format(sequence, login))
                 bounded_wait(lambda: consumer_withdrawn(role), f"{role} sequence privilege withdrawal", 15)
-                run_http_tests(test_env, f"queue-{role}-sequence-outage-e2e.log", outage_test)
+                run_http_tests(test_env, f"queue-{sequence_name}-outage-e2e.log", outage_test)
                 dba.execute(sql.SQL("GRANT USAGE ON SEQUENCE {} TO {}").format(sequence, login))
                 bounded_wait(live_roles, f"{role} sequence privilege recovery", 15)
-                print(f"Missing {role} sequence privilege denied admission until restored", flush=True)
+                print(f"Missing {role} access to {sequence_name} denied admission until restored", flush=True)
 
             notifier = processes["notifier"]
             notifier.send_signal(signal.SIGINT)

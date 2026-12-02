@@ -92,7 +92,8 @@ existing PostgreSQL installation. The candidate is outside the migration ledger.
   rechecks them in the worker-assignment transaction alongside normal placement.
 - The DBA grants the admission and dispatch roles only execution of the evidence
   reader for this transport. It returns observations from the active rollout
-  and current catalog, using a single database clock sample. The repository runs
+  and current catalog. The evidence rows and database clock sample share one
+  statement snapshot. The repository runs
   the exact membership validator, requiring every replica. The transaction
   holds the active rollout and catalog row locks so they cannot switch underneath
   the effect that uses the evidence. A service uses its authenticated boot
