@@ -139,7 +139,7 @@ impl<'a> PendingEnvironment<'a> {
     ) -> RuntimeResult<Self> {
         if let Some(reservation) = &reservation {
             reservation
-                .mark_pending()
+                .mark_staged_pending(path)
                 .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
         }
         Ok(Self {
@@ -2680,12 +2680,25 @@ mod tests {
         for confirmed in [true, false] {
             let root = TempDir::new().unwrap();
             let destination = root.path().join("example/python");
-            let staging = root.path().join("example/.runtime.fixture.tmp");
+            let staging = root
+                .path()
+                .join("example")
+                .join(format!(".runtime.{}.tmp", uuid::Uuid::new_v4()));
             let writer = try_write_runtime_environment(root.path(), &destination)
                 .unwrap()
                 .unwrap();
             let mut pending =
                 PendingEnvironment::staged(root.path(), &staging, Some(Arc::new(writer))).unwrap();
+            let marker = root
+                .path()
+                .join(".legacy-setup/children/example/children/python/pending");
+            assert_eq!(
+                std::fs::read_to_string(marker).unwrap(),
+                format!(
+                    "staged {}\n",
+                    staging.file_name().unwrap().to_string_lossy()
+                )
+            );
             std::fs::create_dir_all(&staging).unwrap();
             let (receipt, stopped) = tokio::sync::oneshot::channel();
             pending.cleanup_receipt = Some(stopped);
@@ -2753,7 +2766,7 @@ printf done
             })
             .await
             .map_err(std::io::Error::other)?;
-            let mut helper = Command::new("/bin/sleep")
+            let helper = Command::new("/bin/sleep")
                 .arg("30")
                 .process_group(group)
                 .kill_on_drop(true)
@@ -2762,12 +2775,24 @@ printf done
                 .unwrap()
                 .is_none());
             std::fs::write(pack.join("release"), b"")?;
+            Ok::<_, std::io::Error>(helper)
+        };
+        let wait_for_helper = |mut helper: tokio::process::Child| async move {
             tokio::time::timeout(Duration::from_secs(5), helper.wait())
                 .await
-                .map_err(std::io::Error::other)?
+                .unwrap()
+                .unwrap()
         };
+        #[cfg(target_os = "linux")]
         let (action, helper) = tokio::join!(runtime.execute(context), helper);
-        assert_eq!(helper.unwrap().signal(), Some(libc::SIGKILL));
+        // Keep the stopped helper unreaped through the Linux action's fence release.
+        #[cfg(target_os = "linux")]
+        let helper_status = wait_for_helper(helper.unwrap()).await;
+        #[cfg(not(target_os = "linux"))]
+        let (action, helper_status) = tokio::join!(runtime.execute(context), async {
+            wait_for_helper(helper.await.unwrap()).await
+        });
+        assert_eq!(helper_status.signal(), Some(libc::SIGKILL));
         let action = action.unwrap();
         assert_eq!(action.exit_code, 0);
         assert_eq!(action.stdout, "done");

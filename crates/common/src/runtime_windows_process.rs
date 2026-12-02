@@ -123,7 +123,10 @@ impl WindowsProcessTree {
     }
 }
 
-pub fn resume_suspended_setup_thread(pid: u32) -> io::Result<()> {
+pub fn resume_suspended_setup_thread(
+    pid: u32,
+    deadline: Option<tokio::time::Instant>,
+) -> io::Result<bool> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -175,8 +178,12 @@ pub fn resume_suspended_setup_thread(pid: u32) -> io::Result<()> {
             "Suspended setup thread does not belong to the process",
         ));
     }
+    // Thread enumeration can itself take time after the owner starts.
+    if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+        return Ok(false);
+    }
     match unsafe { ResumeThread(thread.as_raw_handle()) } {
-        1 => Ok(()),
+        1 => Ok(true),
         u32::MAX => Err(io::Error::last_os_error()),
         _ => Err(io::Error::other("Unexpected setup thread suspension count")),
     }

@@ -28,6 +28,13 @@ impl SetupProcessExit {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionLeaderState {
+    Exited,
+    Cancelled,
+    TimedOut,
+}
+
 pub struct SetupProcessTree {
     #[cfg(unix)]
     group: Option<libc::pid_t>,
@@ -84,14 +91,24 @@ impl SetupProcessTree {
         self.job.terminate();
     }
 
-    fn resume(&self) -> io::Result<()> {
+    fn resume(&self, deadline: Option<tokio::time::Instant>) -> io::Result<bool> {
         #[cfg(windows)]
-        crate::runtime_windows_process::resume_suspended_setup_thread(
-            self.child
-                .id()
-                .ok_or_else(|| io::Error::other("No suspended setup process ID"))?,
-        )?;
-        Ok(())
+        {
+            if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+                return Ok(false);
+            }
+            crate::runtime_windows_process::resume_suspended_setup_thread(
+                self.child
+                    .id()
+                    .ok_or_else(|| io::Error::other("No suspended setup process ID"))?,
+                deadline,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = deadline;
+            Ok(true)
+        }
     }
 
     async fn wait_for_leader(&mut self) -> io::Result<()> {
@@ -125,7 +142,7 @@ impl SetupProcessTree {
         {
             timeout(
                 SHUTDOWN_BUDGET,
-                wait_until_stopped(|| unix_group_is_gone(group)),
+                wait_until_stopped(|| unix_group_is_stopped(group)),
             )
             .await
             .is_ok_and(|result| result.is_ok())
@@ -155,24 +172,49 @@ impl SetupProcessTree {
     pub async fn finish_action(
         mut self,
         cancellation: &CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+        report_leader: impl FnOnce(ActionLeaderState),
     ) -> (io::Result<ExitStatus>, bool) {
         #[cfg(unix)]
         let group = self.group;
-        let observed = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => {
-                #[cfg(unix)]
-                if let Some(group) = group.filter(|group| unix_leader_exited(*group).is_ok()) {
-                    unsafe { libc::kill(-group, libc::SIGTERM) };
-                    let _ = timeout(Duration::from_secs(10), self.wait_for_leader()).await;
-                }
-                Ok(())
+        let observed = async {
+            if cancellation.is_cancelled() {
+                return Ok(ActionLeaderState::Cancelled);
             }
-            result = async {
-                self.resume()?;
-                self.wait_for_leader().await
-            } => result,
-        };
+            if !self.resume(deadline)? {
+                return Ok(ActionLeaderState::TimedOut);
+            }
+            tokio::select! {
+                biased;
+                result = self.wait_for_leader() => result.map(|()| {
+                    if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+                        ActionLeaderState::TimedOut
+                    } else {
+                        ActionLeaderState::Exited
+                    }
+                }),
+                _ = cancellation.cancelled() => Ok(ActionLeaderState::Cancelled),
+                _ = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => Ok(ActionLeaderState::TimedOut),
+            }
+        }
+        .await;
+        let state = observed
+            .as_ref()
+            .copied()
+            .unwrap_or(ActionLeaderState::Exited);
+        report_leader(state);
+        #[cfg(unix)]
+        if state != ActionLeaderState::Exited {
+            if let Some(group) = group.filter(|group| unix_leader_exited(*group).is_ok()) {
+                unsafe { libc::kill(-group, libc::SIGTERM) };
+                let _ = timeout(Duration::from_secs(10), self.wait_for_leader()).await;
+            }
+        }
         self.terminate();
         let status = self.reap_leader().await;
         let stopped = self
@@ -199,18 +241,18 @@ impl SetupProcessTree {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut capture = Box::pin(async {
-            tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))
+            let (stdout, stderr) =
+                tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+            stdout.and(stderr)
         });
         let mut capture_finished = false;
-        let mut drained = false;
         let leader = async {
-            self.resume()?;
+            self.resume(None)?;
             tokio::select! {
                 status = self.wait_for_leader() => status,
                 result = &mut capture => {
                     capture_finished = true;
                     result?;
-                    drained = true;
                     self.wait_for_leader().await
                 }
             }
@@ -232,7 +274,6 @@ impl SetupProcessTree {
                         let output = capture.as_mut().await;
                         capture_finished = true;
                         output?;
-                        drained = true;
                     }
                     #[cfg(unix)]
                     wait_until_stopped(|| unix_group_has_no_peers(group)).await?;
@@ -259,11 +300,11 @@ impl SetupProcessTree {
             .await;
 
         if !capture_finished {
-            drained = timeout(SHUTDOWN_BUDGET, capture.as_mut())
-                .await
-                .is_ok_and(|result| result.is_ok());
+            capture_finished = timeout(SHUTDOWN_BUDGET, capture.as_mut()).await.is_ok();
         }
-        let shutdown_confirmed = status.is_ok() && stopped && drained;
+        // A capture error fails setup. A pipe still awaiting completion can
+        // also indicate a live process outside the group or job.
+        let shutdown_confirmed = status.is_ok() && stopped && capture_finished;
         let exit = if !shutdown_confirmed {
             SetupProcessExit::Unconfirmed
         } else if completion.is_err() {
@@ -335,11 +376,19 @@ fn unix_leader_exited(pid: libc::pid_t) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
-fn unix_group_is_gone(group: Option<libc::pid_t>) -> io::Result<bool> {
+fn unix_group_is_stopped(group: Option<libc::pid_t>) -> io::Result<bool> {
     let group = group.ok_or_else(|| io::Error::other("No setup process group"))?;
     // After reaping, only observe the numerical group. Its identity can change
     // and an ambiguous result must keep the environment unavailable.
     if unsafe { libc::kill(-group, 0) } == 0 {
+        #[cfg(target_os = "linux")]
+        {
+            let (saw_member, stopped) = linux_group_state(group, None)?;
+            // Require an observed member while the kernel still reports the
+            // group. A partial view can miss processes under a different UID.
+            return Ok(saw_member && stopped);
+        }
+        #[cfg(not(target_os = "linux"))]
         return Ok(false);
     }
     let error = io::Error::last_os_error();
@@ -353,19 +402,75 @@ fn unix_group_is_gone(group: Option<libc::pid_t>) -> io::Result<bool> {
 #[cfg(target_os = "linux")]
 fn unix_group_has_no_peers(group: Option<libc::pid_t>) -> io::Result<bool> {
     let group = group.ok_or_else(|| io::Error::other("No setup process group"))?;
+    Ok(linux_group_state(group, Some(group))?.1)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_group_state(
+    group: libc::pid_t,
+    excluded: Option<libc::pid_t>,
+) -> io::Result<(bool, bool)> {
+    let mut saw_member = false;
     for entry in std::fs::read_dir("/proc")? {
-        let name = entry?.file_name();
+        let entry = entry?;
+        let name = entry.file_name();
         let Some(pid) = name
             .to_str()
             .and_then(|name| name.parse::<libc::pid_t>().ok())
         else {
             continue;
         };
-        if pid != group && unsafe { libc::getpgid(pid) } == group {
-            return Ok(false);
+        if excluded == Some(pid) || unsafe { libc::getpgid(pid) } != group {
+            continue;
+        }
+        let stat = match std::fs::read(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        let (reported_group, zombie) = linux_process_state(&stat)?;
+        if reported_group == group {
+            saw_member = true;
+            if !zombie {
+                return Ok((true, false));
+            }
         }
     }
-    Ok(true)
+    Ok((saw_member, true))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_state(stat: &[u8]) -> io::Result<(libc::pid_t, bool)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid Linux process state");
+    // The command name can contain spaces, parentheses, and non-UTF-8 bytes.
+    let end_of_command = stat
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .ok_or_else(invalid)?;
+    let mut fields = stat[end_of_command + 1..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = fields
+        .next()
+        .filter(|field| field.len() == 1)
+        .ok_or_else(invalid)?;
+    let group = fields
+        .nth(1)
+        .and_then(|field| std::str::from_utf8(field).ok())
+        .and_then(|field| field.parse().ok())
+        .ok_or_else(invalid)?;
+    // num_threads is field 20. A zombie leader can still have live threads.
+    let threads = fields
+        .nth(14)
+        .and_then(|field| std::str::from_utf8(field).ok())
+        .and_then(|field| field.parse::<u32>().ok())
+        .ok_or_else(invalid)?;
+    Ok((group, state == b"Z" && threads == 1))
 }
 
 #[cfg(target_os = "macos")]

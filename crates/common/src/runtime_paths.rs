@@ -1,7 +1,7 @@
 //! Filesystem boundaries for legacy runtime setup and launch.
 
 use crate::{Error, Result};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn validate_manifest_name(name: &str) -> Result<&Path> {
@@ -419,7 +419,7 @@ impl RuntimeEnvironmentReader {
         confined_environment_path_exists(&self.root, &active)?;
         crate::utils::create_shared_dir_all_sync(&active).map_err(io_error)?;
         let marker = active.join(uuid::Uuid::new_v4().to_string());
-        create_environment_setup_fence(&self.root, &marker)?;
+        create_environment_setup_fence(&self.root, &marker, b"")?;
         Ok(RuntimeEnvironmentExecution {
             reader: self,
             marker,
@@ -467,7 +467,25 @@ impl RuntimeEnvironmentWriter {
     /// Persist the reservation before an in-place command starts. If the owner
     /// cannot confirm shutdown, dropping the lock leaves this marker in place.
     pub fn mark_pending(&self) -> Result<()> {
-        create_environment_setup_fence(&self.root, &self.pending)
+        create_environment_setup_fence(&self.root, &self.pending, b"")
+    }
+
+    /// Record the generated sibling name before any setup command can use it.
+    pub fn mark_staged_pending(&self, staging: &Path) -> Result<()> {
+        let name = staging
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                name.strip_prefix(".runtime.")
+                    .and_then(|name| name.strip_suffix(".tmp"))
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            })
+            .ok_or_else(|| Error::validation("Invalid runtime staging directory name"))?;
+        create_environment_setup_fence(
+            &self.root,
+            &self.pending,
+            format!("staged {name}\n").as_bytes(),
+        )
     }
 
     pub fn clear_pending(&self) -> Result<()> {
@@ -675,27 +693,29 @@ fn try_runtime_lock_file(
 }
 
 /// Reserve the legacy setup name without following links or replacing another attempt.
-fn create_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {
+fn create_environment_setup_fence(root: &Path, fence: &Path, contents: &[u8]) -> Result<()> {
     confined_environment_path_exists(root, fence)?;
     #[cfg(target_os = "linux")]
-    {
+    let mut marker = {
         use rustix::fs::{openat, Mode, OFlags};
         let (parent, leaf) = open_parent_beneath(root, fence, false)?;
-        openat(
-            &parent,
-            leaf,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::RUSR | Mode::WUSR,
+        std::fs::File::from(
+            openat(
+                &parent,
+                leaf,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(io_error)?,
         )
-        .map_err(io_error)?;
-    }
+    };
     #[cfg(not(target_os = "linux"))]
-    std::fs::OpenOptions::new()
+    let mut marker = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(fence)
         .map_err(io_error)?;
-    Ok(())
+    marker.write_all(contents).map_err(io_error)
 }
 
 fn remove_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {

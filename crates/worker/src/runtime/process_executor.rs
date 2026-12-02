@@ -25,7 +25,7 @@ use attune_common::output_policy::{
 };
 use attune_common::runtime_log_mirror::{RuntimeLogMirror, RuntimeLogSource, RuntimeLogStream};
 use attune_common::runtime_paths::{RuntimeEnvironmentExecution, RuntimeEnvironmentReader};
-use attune_common::runtime_setup_process::SetupProcessTree;
+use attune_common::runtime_setup_process::{ActionLeaderState, SetupProcessTree};
 #[cfg(windows)]
 use attune_common::runtime_windows_process::WindowsProcessTree;
 use std::collections::HashMap;
@@ -35,6 +35,7 @@ use std::path::Path;
 use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration, Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn, Instrument};
@@ -563,7 +564,12 @@ pub(super) async fn execute_streaming_with_ownership(
             return Ok(interrupted(ExecutionInterrupt::TimedOut));
         }
         attempt += 1;
-        match StreamingAction::spawn(&mut cmd, &mut environment_use) {
+        match StreamingAction::spawn(
+            &mut cmd,
+            &mut environment_use,
+            cancel_token.as_ref(),
+            execution_deadline,
+        ) {
             Ok(process) => break process,
             Err(error) if error.raw_os_error() == Some(26) && attempt < ETXTBSY_RETRY_ATTEMPTS => {
                 if let Err(reason) = await_execution(
@@ -645,56 +651,75 @@ pub(super) async fn execute_streaming_with_ownership(
 
     // Build the wait future that handles timeout, cancellation, and normal completion.
     //
-    // The result is a tuple: (exit_status, was_cancelled, was_timed_out)
-    let wait = match stdin_result {
-        Ok(stdin_write_error) => {
-            match await_execution(process.wait(), cancel_token.as_ref(), execution_deadline).await {
-                Ok(result) => (result, false, false, stdin_write_error),
-                Err(ExecutionInterrupt::Cancelled) => {
-                    output_cancel.cancel();
-                    (
-                        process.terminate_and_wait("cancel").await,
-                        true,
-                        false,
-                        stdin_write_error,
-                    )
-                }
-                Err(ExecutionInterrupt::TimedOut) => {
-                    output_cancel.cancel();
-                    warn!(
-                        "Process timed out after {} seconds, terminating",
-                        timeout_secs.unwrap()
-                    );
-                    (
-                        process.terminate_and_wait("timeout").await,
-                        false,
-                        true,
-                        stdin_write_error,
-                    )
+    // The reserved owner measures the leader deadline separately from
+    // teardown. It keeps the environment reader while shutdown settles.
+    let mut leader_finished_at = None;
+    let wait = if let ActionProcess::Reserved { leader, owner, .. } = &mut process {
+        let (status, (state, observed_at)) =
+            wait_for_reserved_action(leader, owner, &output_cancel).await;
+        leader_finished_at = Some(observed_at);
+        (
+            status,
+            state == ActionLeaderState::Cancelled,
+            state == ActionLeaderState::TimedOut,
+            stdin_result.ok().flatten(),
+        )
+    } else {
+        match stdin_result {
+            Ok(stdin_write_error) => {
+                match await_execution(process.wait(), cancel_token.as_ref(), execution_deadline)
+                    .await
+                {
+                    Ok(result) => (result, false, false, stdin_write_error),
+                    Err(ExecutionInterrupt::Cancelled) => {
+                        output_cancel.cancel();
+                        (
+                            process.terminate_and_wait("cancel").await,
+                            true,
+                            false,
+                            stdin_write_error,
+                        )
+                    }
+                    Err(ExecutionInterrupt::TimedOut) => {
+                        output_cancel.cancel();
+                        warn!(
+                            "Process timed out after {} seconds, terminating",
+                            timeout_secs.unwrap()
+                        );
+                        (
+                            process.terminate_and_wait("timeout").await,
+                            false,
+                            true,
+                            stdin_write_error,
+                        )
+                    }
                 }
             }
-        }
-        Err(interrupt) => {
-            output_cancel.cancel();
-            let (was_cancelled, was_timed_out, reason) = match interrupt {
-                ExecutionInterrupt::Cancelled => (true, false, "cancel"),
-                ExecutionInterrupt::TimedOut => {
-                    warn!("Process timed out during stdin delivery");
-                    (false, true, "timeout")
-                }
-            };
-            (
-                process.terminate_and_wait(reason).await,
-                was_cancelled,
-                was_timed_out,
-                None,
-            )
+            Err(interrupt) => {
+                output_cancel.cancel();
+                let (was_cancelled, was_timed_out, reason) = match interrupt {
+                    ExecutionInterrupt::Cancelled => (true, false, "cancel"),
+                    ExecutionInterrupt::TimedOut => {
+                        warn!("Process timed out during stdin delivery");
+                        (false, true, "timeout")
+                    }
+                };
+                (
+                    process.terminate_and_wait(reason).await,
+                    was_cancelled,
+                    was_timed_out,
+                    None,
+                )
+            }
         }
     };
-    // Freeze process timing before any post-exit pipe or remote log settlement.
-    let process_duration = start.elapsed();
+    let wait_elapsed = start.elapsed();
+    // Freeze process timing at leader exit, before teardown or log settlement.
+    let process_duration = leader_finished_at
+        .map(|observed_at| observed_at.saturating_duration_since(start))
+        .unwrap_or(wait_elapsed);
     let duration_ms = process_duration.as_millis() as u64;
-    let process_wait_elapsed_us = process_duration.as_micros() as u64;
+    let process_wait_elapsed_us = wait_elapsed.as_micros() as u64;
     info!(
         duration_ms,
         cancelled = wait.1,
@@ -1004,16 +1029,25 @@ impl StreamingAction {
     fn spawn(
         command: &mut Command,
         environment_use: &mut Option<RuntimeEnvironmentExecution>,
+        cancel_token: Option<&CancellationToken>,
+        deadline: Option<TokioInstant>,
     ) -> io::Result<Self> {
         if environment_use.is_some() {
             let mut tree = SetupProcessTree::spawn_streaming(command)?;
             let mut environment_use = environment_use.take().expect("action reservation");
             environment_use.started();
             let (stdin, stdout, stderr) = tree.take_stdio();
-            let cancellation = CancellationToken::new();
+            let cancellation = cancel_token
+                .map(CancellationToken::child_token)
+                .unwrap_or_default();
             let token = cancellation.clone();
+            let (report_leader, leader) = oneshot::channel();
             let owner = spawn_runtime_task(async move {
-                let (status, stopped) = tree.finish_action(&token).await;
+                let (status, stopped) = tree
+                    .finish_action(&token, deadline, |state| {
+                        let _ = report_leader.send((state, Instant::now()));
+                    })
+                    .await;
                 if stopped {
                     let cleanup = environment_use.confirm_shutdown().map_err(io::Error::other);
                     status.and_then(|status| cleanup.map(|()| status))
@@ -1026,6 +1060,7 @@ impl StreamingAction {
             });
             return Ok(Self {
                 process: ActionProcess::Reserved {
+                    leader,
                     owner,
                     cancellation,
                 },
@@ -1054,6 +1089,8 @@ impl StreamingAction {
     }
 }
 
+type ActionLeaderReport = (ActionLeaderState, Instant);
+
 enum ActionProcess {
     Direct {
         child: Box<Child>,
@@ -1061,9 +1098,25 @@ enum ActionProcess {
         tree: WindowsProcessTree,
     },
     Reserved {
+        leader: oneshot::Receiver<ActionLeaderReport>,
         owner: tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>,
         cancellation: CancellationToken,
     },
+}
+
+async fn wait_for_reserved_action(
+    leader: &mut oneshot::Receiver<ActionLeaderReport>,
+    owner: &mut tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>,
+    output_cancel: &CancellationToken,
+) -> (io::Result<std::process::ExitStatus>, ActionLeaderReport) {
+    let report = leader
+        .await
+        .unwrap_or_else(|_| (ActionLeaderState::Exited, Instant::now()));
+    if report.0 != ActionLeaderState::Exited {
+        output_cancel.cancel();
+    }
+    let status = owner.await.map_err(io::Error::other).flatten();
+    (status, report)
 }
 
 impl ActionProcess {
@@ -1403,6 +1456,28 @@ async fn windows_setup_fast_command_reports_output_and_confirmed_job_shutdown() 
 }
 
 #[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_setup_expired_reserved_action_is_never_resumed() {
+    let mut command = Command::new("cmd.exe");
+    command.args(["/d", "/c", "exit 37"]);
+    let tree = SetupProcessTree::spawn(command).unwrap();
+    let mut leader = None;
+    let (status, stopped) = timeout(
+        Duration::from_secs(15),
+        tree.finish_action(
+            &CancellationToken::new(),
+            Some(TokioInstant::now() - Duration::from_millis(1)),
+            |state| leader = Some(state),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(leader, Some(ActionLeaderState::TimedOut));
+    assert!(stopped);
+    assert_eq!(status.unwrap().code(), Some(1));
+}
+
+#[cfg(all(test, windows))]
 const WINDOWS_SETUP_FIXTURE_DIR: &str = "ATTUNE_WINDOWS_SETUP_FIXTURE_DIR";
 
 #[cfg(all(test, windows))]
@@ -1541,6 +1616,33 @@ mod tests {
     use tokio::fs;
     use tokio::sync::Notify;
     use tokio::time::{sleep, Duration};
+
+    #[tokio::test]
+    async fn reserved_action_leader_exit_is_reported_independently_of_cleanup() {
+        let (report, mut leader) = oneshot::channel();
+        let (release, finish_cleanup) = oneshot::channel();
+        let mut owner = tokio::spawn(async {
+            let () = finish_cleanup.await.unwrap();
+            Err(io::Error::other("could not confirm shutdown"))
+        });
+        let output_cancel = CancellationToken::new();
+        let observed_at = Instant::now();
+        report
+            .send((ActionLeaderState::Exited, observed_at))
+            .unwrap();
+        let wait = wait_for_reserved_action(&mut leader, &mut owner, &output_cancel);
+        tokio::pin!(wait);
+
+        assert!(timeout(Duration::from_millis(20), &mut wait).await.is_err());
+        release.send(()).unwrap();
+        let (status, report) = wait.await;
+        assert_eq!(
+            status.unwrap_err().to_string(),
+            "could not confirm shutdown"
+        );
+        assert_eq!(report, (ActionLeaderState::Exited, observed_at));
+        assert!(!output_cancel.is_cancelled());
+    }
 
     #[derive(Debug, Default)]
     struct HangingLogTransport {

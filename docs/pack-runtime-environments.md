@@ -167,18 +167,25 @@ An optional installer may report a normal nonzero exit and let setup continue
 after its process tree finishes and its pipes close. Signal termination and
 forced teardown fail setup even when cleanup succeeds.
 
-Legacy setup records a pending marker that survives a process crash, including
-setup in a staging directory. The owner
+Legacy setup records a pending marker that survives a process crash. The owner
 clears the marker after setup completes or after confirmed shutdown and cleanup.
-If setup cannot confirm shutdown, stop all setup processes and remove the
-incomplete directory before clearing its pending marker. For example,
-`demo/python` uses `.legacy-setup/children/demo/children/python/pending`.
+For example, `demo/python` uses
+`.legacy-setup/children/demo/children/python/pending`. A marker containing
+`staged .runtime.<uuid>.tmp` identifies that specific staging directory next to
+`demo/python`. After confirming all setup processes have stopped, remove the
+identified incomplete staging directory. If setup already published `demo/python`,
+verify its ready marker, interpreter and dependency checksum where applicable,
+preserve the verified publication, and clear the pending marker. An empty marker
+can represent in-place setup or an earlier or interrupted marker write. Keep the
+destination fenced until you can determine which files belong to that attempt.
 Legacy actions record individual markers in the neighboring `active` directory.
 The worker clears an action's marker after it confirms process-tree shutdown.
 If an action is abandoned, confirm that the process tree has stopped before
 clearing its marker. A retained action marker blocks overlapping setup and removal.
 During an upgrade or rollback, stop workers using the older layout before
-sharing the runtime root with workers using reservations.
+sharing the runtime root with workers using reservations. Before rolling back to
+workers that lack these reservations, reconcile all pending and active markers
+on the retained runtime root or use a clean runtime root.
 
 ## Runtime-Specific Configuration
 
