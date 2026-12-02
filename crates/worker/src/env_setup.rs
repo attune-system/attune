@@ -459,7 +459,12 @@ pub(crate) async fn prepare_python_test_runtime(
             None
         };
         if (!uses_lock || reader.is_some())
-            && !target_needs_reinstall(&process_runtime, pack_dir, &env_dir)
+            && !target_needs_reinstall(
+                &process_runtime,
+                pack_dir,
+                &env_dir,
+                manifest_checksum.as_deref(),
+            )
             && env_manager
                 .coordinated_environment_ready_for(
                     pack.id,
@@ -1057,10 +1062,13 @@ async fn coordinate_environment_setup(
                 && record.env_path == env_dir.to_string_lossy()
                 && record.manifest_checksum.as_deref() == manifest_checksum
             {
-                env_manager
+                let outdated = env_manager
                     .mark_coordinated_environment_outdated(&record)
                     .await
                     .map_err(|e| e.to_string())?;
+                if !outdated {
+                    continue;
+                }
             }
         }
 
@@ -1086,7 +1094,7 @@ async fn coordinate_environment_setup(
             .await
             .map_err(|error| error.to_string())
             .and_then(|()| {
-                if target_needs_reinstall(process_runtime, pack_dir, env_dir) {
+                if target_needs_reinstall(process_runtime, pack_dir, env_dir, manifest_checksum) {
                     return Err("Runtime setup did not produce a usable environment".into());
                 }
                 mark_coordinated_cache_owner(env_dir, pack_ref)
@@ -1152,15 +1160,17 @@ fn target_is_ready(
     record.status == PackEnvironmentStatus::Ready
         && record.env_path == env_dir.to_string_lossy()
         && record.manifest_checksum.as_deref() == manifest_checksum
-        && !target_needs_reinstall(process_runtime, pack_dir, env_dir)
+        && !target_needs_reinstall(process_runtime, pack_dir, env_dir, manifest_checksum)
 }
 
 fn target_needs_reinstall(
     process_runtime: &ProcessRuntime,
     pack_dir: &Path,
     env_dir: &Path,
+    manifest_checksum: Option<&str>,
 ) -> bool {
     ProcessRuntime::environment_needs_setup(process_runtime.config(), pack_dir, env_dir)
+        || !process_runtime.environment_dependencies_ready(env_dir, manifest_checksum)
 }
 
 fn runtime_environment_path(
@@ -1504,6 +1514,49 @@ fn parse_runtime_filter(val: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    #[test]
+    fn coordinated_readiness_requires_matching_local_dependency_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("pack/python");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::write(destination.join("bin/python"), b"fixture").unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "interpreter": {"binary": "python3"},
+            "environment": {"env_type": "virtualenv", "interpreter_path": "{env_dir}/bin/python"},
+            "dependencies": {"manifest_file": "requirements.txt", "install_command": ["python3"]}
+        }))
+        .unwrap();
+        let runtime = ProcessRuntime::new(
+            "python".into(),
+            config,
+            root.path().into(),
+            root.path().into(),
+        );
+        let checksum = sha256_bytes(b"current dependencies");
+        let stale = sha256_bytes(b"earlier dependencies");
+        let marker = destination.join(".attune_deps_installed");
+        assert!(target_needs_reinstall(
+            &runtime,
+            root.path(),
+            &destination,
+            Some(&checksum)
+        ));
+        std::fs::write(&marker, stale).unwrap();
+        assert!(target_needs_reinstall(
+            &runtime,
+            root.path(),
+            &destination,
+            Some(&checksum)
+        ));
+        std::fs::write(marker, &checksum).unwrap();
+        assert!(!target_needs_reinstall(
+            &runtime,
+            root.path(),
+            &destination,
+            Some(&checksum)
+        ));
+    }
 
     #[tokio::test]
     async fn coordinated_environment_defers_database_takeover_while_destination_is_reserved() {

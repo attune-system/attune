@@ -14,6 +14,8 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
 pub enum SetupProcessExit {
     /// The leader exited, all descendants stopped, and the pipes drained.
     Natural,
+    /// The leader was terminated by a signal and the process tree finished.
+    Signaled,
     /// Normal completion failed, but teardown confirmed shutdown.
     Forced,
     /// Teardown could not confirm shutdown or drain the pipes.
@@ -28,7 +30,7 @@ impl SetupProcessExit {
 
 pub struct SetupProcessTree {
     #[cfg(unix)]
-    group: std::sync::atomic::AtomicU32,
+    group: Option<u32>,
     #[cfg(windows)]
     job: crate::runtime_windows_process::WindowsProcessTree,
 }
@@ -53,7 +55,7 @@ impl SetupProcessTree {
 
         let tree = Self {
             #[cfg(unix)]
-            group: std::sync::atomic::AtomicU32::new(
+            group: Some(
                 child
                     .id()
                     .ok_or_else(|| io::Error::other("No setup process group"))?,
@@ -66,11 +68,11 @@ impl SetupProcessTree {
 
     #[cfg(unix)]
     fn group(&self) -> Option<u32> {
-        let group = self.group.load(std::sync::atomic::Ordering::Acquire);
-        (group > 1 && group <= i32::MAX as u32).then_some(group)
+        self.group
+            .filter(|group| *group > 1 && *group <= i32::MAX as u32)
     }
 
-    pub fn terminate(&self) {
+    fn terminate(&self) {
         #[cfg(unix)]
         if let Some(group) = self.group() {
             unsafe { libc::kill(-(group as i32), libc::SIGKILL) };
@@ -105,11 +107,19 @@ impl SetupProcessTree {
         ))
     }
 
-    async fn stop(&self) -> bool {
+    async fn stop(&mut self) -> bool {
         #[cfg(unix)]
-        return crate::runtime_lifecycle::stop_owned_process_group(self.group())
-            .await
-            .is_ok();
+        {
+            let stopped = crate::runtime_lifecycle::stop_owned_process_group(self.group())
+                .await
+                .is_ok();
+            if stopped {
+                // The pipes may still be open after the owned group stops.
+                // Retire its number before any further await or drop.
+                self.group = None;
+            }
+            stopped
+        }
         #[cfg(windows)]
         return self.job.stop_setup().await.is_ok();
         #[cfg(not(any(unix, windows)))]
@@ -117,16 +127,11 @@ impl SetupProcessTree {
     }
 
     pub async fn collect(
-        &self,
+        &mut self,
         child: &mut Child,
-        cancellation: Option<&CancellationToken>,
+        cancellation: &CancellationToken,
     ) -> (io::Result<Output>, SetupProcessExit) {
-        let cancelled = async {
-            match cancellation {
-                Some(token) => token.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
+        let cancelled = cancellation.cancelled();
         tokio::pin!(cancelled);
 
         let mut stdout = child.stdout.take().expect("setup stdout is piped");
@@ -187,7 +192,11 @@ impl SetupProcessTree {
         };
 
         let exit = if completion.is_ok() {
-            SetupProcessExit::Natural
+            if status.as_ref().is_ok_and(|status| status.code().is_none()) {
+                SetupProcessExit::Signaled
+            } else {
+                SetupProcessExit::Natural
+            }
         } else {
             if status.is_err() {
                 self.terminate();
@@ -211,7 +220,7 @@ impl SetupProcessTree {
         };
         #[cfg(unix)]
         if exit.shutdown_confirmed() {
-            self.group.store(0, std::sync::atomic::Ordering::Release);
+            self.group = None;
         }
         drop(capture);
         // Preserve a known installer exit code even if forced teardown had to

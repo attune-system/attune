@@ -66,6 +66,7 @@ struct PendingEnvironment<'a> {
 }
 
 const LEGACY_SETUP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+const DEPENDENCY_CHECKSUM_MARKER: &str = ".attune_deps_installed";
 
 fn setup_busy(path: &Path) -> RuntimeError {
     RuntimeError::SetupError(format!(
@@ -657,8 +658,10 @@ impl ProcessRuntime {
         }
         validate_environment_path(&self.runtime_envs_dir, env_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-        self.config
-            .dependency_manifest_path(pack_dir)
+        let manifest_checksum = self
+            .config
+            .dependency_manifest_checksum(pack_dir)
+            .await
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
         let content_addressed = content_addressed_environment(env_dir);
         if self.uses_legacy_environment_lock(env_dir) && reservation.is_none() {
@@ -680,8 +683,18 @@ impl ProcessRuntime {
         }
         let marker = env_dir.file_name().unwrap_or_default().to_string_lossy();
         let is_ready = |path: &Path| environment_is_ready(path, cache_key);
-        if is_ready(env_dir) && !Self::environment_needs_setup(&self.config, pack_dir, env_dir) {
-            return Ok(());
+        if is_ready(env_dir) {
+            if !Self::environment_needs_setup(&self.config, pack_dir, env_dir)
+                && self.environment_dependencies_ready(env_dir, manifest_checksum.as_deref())
+            {
+                return Ok(());
+            }
+            // The legacy writer owns the published destination across
+            // retirement and staging. Shared content-addressed trees retain
+            // their immutable publication behavior.
+            if reservation.is_some() {
+                self.retire_owned_environment(env_dir).await?;
+            }
         }
         if env_dir.exists() {
             return Err(RuntimeError::SetupError(format!(
@@ -815,6 +828,28 @@ impl ProcessRuntime {
                 && (!env_dir.is_dir()
                     || configured_environment_interpreter(environment, pack_dir, env_dir)
                         .is_some_and(|path| !path.is_file()))
+        })
+    }
+
+    pub(crate) fn environment_dependencies_ready(
+        &self,
+        env_dir: &Path,
+        manifest_checksum: Option<&str>,
+    ) -> bool {
+        manifest_checksum.is_none_or(|checksum| {
+            self.config
+                .environment
+                .as_ref()
+                .is_none_or(|environment| environment.env_type == "none")
+                || self
+                    .config
+                    .dependencies
+                    .as_ref()
+                    .is_none_or(|dependencies| {
+                        dependencies.install_command.is_empty()
+                            || read_runtime_marker(&env_dir.join(DEPENDENCY_CHECKSUM_MARKER))
+                                .is_ok_and(|stored| stored.trim() == checksum)
+                    })
         })
     }
 
@@ -980,7 +1015,7 @@ impl ProcessRuntime {
         // manifest content. We store a SHA-256 checksum of the manifest file in a
         // marker file inside env_dir. If the checksum matches, we skip the
         // (potentially expensive) install command.
-        let marker_path = env_dir.join(".attune_deps_installed");
+        let marker_path = env_dir.join(DEPENDENCY_CHECKSUM_MARKER);
 
         if let Ok(stored) = read_runtime_marker(&marker_path) {
             if stored.trim() == current_checksum {
@@ -1215,7 +1250,8 @@ impl ProcessRuntime {
         .with_child_environment(self.child_environment.clone());
         if self.child_environment.uses_workload_sandbox() {
             if environment_is_ready(env_dir, cache_key)
-                && !Self::environment_needs_setup(effective_config, pack_dir, env_dir)
+                && (cache_key.is_some()
+                    || !Self::environment_needs_setup(effective_config, pack_dir, env_dir))
             {
                 return Ok(());
             }
@@ -1389,7 +1425,15 @@ impl ProcessRuntime {
             key.write_pack_ref_marker(&env_dir, pack_ref)
                 .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
         }
-        let interpreter = config.resolve_interpreter_with_env(pack_dir, Some(&env_dir));
+        let interpreter_env = if cache_key.is_some()
+            && self.child_environment.uses_workload_sandbox()
+            && Self::environment_needs_setup(config, pack_dir, &env_dir)
+        {
+            None
+        } else {
+            Some(env_dir.as_path())
+        };
+        let interpreter = config.resolve_interpreter_with_env(pack_dir, interpreter_env);
         Ok((Some(env_dir), interpreter, read_lock))
     }
 }
@@ -3893,12 +3937,8 @@ mod tests {
         let manifest = pack_dir.join("requirements.txt");
         std::fs::write(&manifest, "waiting").unwrap();
         let mut config = make_dependency_test_config("grep -qx ready \"$1\"");
-        config.environment = Some(EnvironmentConfig {
-            env_type: "fixture".into(),
-            dir_name: "environment".into(),
-            create_command: vec!["/bin/mkdir".into(), "-p".into(), "{env_dir}/bin".into()],
-            interpreter_path: None,
-        });
+        config.environment =
+            make_atomic_test_config(r#"mkdir -p "$1/bin" && cp /bin/sh "$1/bin/sh""#).environment;
         let environment =
             attune_common::child_process_environment::ChildProcessEnvironment::default()
                 .with_workload_sandbox(
@@ -3922,11 +3962,77 @@ mod tests {
             .ensure_runtime_environment("fixture.run", &pack_dir, &env_dir, &config, None)
             .await
             .unwrap();
-        assert!(env_dir.join("bin").is_dir());
+        let interpreter = env_dir.join("bin/sh");
+        assert!(interpreter.is_file());
         assert_eq!(
             read_runtime_marker(&env_dir.join(READY_MARKER)).unwrap(),
             "environment"
         );
+
+        std::fs::remove_file(&interpreter).unwrap();
+        runtime
+            .ensure_runtime_environment("fixture.run", &pack_dir, &env_dir, &config, None)
+            .await
+            .unwrap();
+        assert!(interpreter.is_file());
+
+        write_runtime_marker(&env_dir.join(DEPENDENCY_CHECKSUM_MARKER), "stale").unwrap();
+        runtime
+            .setup_pack_environment(&pack_dir, &env_dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_runtime_marker(&env_dir.join(DEPENDENCY_CHECKSUM_MARKER)).unwrap(),
+            sha256_bytes(b"ready")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandboxed_keyed_ready_environment_preserves_interpreter_fallback() {
+        let root = TempDir::new().unwrap();
+        let pack_dir = root.path().join("fixture");
+        std::fs::create_dir(&pack_dir).unwrap();
+        let runtime_root = root.path().join("envs");
+        let config = make_atomic_test_config("exit 9");
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config.clone(),
+            root.path().into(),
+            runtime_root.clone(),
+        )
+        .with_child_environment(
+            attune_common::child_process_environment::ChildProcessEnvironment::default()
+                .with_workload_sandbox(
+                    attune_common::workload_sandbox::WorkloadSandbox::Bubblewrap,
+                ),
+        );
+        let release = sha256_bytes(b"fixture");
+        let key = RuntimeCacheKey::new(
+            &release,
+            &sha256_bytes(&[]),
+            "shell",
+            "default",
+            &std::env::var("ATTUNE_WORKER_IMAGE_FORMAT_VERSION")
+                .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+        )
+        .unwrap();
+        let destination = key.path(&runtime_root);
+        std::fs::create_dir_all(&destination).unwrap();
+        key.write_ready_marker(&destination).unwrap();
+        let mut context = ExecutionContext::test_context("fixture.run".into(), None);
+        context
+            .env
+            .insert("ATTUNE_PACK_RELEASE_DIGEST".into(), release);
+
+        let (env, interpreter, _) = runtime
+            .prepare_legacy_execution(&context, &pack_dir, &config, None, None)
+            .await
+            .unwrap();
+        assert_eq!(env.as_deref(), Some(destination.as_path()));
+        assert_eq!(interpreter, Path::new("/bin/sh"));
+        assert!(key.is_ready(&destination));
+        assert!(!destination.join("bin/sh").exists());
     }
 
     #[tokio::test]

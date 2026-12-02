@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 pub const RUNTIME_CACHE_FORMAT_VERSION: &str = "1";
 pub const READY_MARKER: &str = ".attune-runtime-ready";
 pub const PACK_REF_MARKER: &str = ".attune-pack-ref";
+pub const RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_secs(1);
 
 /// Runtime commands can create files in a staging tree. Open metadata without
 /// following links or blocking on a FIFO that a build left behind.

@@ -37,6 +37,7 @@ use attune_common::repositories::{
 };
 use attune_common::runtime_cache::{
     purge_pack_runtime_environments, sha256_bytes, RuntimeCacheKey,
+    RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY,
 };
 use attune_common::runtime_detection::normalize_runtime_name;
 use attune_common::system_alert::{emit_core_alert, SystemAlert};
@@ -3835,11 +3836,6 @@ impl SensorManager {
             }
         }
 
-        self.inner.pack_transport.remove_pack(pack_ref).await?;
-        self.inner
-            .pack_transport
-            .remove_pack_releases(pack_ref, release_digests)
-            .await?;
         let runtime_root = std::path::Path::new(&self.inner.runtime_envs_dir);
         let recorded_paths = runtime_environment_paths
             .iter()
@@ -3853,7 +3849,17 @@ impl SensorManager {
                 Ok(runtime_root.join(relative))
             })
             .collect::<Result<Vec<_>>>()?;
-        purge_pack_runtime_environments(runtime_root, pack_ref, &recorded_paths)?;
+        if let Err(error) = purge_pack_runtime_environments(runtime_root, pack_ref, &recorded_paths)
+        {
+            deletion_tx.rollback().await?;
+            tokio::time::sleep(RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY).await;
+            return Err(error.into());
+        }
+        self.inner.pack_transport.remove_pack(pack_ref).await?;
+        self.inner
+            .pack_transport
+            .remove_pack_releases(pack_ref, release_digests)
+            .await?;
         deletion_tx.commit().await?;
 
         Ok(())

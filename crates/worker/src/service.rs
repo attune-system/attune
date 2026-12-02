@@ -31,7 +31,9 @@ use attune_common::repositories::{
     worker_delivery::WorkerDeliveryRepository,
     FindById, FindByRef, PackInstallRepository, PackRepository, PackTestRepository,
 };
-use attune_common::runtime_cache::purge_pack_runtime_environments;
+use attune_common::runtime_cache::{
+    purge_pack_runtime_environments, RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY,
+};
 use attune_common::runtime_detection::runtime_aliases_match_filter;
 use attune_common::schema::RefValidator;
 use chrono::Utc;
@@ -1279,20 +1281,6 @@ impl WorkerService {
                                     payload.pack_ref,
                                 );
 
-                                // Remove local pack files
-                                pack_transport
-                                    .remove_pack(&payload.pack_ref)
-                                    .await
-                                    .map_err(|error| MqError::Cleanup(error.to_string()))?;
-                                pack_transport
-                                    .remove_pack_releases(
-                                        &payload.pack_ref,
-                                        &payload.release_digests,
-                                    )
-                                    .await
-                                    .map_err(|error| MqError::Cleanup(error.to_string()))?;
-                                info!("Pack '{}' removed locally", payload.pack_ref,);
-
                                 // Clean up runtime environments for this pack
                                 let recorded_paths = payload
                                     .runtime_environment_paths
@@ -1308,18 +1296,42 @@ impl WorkerService {
                                         Ok(runtime_envs_dir.join(relative))
                                     })
                                     .collect::<std::result::Result<Vec<_>, MqError>>()?;
-                                let removed = purge_pack_runtime_environments(
+                                let removed = match purge_pack_runtime_environments(
                                     &runtime_envs_dir,
                                     &payload.pack_ref,
                                     &recorded_paths,
-                                )
-                                .map_err(|error| MqError::Cleanup(error.to_string()))?;
+                                ) {
+                                    Ok(removed) => removed,
+                                    Err(error) => {
+                                        deletion_tx.rollback().await.map_err(|rollback| {
+                                            MqError::Pool(rollback.to_string())
+                                        })?;
+                                        tokio::time::sleep(RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY)
+                                            .await;
+                                        return Err(MqError::Cleanup(error.to_string()));
+                                    }
+                                };
                                 if removed > 0 {
                                     info!(
                                         "Cleaned up runtime environments for pack '{}'",
                                         payload.pack_ref,
                                     );
                                 }
+
+                                // Remove local pack files
+                                pack_transport
+                                    .remove_pack(&payload.pack_ref)
+                                    .await
+                                    .map_err(|error| MqError::Cleanup(error.to_string()))?;
+                                pack_transport
+                                    .remove_pack_releases(
+                                        &payload.pack_ref,
+                                        &payload.release_digests,
+                                    )
+                                    .await
+                                    .map_err(|error| MqError::Cleanup(error.to_string()))?;
+                                info!("Pack '{}' removed locally", payload.pack_ref,);
+
                                 deletion_tx
                                     .commit()
                                     .await

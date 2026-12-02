@@ -1031,14 +1031,12 @@ pub(crate) type SetupProcessCompletion = tokio::sync::oneshot::Receiver<bool>;
 
 struct CancelSetupOnDrop {
     cancelled: CancellationToken,
-    tree: std::sync::Arc<attune_common::runtime_setup_process::SetupProcessTree>,
     armed: bool,
 }
 
 impl Drop for CancelSetupOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.tree.terminate();
             self.cancelled.cancel();
         }
     }
@@ -1050,8 +1048,8 @@ pub(crate) async fn run_command_output_owned(
     command: Command,
     cleanup_receipt: Option<&mut Option<SetupProcessCompletion>>,
 ) -> io::Result<std::process::Output> {
-    let (mut child, tree) = attune_common::runtime_setup_process::SetupProcessTree::spawn(command)?;
-    let tree = std::sync::Arc::new(tree);
+    let (mut child, mut tree) =
+        attune_common::runtime_setup_process::SetupProcessTree::spawn(command)?;
     let (finished, receipt) = tokio::sync::oneshot::channel();
     if let Some(cleanup_receipt) = cleanup_receipt {
         *cleanup_receipt = Some(receipt);
@@ -1059,12 +1057,11 @@ pub(crate) async fn run_command_output_owned(
     let cancelled = CancellationToken::new();
     let mut cancel_on_drop = CancelSetupOnDrop {
         cancelled: cancelled.clone(),
-        tree: tree.clone(),
         armed: true,
     };
 
     let owner = spawn_runtime_task(async move {
-        let (result, exit) = tree.collect(&mut child, Some(&cancelled)).await;
+        let (result, exit) = tree.collect(&mut child, &cancelled).await;
         let _ = finished.send(exit.shutdown_confirmed());
         result
     });

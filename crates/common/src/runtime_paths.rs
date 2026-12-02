@@ -339,31 +339,59 @@ pub(crate) fn lock_legacy_install(
 fn open_setup_lock_file(root: &Path, path: &Path, create: bool) -> Result<std::fs::File> {
     confined_environment_path_exists(root, path)?;
     #[cfg(target_os = "linux")]
-    let lock = {
+    let (lock, created) = {
         use rustix::fs::{openat, Mode, OFlags};
         let (parent, leaf) = open_parent_beneath(root, path, false)?;
-        let mut flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        if create {
-            flags |= OFlags::CREATE;
-        }
-        std::fs::File::from(
-            openat(&parent, leaf, flags, Mode::from_bits_truncate(0o666)).map_err(io_error)?,
-        )
+        let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let open = |new| {
+            let flags = flags
+                | if new {
+                    OFlags::CREATE | OFlags::EXCL
+                } else {
+                    OFlags::empty()
+                };
+            openat(&parent, &leaf, flags, Mode::from_bits_truncate(0o660))
+                .map(std::fs::File::from)
+                .map_err(std::io::Error::from)
+        };
+        open_or_create_setup_lock(create, open)?
     };
     #[cfg(not(target_os = "linux"))]
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(create)
-        .truncate(false)
-        .open(path)
-        .map_err(io_error)?;
+    let (lock, created) = open_or_create_setup_lock(create, |new| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(new)
+            .open(path)
+    })?;
     if !lock.metadata().map_err(io_error)?.is_file() {
         return Err(Error::validation(
             "Runtime setup lock must be a regular file",
         ));
     }
+    #[cfg(unix)]
+    if created {
+        use std::os::unix::fs::PermissionsExt;
+        lock.set_permissions(std::fs::Permissions::from_mode(0o660))
+            .map_err(io_error)?;
+    }
+    #[cfg(not(unix))]
+    let _ = created;
     Ok(lock)
+}
+
+fn open_or_create_setup_lock(
+    create: bool,
+    open: impl Fn(bool) -> std::io::Result<std::fs::File>,
+) -> Result<(std::fs::File, bool)> {
+    if create {
+        match open(true) {
+            Ok(file) => return Ok((file, true)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Ok((open(false).map_err(io_error)?, false))
 }
 
 pub(crate) struct RuntimeEnvironmentLock(std::fs::File);
@@ -380,14 +408,12 @@ impl Drop for RuntimeEnvironmentLock {
 
 /// Holds a shared reservation while a legacy environment is in use.
 pub struct RuntimeEnvironmentReader {
-    _lock: RuntimeEnvironmentLock,
-    _namespace: RuntimeEnvironmentLock,
+    _locks: Vec<RuntimeEnvironmentLock>,
 }
 
 /// Holds an exclusive reservation through setup and through any deferred cleanup.
 pub struct RuntimeEnvironmentWriter {
-    _lock: RuntimeEnvironmentLock,
-    _namespace: RuntimeEnvironmentLock,
+    _locks: Vec<RuntimeEnvironmentLock>,
     root: PathBuf,
     pending: PathBuf,
 }
@@ -408,34 +434,23 @@ pub fn try_write_runtime_environment(
     root: &Path,
     path: &Path,
 ) -> Result<Option<RuntimeEnvironmentWriter>> {
-    let (root, state) = runtime_setup_state(root, path)?;
-    let Some(namespace) = try_lock_runtime_namespace(&root, path, false)? else {
-        return Ok(None);
-    };
-    let pending = state.join("pending");
-    let file = try_environment_lock(&root, &state, true)?;
-    Ok(file.map(|file| RuntimeEnvironmentWriter {
-        _lock: file,
-        _namespace: namespace,
-        root,
-        pending,
-    }))
+    Ok(
+        try_environment_locks(root, path, true)?.map(|(root, state, locks)| {
+            RuntimeEnvironmentWriter {
+                _locks: locks,
+                root,
+                pending: state.join("pending"),
+            }
+        }),
+    )
 }
 
 pub fn try_read_runtime_environment(
     root: &Path,
     path: &Path,
 ) -> Result<Option<RuntimeEnvironmentReader>> {
-    let (root, state) = runtime_setup_state(root, path)?;
-    let Some(namespace) = try_lock_runtime_namespace(&root, path, false)? else {
-        return Ok(None);
-    };
-    Ok(
-        try_environment_lock(&root, &state, false)?.map(|lock| RuntimeEnvironmentReader {
-            _lock: lock,
-            _namespace: namespace,
-        }),
-    )
+    Ok(try_environment_locks(root, path, false)?
+        .map(|(_, _, locks)| RuntimeEnvironmentReader { _locks: locks }))
 }
 
 pub(crate) fn lock_legacy_namespace_for_removal(
@@ -443,40 +458,78 @@ pub(crate) fn lock_legacy_namespace_for_removal(
     pack_ref: &str,
 ) -> Result<RuntimeEnvironmentLock> {
     validate_legacy_pack_namespace(pack_ref)?;
-    try_lock_runtime_namespace(root, &root.join(pack_ref), true)?
-        .ok_or_else(|| Error::InvalidState("Runtime environment namespace is in use".into()))
+    let state = root.join(".legacy-setup/children").join(pack_ref);
+    let lock = try_runtime_lock_file(root, &state.join("namespace.lock"), true)?
+        .ok_or_else(|| Error::InvalidState("Runtime environment namespace is in use".into()))?;
+    require_no_pending_descendants(root, &state)?;
+    Ok(lock)
 }
 
-fn try_lock_runtime_namespace(
+fn try_environment_locks(
     root: &Path,
     path: &Path,
     write: bool,
-) -> Result<Option<RuntimeEnvironmentLock>> {
-    let (root, path) = absolute_paths(root, path)?;
-    let namespace = path
-        .strip_prefix(&root)
-        .ok()
-        .and_then(|relative| relative.components().next())
-        .ok_or_else(|| Error::validation("Runtime environment has no namespace"))?;
-    let lock = root
-        .join(".legacy-setup/children")
-        .join(namespace.as_os_str())
-        .join("namespace.lock");
-    try_runtime_lock_file(&root, &lock, write)
-}
-
-fn runtime_setup_state(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf)> {
+) -> Result<Option<(PathBuf, PathBuf, Vec<RuntimeEnvironmentLock>)>> {
     validate_environment_path(root, path)?;
     let (root, path) = absolute_paths(root, path)?;
-    let relative = path.strip_prefix(&root).map_err(io_error)?;
-    let mut state = root.join(".legacy-setup");
+    let mut parts = path
+        .strip_prefix(&root)
+        .map_err(io_error)?
+        .components()
+        .peekable();
+    let namespace = parts
+        .next()
+        .ok_or_else(|| Error::validation("Runtime environment has no namespace"))?;
+    let mut state = root
+        .join(".legacy-setup/children")
+        .join(namespace.as_os_str());
+    let Some(namespace_lock) = try_runtime_lock_file(&root, &state.join("namespace.lock"), false)?
+    else {
+        return Ok(None);
+    };
+    let mut locks = vec![namespace_lock];
     // Let the filesystem compare names, including case-insensitive spellings of
-    // empty destinations. Keep control files out of the mirrored names.
-    for part in relative.components() {
+    // empty destinations. Hold ancestors shared so exclusive access to a
+    // destination also excludes live descendant reservations.
+    while let Some(part) = parts.next() {
         state.push("children");
         state.push(part.as_os_str());
+        let Some(lock) = try_environment_lock(&root, &state, write && parts.peek().is_none())?
+        else {
+            return Ok(None);
+        };
+        locks.push(lock);
     }
-    Ok((root, state))
+    if write {
+        require_no_pending_descendants(&root, &state)?;
+    }
+    Ok(Some((root, state, locks)))
+}
+
+/// The caller owns the namespace or destination exclusively before scanning.
+fn require_no_pending_descendants(root: &Path, state: &Path) -> Result<()> {
+    let mut remaining = vec![state.join("children")];
+    while let Some(children) = remaining.pop() {
+        if !confined_environment_path_exists(root, &children)? {
+            continue;
+        }
+        for child in std::fs::read_dir(children).map_err(io_error)? {
+            let child = child.map_err(io_error)?;
+            if !child.file_type().map_err(io_error)?.is_dir() {
+                return Err(Error::validation(
+                    "Runtime setup state contains an invalid directory",
+                ));
+            }
+            let state = child.path();
+            if confined_environment_path_exists(root, &state.join("pending"))? {
+                return Err(Error::InvalidState(
+                    "A descendant runtime environment requires confirmed setup cleanup".into(),
+                ));
+            }
+            remaining.push(state.join("children"));
+        }
+    }
+    Ok(())
 }
 
 fn try_environment_lock(
@@ -613,6 +666,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ancestor_removal_respects_live_and_unconfirmed_descendant_setups() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let parent = root.join("example/python");
+        let child = parent.join("extra");
+        std::fs::create_dir_all(&child).unwrap();
+        let writer = try_write_runtime_environment(root, &child)
+            .unwrap()
+            .unwrap();
+        assert!(try_write_runtime_environment(root, &parent)
+            .unwrap()
+            .is_none());
+        writer.mark_pending().unwrap();
+        drop(writer);
+
+        let ancestor = try_write_runtime_environment(root, &parent);
+        assert!(matches!(ancestor, Err(Error::InvalidState(ref message))
+            if message.contains("descendant")));
+        let removal =
+            crate::runtime_cache::stage_pack_runtime_environment_removal(root, "example", &[]);
+        assert!(matches!(removal, Err(Error::InvalidState(ref message))
+            if message.contains("descendant")));
+        assert!(child.is_dir());
+        assert!(
+            try_write_runtime_environment(root, &root.join("example/node"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_lock_files_allow_shared_group_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let _installer = lock_legacy_install(root, "example", true).unwrap().unwrap();
+        let _writer = try_write_runtime_environment(root, &root.join("example/python"))
+            .unwrap()
+            .unwrap();
+        for lock in [
+            ".legacy-install-locks/example",
+            ".legacy-setup/children/example/namespace.lock",
+            ".legacy-setup/children/example/children/python/owner.lock",
+        ] {
+            assert_eq!(
+                std::fs::metadata(root.join(lock))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o660
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn legacy_environment_releases_ownership_with_an_open_descriptor_copy() {
@@ -621,7 +732,7 @@ mod tests {
         let writer = try_write_runtime_environment(root.path(), &path)
             .unwrap()
             .unwrap();
-        let descriptor_copy = writer._lock.0.try_clone().unwrap();
+        let descriptor_copy = writer._locks.last().unwrap().0.try_clone().unwrap();
         drop(writer);
         assert!(try_read_runtime_environment(root.path(), &path)
             .unwrap()

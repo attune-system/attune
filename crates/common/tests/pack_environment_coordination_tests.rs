@@ -716,6 +716,31 @@ done"#,
 
     sqlx::query("UPDATE runtime SET installers = $2 WHERE id = $1")
         .bind(runtime.id)
+        .bind(installers(
+            r#"printf partial > "$1/partial" || exit 19; kill -TERM "$$""#,
+        ))
+        .execute(&*pool)
+        .await
+        .unwrap();
+    let error = install().await.unwrap_err().to_string();
+    assert!(
+        error.contains("optional-fixture") && error.contains("exit code None"),
+        "{error}"
+    );
+    assert_eq!(
+        manager
+            .get_environment(pack.id, runtime.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        PackEnvironmentStatus::Failed
+    );
+    assert!(!destination.exists());
+    assert!(!pack_path.join("next-started").exists());
+
+    sqlx::query("UPDATE runtime SET installers = $2 WHERE id = $1")
+        .bind(runtime.id)
         .bind(installers("exit 17"))
         .execute(&*pool)
         .await

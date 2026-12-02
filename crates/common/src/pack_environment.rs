@@ -30,6 +30,7 @@ use tracing::{debug, error, info, warn};
 
 const LEGACY_INSTALL_LEASE_SECS: i64 = 120;
 const LEGACY_INSTALL_RENEW_INTERVAL: Duration = Duration::from_secs(30);
+const LEGACY_INSTALLER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Status of a pack environment
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Type)]
@@ -1139,7 +1140,7 @@ impl PackEnvironmentManager {
             cmd.env("ATTUNE_INSTALLER_DIR", directory);
         }
 
-        let output = collect_installer_output(cmd, process_exit)
+        let output = collect_installer_output(cmd, process_exit, LEGACY_INSTALLER_TIMEOUT)
             .await
             .map_err(|e| {
                 Error::Internal(format!(
@@ -1460,10 +1461,26 @@ struct LegacyInstallProgress {
 async fn collect_installer_output(
     command: Command,
     process_exit: &mut Option<SetupProcessExit>,
+    budget: Duration,
 ) -> std::io::Result<Output> {
-    let (mut child, tree) = SetupProcessTree::spawn(command.into())?;
+    let (mut child, mut tree) = SetupProcessTree::spawn(command.into())?;
     *process_exit = Some(SetupProcessExit::Unconfirmed);
-    let (result, exit) = tree.collect(&mut child, None).await;
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let collect = tree.collect(&mut child, &cancellation);
+    tokio::pin!(collect);
+    let (result, exit) = tokio::select! {
+        biased;
+        result = &mut collect => result,
+        () = tokio::time::sleep(budget) => {
+            cancellation.cancel();
+            let (_, exit) = collect.await;
+            let error = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Installer exceeded its {budget:?} execution budget"),
+            );
+            (Err(error), exit)
+        }
+    };
     *process_exit = Some(exit);
     result
 }
@@ -1654,6 +1671,22 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_installer_deadline_collects_confirmed_process_shutdown() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let mut exit = None;
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            collect_installer_output(command, &mut exit, Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(exit, Some(SetupProcessExit::Forced));
+    }
 
     #[cfg(windows)]
     #[test]
