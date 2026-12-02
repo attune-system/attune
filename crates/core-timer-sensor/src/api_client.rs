@@ -442,6 +442,10 @@ impl ApiClient {
                 .headers()
                 .contains_key("x-attune-sensor-rule-delivery-exhausted")
             {
+                warn!(
+                    trigger_ref,
+                    "Sensor rule delivery budget exhausted. Restart the sensor to reconcile its rules"
+                );
                 anyhow::bail!(
                     "Active rules for trigger {} exceed this sensor generation's delivery budget. Restart the sensor before reconciling its rules",
                     trigger_ref
