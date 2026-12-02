@@ -158,6 +158,8 @@ through commit or rollback. Active setup and actions in that namespace hold
 shared reservations, so removal returns an error while either operation is
 using the tree. Setup succeeds only after the installer exits successfully,
 its process tree finishes naturally, and its output pipes close.
+An optional installer may report a normal nonzero exit and let setup continue.
+Forced teardown fails setup even if the process tree shuts down and cleanup succeeds.
 
 In-place setup records a pending marker that survives a process crash. The owner
 clears the marker after setup completes or after confirmed shutdown and cleanup.

@@ -623,3 +623,106 @@ async fn legacy_install_returns_the_original_error_if_status_storage_fails() {
         "{error}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn optional_legacy_installer_failure_is_fatal_after_forced_teardown() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let (pool, temp, pack, runtime, _, _, _) = setup_runtime_fixture().await;
+    let pack_path = temp.path();
+    let runtime_root = pack_path.join("envs");
+    let destination = runtime_root.join(&pack.r#ref).join("python");
+    let manager = PackEnvironmentManager::with_base_path(pool.clone(), runtime_root);
+    let installers = |script: &str| {
+        json!({
+            "installers": [{
+                "name": "optional-fixture",
+                "command": "sh",
+                "args": ["-c", script, "fixture", "{env_path}", "{pack_path}"],
+                "optional": true,
+                "order": 1
+            }, {
+                "name": "following-installer",
+                "command": "sh",
+                "args": ["-c", r#"printf ready > "$1/next-started""#, "fixture", "{pack_path}"],
+                "order": 2
+            }]
+        })
+    };
+    sqlx::query("UPDATE runtime SET installers = $2 WHERE id = $1")
+        .bind(runtime.id)
+        .bind(installers(
+            r#"printf partial > "$1/partial" && printf '%s\n' "$$" > "$2/setup-pid" || exit 19
+polls=0
+while [ ! -f "$2/release" ]; do
+    polls=$((polls + 1))
+    [ "$polls" -lt 200 ] || exit 20
+    sleep 0.05
+done"#,
+        ))
+        .execute(&*pool)
+        .await
+        .unwrap();
+
+    let install =
+        || manager.ensure_environment(pack.id, &pack.r#ref, runtime.id, &runtime.r#ref, pack_path);
+    let hold_setup_group_open = async {
+        let group = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(value) = std::fs::read_to_string(pack_path.join("setup-pid")) {
+                    if let Ok(group) = value.trim().parse::<i32>() {
+                        break group;
+                    }
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+
+        // Keep the group alive after its leader exits. The test owns this
+        // direct child and reaps it even on systems without an orphan reaper.
+        let mut member = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(group)
+            .kill_on_drop(true)
+            .spawn()?;
+        std::fs::write(pack_path.join("release"), b"")?;
+        timeout(Duration::from_secs(5), member.wait())
+            .await
+            .map_err(std::io::Error::other)?
+    };
+    let (result, member_status) = tokio::join!(install(), hold_setup_group_open);
+    assert_eq!(member_status.unwrap().signal(), Some(libc::SIGKILL));
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("optional-fixture") && error.contains("process-tree teardown"),
+        "{error}"
+    );
+    assert_eq!(
+        manager
+            .get_environment(pack.id, runtime.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        PackEnvironmentStatus::Failed
+    );
+    assert!(!destination.exists(), "confirmed shutdown permits removal");
+    assert!(!pack_path.join("next-started").exists());
+
+    sqlx::query("UPDATE runtime SET installers = $2 WHERE id = $1")
+        .bind(runtime.id)
+        .bind(installers("exit 17"))
+        .execute(&*pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        install().await.unwrap().status,
+        PackEnvironmentStatus::Ready
+    );
+    assert!(pack_path.join("next-started").is_file());
+}

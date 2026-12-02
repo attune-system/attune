@@ -10,6 +10,22 @@ use tokio_util::sync::CancellationToken;
 
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupProcessExit {
+    /// The leader exited, all descendants stopped, and the pipes drained.
+    Natural,
+    /// Normal completion failed, but teardown confirmed shutdown.
+    Forced,
+    /// Teardown could not confirm shutdown or drain the pipes.
+    Unconfirmed,
+}
+
+impl SetupProcessExit {
+    pub fn shutdown_confirmed(self) -> bool {
+        self != Self::Unconfirmed
+    }
+}
+
 pub struct SetupProcessTree {
     #[cfg(unix)]
     group: std::sync::atomic::AtomicU32,
@@ -104,7 +120,7 @@ impl SetupProcessTree {
         &self,
         child: &mut Child,
         cancellation: Option<&CancellationToken>,
-    ) -> (io::Result<Output>, bool) {
+    ) -> (io::Result<Output>, SetupProcessExit) {
         let cancelled = async {
             match cancellation {
                 Some(token) => token.cancelled().await,
@@ -170,8 +186,8 @@ impl SetupProcessTree {
             Err(io::Error::other("Setup leader did not complete"))
         };
 
-        let stopped = if completion.is_ok() {
-            true
+        let exit = if completion.is_ok() {
+            SetupProcessExit::Natural
         } else {
             if status.is_err() {
                 self.terminate();
@@ -187,10 +203,14 @@ impl SetupProcessTree {
                     .await
                     .is_ok_and(|result| result.is_ok());
             }
-            stopped && reaped && drained
+            if stopped && reaped && drained {
+                SetupProcessExit::Forced
+            } else {
+                SetupProcessExit::Unconfirmed
+            }
         };
         #[cfg(unix)]
-        if stopped {
+        if exit.shutdown_confirmed() {
             self.group.store(0, std::sync::atomic::Ordering::Release);
         }
         drop(capture);
@@ -206,7 +226,7 @@ impl SetupProcessTree {
                 stderr: err,
             })
         });
-        (result, stopped)
+        (result, exit)
     }
 }
 

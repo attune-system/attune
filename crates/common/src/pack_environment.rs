@@ -18,6 +18,7 @@ use crate::runtime_paths::{
     try_write_runtime_environment, validate_environment_path, RuntimeEnvironmentLock,
     RuntimeEnvironmentWriter,
 };
+use crate::runtime_setup_process::{SetupProcessExit, SetupProcessTree};
 use regex::Regex;
 use serde_json::Value as JsonValue;
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction, Type};
@@ -308,12 +309,12 @@ impl PackEnvironmentManager {
             let result = locks.1.mark_pending().and_then(|()| {
                 let mut progress = LegacyInstallProgress {
                     destination_touched: false,
-                    shutdown_confirmed: true,
+                    process_exit: None,
                 };
                 let installed = runtime_handle.block_on(installer.install_environment(
                     &pack_env, &runtime, &pack_path, &mut log, &mut progress,
                 ));
-                if !progress.shutdown_confirmed {
+                if progress.process_exit == Some(SetupProcessExit::Unconfirmed) {
                     warn!(path = %env_path.display(), "Retained legacy environment pending confirmed installer shutdown");
                     return installed;
                 }
@@ -840,12 +841,7 @@ impl PackEnvironmentManager {
             }
 
             match self
-                .execute_installer_action(
-                    &action,
-                    pack_path,
-                    env_path,
-                    &mut progress.shutdown_confirmed,
-                )
+                .execute_installer_action(&action, pack_path, env_path, &mut progress.process_exit)
                 .await
             {
                 Ok(output) => {
@@ -858,7 +854,11 @@ impl PackEnvironmentManager {
                     error!("{}", error_msg);
                     install_log.push_str(&format!("\nERROR: {}\n", error_msg));
 
-                    if !action.optional || !progress.shutdown_confirmed {
+                    if !action.optional
+                        || progress
+                            .process_exit
+                            .is_some_and(|exit| exit != SetupProcessExit::Natural)
+                    {
                         return Err(Error::Internal(error_msg));
                     } else {
                         warn!("Optional installer '{}' failed, continuing", action.name);
@@ -1028,8 +1028,9 @@ impl PackEnvironmentManager {
         action: &InstallerAction,
         pack_path: &Path,
         env_path: &Path,
-        shutdown_confirmed: &mut bool,
+        process_exit: &mut Option<SetupProcessExit>,
     ) -> Result<String> {
+        *process_exit = None;
         log_installer_execution(action);
 
         let environment = crate::child_process_environment::ChildProcessEnvironment::default();
@@ -1138,7 +1139,7 @@ impl PackEnvironmentManager {
             cmd.env("ATTUNE_INSTALLER_DIR", directory);
         }
 
-        let output = collect_installer_output(cmd, shutdown_confirmed)
+        let output = collect_installer_output(cmd, process_exit)
             .await
             .map_err(|e| {
                 Error::Internal(format!(
@@ -1157,12 +1158,6 @@ impl PackEnvironmentManager {
                 output.status.code(),
                 combined
             )));
-        }
-
-        if !*shutdown_confirmed {
-            return Err(Error::Internal(
-                "Installer process shutdown could not be confirmed".into(),
-            ));
         }
 
         Ok(combined)
@@ -1459,17 +1454,17 @@ impl PackEnvironmentManager {
 
 struct LegacyInstallProgress {
     destination_touched: bool,
-    shutdown_confirmed: bool,
+    process_exit: Option<SetupProcessExit>,
 }
 
 async fn collect_installer_output(
     command: Command,
-    shutdown_confirmed: &mut bool,
+    process_exit: &mut Option<SetupProcessExit>,
 ) -> std::io::Result<Output> {
-    let (mut child, tree) = crate::runtime_setup_process::SetupProcessTree::spawn(command.into())?;
-    *shutdown_confirmed = false;
-    let (result, stopped) = tree.collect(&mut child, None).await;
-    *shutdown_confirmed = stopped;
+    let (mut child, tree) = SetupProcessTree::spawn(command.into())?;
+    *process_exit = Some(SetupProcessExit::Unconfirmed);
+    let (result, exit) = tree.collect(&mut child, None).await;
+    *process_exit = Some(exit);
     result
 }
 
@@ -1725,9 +1720,9 @@ printf '%s' "$name"
             optional: false,
             condition: None,
         };
-        let mut shutdown_confirmed = true;
+        let mut process_exit = None;
         let output = manager
-            .execute_installer_action(&action, &pack, &environment, &mut shutdown_confirmed)
+            .execute_installer_action(&action, &pack, &environment, &mut process_exit)
             .await
             .unwrap();
         assert!(output.contains("checked workspace"));
@@ -1735,7 +1730,7 @@ printf '%s' "$name"
         action.command = "installer".into();
         action.env.insert("PATH".into(), pack.display().to_string());
         let output = manager
-            .execute_installer_action(&action, &pack, &environment, &mut shutdown_confirmed)
+            .execute_installer_action(&action, &pack, &environment, &mut process_exit)
             .await
             .unwrap();
         assert!(output.contains("checked workspace"));
@@ -1747,7 +1742,7 @@ printf '%s' "$name"
             .env
             .insert("PATH".into(), outside.display().to_string());
         assert!(manager
-            .execute_installer_action(&action, &pack, &environment, &mut shutdown_confirmed)
+            .execute_installer_action(&action, &pack, &environment, &mut process_exit)
             .await
             .is_err());
     }

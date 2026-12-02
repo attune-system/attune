@@ -1064,8 +1064,8 @@ pub(crate) async fn run_command_output_owned(
     };
 
     let owner = spawn_runtime_task(async move {
-        let (result, stopped) = tree.collect(&mut child, Some(&cancelled)).await;
-        let _ = finished.send(stopped);
+        let (result, exit) = tree.collect(&mut child, Some(&cancelled)).await;
+        let _ = finished.send(exit.shutdown_confirmed());
         result
     });
     let result = owner.await.map_err(io::Error::other);
