@@ -219,7 +219,7 @@ export class DashboardsService {
     });
   }
   /**
-   * @returns any Execution created and queued
+   * @returns any Execution created
    * @throws ApiError
    */
   public static executeDashboardLauncher({

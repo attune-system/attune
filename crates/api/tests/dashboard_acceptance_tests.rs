@@ -1,6 +1,6 @@
 use attune_api::authz::AuthorizationService;
 use attune_common::models::{
-    ActionReferenceVisibility, DashboardScopeType, DashboardVisibility, WorkQueueBatchMode,
+    ActionReferenceVisibility, DashboardScopeType, DashboardVisibility, Pack, WorkQueueBatchMode,
     WorkQueueDispatchStatus, WorkQueueItemStatus, WorkQueueUpdateStrategy,
 };
 use attune_common::repositories::dashboard::{
@@ -399,6 +399,15 @@ async fn register_user_with_grants(
     login_prefix: &str,
     grants: Value,
 ) -> Result<String> {
+    register_user_with_scoped_grants(ctx, login_prefix, grants, None).await
+}
+
+async fn register_user_with_scoped_grants(
+    ctx: &TestContext,
+    login_prefix: &str,
+    grants: Value,
+    pack: Option<&Pack>,
+) -> Result<String> {
     let login = format!("{}_{}", login_prefix, uuid::Uuid::new_v4().simple());
     let response = ctx
         .post(
@@ -428,9 +437,13 @@ async fn register_user_with_grants(
     let permset = PermissionSetRepository::create(
         &ctx.pool,
         CreatePermissionSetInput {
-            r#ref: format!("test.dashboard_{}", uuid::Uuid::new_v4().simple()),
-            pack: None,
-            pack_ref: None,
+            r#ref: format!(
+                "{}.dashboard_{}",
+                pack.map_or("test", |pack| &pack.r#ref),
+                uuid::Uuid::new_v4().simple()
+            ),
+            pack: pack.map(|pack| pack.id),
+            pack_ref: pack.map(|pack| pack.r#ref.clone()),
             label: Some("Dashboard test grants".to_string()),
             description: None,
             grants,
@@ -2480,7 +2493,10 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
     let reader = register_user_with_grants(
         &ctx,
         "launcher_reader",
-        json!([{"resource": "dashboards", "actions": ["read"]}]),
+        json!([
+            {"resource": "dashboards", "actions": ["read", "update"]},
+            {"resource": "queue_items", "actions": ["read"]}
+        ]),
     )
     .await?;
 
@@ -2642,6 +2658,58 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
         })
     );
 
+    let managed_dashboard = DashboardRepository::create(
+        &ctx.pool,
+        CreateDashboardInput {
+            r#ref: "launcher_test.managed".into(),
+            scope_type: DashboardScopeType::Pack,
+            scope_ref: pack.r#ref.clone(),
+            pack: Some(pack.id),
+            owner_identity: None,
+            visibility: DashboardVisibility::Public,
+            is_adhoc: false,
+            label: "Managed launchers".into(),
+            description: None,
+            enabled: true,
+            is_default_home: false,
+            spec_version: 1,
+            spec: spec.clone(),
+            tags: vec![],
+            created_by: None,
+        },
+    )
+    .await?;
+    let pack_reader = register_user_with_scoped_grants(
+        &ctx,
+        "launcher_pack_reader",
+        json!([
+            {"resource": "dashboards", "actions": ["read"], "scope": "pack"},
+            {"resource": "actions", "actions": ["execute"], "scope": "pack", "constraints": {"refs": [action_ref]}}
+        ]),
+        Some(&pack),
+    )
+    .await?;
+    let managed_path = "/api/v1/dashboards/launcher_test.managed";
+    let response = ctx.get(managed_path, Some(&pack_reader)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = ctx
+        .post(
+            &format!("{managed_path}/cards/refresh/execute"),
+            json!({
+                "dashboard_id": managed_dashboard.id,
+                "expected_revision": managed_dashboard.revision,
+                "parameters": {}
+            }),
+            Some(&pack_reader),
+        )
+        .await?;
+    let status = response.status();
+    assert_eq!(status, StatusCode::CREATED, "{}", response.text().await?);
+    let denied = ctx
+        .post(&execute_path, launch(json!({})), Some(&pack_reader))
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
     let mut updated_spec = spec;
     updated_spec["cards"][1]["launcher"]["inputs"]["sandbox_name"]["value"] = json!("qa2");
     let updated = ctx
@@ -2662,18 +2730,60 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
         &ctx.pool,
         action.id,
         UpdateActionInput {
-            enabled: Some(false),
+            reference_visibility: Some(ActionReferenceVisibility::Private),
             ..Default::default()
         },
     )
     .await?;
+    let mut report_edit = updated["data"]["spec"].clone();
+    report_edit["cards"][0]["title"] = json!("Renamed report");
+    let preview = ctx
+        .post(
+            "/api/v1/dashboards/preview",
+            json!({
+                "dashboard": create(&report_edit),
+                "data_request": {"card_ids": ["queue_card"]}
+            }),
+            Some(&reader),
+        )
+        .await?;
+    let status = preview.status();
+    let preview: Value = preview.json().await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["sources"][0]["source_id"], "queue_source");
+    let report_update = ctx
+        .put(
+            dashboard_path,
+            json!({"expected_revision": updated["data"]["revision"], "spec": report_edit}),
+            Some(&reader),
+        )
+        .await?;
+    let status = report_update.status();
+    let report_update: Value = report_update.json().await?;
+    assert_eq!(status, StatusCode::OK, "{report_update}");
+    assert_eq!(
+        report_update["data"]["spec"]["cards"][0]["title"],
+        "Renamed report"
+    );
+
+    let mut launcher_edit = report_edit;
+    launcher_edit["cards"][1]["launcher"]["inputs"]["sandbox_name"]["value"] = json!("qa3");
+    let rejected = ctx
+        .put(
+            dashboard_path,
+            json!({"expected_revision": report_update["data"]["revision"], "spec": launcher_edit}),
+            Some(&reader),
+        )
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
     let disabled = ctx
         .put(
             dashboard_path,
             json!({
-                "expected_revision": updated["data"]["revision"],
+                "expected_revision": report_update["data"]["revision"],
                 "enabled": false,
-                "spec": updated["data"]["spec"]
+                "spec": report_update["data"]["spec"]
             }),
             Some(&author),
         )
@@ -2688,7 +2798,7 @@ async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority(
             Some(&author),
         )
         .await?;
-    assert!(!reenable.status().is_success());
+    assert_eq!(reenable.status(), StatusCode::UNPROCESSABLE_ENTITY);
     ctx.cleanup().await?;
     Ok(())
 }

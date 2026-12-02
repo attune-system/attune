@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use validator::Validate;
 
 use attune_common::{
-    dashboard_spec::{dashboard_launchers, validate_dashboard_spec, DashboardLauncher},
+    dashboard_spec::{validate_dashboard_spec, DashboardLauncher},
     models::{
         Action, Dashboard, DashboardScopeType, DashboardVisibility, ExecutionStatus, OwnerType,
         SensorProcessStatus, WorkerRole, WorkerStatus,
@@ -740,7 +740,7 @@ pub async fn create_dashboard(
     let shape = normalize_create_dashboard_request(&user, request)?;
     authorize_dashboard_create(&state, &user, &shape).await?;
 
-    let mut tx = begin_dashboard_authoring(&state, &user, &shape.spec).await?;
+    let mut tx = begin_dashboard_authoring(&state, &user, &shape.spec, None).await?;
     ensure_dashboard_scope_available(
         &mut *tx,
         &shape.r#ref,
@@ -861,18 +861,20 @@ pub async fn update_dashboard(
         ));
     }
 
-    let disabling_without_launcher_changes = dashboard.enabled
-        && !shape.enabled
+    // A report or metadata edit can keep saved launchers without requiring access
+    // to their actions. Re-enabling or changing access revalidates all launchers.
+    let can_keep_launchers = (dashboard.enabled || !shape.enabled)
         && dashboard.visibility == shape.visibility
         && dashboard.owner_identity == shape.owner_identity
         && dashboard.scope_type == shape.scope_type
-        && dashboard.scope_ref == shape.scope_ref
-        && launcher_definitions(&dashboard.spec) == launcher_definitions(&shape.spec);
-    let mut tx = if disabling_without_launcher_changes {
-        state.db.begin().await?
-    } else {
-        begin_dashboard_authoring(&state, &user, &shape.spec).await?
-    };
+        && dashboard.scope_ref == shape.scope_ref;
+    let mut tx = begin_dashboard_authoring(
+        &state,
+        &user,
+        &shape.spec,
+        can_keep_launchers.then_some(&dashboard.spec),
+    )
+    .await?;
     ensure_dashboard_scope_available(
         &mut *tx,
         &shape.r#ref,
@@ -984,7 +986,7 @@ pub async fn clone_dashboard(
     let shape = normalize_clone_dashboard_request(&user, &source, request)?;
     authorize_dashboard_create(&state, &user, &shape).await?;
 
-    let mut tx = begin_dashboard_authoring(&state, &user, &shape.spec).await?;
+    let mut tx = begin_dashboard_authoring(&state, &user, &shape.spec, None).await?;
     ensure_dashboard_scope_available(
         &mut *tx,
         &shape.r#ref,
@@ -1054,12 +1056,6 @@ pub async fn preview_dashboard(
 
     let shape = normalize_create_dashboard_request(&user, request.dashboard)?;
     authorize_dashboard_preview(&state, &user, &shape).await?;
-    if dashboard_launchers(&shape.spec).next().is_some() {
-        begin_dashboard_authoring(&state, &user, &shape.spec)
-            .await?
-            .commit()
-            .await?;
-    }
 
     let now = Utc::now();
     let preview_dashboard = Dashboard {
@@ -1160,8 +1156,22 @@ async fn begin_dashboard_authoring(
     state: &Arc<AppState>,
     user: &AuthenticatedUser,
     spec: &JsonValue,
+    previous_spec: Option<&JsonValue>,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, ApiError> {
-    let launchers = dashboard_launchers(spec)
+    let saved_launchers = previous_spec.map(launcher_definitions).unwrap_or_default();
+    let launchers = spec
+        .get("cards")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|card| {
+            let saved = card
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .and_then(|id| saved_launchers.get(id).copied());
+            saved.is_none_or(|saved| card.get("launcher") != Some(saved))
+        })
+        .filter_map(|card| DashboardLauncher::from_card(card).transpose())
         .collect::<Result<Vec<_>, _>>()
         .map_err(ApiError::UnprocessableEntity)?;
     if launchers.is_empty() {
@@ -1252,7 +1262,7 @@ pub async fn get_dashboard_launcher_schema(
     params(("ref" = String, Path, description = "Dashboard reference"), ("card_id" = String, Path, description = "Launcher card ID")),
     request_body = DashboardLaunchRequest,
     responses(
-        (status = 201, description = "Execution created and queued", body = inline(ApiResponse<ExecutionResponse>)),
+        (status = 201, description = "Execution created", body = inline(ApiResponse<ExecutionResponse>)),
         (status = 400, description = "Invalid execution parameters or launcher override"),
         (status = 403, description = "Caller cannot access the dashboard or execute the action"),
         (status = 404, description = "Dashboard or launcher not found"),
@@ -4948,30 +4958,9 @@ async fn authorize_dashboard_access(
     user: &AuthenticatedUser,
     dashboard: &Dashboard,
 ) -> Result<(), ApiError> {
-    let identity_id = user
-        .identity_id()
+    user.identity_id()
         .map_err(|_| ApiError::Unauthorized("Invalid user identity".to_string()))?;
-
-    let mut context = AuthorizationContext::new(identity_id);
-    context.target_id = Some(dashboard.id);
-    context.target_ref = Some(dashboard.r#ref.clone());
-    context.pack_ref = dashboard
-        .r#ref
-        .split_once('.')
-        .map(|(pack_ref, _)| pack_ref.to_string());
-    context.owner_identity_id = dashboard.owner_identity;
-
-    state
-        .authorization_service()
-        .authorize(
-            user,
-            AuthorizationCheck {
-                resource: Resource::Dashboards,
-                action: RbacAction::Read,
-                context,
-            },
-        )
-        .await
+    authorize_dashboard_action(state, user, RbacAction::Read, dashboard).await
 }
 
 fn index_dashboard_spec(spec: &JsonValue) -> Result<DashboardSpecIndex, ApiError> {

@@ -114,7 +114,22 @@ those values using normal execution input protection.
 Launches use the saved dashboard revision and the caller's normal action
 execution permissions. The server supplies the fixed values and rejects override
 attempts. When a dashboard revision changes, reload it before launching. The
-editor's preview renders the card with execution disabled.
+editor's preview renders the card with execution disabled. Report previews and
+edits can proceed when an unchanged launcher's action is unavailable. Saving a
+new or changed launcher, re-enabling a dashboard, or changing its visibility
+or access scope validates the affected launcher configurations.
+
+Execution admission is recorded before the API publishes the queue request. If
+publication returns an error, check execution history before retrying the launch.
+Submitting the same dashboard revision again creates a new execution.
+
+When removing an action from a pack, remove or retarget any launcher in that
+pack that still references it, or remove its dashboard from the pack. This
+applies to disabled dashboards too.
+
+Upgrade all API instances before saving launcher cards. To downgrade to an API
+version that predates launchers, remove the launcher cards from saved dashboard
+specs first so report data requests on those dashboards still work.
 
 An action launcher replaces the report card's `source` and `visualization`
 fields with `launcher`. For example, with an installed
