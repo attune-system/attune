@@ -5,12 +5,24 @@ CREATE TABLE work_queue_manual_dispatch (
     through_item BIGINT NOT NULL
 );
 
-CREATE FUNCTION cancel_work_queue_manual_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Existing queue writers can invalidate requests using their queue privileges.
+CREATE FUNCTION cancel_work_queue_manual_dispatch() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER AS $$
 BEGIN
     DELETE FROM work_queue_manual_dispatch WHERE queue = NEW.id;
     RETURN NEW;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION cancel_work_queue_manual_dispatch() FROM PUBLIC;
+DO $trust$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION cancel_work_queue_manual_dispatch() SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema()
+    );
+END
+$trust$;
 
 CREATE TRIGGER cancel_work_queue_manual_dispatch
     AFTER UPDATE OF enabled, enabled_override, retired_at, omission_disabled, pack, management_origin

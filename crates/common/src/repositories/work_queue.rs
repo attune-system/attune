@@ -208,6 +208,22 @@ impl List for WorkQueueRepository {
 }
 
 impl WorkQueueRepository {
+    /// Manual stepping is an optional capability for restricted service logins.
+    pub async fn manual_dispatch_access(
+        connection: &mut PgConnection,
+        privileges: &[&str],
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(bool_and(has_table_privilege(
+                 to_regclass('work_queue_manual_dispatch'), privilege
+             )), FALSE)
+             FROM unnest($1::TEXT[]) AS required(privilege)",
+        )
+        .bind(privileges)
+        .fetch_one(connection)
+        .await?)
+    }
+
     /// The caller holds the queue row lock through the request.
     pub async fn request_manual_dispatch(
         connection: &mut PgConnection,
@@ -244,12 +260,16 @@ impl WorkQueueRepository {
         after_queue: Id,
         limit: u32,
     ) -> Result<Vec<Id>> {
+        let mut connection = pool.acquire().await?;
+        if !Self::manual_dispatch_access(&mut connection, &["SELECT", "DELETE"]).await? {
+            return Ok(Vec::new());
+        }
         Ok(sqlx::query_scalar(
             "SELECT queue FROM work_queue_manual_dispatch WHERE queue > $1 ORDER BY queue LIMIT $2",
         )
         .bind(after_queue)
         .bind(i64::from(limit))
-        .fetch_all(pool)
+        .fetch_all(&mut *connection)
         .await?)
     }
 

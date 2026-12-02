@@ -230,12 +230,16 @@ pub async fn get_queue(
         .ok_or_else(|| ApiError::NotFound(format!("Work queue '{}' not found", queue_ref)))?;
     if recorded::active(&user)? {
         let mut tx = state.db.begin().await?;
-        recorded::fence(&mut tx, &user, &queue, None, false, RbacAction::Read).await?;
+        let effect_fence =
+            recorded::fence(&mut tx, &user, &queue, None, false, RbacAction::Read).await?;
         let queue = WorkQueueRepository::find_by_id_for_share(&mut tx, queue.id)
             .await?
             .ok_or_else(|| ApiError::NotFound("Queue unavailable".into()))?;
         let mut response = recorded::queue_response(queue);
         populate_manual_dispatch_status(&mut tx, &mut response).await?;
+        if let Some(fence) = effect_fence {
+            fence.ensure_fresh_on(&mut tx).await?;
+        }
         return Ok((StatusCode::OK, Json(ApiResponse::new(response))));
     }
 
@@ -641,15 +645,15 @@ pub async fn update_queue(
         attune_common::repositories::managed_component_readmission::ManagedComponentReadmission::queue(&mut transaction, queue.id, editor).await?
             .ok_or_else(|| ApiError::Conflict("Managed queue admission is unavailable".into()))?;
     }
-    if let Some(fence) = effect_fence {
-        fence.ensure_fresh_on(&mut transaction).await?;
-    }
     let mut response = if recorded::active(&user)? {
         recorded::queue_response(queue)
     } else {
         WorkQueueResponse::from(queue)
     };
     populate_manual_dispatch_status(&mut transaction, &mut response).await?;
+    if let Some(fence) = effect_fence {
+        fence.ensure_fresh_on(&mut transaction).await?;
+    }
     transaction.commit().await?;
 
     Ok((
@@ -699,6 +703,11 @@ pub async fn step_queue(
             "Disable processing before stepping this queue".into(),
         ));
     }
+    if !WorkQueueRepository::manual_dispatch_access(&mut tx, &["SELECT", "INSERT"]).await? {
+        return Err(ApiError::Conflict(
+            "Manual dispatch is unavailable for this API database login".into(),
+        ));
+    }
     let Some(through_item) =
         WorkQueueItemRepository::latest_ready_item_id(&mut tx, queue.id).await?
     else {
@@ -724,6 +733,9 @@ async fn populate_manual_dispatch_status(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     response: &mut WorkQueueResponse,
 ) -> ApiResult<()> {
+    if response.enabled || !WorkQueueRepository::manual_dispatch_access(tx, &["SELECT"]).await? {
+        return Ok(());
+    }
     response.manual_dispatch_pending =
         WorkQueueRepository::manual_dispatch_item_limit(&mut **tx, response.id)
             .await?

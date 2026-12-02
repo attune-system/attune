@@ -231,7 +231,6 @@ impl RecordedConsumerObservations {
                       ('execution_key_read_origin', ARRAY['SELECT','INSERT'], FALSE),
                       ('key', ARRAY['SELECT','INSERT','UPDATE','DELETE'], TRUE),
                       ('work_queue', ARRAY['SELECT'], TRUE),
-                      ('work_queue_manual_dispatch', ARRAY['SELECT','INSERT','DELETE'], FALSE),
                       ('work_queue_item', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('work_queue_item_runtime_admission', ARRAY['SELECT','INSERT'], TRUE),
                       ('work_queue_item_configuration_input', ARRAY['SELECT','INSERT'], TRUE),
@@ -303,7 +302,6 @@ impl RecordedConsumerObservations {
                       ('workflow_log_outbox', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('workflow_task_wait', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('work_queue', ARRAY['SELECT'], TRUE),
-                      ('work_queue_manual_dispatch', ARRAY['SELECT','DELETE'], FALSE),
                       ('work_queue_item', ARRAY['SELECT','UPDATE'], TRUE),
                       ('work_queue_dispatch', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('work_queue_item_configuration_input', ARRAY['SELECT'], TRUE)
