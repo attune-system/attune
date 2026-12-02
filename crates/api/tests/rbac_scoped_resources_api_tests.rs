@@ -1052,6 +1052,7 @@ mod artifact_authz_tests {
             },
         )
         .await?;
+        assert!(ArtifactRepository::update_size_bytes(&ctx.pool, artifact.id, 37).await?);
         let token = register_scoped_user(
             &ctx,
             "artifact_writer",
@@ -1072,13 +1073,6 @@ mod artifact_authz_tests {
                 Some(&token),
             )
             .await?;
-        for response in [update, append] {
-            assert_eq!(response.status(), StatusCode::OK);
-            let body: serde_json::Value = response.json().await?;
-            assert_eq!(body["data"]["id"], artifact.id);
-            assert!(body["data"].get("data").is_none());
-            assert!(body["data"].get("description").is_none());
-        }
         let stored = ArtifactRepository::find_by_id(&ctx.pool, artifact.id)
             .await?
             .unwrap();
@@ -1090,11 +1084,17 @@ mod artifact_authz_tests {
                 Some(&token),
             )
             .await?;
-        assert_eq!(replace.status(), StatusCode::OK);
-        let body: serde_json::Value = replace.json().await?;
-        assert_eq!(body["data"]["id"], artifact.id);
-        assert!(body["data"].get("data").is_none());
-        assert!(body["data"].get("description").is_none());
+        for response in [update, append, replace] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await?;
+            assert_eq!(body["data"]["id"], artifact.id);
+            for field in ["data", "description", "content_type", "size_bytes"] {
+                assert!(
+                    body["data"].get(field).is_none(),
+                    "response exposed {field}"
+                );
+            }
+        }
         ctx.cleanup().await?;
         Ok(())
     }

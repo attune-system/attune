@@ -127,6 +127,14 @@ async fn resolve_artifact_retention(
     user: &AuthenticatedUser,
     defaults: ArtifactRetentionDefaults<'_>,
 ) -> ApiResult<(RetentionPolicyType, i32)> {
+    resolve_artifact_retention_on(&mut *state.db.acquire().await?, user, defaults).await
+}
+
+async fn resolve_artifact_retention_on(
+    conn: &mut sqlx::PgConnection,
+    user: &AuthenticatedUser,
+    defaults: ArtifactRetentionDefaults<'_>,
+) -> ApiResult<(RetentionPolicyType, i32)> {
     if let Some(limit) = defaults.requested_limit {
         if limit <= 0 {
             return Err(ApiError::BadRequest(
@@ -149,7 +157,7 @@ async fn resolve_artifact_retention(
     let mut default_limit = None;
 
     if let Some(execution_id) = execution_id {
-        if let Some(execution) = ExecutionRepository::find_by_id(&state.db, execution_id).await? {
+        if let Some(execution) = ExecutionRepository::find_by_id(&mut *conn, execution_id).await? {
             default_policy = execution.artifact_retention_policy;
             default_limit = execution.artifact_retention_limit;
         }
@@ -159,7 +167,7 @@ async fn resolve_artifact_retention(
         match defaults.scope {
             OwnerType::Action => {
                 if let Some(action) =
-                    ActionRepository::find_by_ref(&state.db, defaults.owner).await?
+                    ActionRepository::find_by_ref(&mut *conn, defaults.owner).await?
                 {
                     default_policy = default_policy.or(action.artifact_retention_policy);
                     default_limit = default_limit.or(action.artifact_retention_limit);
@@ -167,7 +175,7 @@ async fn resolve_artifact_retention(
             }
             OwnerType::Sensor => {
                 if let Some(sensor) =
-                    SensorRepository::find_by_ref(&state.db, defaults.owner).await?
+                    SensorRepository::find_by_ref(&mut *conn, defaults.owner).await?
                 {
                     default_policy = default_policy.or(sensor.artifact_retention_policy);
                     default_limit = default_limit.or(sensor.artifact_retention_limit);
@@ -1915,14 +1923,10 @@ async fn authorize_artifact_delivery_with_receipts(
         }
     };
     let mut held = guard.lock().await;
-    let sensor_deadline = if user.claims.token_type == TokenType::Sensor {
+    if user.claims.token_type == TokenType::Sensor {
         let fence = user.sensor_workload_fence().map_err(|_| denied())?;
-        Some(attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_deadline(
-            held.connection(), fence,
-        ).await?)
-    } else {
-        None
-    };
+        held.retain_sensor_workload(fence).await?;
+    }
     let pinned = ArtifactVersionRepository::find_pinned_for_share(held.connection(), selected.id)
         .await?
         .ok_or_else(denied)?;
@@ -1939,9 +1943,7 @@ async fn authorize_artifact_delivery_with_receipts(
     {
         return Err(denied());
     }
-    if sensor_deadline.is_some_and(|deadline| deadline <= chrono::Utc::now()) {
-        return Err(denied());
-    }
+    held.ensure_sensor_workload_fresh()?;
     drop(held);
     Ok(guard)
 }
@@ -3457,27 +3459,26 @@ async fn reserve_sensor_file_by_ref(
     })?;
     let owner = request.owner.as_deref().unwrap_or(sensor_ref);
     let kind = request.r#type.unwrap_or(ArtifactType::FileText);
-    let (retention_policy, retention_limit) = resolve_artifact_retention(
-        state,
-        user,
-        ArtifactRetentionDefaults {
-            artifact_ref: reference,
-            scope,
-            owner,
-            execution: None,
-            requested_policy: request.retention_policy,
-            requested_limit: request.retention_limit,
-            fallback_limit: 10,
-        },
-    )
-    .await?;
-
     let mut tx = state.db.begin().await?;
     let fence = retain_sensor_file_workload(&mut tx, user).await?;
     let candidate = match ArtifactRepository::find_by_ref(&mut *tx, reference).await? {
         Some(artifact) => artifact,
         None => {
             authorize_sensor_artifact_owner(user, scope, owner)?;
+            let (retention_policy, retention_limit) = resolve_artifact_retention_on(
+                &mut tx,
+                user,
+                ArtifactRetentionDefaults {
+                    artifact_ref: reference,
+                    scope,
+                    owner,
+                    execution: None,
+                    requested_policy: request.retention_policy,
+                    requested_limit: request.retention_limit,
+                    fallback_limit: 10,
+                },
+            )
+            .await?;
             ArtifactRepository::create(
                 &mut *tx,
                 CreateArtifactInput {

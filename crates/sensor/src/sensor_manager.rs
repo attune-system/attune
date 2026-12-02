@@ -10,7 +10,7 @@
 //! - Provisioning authentication tokens for sensor processes
 //! - Monitoring sensor health and restarting failed sensors
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use attune_common::artifact_transport::{
     sync_local_file_to_transport, ApiTransport, ArtifactFileTransport, VolumeTransport,
 };
@@ -41,7 +41,7 @@ use attune_common::runtime_cache::{
     purge_pack_runtime_environments, sha256_bytes, RuntimeCacheKey,
 };
 use attune_common::runtime_detection::normalize_runtime_name;
-use attune_common::sensor_file_delivery::SensorFileDelivery;
+use attune_common::sensor_file_delivery::{SensorFileDelivery, TOKEN_TTL};
 use attune_common::system_alert::{emit_core_alert, SystemAlert};
 use attune_common::version_matching::select_best_version;
 use chrono::{DateTime, Utc};
@@ -61,7 +61,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
-use tokio::time::{interval, timeout, Duration};
+use tokio::time::{interval, timeout, timeout_at, Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -78,9 +78,10 @@ const SENSOR_WORKLOAD_LEASE_SECONDS: i64 = 120;
 const SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS: i64 = 900;
 const SENSOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(840);
 const SENSOR_FILE_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
-const SENSOR_FILE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
-// One attempt can include hashing, a direct-upload grant, transfer, and completion.
-const SENSOR_FILE_RECOVERY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const SENSOR_FILE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const SENSOR_FILE_RECOVERY_RETRY_INITIAL: Duration = Duration::from_secs(5);
+const SENSOR_FILE_RECOVERY_RETRY_MAX: Duration = Duration::from_secs(60);
+const SENSOR_FILE_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SENSOR_FILE_RECOVERY_CONCURRENCY: usize = 4;
 const SENSOR_EXIT_HANDLING_CONCURRENCY: usize = 4;
 const SENSOR_EXIT_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -762,6 +763,7 @@ struct SensorManagerInner {
     db: PgPool,
     sensors: Arc<RwLock<HashMap<Id, SensorInstance>>>,
     running: Arc<RwLock<bool>>,
+    shutdown: Mutex<CancellationToken>,
     lifecycle_gate: RwLock<()>,
     lifecycle_locks: Mutex<HashMap<Id, Arc<Mutex<()>>>>,
     reconciliation_notify: Notify,
@@ -817,6 +819,7 @@ impl SensorManager {
                 db,
                 sensors: Arc::new(RwLock::new(HashMap::new())),
                 running: Arc::new(RwLock::new(false)),
+                shutdown: Mutex::new(CancellationToken::new()),
                 lifecycle_gate: RwLock::new(()),
                 lifecycle_locks: Mutex::new(HashMap::new()),
                 reconciliation_notify: Notify::new(),
@@ -867,6 +870,7 @@ impl SensorManager {
         info!("Starting sensor manager");
 
         // Mark as running
+        *self.inner.shutdown.lock().await = CancellationToken::new();
         *self.inner.running.write().await = true;
 
         // Load and start enabled sensors with rule or transport demand.
@@ -916,27 +920,49 @@ impl SensorManager {
     }
 
     /// Stop the sensor manager
-    pub async fn stop(&self) -> Result<()> {
-        info!("Stopping sensor manager");
+    pub async fn stop(&self, deadline: Instant) -> Result<()> {
+        use futures::StreamExt;
 
-        // Mark as not running
+        info!("Stopping sensor manager");
+        let release_reserve =
+            (deadline.saturating_duration_since(Instant::now()) / 5).min(Duration::from_secs(5));
+
         *self.inner.running.write().await = false;
+        // Cancel per-sensor drains that might be holding the lifecycle gate.
+        self.inner.shutdown.lock().await.cancel();
 
         // Wait for starts and restarts that observed the running state before
         // shutdown. Holding this write guard also prevents new lifecycle work
         // from entering until every managed child has been terminated.
         let _shutdown_guard = self.inner.lifecycle_gate.write().await;
 
-        // Collect sensor IDs to stop
-        let sensor_ids: Vec<Id> = self.inner.sensors.read().await.keys().copied().collect();
+        let mut instances = std::mem::take(&mut *self.inner.sensors.write().await);
+        for instance in instances.values() {
+            instance.cancel_token_rotation();
+        }
+        futures::future::join_all(instances.values_mut().map(SensorInstance::stop)).await;
 
-        // Stop all sensors
-        for sensor_id in sensor_ids {
-            info!("Stopping sensor {}", sensor_id);
-            if let Err(e) = self.stop_sensor_locked(sensor_id).await {
-                error!("Failed to stop sensor {}: {}", sensor_id, e);
+        let drain_deadline = deadline - release_reserve;
+        if Instant::now() < drain_deadline {
+            let drain = futures::stream::iter(instances.values())
+                .for_each_concurrent(SENSOR_FILE_RECOVERY_CONCURRENCY, |instance| {
+                    self.drain_sensor_files_once(&instance.sensor, &instance.workload)
+                });
+            if timeout_at(drain_deadline, drain).await.is_err() {
+                warn!("Shutdown staged file drain reached its deadline");
             }
         }
+
+        futures::stream::iter(instances.values())
+            .for_each_concurrent(SENSOR_FILE_RECOVERY_CONCURRENCY, |instance| {
+                self.release_stopped_sensor(instance)
+            })
+            .await;
+        futures::stream::iter(instances.values())
+            .for_each_concurrent(SENSOR_FILE_RECOVERY_CONCURRENCY, |instance| {
+                self.persist_sensor_process_stopped(&instance.sensor)
+            })
+            .await;
 
         info!("Sensor manager stopped");
 
@@ -1227,7 +1253,7 @@ impl SensorManager {
                 .await?;
             let definition_updated = sensor.updated;
             let mut connection = self.inner.db.acquire().await?;
-            let (binding_id, binding, public_config) = SensorSchemaRepository::find(
+            let generation = SensorSchemaRepository::find_with_read_time(
                 &mut *connection,
                 workload.workload_id,
                 workload.generation,
@@ -1236,29 +1262,16 @@ impl SensorManager {
             .ok_or_else(|| anyhow!("Sensor generation binding is unavailable"))?;
             let config = SensorSchemaRepository::restore_config(
                 &mut connection,
-                binding_id,
-                &binding,
-                public_config,
+                generation.id,
+                &generation.binding,
+                generation.config,
                 self.inner.encryption_key.as_deref(),
             )
             .await?;
             drop(connection);
-            let mut sensor = binding.executable.sensor.clone();
+            let mut sensor = generation.binding.executable.sensor.clone();
             sensor.config = Some(config);
-            let token_trigger_types = binding.triggers.keys().cloned().collect();
-
-            // Snapshot candidates before the new child can write files of its
-            // own. Transfer them after launch using the live workload.
-            let recovery_candidates = match timeout(
-                SENSOR_FILE_SNAPSHOT_TIMEOUT,
-                self.staged_sensor_file_candidates(&sensor, &workload),
-            ).await {
-                Ok(candidates) => candidates,
-                Err(_) => {
-                    warn!(sensor_ref = %sensor.r#ref, "Could not snapshot staged files before launch");
-                    Vec::new()
-                }
-            };
+            let token_trigger_types = generation.binding.triggers.keys().cloned().collect();
             let sensor_ref = sensor.r#ref.clone();
             let instance = timeout(
                 SENSOR_STARTUP_TIMEOUT,
@@ -1269,15 +1282,15 @@ impl SensorManager {
                     workload.clone(),
                     pack_revision,
                     definition_updated,
-                    Some(binding.executable),
+                    Some(generation.binding.executable),
                 ),
             )
             .await
             .map_err(|_| anyhow!("Sensor {sensor_ref} startup timed out"))??;
-            Ok((instance, recovery_candidates))
+            Ok((instance, generation.read_at))
         }
         .await;
-        let (mut instance, recovery_candidates) = match started {
+        let (mut instance, recovery_cutoff) = match started {
             Ok(instance) => instance,
             Err(error) => {
                 if let Err(release_error) =
@@ -1311,16 +1324,13 @@ impl SensorManager {
         let workload = instance.workload.clone();
         let rotation = instance.token_rotation.clone();
         let renewal = instance.workload_renewal.clone();
-        if !recovery_candidates.is_empty() {
+        if self.inner.artifact_transport.transport_mode() != "volume" {
             let manager = self.clone();
             let sensor = instance.sensor.clone();
             let workload = workload.clone();
             instance.staged_file_recovery = Some(tokio::spawn(async move {
-                let Ok(_slot) = manager.inner.staged_file_recovery_slots.acquire().await else {
-                    return;
-                };
                 manager
-                    .sync_staged_sensor_files(&sensor, &workload, &recovery_candidates)
+                    .recover_staged_sensor_files(&sensor, &workload, recovery_cutoff)
                     .await;
             }));
         }
@@ -2160,53 +2170,82 @@ impl SensorManager {
     }
 
     async fn sync_sensor_file_artifacts(&self, sensor: &Sensor, workload: &OwnedSensorWorkload) {
-        if timeout(SENSOR_FILE_SYNC_TIMEOUT, async {
-            let versions = self.staged_sensor_file_candidates(sensor, workload).await;
-            self.sync_staged_sensor_files(sensor, workload, &versions)
-                .await;
-        })
-        .await
-        .is_err()
-        {
-            warn!(sensor_ref = %sensor.r#ref, "Staged file synchronization timed out");
+        let shutdown = self.inner.shutdown.lock().await.clone();
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {}
+            _ = self.drain_sensor_files_once(sensor, workload) => {}
         }
     }
 
-    async fn staged_sensor_file_candidates(
-        &self,
-        sensor: &Sensor,
-        workload: &OwnedSensorWorkload,
-    ) -> Vec<attune_common::models::ArtifactVersion> {
-        if self.inner.artifact_transport.transport_mode() == "volume" {
-            return Vec::new();
-        }
-        match SensorWorkloadRepository::is_current_fence(&self.inner.db, workload.fence()).await {
-            Ok(true) => {}
-            Ok(false) => return Vec::new(),
-            Err(error) => {
-                warn!(
-                    "Unable to verify file delivery workload for sensor '{}': {}",
-                    sensor.r#ref, error
-                );
-                return Vec::new();
-            }
-        }
-
-        match ArtifactVersionRepository::find_sensor_file_delivery_candidates(
-            &self.inner.db,
-            &sensor.r#ref,
+    async fn drain_sensor_files_once(&self, sensor: &Sensor, workload: &OwnedSensorWorkload) {
+        match timeout(
+            SENSOR_FILE_SYNC_TIMEOUT,
+            self.attempt_staged_sensor_files(sensor, workload, None),
         )
         .await
         {
-            Ok(versions) => versions,
-            Err(e) => {
-                warn!(
-                    "Failed to list file-backed artifacts for sensor '{}': {}",
-                    sensor.r#ref, e
-                );
-                Vec::new()
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                warn!(sensor_ref = %sensor.r#ref, %error, "Could not list staged files during drain")
             }
+            Err(_) => warn!(sensor_ref = %sensor.r#ref, "Staged file synchronization timed out"),
         }
+    }
+
+    async fn recover_staged_sensor_files(
+        &self,
+        sensor: &Sensor,
+        workload: &OwnedSensorWorkload,
+        created_before: DateTime<Utc>,
+    ) {
+        let mut retry_delay = SENSOR_FILE_RECOVERY_RETRY_INITIAL;
+        loop {
+            let Ok(slot) = self.inner.staged_file_recovery_slots.acquire().await else {
+                return;
+            };
+            let result = self
+                .attempt_staged_sensor_files(sensor, workload, Some(created_before))
+                .await;
+            drop(slot);
+            match result {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(error) => {
+                    warn!(sensor_ref = %sensor.r#ref, %error, "Could not list staged files for recovery")
+                }
+            }
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(SENSOR_FILE_RECOVERY_RETRY_MAX);
+        }
+    }
+
+    async fn attempt_staged_sensor_files(
+        &self,
+        sensor: &Sensor,
+        workload: &OwnedSensorWorkload,
+        created_before: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        if self.inner.artifact_transport.transport_mode() == "volume" {
+            return Ok(false);
+        }
+        let versions = timeout(SENSOR_FILE_LOOKUP_TIMEOUT, async {
+            if !SensorWorkloadRepository::is_current_fence(&self.inner.db, workload.fence()).await?
+            {
+                return Ok(Vec::new());
+            }
+            ArtifactVersionRepository::find_sensor_file_delivery_candidates(
+                &self.inner.db,
+                &sensor.r#ref,
+                created_before,
+            )
+            .await
+        })
+        .await
+        .context("Timed out listing staged files")??;
+        Ok(self
+            .sync_staged_sensor_files(sensor, workload, &versions, SENSOR_FILE_UPLOAD_IDLE_TIMEOUT)
+            .await)
     }
 
     async fn sync_staged_sensor_files(
@@ -2214,11 +2253,13 @@ impl SensorManager {
         sensor: &Sensor,
         workload: &OwnedSensorWorkload,
         versions: &[attune_common::models::ArtifactVersion],
-    ) {
+        upload_idle_timeout: Duration,
+    ) -> bool {
         let base_dir = self.inner.artifact_transport.base_dir();
         let artifacts_dir = std::path::Path::new(base_dir);
         let staging = VolumeTransport::new(base_dir);
         let mut synced_count = 0usize;
+        let mut retry_needed = false;
 
         let last_attempt = self
             .inner
@@ -2241,19 +2282,13 @@ impl SensorManager {
             let transfer = async {
                 match staging.file_exists(file_path).await {
                     Ok(true) => {}
-                    Ok(false) => return false,
+                    Ok(false) => return Ok(false),
                     Err(attune_common::Error::Io(message))
                         if message.contains("No such file or directory") =>
                     {
-                        return false
+                        return Ok(false)
                     }
-                    Err(error) => {
-                        warn!(
-                            "Unable to check staged sensor file '{}': {}",
-                            file_path, error
-                        );
-                        return false;
-                    }
+                    Err(error) => return Err(error).context("Could not check local staging"),
                 }
                 let delivery = SensorFileDelivery {
                     sensor_id: sensor.id,
@@ -2261,62 +2296,43 @@ impl SensorManager {
                     fence: workload.fence(),
                     version: version.id,
                 };
-                let transport = match self.inner.api_client.staged_file_transport(
-                    &delivery,
-                    base_dir,
-                    SENSOR_FILE_RECOVERY_ATTEMPT_TIMEOUT,
-                ) {
-                    Ok(transport) => transport,
-                    Err(error) => {
-                        warn!(
-                            "Unable to authorize staged files for sensor '{}': {}",
-                            sensor.r#ref, error
-                        );
-                        return false;
-                    }
-                };
-                match sync_local_file_to_transport(
+                let transport = self
+                    .inner
+                    .api_client
+                    .staged_file_transport(&delivery, base_dir, upload_idle_timeout)
+                    .context("Could not authorize delivery")?;
+                if sync_local_file_to_transport(
                     artifacts_dir,
                     &transport,
                     file_path,
                     version.content_type.as_deref(),
                 )
                 .await
+                .context("Could not upload staged file")?
+                .is_none()
                 {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return false,
-                    Err(e) => {
-                        warn!(
-                        "Failed to copy local sensor artifact '{}' for sensor '{}' to {} transport: {}",
-                        file_path,
-                        sensor.r#ref,
-                        self.inner.artifact_transport.transport_mode(),
-                        e,
-                    );
-                        return false;
-                    }
+                    return Ok(false);
                 }
-
-                if let Err(e) = transport.complete_file(file_path).await {
-                    warn!(
-                        "Failed to complete sensor artifact '{}' for sensor '{}': {}",
-                        file_path, sensor.r#ref, e
-                    );
-                    return false;
-                }
-                if let Err(error) = staging.delete_file(file_path).await {
-                    warn!(
-                        "Failed to remove published local staging file '{}' for sensor '{}': {}",
-                        file_path, sensor.r#ref, error
-                    );
-                }
-                true
+                transport
+                    .complete_file(file_path)
+                    .await
+                    .context("Could not complete delivery")?;
+                staging
+                    .delete_file(file_path)
+                    .await
+                    .context("Could not remove local staging")?;
+                Ok(true)
             };
-            match timeout(SENSOR_FILE_RECOVERY_ATTEMPT_TIMEOUT, transfer).await {
+            match timeout(TOKEN_TTL, transfer)
+                .await
+                .context("Delivery credential lifetime reached")
+                .and_then(|result| result)
+            {
                 Ok(true) => synced_count += 1,
                 Ok(false) => {}
-                Err(_) => {
-                    warn!(sensor_ref = %sensor.r#ref, version = version.id, "Staged file delivery attempt timed out")
+                Err(error) => {
+                    retry_needed = true;
+                    warn!(sensor_ref = %sensor.r#ref, version = version.id, %file_path, error = %format_args!("{error:#}"), "Staged file synchronization failed");
                 }
             }
         }
@@ -2334,6 +2350,7 @@ impl SensorManager {
                 self.inner.artifact_transport.transport_mode(),
             );
         }
+        retry_needed
     }
 
     async fn forget_sensor_instance_if_current(
@@ -3017,27 +3034,31 @@ impl SensorManager {
     ) -> Result<()> {
         if let Some(mut instance) = instance {
             let sensor = instance.sensor.clone();
-            let workload_fence = instance.workload.fence();
             instance.cancel_token_rotation();
             instance.stop().await;
             self.sync_sensor_file_artifacts(&sensor, &instance.workload)
                 .await;
             self.persist_sensor_process_stopped(&sensor).await;
-            instance.workload_renewal.cancel();
-            if let Err(error) =
-                SensorWorkloadRepository::release(&self.inner.db, workload_fence).await
-            {
-                warn!(
-                    "Failed to release workload {} while stopping sensor {}: {}",
-                    workload_fence.workload_id, sensor.r#ref, error
-                );
-            }
+            self.release_stopped_sensor(&instance).await;
             info!("Sensor {} stopped", sensor_id);
         } else {
             warn!("Sensor {} not found in running instances", sensor_id);
         }
 
         Ok(())
+    }
+
+    async fn release_stopped_sensor(&self, instance: &SensorInstance) {
+        instance.workload_renewal.cancel();
+        let fence = instance.workload.fence();
+        if let Err(error) = SensorWorkloadRepository::release(&self.inner.db, fence).await {
+            warn!(
+                workload = fence.workload_id,
+                sensor_ref = %instance.sensor.r#ref,
+                %error,
+                "Failed to release stopped sensor workload"
+            );
+        }
     }
 
     async fn handle_unexpected_sensor_exit(&self, exited: ExitedSensorProcess) {
@@ -4675,6 +4696,238 @@ mod tests {
         assert_eq!(ids_after(10), [20, 30, 10]);
         assert_eq!(ids_after(30), [10, 20, 30]);
         assert_eq!(ids_after(15), [20, 30, 10]);
+    }
+
+    fn test_file_manager(
+        pool: PgPool,
+        api_url: String,
+        base_dir: &str,
+        provider: Option<Arc<WorkerTokenProvider>>,
+    ) -> SensorManager {
+        use attune_common::pack_transport::VolumePackTransport;
+
+        SensorManager::new(
+            pool,
+            SensorManagerConfig {
+                encryption_key: None,
+                child_environment: ChildProcessEnvironment::from_parent([], &[]).unwrap(),
+                pack_transport: Arc::new(VolumePackTransport::new(base_dir)),
+                artifact_transport: Arc::new(
+                    ApiTransport::new(&api_url, "fixture", base_dir).unwrap(),
+                ),
+                api_url,
+                allow_insecure_api_http: false,
+                worker_token_provider: provider,
+                notifier_ws_url: String::new(),
+                allow_insecure_notifier_ws: false,
+                mq_url: String::new(),
+                log_level: String::new(),
+                log_format: String::new(),
+                packs_base_dir: base_dir.to_owned(),
+                runtime_envs_dir: base_dir.to_owned(),
+                sensor_log_config: Default::default(),
+                mirror_runtime_stdout_to_stdio: false,
+                mirror_runtime_stderr_to_stdio: false,
+                worker_name: "test-manager".into(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn staged_file_recovery_can_finish_after_the_previous_attempt_deadline() {
+        use attune_common::auth::{crypto_provider, JwtConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crypto_provider::install();
+        let staging = tempfile::tempdir().unwrap();
+        let base_dir = staging.path().to_str().unwrap().to_owned();
+        let source = staging.path().join("staged.txt");
+        fs::write(&source, b"file").await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let jwt = JwtConfig::default();
+        let provider = Arc::new(WorkerTokenProvider::new(1, "20", jwt.clone()));
+        let mut workload = test_owned_workload();
+        workload.worker_instance = provider.instance_id();
+        let manager = test_file_manager(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+                .unwrap(),
+            api_url,
+            &base_dir,
+            Some(provider),
+        );
+        manager.set_worker_id(workload.worker_id);
+        let mut sensor = test_stoppable_sensor(Utc::now());
+        sensor.id = workload.sensor_id;
+        let version = serde_json::from_value(serde_json::json!({
+            "id": 10,
+            "artifact": 1,
+            "version": 1,
+            "file_path": "staged.txt",
+            "created": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+
+        let (receiving, received) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let expected_fence = workload.fence();
+        let server = tokio::spawn(async move {
+            let mut put_gate = Some((receiving, released));
+            for (method, path, status) in [
+                ("PUT", "/api/v1/internal/files/staged.txt", "200 OK"),
+                (
+                    "POST",
+                    "/api/v1/internal/artifacts/complete/staged.txt",
+                    "503 Service Unavailable",
+                ),
+                ("PUT", "/api/v1/internal/files/staged.txt", "200 OK"),
+                (
+                    "POST",
+                    "/api/v1/internal/artifacts/complete/staged.txt",
+                    "200 OK",
+                ),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("{method} {path} HTTP/1.1\r\n"));
+                let mut authorized = false;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(token) = line.strip_prefix("authorization: Bearer ") {
+                        let claims =
+                            attune_common::sensor_file_delivery::validate_token(token.trim(), &jwt)
+                                .unwrap();
+                        let delivery = attune_common::sensor_file_delivery::credential(&claims)
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(delivery.version, 10);
+                        assert_eq!(delivery.fence, expected_fence);
+                        authorized = true;
+                    }
+                }
+                assert!(authorized);
+                if method == "PUT" {
+                    let mut body = [0; 4];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(&body, b"file");
+                    if let Some((receiving, released)) = put_gate.take() {
+                        receiving.send(()).unwrap();
+                        released.await.unwrap();
+                    }
+                }
+                let response = format!("HTTP/1.1 {status}\r\nx-attune-size: 4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let retry_source = source.clone();
+        let recovery = tokio::spawn(async move {
+            let versions = [version];
+            // The mock holds its response with no traffic. Use a longer idle
+            // threshold here to exercise the manager's former total deadline.
+            assert!(
+                manager
+                    .sync_staged_sensor_files(
+                        &sensor,
+                        &workload,
+                        &versions,
+                        Duration::from_secs(30 * 60),
+                    )
+                    .await
+            );
+            assert!(retry_source.is_file());
+            assert!(
+                !manager
+                    .sync_staged_sensor_files(
+                        &sensor,
+                        &workload,
+                        &versions,
+                        SENSOR_FILE_UPLOAD_IDLE_TIMEOUT
+                    )
+                    .await
+            );
+        });
+        let test_timeout = Duration::from_secs(5);
+        timeout(test_timeout, received).await.unwrap().unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20 * 60 + 1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert!(!recovery.is_finished());
+        assert!(source.is_file());
+        release.send(()).unwrap();
+        timeout(test_timeout, recovery).await.unwrap().unwrap();
+        timeout(test_timeout, server).await.unwrap().unwrap();
+        assert!(!source.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_stops_every_sensor_before_starting_file_drain() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&format!(
+                "postgresql://unused@{}/unused?sslmode=disable",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let base_dir = directory.path().to_str().unwrap();
+        let manager = test_file_manager(pool.clone(), "http://127.0.0.1:1".into(), base_dir, None);
+        let mut statuses = Vec::new();
+        for id in [1, 2] {
+            let mut sensor = test_stoppable_sensor(Utc::now());
+            sensor.id = id;
+            let child = Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let instance = SensorInstance::new_standalone(
+                sensor,
+                child,
+                (tokio::spawn(async {}), tokio::spawn(async {})),
+                (
+                    Utc::now(),
+                    Arc::new(ApiTransport::new("http://127.0.0.1:1", "fixture", base_dir).unwrap()),
+                ),
+                test_owned_workload(),
+                PackRevision {
+                    release_id: 1,
+                    digest: String::new(),
+                    path: directory.path().to_owned(),
+                },
+                Utc::now(),
+            );
+            statuses.push(instance.status.clone());
+            manager.inner.sensors.write().await.insert(id, instance);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stop = tokio::spawn(async move { timeout_at(deadline, manager.stop(deadline)).await });
+        let first_drain = timeout_at(deadline, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        for status in statuses {
+            assert!(!status.read().await.running);
+        }
+        drop(first_drain);
+        drop(listener);
+        timeout_at(deadline, pool.close()).await.unwrap();
+        stop.await.unwrap().unwrap().unwrap();
     }
 
     #[test]

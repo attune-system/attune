@@ -16,6 +16,7 @@ use crate::{
     value_schema::{digest, CompiledContract, SchemaContext, SourceIdentity},
     Error, Result,
 };
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::{Executor, PgConnection, Postgres};
 
@@ -23,6 +24,13 @@ pub const ENTITY_SENSOR_GENERATION_CONFIG: &str = "sensor_generation_config";
 pub const ENTITY_SENSOR_GENERATION_RULE_CONFIG: &str = "sensor_generation_rule_config";
 pub const ENTITY_SENSOR_RULE_DELIVERY_CONFIG: &str = "sensor_rule_delivery_config";
 pub struct SensorSchemaRepository;
+
+pub struct SensorGenerationRead {
+    pub id: i64,
+    pub binding: SensorGenerationBinding,
+    pub config: Value,
+    pub read_at: DateTime<Utc>,
+}
 
 #[derive(Clone)]
 pub struct SensorDisclosureRow {
@@ -1207,9 +1215,22 @@ impl SensorSchemaRepository {
     where
         E: Executor<'e, Database = Postgres>,
     {
-        let row: Option<(i64, Value, String, Value)> = sqlx::query_as("SELECT id, binding, binding_digest, config FROM sensor_generation_schema_binding WHERE workload = $1 AND generation = $2")
+        Ok(Self::find_with_read_time(executor, workload, generation)
+            .await?
+            .map(|row| (row.id, row.binding, row.config)))
+    }
+
+    pub async fn find_with_read_time<'e, E>(
+        executor: E,
+        workload: i64,
+        generation: i64,
+    ) -> Result<Option<SensorGenerationRead>>
+    where
+        E: Executor<'e, Database = Postgres>,
+    {
+        let row: Option<(i64, Value, String, Value, DateTime<Utc>)> = sqlx::query_as("SELECT id, binding, binding_digest, config, clock_timestamp() FROM sensor_generation_schema_binding WHERE workload = $1 AND generation = $2")
             .bind(workload).bind(generation).fetch_optional(executor).await?;
-        let Some((id, body, hash, config)) = row else {
+        let Some((id, body, hash, config, read_at)) = row else {
             return Ok(None);
         };
         if digest(&body).map_err(|_| Error::validation("Invalid sensor generation digest"))? != hash
@@ -1219,7 +1240,12 @@ impl SensorSchemaRepository {
         let binding: SensorGenerationBinding = serde_json::from_value(body)
             .map_err(|_| Error::validation("Invalid sensor generation binding"))?;
         binding.validate()?;
-        Ok(Some((id, binding, config)))
+        Ok(Some(SensorGenerationRead {
+            id,
+            binding,
+            config,
+            read_at,
+        }))
     }
 
     pub async fn restore_config(

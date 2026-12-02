@@ -204,6 +204,22 @@ impl ArtifactUploadGrantRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    pub async fn extend_settlement(
+        tx: &mut Transaction<'_, Postgres>,
+        id: i64,
+        settle_until: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE artifact_upload_grant SET settle_until = GREATEST(settle_until, $2) \
+             WHERE id = $1 AND state = 'issued'",
+        )
+        .bind(id)
+        .bind(settle_until)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
     pub async fn mark_expired(pool: &PgPool, limit: i64) -> Result<u64> {
         let result = sqlx::query(
             "WITH expired AS ( \

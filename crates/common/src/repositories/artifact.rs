@@ -2822,6 +2822,7 @@ impl ArtifactVersionRepository {
     pub async fn find_sensor_file_delivery_candidates<'e, E>(
         executor: E,
         owner: &str,
+        created_before: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Vec<ArtifactVersion>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -2834,6 +2835,7 @@ impl ArtifactVersionRepository {
                AND (av.body_state = 'pending' OR (av.body_state = 'ready' \
                     AND av.provider_version IS NOT NULL AND av.sha256 IS NOT NULL)) \
                AND av.execution IS NULL \
+               AND ($2::timestamptz IS NULL OR av.created < $2) \
                AND a.scope = 'sensor' \
                AND a.owner = $1 \
                AND a.classification = 'general'
@@ -2842,6 +2844,7 @@ impl ArtifactVersionRepository {
         );
         sqlx::query_as::<_, ArtifactVersion>(&query)
             .bind(owner)
+            .bind(created_before)
             .fetch_all(executor)
             .await
             .map_err(Into::into)

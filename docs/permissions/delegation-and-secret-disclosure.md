@@ -195,13 +195,13 @@ remaining lease. The manager stops periodic renewal when a sensor is disabled
 or otherwise ineligible. The credential authorizes internal upload and
 completion only. The sensor child credential still requires an enabled,
 nonretired sensor, and protected logs retain their dedicated disclosure rules.
-On startup, the manager snapshots prior staged versions before launching the
-child and retries them in a background task tied to the running assignment.
-This gives large files the full transport attempt window without delaying launch.
-The manager cancels and joins the task before its 30-second shutdown drain.
-After a timeout, the same manager's next pass starts after the last attempted
-version and wraps around to retry unfinished files. Published files can be
-revisited to finish staging cleanup.
+The manager uses the database timestamp from the pre-launch binding lookup to
+select prior staged versions after startup. A background task retries them with
+backoff while the assignment is current. A progressing upload can run for the
+life of its delivery credential. The manager cancels and joins recovery before
+draining on stop. After an interrupted pass, the next pass begins after the
+last attempted version and wraps around. Published files can be revisited to
+finish staging cleanup.
 Pending bytes available only on an inaccessible node remain unpublished.
 
 ## Execution authority

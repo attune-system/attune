@@ -275,6 +275,11 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         )
         .await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let invalid_retention = json!({"retention_limit": 0});
+    let invalid_create = ctx
+        .post(endpoint, invalid_retention.clone(), Some(&own_token))
+        .await?;
+    assert_eq!(invalid_create.status(), StatusCode::BAD_REQUEST);
     let blocking_file = std::path::Path::new(&ctx.state.config.artifacts_dir).join("files");
     tokio::fs::write(&blocking_file, b"file where a directory is required").await?;
     let allocation_request = json!({});
@@ -303,9 +308,12 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         )
         .await?;
     assert_eq!(update.status(), StatusCode::FORBIDDEN);
-    let staged =
-        ArtifactVersionRepository::find_sensor_file_delivery_candidates(&ctx.pool, &sensor.r#ref)
-            .await?;
+    let staged = ArtifactVersionRepository::find_sensor_file_delivery_candidates(
+        &ctx.pool,
+        &sensor.r#ref,
+        None,
+    )
+    .await?;
     assert_eq!(staged.len(), 1);
     assert_eq!(body["data"]["id"].as_i64(), Some(staged[0].id));
     let path = body["data"]["file_path"].as_str().unwrap();
@@ -327,9 +335,12 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         )
         .await?;
     assert_eq!(response.status(), StatusCode::CREATED);
-    let candidates =
-        ArtifactVersionRepository::find_sensor_file_delivery_candidates(&ctx.pool, &sensor.r#ref)
-            .await?;
+    let candidates = ArtifactVersionRepository::find_sensor_file_delivery_candidates(
+        &ctx.pool,
+        &sensor.r#ref,
+        None,
+    )
+    .await?;
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, staged[0].id);
     assert_eq!(
@@ -343,6 +354,33 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
     assert_eq!(published.scope, OwnerType::Sensor);
     assert_eq!(published.owner, sensor.r#ref);
     assert_eq!(published.size_bytes, Some(bytes.len() as i64));
+    let reuse = ctx
+        .post(endpoint, invalid_retention, Some(&own_token))
+        .await?;
+    assert_eq!(reuse.status(), StatusCode::CREATED);
+    let reused: Value = reuse.json().await?;
+    assert_eq!(reused["data"]["artifact"].as_i64(), Some(published.id));
+    let later =
+        ArtifactVersionRepository::find_by_id(&ctx.pool, reused["data"]["id"].as_i64().unwrap())
+            .await?
+            .unwrap();
+    let before_launch = ArtifactVersionRepository::find_sensor_file_delivery_candidates(
+        &ctx.pool,
+        &sensor.r#ref,
+        Some(later.created),
+    )
+    .await?;
+    assert_eq!(
+        before_launch
+            .iter()
+            .map(|version| version.id)
+            .collect::<Vec<_>>(),
+        [staged[0].id]
+    );
+    let reused_artifact = ArtifactRepository::find_by_id(&ctx.pool, published.id)
+        .await?
+        .unwrap();
+    assert_eq!(reused_artifact.retention_limit, published.retention_limit);
     let response = app
         .oneshot(
             Request::get(format!("/api/v1/internal/files/{path}"))
@@ -366,7 +404,9 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
     use attune_common::auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence;
     use attune_common::models::ArtifactBodyState;
     use attune_common::repositories::{
-        artifact::ArtifactVersionRepository, sensor_workload::SensorWorkloadRepository,
+        artifact::ArtifactVersionRepository,
+        artifact_upload_grant::{ArtifactUploadGrantRepository, CreateArtifactUploadGrantInput},
+        sensor_workload::SensorWorkloadRepository,
         trigger::UpdateSensorInput,
     };
     use attune_common::sensor_file_delivery::SensorFileDelivery;
@@ -441,6 +481,25 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
         grant.json().await?,
         attune_common::artifact_transport::DirectUploadResponse::ProxyRequired
     ));
+    let pending = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    let now = chrono::Utc::now();
+    let previous_grant = ArtifactUploadGrantRepository::create(
+        &ctx.pool,
+        CreateArtifactUploadGrantInput {
+            token: uuid::Uuid::new_v4(),
+            artifact_version: *id,
+            segment_sequence: None,
+            object_key: pending.object_key.unwrap(),
+            expected_size: bytes.len() as i64,
+            expected_sha256: digest.clone(),
+            content_type: "text/plain".into(),
+            expires_at: now + chrono::Duration::minutes(15),
+            settle_until: now + chrono::Duration::minutes(20),
+        },
+    )
+    .await?;
     let ordinary_worker = manager.token()?;
     let upload = |path: &str, token: &str| {
         Request::put(format!("/api/v1/internal/files/{path}"))
@@ -464,6 +523,13 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
         .await?
         .unwrap();
     assert_eq!(ready.body_state, Some(ArtifactBodyState::Ready));
+    let settled = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    let claims =
+        attune_common::sensor_file_delivery::validate_token(&credential, &ctx.state.jwt_config)?;
+    assert_eq!(settled.expires_at, previous_grant.expires_at);
+    assert_eq!(settled.settle_until.timestamp(), claims.exp);
 
     let read = app
         .clone()

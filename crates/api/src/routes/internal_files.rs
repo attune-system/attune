@@ -3430,7 +3430,14 @@ async fn reserve_proxy_artifact_upload(
     let expires_at = now
         + chrono::Duration::from_std(DIRECT_UPLOAD_TTL)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let settle_until = expires_at + DIRECT_UPLOAD_SETTLEMENT_GRACE;
+    // Retain an in-flight sensor recovery past the direct upload window.
+    // The exact version, current lease, and credential are checked again
+    // before publication. The signed URL expiry remains unchanged.
+    let recovery_deadline = chrono::DateTime::from_timestamp(user.claims.exp, 0).filter(|_| {
+        user.claims.scope.as_deref() == Some(attune_common::sensor_file_delivery::SCOPE)
+    });
+    let settle_until =
+        (expires_at + DIRECT_UPLOAD_SETTLEMENT_GRACE).max(recovery_deadline.unwrap_or(expires_at));
     let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
     // PUT admission must enter the graph before authority, artifact/version or
     // grant locks, not acquire the gate late inside begin_put after targets.
@@ -3505,9 +3512,10 @@ async fn reserve_proxy_artifact_upload(
                 && grant.content_type == content_type
                 && grant.object_key == object_key =>
         {
-            if (grant.state != ArtifactUploadGrantState::Issued
-                || grant.settle_until <= chrono::Utc::now())
-                && !ArtifactUploadGrantRepository::renew(
+            if grant.state != ArtifactUploadGrantState::Issued
+                || grant.settle_until <= chrono::Utc::now()
+            {
+                if !ArtifactUploadGrantRepository::renew(
                     &mut transaction,
                     grant.id,
                     expires_at,
@@ -3515,8 +3523,17 @@ async fn reserve_proxy_artifact_upload(
                 )
                 .await
                 .map_err(map_repository_error)?
-            {
-                return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
+                {
+                    return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
+                }
+            } else if let Some(deadline) = recovery_deadline.filter(|d| *d > grant.settle_until) {
+                ArtifactUploadGrantRepository::extend_settlement(
+                    &mut transaction,
+                    grant.id,
+                    deadline,
+                )
+                .await
+                .map_err(map_repository_error)?;
             }
         }
         Some(_) => {

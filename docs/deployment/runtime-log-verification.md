@@ -26,12 +26,17 @@ credential to append and seal its log segments. For general staged files, the
 registered manager uses a separate delivery credential bound to the exact
 file version and current workload generation. Verify drain after disablement
 through the manager's file delivery and the published version's ready state.
-The manager snapshots existing staging before starting the child and retries
-those versions in the background under its current lease. Shutdown drain has
-a 30-second limit. After disablement, publication also requires time remaining
-on the existing lease.
-Each background file attempt has a 20-minute total budget. Its HTTP requests
-use the same timeout and stay within that total budget.
+The manager uses the database timestamp from the pre-launch binding lookup to
+select older staging after starting the child. It retries lookup and delivery
+failures with backoff under its current lease. On service shutdown, the manager
+stops children before draining their files within a shared deadline. Individual
+sensor drains are limited to 30 seconds. After disablement, publication also
+requires time remaining on the existing lease.
+Background staged-file recovery streams through the API. An upload can continue
+while bytes are flowing and the workload and delivery credential remain valid.
+The manager stops a stalled upload after five minutes and keeps the local
+staging file for a fresh upload on the next retry. The API protects the pending
+body from abandonment cleanup through the delivery credential's expiry.
 The database-connected sensor API client requires HTTPS for non-loopback URLs.
 Private networks that deliberately use HTTP can set
 `sensor.allow_insecure_api_http: true` or `ATTUNE__SENSOR__ALLOW_INSECURE_API_HTTP=true`.

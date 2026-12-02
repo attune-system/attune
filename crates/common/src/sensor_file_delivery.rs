@@ -4,10 +4,11 @@ use crate::{
     models::{Id, SensorWorkloadFence},
     Error, Result,
 };
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 pub const SCOPE: &str = "sensor_file_delivery";
+pub const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 const AUDIENCE: &str = "attune:sensor-file-delivery";
 
 #[derive(Serialize)]
@@ -85,7 +86,7 @@ pub(crate) fn mint(
         sub: worker.into(),
         login: SCOPE.into(),
         iat: now.timestamp(),
-        exp: (now + Duration::hours(1)).timestamp(),
+        exp: now.timestamp() + TOKEN_TTL.as_secs() as i64,
         token_type: TokenType::Worker,
         scope: Some(SCOPE.into()),
         metadata: Some(serde_json::to_value(delivery).map_err(|_| denied())?),

@@ -475,8 +475,8 @@ impl SensorService {
         );
 
         let sensor_manager = self.inner.sensor_manager.clone();
-        let timeout_duration = Duration::from_secs(shutdown_timeout);
-        match tokio::time::timeout(timeout_duration, sensor_manager.stop()).await {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(shutdown_timeout);
+        match tokio::time::timeout_at(deadline, sensor_manager.stop(deadline)).await {
             Ok(Ok(_)) => info!("All sensor processes stopped"),
             Ok(Err(e)) => error!("Error stopping sensor processes: {}", e),
             Err(_) => warn!(

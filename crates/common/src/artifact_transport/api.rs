@@ -5,7 +5,7 @@
 //! a mounted volume with the API.
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -61,6 +61,7 @@ pub struct ApiTransport {
     artifacts_dir: String,
     client: Client,
     proxy_only_logs: bool,
+    file_recovery: Option<(Client, Duration)>,
 }
 
 impl ApiTransport {
@@ -108,7 +109,6 @@ impl ApiTransport {
             auth_token,
             artifacts_dir,
             reqwest::redirect::Policy::default,
-            DEFAULT_REQUEST_TIMEOUT,
         )
     }
 
@@ -116,15 +116,35 @@ impl ApiTransport {
         api_url: &str,
         auth_token: &str,
         artifacts_dir: &str,
-        request_timeout: Option<Duration>,
     ) -> Result<Self> {
         Self::new_static(
             api_url,
             auth_token,
             artifacts_dir,
             reqwest::redirect::Policy::none,
-            request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
         )
+    }
+
+    /// Recovery streams through the API so it can continue past the direct
+    /// upload grant's settlement window. Only the file PUT can outlive the
+    /// usual HTTP deadline, and it must keep making progress.
+    pub fn new_staged_recovery(
+        api_url: &str,
+        auth_token: &str,
+        artifacts_dir: &str,
+        upload_idle_timeout: Duration,
+    ) -> Result<Self> {
+        let mut transport = Self::new_without_redirects(api_url, auth_token, artifacts_dir)?;
+        let upload_client = crate::http_client::build_http_client(|| {
+            Client::builder()
+                .connect_timeout(DEFAULT_REQUEST_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+        })
+        .map_err(|error| {
+            Error::configuration(format!("Failed to build recovery HTTP client: {error}"))
+        })?;
+        transport.file_recovery = Some((upload_client, upload_idle_timeout));
+        Ok(transport)
     }
 
     fn new_static(
@@ -132,11 +152,10 @@ impl ApiTransport {
         auth_token: &str,
         artifacts_dir: &str,
         redirect: fn() -> reqwest::redirect::Policy,
-        request_timeout: Duration,
     ) -> Result<Self> {
         let client = crate::http_client::build_http_client(|| {
             Client::builder()
-                .timeout(request_timeout)
+                .timeout(DEFAULT_REQUEST_TIMEOUT)
                 .redirect(redirect())
         })
         .map_err(|error| {
@@ -149,6 +168,7 @@ impl ApiTransport {
             artifacts_dir: artifacts_dir.to_string(),
             client,
             proxy_only_logs: false,
+            file_recovery: None,
         })
     }
 
@@ -159,6 +179,7 @@ impl ApiTransport {
             artifacts_dir: local_dir.to_owned(),
             client,
             proxy_only_logs: true,
+            file_recovery: None,
         }
     }
 
@@ -180,6 +201,7 @@ impl ApiTransport {
             artifacts_dir: artifacts_dir.to_string(),
             client,
             proxy_only_logs: false,
+            file_recovery: None,
         })
     }
 
@@ -264,19 +286,38 @@ impl ApiTransport {
                 source_path.display()
             ))
         })?;
-        self.client
-            .put(url)
-            .bearer_auth(token)
-            .header("Content-Type", content_type)
-            .header(reqwest::header::CONTENT_LENGTH, size)
-            .header("x-attune-sha256", sha256)
-            .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
-                file,
-                64 * 1024,
-            )))
-            .send()
-            .await
-            .map_err(|error| Error::Io(format!("API streamed upload failed: {error}")))
+        let (client, idle_timeout) = self
+            .file_recovery
+            .as_ref()
+            .map_or((&self.client, None), |(client, idle)| (client, Some(*idle)));
+        let progress = idle_timeout.map(|_| Arc::new(tokio::sync::Notify::new()));
+        let stream_progress = progress.clone();
+        let reader = ReaderStream::with_capacity(file, 64 * 1024).inspect(move |chunk| {
+            if let Some(progress) = stream_progress
+                .as_ref()
+                .filter(|_| chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()))
+            {
+                progress.notify_one();
+            }
+        });
+        let request = async {
+            client
+                .put(url)
+                .bearer_auth(token)
+                .header("Content-Type", content_type)
+                .header(reqwest::header::CONTENT_LENGTH, size)
+                .header("x-attune-sha256", sha256)
+                .body(reqwest::Body::wrap_stream(reader))
+                .send()
+                .await
+                .map_err(|error| Error::Io(format!("API streamed upload failed: {error}")))
+        };
+        match progress.zip(idle_timeout) {
+            Some((progress, idle_timeout)) => {
+                with_upload_idle_timeout(request, &progress, idle_timeout).await
+            }
+            _ => request.await,
+        }
     }
 
     async fn send_direct_file(
@@ -328,7 +369,11 @@ impl ApiTransport {
         }
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, response.text())
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default();
             return Err(Error::Io(format!(
                 "API streamed upload failed for {file_path}: HTTP {status} - {body}"
             )));
@@ -478,6 +523,11 @@ impl ArtifactFileTransport for ApiTransport {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let content_type = content_type.unwrap_or("application/octet-stream");
+        if self.file_recovery.is_some() {
+            self.send_file_through_api(file_path, source_path, size, &digest, content_type)
+                .await?;
+            return Ok(size);
+        }
         let grant_url = self.direct_upload_url(file_path)?;
         let request = DirectUploadRequest {
             size_bytes: size,
@@ -854,6 +904,24 @@ impl ArtifactFileTransport for ApiTransport {
 
     async fn ensure_parent_dirs(&self, file_path: &str) -> Result<()> {
         ValidatedRelativePath::new(file_path).map(|_| ())
+    }
+}
+
+async fn with_upload_idle_timeout<T>(
+    request: impl std::future::Future<Output = Result<T>>,
+    progress: &tokio::sync::Notify,
+    idle_timeout: Duration,
+) -> Result<T> {
+    tokio::pin!(request);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut request => return result,
+            _ = progress.notified() => {},
+            _ = tokio::time::sleep(idle_timeout) => {
+                return Err(Error::Io("Staged file upload stalled".into()));
+            }
+        }
     }
 }
 
@@ -1333,7 +1401,6 @@ mod tests {
         let (arrived, uploading) = oneshot::channel();
         let (release, gated_response) = oneshot::channel();
         let (base_url, _, server) = spawn_mock_server(vec![
-            MockResponse::new(200, r#"{"status":"proxy_required"}"#),
             MockResponse::new(200, "").with_gate(arrived, gated_response),
             MockResponse::new(200, "").with_headers("x-attune-size: 4\r\n"),
         ])
@@ -1341,11 +1408,11 @@ mod tests {
         let staging = tempfile::tempdir().unwrap();
         let source = staging.path().join("staged.txt");
         tokio::fs::write(&source, b"file").await.unwrap();
-        let transport = ApiTransport::new_without_redirects(
+        let transport = ApiTransport::new_staged_recovery(
             &base_url,
             "test-token",
             staging.path().to_str().unwrap(),
-            Some(Duration::from_secs(20 * 60)),
+            Duration::from_secs(20 * 60),
         )
         .unwrap();
         let upload = tokio::spawn(async move {
@@ -1367,6 +1434,28 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(upload.await.unwrap().unwrap(), (4, Some(4)));
         server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_progress_restarts_the_idle_deadline() {
+        let idle = Duration::from_secs(5 * 60);
+        let progress = Arc::new(tokio::sync::Notify::new());
+        let observer = progress.clone();
+        let upload = tokio::spawn(async move {
+            with_upload_idle_timeout(std::future::pending::<Result<()>>(), &observer, idle).await
+        });
+        tokio::task::yield_now().await;
+        for _ in 0..6 {
+            tokio::time::advance(Duration::from_secs(4 * 60)).await;
+            assert!(!upload.is_finished());
+            progress.notify_one();
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(idle + Duration::from_secs(1)).await;
+        assert!(matches!(
+            upload.await.unwrap(),
+            Err(Error::Io(message)) if message == "Staged file upload stalled"
+        ));
     }
 
     #[tokio::test]
