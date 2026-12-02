@@ -15,6 +15,34 @@ struct VerificationCommand {
     priority: i32,
 }
 
+pub fn admit_legacy_version_probe(
+    version: &RuntimeVersion,
+    environment: &ChildProcessEnvironment,
+) -> bool {
+    let commands = version
+        .distributions
+        .pointer("/verification/commands")
+        .filter(|value| {
+            value.as_array().is_some_and(|commands| {
+                commands.iter().any(|command| command["binary"].is_string())
+            })
+        });
+    let config = version.parsed_execution_config();
+    let interpreter = if commands.is_none() && !config.interpreter.binary.is_empty() {
+        Some(config.interpreter.binary.as_str())
+    } else {
+        None
+    };
+    (commands.is_none() && interpreter.is_none())
+        || super::admit_legacy_probe(
+            &version.runtime_ref,
+            Some(&version.version),
+            commands,
+            interpreter,
+            environment,
+        )
+}
+
 pub async fn verify_registered_runtime_version(
     version: &RuntimeVersion,
     child_environment: &ChildProcessEnvironment,
@@ -22,6 +50,9 @@ pub async fn verify_registered_runtime_version(
     if version.execution_config.get("lifecycle").is_some() {
         return crate::runtime_lifecycle::verify_registered_version(version, child_environment)
             .await;
+    }
+    if !admit_legacy_version_probe(version, child_environment) {
+        return false;
     }
     let commands = extract_verification_commands(&version.distributions);
 
@@ -301,6 +332,44 @@ mod tests {
     use std::io::Write;
     #[cfg(unix)]
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn legacy_version_probe_checks_the_implicit_interpreter() {
+        let now = chrono::Utc::now();
+        let mut version = RuntimeVersion {
+            id: 1,
+            runtime: 1,
+            runtime_ref: "fixture.runtime".into(),
+            version: "1.0.0".into(),
+            version_major: Some(1),
+            version_minor: Some(0),
+            version_patch: Some(0),
+            execution_config: json!({"interpreter": {"binary": "fixture-tool"}}),
+            distributions: json!({}),
+            is_default: false,
+            available: false,
+            verified_at: None,
+            meta: json!({}),
+            retired_at: None,
+            created: now,
+            updated: now,
+        };
+        let definition = json!({
+            "runtime_ref": version.runtime_ref, "version": version.version,
+            "commands": null, "interpreter": "fixture-tool",
+        });
+        let digest = crate::runtime_cache::sha256_bytes(&serde_jcs::to_vec(&definition).unwrap());
+        let empty = ChildProcessEnvironment::from_parent([], &[]).unwrap();
+        let environment = ChildProcessEnvironment::from_parent(
+            [("ATTUNE_LEGACY_RUNTIME_DIGESTS".into(), digest.into())],
+            &[],
+        )
+        .unwrap();
+        assert!(!admit_legacy_version_probe(&version, &empty));
+        assert!(admit_legacy_version_probe(&version, &environment));
+        version.execution_config["interpreter"]["binary"] = json!("other-tool");
+        assert!(!admit_legacy_version_probe(&version, &environment));
+    }
 
     #[cfg(unix)]
     #[derive(Clone, Default)]

@@ -1,3 +1,6 @@
+use crate::runtime_paths::{
+    checked_path_exists, remove_runtime_directory, rename_runtime_directory,
+};
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -50,6 +53,13 @@ pub fn write_runtime_marker(path: &Path, value: &str) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Runtime marker has no parent directory"))?;
+    let mut staging = runtime_marker_staging(parent)?;
+    staging.write_all(value.as_bytes())?;
+    staging.persist(path)?;
+    Ok(())
+}
+
+fn runtime_marker_staging(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".attune-marker-");
     #[cfg(unix)]
@@ -57,10 +67,7 @@ pub fn write_runtime_marker(path: &Path, value: &str) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o666));
     }
-    let mut staging = builder.tempfile_in(parent)?;
-    staging.write_all(value.as_bytes())?;
-    staging.persist(path)?;
-    Ok(())
+    builder.tempfile_in(parent)
 }
 
 pub fn pack_runtime_environment_relative_paths(
@@ -107,12 +114,7 @@ pub fn purge_pack_runtime_environments(
     let mut removed = 0;
     for path in validated {
         if path.exists() {
-            fs::remove_dir_all(&path).map_err(|error| {
-                Error::io(format!(
-                    "Failed to remove runtime environment at {}: {error}",
-                    path.display()
-                ))
-            })?;
+            remove_runtime_directory(root, &path)?;
             removed += 1;
         }
     }
@@ -120,6 +122,7 @@ pub fn purge_pack_runtime_environments(
 }
 
 pub struct RuntimeEnvironmentRemoval {
+    root: PathBuf,
     staged: Vec<(PathBuf, PathBuf)>,
     committed: bool,
 }
@@ -130,12 +133,7 @@ impl RuntimeEnvironmentRemoval {
         let mut removed = 0;
         for (_, backup) in &self.staged {
             if backup.exists() {
-                fs::remove_dir_all(backup).map_err(|error| {
-                    Error::io(format!(
-                        "Failed to remove staged runtime environment at {}: {error}",
-                        backup.display()
-                    ))
-                })?;
+                remove_runtime_directory(&self.root, backup)?;
                 removed += 1;
             }
         }
@@ -150,7 +148,7 @@ impl Drop for RuntimeEnvironmentRemoval {
         }
         for (destination, backup) in self.staged.iter().rev() {
             if backup.exists() && !destination.exists() {
-                let _ = fs::rename(backup, destination);
+                let _ = rename_runtime_directory(&self.root, backup, destination);
             }
         }
     }
@@ -174,6 +172,7 @@ pub fn stage_pack_runtime_environment_removal(
     }
 
     let mut removal = RuntimeEnvironmentRemoval {
+        root: root.to_path_buf(),
         staged: Vec::with_capacity(top_level_paths.len()),
         committed: false,
     };
@@ -184,12 +183,7 @@ pub fn stage_pack_runtime_environment_removal(
             .unwrap_or("runtime");
         let backup =
             destination.with_file_name(format!(".{file_name}.{}.deleting", uuid::Uuid::new_v4()));
-        fs::rename(&destination, &backup).map_err(|error| {
-            Error::io(format!(
-                "Failed to stage runtime environment removal at {}: {error}",
-                destination.display()
-            ))
-        })?;
+        rename_runtime_directory(root, &destination, &backup)?;
         removal.staged.push((destination, backup));
     }
     Ok(removal)
@@ -210,21 +204,25 @@ fn validated_pack_runtime_paths(
         ));
     }
 
-    let canonical_root = root.canonicalize().map_err(|error| {
+    let root = std::path::absolute(root).map_err(|error| {
         Error::io(format!(
             "Failed to resolve runtime environment root {}: {error}",
             root.display()
         ))
     })?;
     let mut candidates = Vec::with_capacity(recorded_paths.len() + 1);
-    candidates.push((root.join(pack_ref), true));
+    if !matches!(pack_ref, "sha256" | "lifecycle-generations") {
+        candidates.push((root.join(pack_ref), true));
+    }
     candidates.extend(recorded_paths.iter().cloned().map(|path| (path, false)));
     let cache_root = root.join("sha256");
-    if let Ok(entries) = fs::read_dir(&cache_root) {
+    if checked_path_exists(&root, &cache_root)? {
+        let entries = fs::read_dir(&cache_root).map_err(|error| Error::io(error.to_string()))?;
         for entry in entries.flatten() {
             let path = entry.path();
-            if read_runtime_marker(&path.join(PACK_REF_MARKER))
-                .is_ok_and(|owner| owner.trim() == pack_ref)
+            if is_cache_digest_directory(&path)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && cache_owned_by(&path, pack_ref)
             {
                 candidates.push((path, false));
             }
@@ -233,44 +231,81 @@ fn validated_pack_runtime_paths(
 
     let mut validated = Vec::new();
     for (candidate, allow_direct_child) in candidates {
-        if !candidate.exists() {
-            continue;
-        }
-        if fs::symlink_metadata(&candidate).is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return Err(Error::validation(format!(
-                "Refusing to purge symlinked runtime environment path {}",
-                candidate.display()
-            )));
-        }
-        let canonical_candidate = candidate.canonicalize().map_err(|error| {
-            Error::io(format!(
-                "Failed to resolve runtime environment path {}: {error}",
+        let candidate =
+            std::path::absolute(candidate).map_err(|error| Error::io(error.to_string()))?;
+        let relative = candidate.strip_prefix(&root).map_err(|_| {
+            Error::validation(format!(
+                "Runtime environment path {} is outside the runtime environment root",
                 candidate.display()
             ))
         })?;
-        if canonical_candidate == canonical_root
-            || !canonical_candidate.starts_with(&canonical_root)
+        let depth = relative.components().count();
+        if depth < if allow_direct_child { 1 } else { 2 }
+            || relative
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
         {
-            return Err(Error::validation(format!(
-                "Runtime environment path {} is outside the runtime environment root",
-                candidate.display()
-            )));
-        }
-        let relative = canonical_candidate
-            .strip_prefix(&canonical_root)
-            .expect("runtime environment containment checked above");
-        if !allow_direct_child && relative.components().count() < 2 {
             return Err(Error::validation(format!(
                 "Recorded runtime environment path {} is too broad to purge",
                 candidate.display()
             )));
         }
-        if !validated.contains(&canonical_candidate) {
-            validated.push(canonical_candidate);
+        if !checked_path_exists(&root, &candidate)? {
+            continue;
+        }
+        if relative.starts_with("sha256") && depth == 2 && is_cache_digest_directory(&candidate) {
+            // Older coordinated builds might have been published without an
+            // ownership marker. Leave any unowned entry for offline cleanup.
+            if !cache_owned_by(&candidate, pack_ref) {
+                continue;
+            }
+        } else if matches!(pack_ref, "sha256" | "lifecycle-generations")
+            || relative.starts_with("lifecycle-generations")
+            || !relative.starts_with(pack_ref)
+        {
+            return Err(Error::validation(
+                "Runtime environment path does not belong to the pack",
+            ));
+        }
+        if !candidate.is_dir() {
+            return Err(Error::validation(
+                "Runtime environment path must be a directory",
+            ));
+        }
+        if !validated.contains(&candidate) {
+            validated.push(candidate);
         }
     }
     Ok(validated)
+}
+
+fn cache_owned_by(path: &Path, pack_ref: &str) -> bool {
+    read_runtime_marker(&path.join(PACK_REF_MARKER)).is_ok_and(|owner| owner.trim() == pack_ref)
+}
+
+fn is_cache_digest_directory(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| validate_digest(name, "runtime cache").is_ok())
+}
+
+pub fn write_runtime_cache_owner(path: &Path, pack_ref: &str) -> Result<()> {
+    crate::schema::RefValidator::validate_pack_ref(pack_ref)?;
+    let marker = path.join(PACK_REF_MARKER);
+    if cache_owned_by(path, pack_ref) {
+        return Ok(());
+    }
+    let mut staging = runtime_marker_staging(path).map_err(|error| Error::io(error.to_string()))?;
+    staging
+        .write_all(pack_ref.as_bytes())
+        .map_err(|error| Error::io(error.to_string()))?;
+    match staging.persist_noclobber(marker) {
+        Ok(_) => Ok(()),
+        Err(_) if cache_owned_by(path, pack_ref) => Ok(()),
+        Err(error) => Err(Error::io(format!(
+            "Failed to record runtime cache owner: {error}"
+        ))),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,13 +364,7 @@ impl RuntimeCacheKey {
     }
 
     pub fn write_pack_ref_marker(&self, path: &Path, pack_ref: &str) -> Result<()> {
-        crate::schema::RefValidator::validate_pack_ref(pack_ref)?;
-        write_runtime_marker(&path.join(PACK_REF_MARKER), pack_ref).map_err(|error| {
-            Error::io(format!(
-                "Failed to write runtime cache pack marker at {}: {error}",
-                path.display()
-            ))
-        })
+        write_runtime_cache_owner(path, pack_ref)
     }
 
     pub fn temporary_sibling(&self, destination: &Path) -> Result<PathBuf> {
@@ -394,6 +423,62 @@ fn target_libc() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_runtime_paths_cannot_transfer_pack_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        let retained = root.path().join("retained/python");
+        let foreign = root.path().join("sha256").join("a".repeat(64));
+        let unowned = root.path().join("sha256").join("b".repeat(64));
+        for path in [&retained, &foreign, &unowned] {
+            fs::create_dir_all(path).unwrap();
+        }
+        write_runtime_cache_owner(&foreign, "retained").unwrap();
+        assert!(write_runtime_cache_owner(&foreign, "removed").is_err());
+        assert!(stage_pack_runtime_environment_removal(
+            root.path(),
+            "removed",
+            std::slice::from_ref(&retained)
+        )
+        .is_err());
+        assert_eq!(
+            purge_pack_runtime_environments(
+                root.path(),
+                "removed",
+                &[foreign.clone(), unowned.clone()]
+            )
+            .unwrap(),
+            0,
+        );
+        assert!(retained.is_dir());
+        assert!(foreign.is_dir());
+        assert!(unowned.is_dir());
+    }
+
+    #[test]
+    fn legacy_pack_cleanup_preserves_shared_runtime_namespaces() {
+        let root = tempfile::tempdir().unwrap();
+        let generation = root.path().join("lifecycle-generations/generation");
+        let cache = root.path().join("sha256/cache");
+        fs::create_dir_all(&generation).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        assert_eq!(
+            purge_pack_runtime_environments(root.path(), "sha256", &[]).unwrap(),
+            0
+        );
+        assert_eq!(
+            purge_pack_runtime_environments(root.path(), "lifecycle-generations", &[]).unwrap(),
+            0
+        );
+        assert!(purge_pack_runtime_environments(
+            root.path(),
+            "pack",
+            std::slice::from_ref(&generation)
+        )
+        .is_err());
+        assert!(generation.is_dir());
+        assert!(cache.is_dir());
+    }
     use tempfile::TempDir;
 
     #[cfg(unix)]

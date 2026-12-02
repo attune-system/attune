@@ -46,7 +46,7 @@ pub(crate) async fn track_runtime_tasks<F: Future>(
     RUNTIME_TASKS.scope(tracker, future).await
 }
 
-fn spawn_capture<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+pub(crate) fn spawn_runtime_task<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -544,7 +544,7 @@ pub async fn execute_streaming_recipe(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_streaming_with_ownership(
+pub(super) async fn execute_streaming_with_ownership(
     mut cmd: Command,
     _secrets: &HashMap<String, serde_json::Value>,
     parameters_stdin: Option<&str>,
@@ -642,7 +642,7 @@ async fn execute_streaming_with_ownership(
     let stdout_cancel = output_cancel.clone();
     let stderr_cancel = output_cancel.clone();
 
-    let stdout_task = spawn_capture(
+    let stdout_task = spawn_runtime_task(
         capture_pipe(
             stdout_reader,
             stdout_writer,
@@ -657,7 +657,7 @@ async fn execute_streaming_with_ownership(
             stream = "stdout"
         )),
     );
-    let stderr_task = spawn_capture(
+    let stderr_task = spawn_runtime_task(
         capture_pipe(
             stderr_reader,
             stderr_writer,
@@ -1080,26 +1080,132 @@ impl Drop for KillProcessGroupOnDrop {
     }
 }
 
-/// Run setup/install commands so dropping the future kills their whole process
-/// group, not only the direct shell or package-manager child.
+pub(crate) type SetupProcessCompletion = tokio::sync::oneshot::Receiver<bool>;
+
+struct CancelSetupOnDrop {
+    cancelled: CancellationToken,
+    #[cfg(unix)]
+    group: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(windows)]
+    process_tree: std::sync::Arc<WindowsProcessTree>,
+    armed: bool,
+}
+
+impl Drop for CancelSetupOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let group = self.group.swap(0, std::sync::atomic::Ordering::AcqRel);
+            if group != 0 {
+                kill_process_group_or_process(group, KILL_SIGNAL);
+            }
+        }
+        #[cfg(windows)]
+        self.process_tree.terminate();
+        self.cancelled.cancel();
+    }
+}
+
+/// Run setup/install commands with a tracked owner that can reap the process
+/// after its caller is cancelled. A cleanup receipt also covers descendants.
 pub(crate) async fn run_command_output_owned(
     mut command: Command,
+    cleanup_receipt: Option<&mut Option<SetupProcessCompletion>>,
 ) -> io::Result<std::process::Output> {
     configure_child_process(&mut command)?;
     command
         .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let child = command.spawn()?;
+    let mut child = command.spawn()?;
     #[cfg(unix)]
-    let mut process_group_guard = KillProcessGroupOnDrop(child.id());
-
-    let output = child.wait_with_output().await;
+    let group = child.id();
     #[cfg(unix)]
-    if output.is_ok() {
-        process_group_guard.0 = None;
+    let owned_group = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(group.unwrap_or(0)));
+    #[cfg(windows)]
+    let process_tree = std::sync::Arc::new(WindowsProcessTree::assign(&child)?);
+    let (finished, receipt) = tokio::sync::oneshot::channel();
+    if let Some(cleanup_receipt) = cleanup_receipt {
+        *cleanup_receipt = Some(receipt);
     }
-    output
+    let cancelled = CancellationToken::new();
+    let mut cancel_on_drop = CancelSetupOnDrop {
+        cancelled: cancelled.clone(),
+        #[cfg(unix)]
+        group: owned_group.clone(),
+        #[cfg(windows)]
+        process_tree: process_tree.clone(),
+        armed: true,
+    };
+
+    let owner = spawn_runtime_task(async move {
+        #[cfg(unix)]
+        let mut process_group_guard = KillProcessGroupOnDrop(group);
+        let mut stdout = child.stdout.take().expect("setup stdout is piped");
+        let mut stderr = child.stderr.take().expect("setup stderr is piped");
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "Runtime setup cancelled")),
+            result = async {
+                let (status, _, _) = tokio::try_join!(
+                    child.wait(),
+                    stdout.read_to_end(&mut stdout_bytes),
+                    stderr.read_to_end(&mut stderr_bytes),
+                )?;
+                Ok(std::process::Output { status, stdout: stdout_bytes, stderr: stderr_bytes })
+            } => result,
+        };
+
+        if result.is_err() {
+            #[cfg(unix)]
+            if let Some(pid) = group {
+                kill_process_group_or_process(pid, KILL_SIGNAL);
+            }
+            #[cfg(windows)]
+            process_tree.terminate();
+            let _ = child.start_kill();
+        }
+        let reaped = result.is_ok()
+            || timeout(POST_EXIT_PIPE_DRAIN_TIMEOUT, child.wait())
+                .await
+                .is_ok_and(|status| status.is_ok());
+        #[cfg(unix)]
+        let stopped = reaped
+            && attune_common::runtime_lifecycle::stop_owned_process_group(group)
+                .await
+                .is_ok();
+        #[cfg(windows)]
+        let stopped = {
+            // Closing the job handle kills any remaining subprocesses.
+            drop(process_tree);
+            reaped
+        };
+        #[cfg(not(any(unix, windows)))]
+        let stopped = reaped;
+        #[cfg(unix)]
+        {
+            owned_group.store(0, std::sync::atomic::Ordering::Release);
+            if stopped {
+                process_group_guard.0 = None;
+            }
+        }
+        let _ = finished.send(stopped);
+        if !stopped && result.is_ok() {
+            return Err(io::Error::other(
+                "Runtime setup process shutdown could not be confirmed",
+            ));
+        }
+        result
+    });
+    let result = owner.await.map_err(io::Error::other);
+    cancel_on_drop.armed = false;
+    result?
 }
 
 pub(crate) async fn wait_for_terminated_child(
@@ -1639,7 +1745,7 @@ mod tests {
         );
         command.env("DESCENDANT_PID_FILE", &pid_path);
 
-        let task = tokio::spawn(run_command_output_owned(command));
+        let task = tokio::spawn(run_command_output_owned(command, None));
         let descendant_pid = timeout(Duration::from_secs(2), async {
             loop {
                 if let Ok(contents) = fs::read_to_string(&pid_path).await {

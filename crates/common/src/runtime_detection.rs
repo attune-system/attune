@@ -24,7 +24,113 @@ use std::process::Command;
 use tracing::{debug, info, warn};
 
 mod version_probe;
-pub use version_probe::verify_registered_runtime_version;
+pub use version_probe::{admit_legacy_version_probe, verify_registered_runtime_version};
+
+fn platform_runtime_definition(
+    reference: &str,
+    version: Option<&str>,
+) -> Option<&'static serde_json::Value> {
+    use crate::platform_catalog::{definitions, ManagedComponentKind};
+    use std::sync::LazyLock;
+
+    static PLATFORM_RUNTIMES: LazyLock<Vec<serde_json::Value>> = LazyLock::new(|| {
+        definitions()
+            .expect("valid built-in platform catalog")
+            .into_iter()
+            .filter_map(|(kind, value)| (kind == ManagedComponentKind::Runtime).then_some(value))
+            .collect()
+    });
+    let runtime = PLATFORM_RUNTIMES
+        .iter()
+        .find(|runtime| runtime["ref"] == reference)?;
+    match version {
+        Some(version) => runtime["versions"]
+            .as_array()?
+            .iter()
+            .find(|candidate| candidate["version"] == version),
+        None => Some(runtime),
+    }
+}
+
+fn admit_legacy_probe(
+    reference: &str,
+    version: Option<&str>,
+    commands: Option<&serde_json::Value>,
+    interpreter: Option<&str>,
+    environment: &ChildProcessEnvironment,
+) -> bool {
+    if let Some(commands) = commands {
+        if platform_runtime_definition(reference, version)
+            .and_then(|value| value.pointer("/distributions/verification/commands"))
+            == Some(commands)
+        {
+            return true;
+        }
+    }
+    let definition = json!({
+        "runtime_ref": reference, "version": version, "commands": commands, "interpreter": interpreter,
+    });
+    operator_admits_legacy_definition(&definition, environment)
+}
+
+/// Starting a sensor is a separate authorization from checking tool availability.
+/// Bind legacy launch and setup to the selected executable configuration.
+pub fn require_legacy_sensor_runtime(
+    reference: &str,
+    version: Option<&str>,
+    config: &crate::models::runtime::RuntimeExecutionConfig,
+    environment: &ChildProcessEnvironment,
+) -> Result<()> {
+    if config.interpreter.binary.is_empty()
+        && config.environment.is_none()
+        && config.dependencies.is_none()
+        && config.env_vars.is_empty()
+    {
+        return Ok(());
+    }
+
+    let execution_config = serde_json::to_value(config)?;
+    let platform_config = platform_runtime_definition(reference, version)
+        .and_then(|value| value.get("execution_config"))
+        .and_then(|value| {
+            serde_json::from_value::<crate::models::runtime::RuntimeExecutionConfig>(value.clone())
+                .ok()
+        })
+        .and_then(|value| serde_json::to_value(value).ok());
+    if platform_config.as_ref() == Some(&execution_config) {
+        return Ok(());
+    }
+
+    let definition = json!({
+        "runtime_ref": reference, "version": version, "sensor_execution_config": execution_config,
+    });
+    if !operator_admits_legacy_definition(&definition, environment) {
+        return Err(crate::Error::PermissionDenied(
+            "Legacy sensor runtime lacks operator admission".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn operator_admits_legacy_definition(
+    definition: &serde_json::Value,
+    environment: &ChildProcessEnvironment,
+) -> bool {
+    let Ok(bytes) = serde_jcs::to_vec(definition) else {
+        return false;
+    };
+    let digest = crate::runtime_cache::sha256_bytes(&bytes);
+    if environment.admits_legacy_runtime(&digest) {
+        return true;
+    }
+    debug!(
+        reference = %definition["runtime_ref"],
+        version = %definition["version"],
+        %digest,
+        "Legacy runtime definition lacks operator admission"
+    );
+    false
+}
 
 /// Probe the API's current definitions locally. The catalog cannot grant
 /// admission to run a recipe or choose which names the operator enabled.
@@ -327,6 +433,17 @@ impl RuntimeDetector {
             // Get verification commands
             if let Some(commands) = verification.get("commands") {
                 if let Some(commands_array) = commands.as_array() {
+                    if commands_array.is_empty()
+                        || !admit_legacy_probe(
+                            &runtime.r#ref,
+                            None,
+                            Some(commands),
+                            None,
+                            environment,
+                        )
+                    {
+                        return false;
+                    }
                     // Try each command in priority order
                     let mut sorted_commands = commands_array.clone();
                     sorted_commands.sort_by_key(|cmd| {
@@ -488,8 +605,10 @@ impl RuntimeDetector {
             .unwrap_or(false);
 
         debug!(
-            "Trying verification: {} {:?} (expecting exit code {})",
-            binary, args, expected_exit_code
+            "Trying verification: {} ({} args, expecting exit code {})",
+            binary,
+            args.len(),
+            expected_exit_code
         );
 
         // Execute command
@@ -569,6 +688,84 @@ impl RuntimeDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn admitted_legacy_environment(definition: serde_json::Value) -> ChildProcessEnvironment {
+        let digest = crate::runtime_cache::sha256_bytes(&serde_jcs::to_vec(&definition).unwrap());
+        ChildProcessEnvironment::from_parent(
+            [("ATTUNE_LEGACY_RUNTIME_DIGESTS".into(), digest.into())],
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_catalog_probe_requires_exact_operator_admission() {
+        let now = chrono::Utc::now();
+        let commands = json!([{"binary": "/bin/true", "args": []}]);
+        let mut runtime = Runtime {
+            id: 1,
+            r#ref: "fixture.custom".into(),
+            pack: Some(1),
+            pack_ref: Some("fixture".into()),
+            description: None,
+            name: "Custom".into(),
+            aliases: vec![],
+            distributions: json!({"verification": {"commands": commands}}),
+            installation: None,
+            installers: json!({}),
+            execution_config: json!({}),
+            auto_detected: false,
+            detection_config: json!({}),
+            retired_at: None,
+            created: now,
+            updated: now,
+        };
+        let environment = admitted_legacy_environment(json!({
+            "runtime_ref": runtime.r#ref, "version": null, "commands": commands, "interpreter": null,
+        }));
+        assert!(
+            !RuntimeDetector::verify_definition(
+                &runtime,
+                &ChildProcessEnvironment::from_parent([], &[]).unwrap(),
+            )
+            .await
+        );
+        assert!(RuntimeDetector::verify_definition(&runtime, &environment).await);
+        runtime.distributions["verification"]["commands"][0]["args"] = json!(["changed"]);
+        assert!(!RuntimeDetector::verify_definition(&runtime, &environment).await);
+        assert!(environment.get("ATTUNE_LEGACY_RUNTIME_DIGESTS").is_none());
+    }
+
+    #[test]
+    fn legacy_sensor_requires_admission_for_custom_executable_configuration() {
+        use crate::models::runtime::RuntimeExecutionConfig;
+
+        let empty = ChildProcessEnvironment::from_parent([], &[]).unwrap();
+        let builtin = platform_runtime_definition("core.python", Some("3.12")).unwrap();
+        let config: RuntimeExecutionConfig =
+            serde_json::from_value(builtin["execution_config"].clone()).unwrap();
+        assert!(
+            require_legacy_sensor_runtime("core.python", Some("3.12"), &config, &empty).is_ok()
+        );
+        assert!(require_legacy_sensor_runtime("fixture.python", None, &config, &empty).is_err());
+        assert!(require_legacy_sensor_runtime(
+            "fixture.native",
+            None,
+            &RuntimeExecutionConfig::default(),
+            &empty
+        )
+        .is_ok());
+        let admitted = admitted_legacy_environment(json!({
+            "runtime_ref": "fixture.python", "version": null, "sensor_execution_config": config,
+        }));
+        assert!(require_legacy_sensor_runtime("fixture.python", None, &config, &admitted).is_ok());
+        let mut changed = config;
+        changed.interpreter.args.push("changed".into());
+        assert!(
+            require_legacy_sensor_runtime("fixture.python", None, &changed, &admitted).is_err()
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]
