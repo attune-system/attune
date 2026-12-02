@@ -1600,7 +1600,8 @@ async fn check_windows_setup_descendant(inherit_stdout: bool) {
     assert!(receipt.unwrap().await.unwrap());
     assert_eq!(
         unsafe { WaitForSingleObject(descendant.as_raw_handle(), 0) },
-        WAIT_OBJECT_0
+        WAIT_OBJECT_0,
+        "descendant still running after receipt (inherited stdout: {inherit_stdout})"
     );
 }
 

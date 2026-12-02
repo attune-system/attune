@@ -79,16 +79,14 @@ impl SetupProcessTree {
         })
     }
 
-    fn terminate(&mut self) {
-        #[cfg(unix)]
+    #[cfg(unix)]
+    fn terminate_group(&mut self) {
         if let Some(group) = self.group.take() {
             // Only signal while the unreaped child still owns this group ID.
             if unix_leader_exited(group).is_ok() {
                 unsafe { libc::kill(-group, libc::SIGKILL) };
             }
         }
-        #[cfg(windows)]
-        self.job.terminate();
     }
 
     fn resume(&self, deadline: Option<tokio::time::Instant>) -> io::Result<bool> {
@@ -137,20 +135,38 @@ impl SetupProcessTree {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Setup leader did not exit"))?
     }
 
-    async fn confirm_tree_stopped(&self, #[cfg(unix)] group: Option<libc::pid_t>) -> bool {
-        #[cfg(unix)]
-        {
-            timeout(
-                SHUTDOWN_BUDGET,
-                wait_until_stopped(|| unix_group_is_stopped(group)),
-            )
-            .await
-            .is_ok_and(|result| result.is_ok())
-        }
+    async fn settle_tree(
+        &mut self,
+        #[cfg(unix)] group: Option<libc::pid_t>,
+        terminate: bool,
+    ) -> (io::Result<ExitStatus>, bool) {
         #[cfg(windows)]
-        return self.job.stop_setup().await.is_ok();
+        let stopped = if terminate {
+            match self.job.stop_setup().await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "Failed to confirm Windows runtime process shutdown");
+                    false
+                }
+            }
+        } else {
+            self.job.is_stopped().unwrap_or(false)
+        };
+        #[cfg(unix)]
+        if terminate {
+            self.terminate_group();
+        }
+        let status = self.reap_leader().await;
+        #[cfg(unix)]
+        let stopped = timeout(
+            SHUTDOWN_BUDGET,
+            wait_until_stopped(|| unix_group_is_stopped(group)),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok());
         #[cfg(not(any(unix, windows)))]
-        false
+        let stopped = false;
+        (status, stopped)
     }
 
     pub fn take_stdio(
@@ -215,12 +231,11 @@ impl SetupProcessTree {
                 let _ = timeout(Duration::from_secs(10), self.wait_for_leader()).await;
             }
         }
-        self.terminate();
-        let status = self.reap_leader().await;
-        let stopped = self
-            .confirm_tree_stopped(
+        let (status, stopped) = self
+            .settle_tree(
                 #[cfg(unix)]
                 group,
+                true,
             )
             .await;
         let confirmed = status.is_ok() && stopped;
@@ -288,14 +303,11 @@ impl SetupProcessTree {
             Err(io::Error::other("Setup leader did not complete"))
         };
 
-        if completion.is_err() {
-            self.terminate();
-        }
-        let status = self.reap_leader().await;
-        let stopped = self
-            .confirm_tree_stopped(
+        let (status, stopped) = self
+            .settle_tree(
                 #[cfg(unix)]
                 group,
+                completion.is_err(),
             )
             .await;
 
@@ -339,7 +351,7 @@ impl SetupProcessTree {
 impl Drop for SetupProcessTree {
     fn drop(&mut self) {
         #[cfg(unix)]
-        self.terminate();
+        self.terminate_group();
         // The Windows job closes on drop and terminates any remaining members.
     }
 }
