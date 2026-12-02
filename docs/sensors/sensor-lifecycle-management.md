@@ -82,7 +82,11 @@ comma-separated rule IDs in these headers:
   authorization failures and rescan.
 
 The core timer applies available configurations, keeps the existing timers for
-unavailable rule IDs, and continues listening for rule updates.
+unavailable rule IDs, and continues listening for rule updates. An unavailable
+rule without a timer can start one after its configuration becomes available.
+Each successful page retains proof for the protected values it delivered. A
+later page failure leaves that proof available, so retrying the same delivery
+does not spend another slot.
 
 To determine if a sensor should be running:
 

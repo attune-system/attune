@@ -6,6 +6,9 @@ This document describes the Workflow Management API endpoints in Attune.
 
 Workflows are multi-step automation sequences that orchestrate multiple actions, handle conditional logic, and manage complex execution flows. The Workflow API provides endpoints for creating, managing, and querying workflow definitions.
 
+Workflow creates and edits can return HTTP 409 if a referenced pack is being
+modified concurrently. Retry the request when the pack change completes.
+
 ## Endpoints
 
 ### List Workflows

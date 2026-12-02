@@ -551,7 +551,7 @@ pub async fn get_workflow(
         (status = 201, description = "Workflow created successfully", body = inline(ApiResponse<WorkflowResponse>)),
         (status = 400, description = "Validation error"),
         (status = 404, description = "Pack not found"),
-        (status = 409, description = "Workflow with same ref already exists")
+        (status = 409, description = "Workflow reference exists or a referenced pack is being modified")
     ),
     security(("bearer_auth" = []))
 )]
@@ -658,7 +658,8 @@ pub async fn create_workflow(
     responses(
         (status = 200, description = "Workflow updated successfully", body = inline(ApiResponse<WorkflowResponse>)),
         (status = 400, description = "Validation error"),
-        (status = 404, description = "Workflow not found")
+        (status = 404, description = "Workflow not found"),
+        (status = 409, description = "Workflow changed during the request or a referenced pack is being modified")
     ),
     security(("bearer_auth" = []))
 )]
@@ -864,7 +865,7 @@ pub async fn delete_workflow(
         (status = 201, description = "Workflow file saved and synced", body = inline(ApiResponse<WorkflowResponse>)),
         (status = 400, description = "Validation error"),
         (status = 404, description = "Pack not found"),
-        (status = 409, description = "Workflow with same ref already exists"),
+        (status = 409, description = "Workflow reference exists or a referenced pack is being modified"),
         (status = 500, description = "Failed to write workflow file")
     ),
     security(("bearer_auth" = []))
@@ -1038,6 +1039,7 @@ async fn save_workflow_file_owned(
         (status = 200, description = "Workflow file updated and synced", body = inline(ApiResponse<WorkflowResponse>)),
         (status = 400, description = "Validation error"),
         (status = 404, description = "Workflow not found"),
+        (status = 409, description = "Workflow changed during the request or a referenced pack is being modified"),
         (status = 500, description = "Failed to write workflow file")
     ),
     security(("bearer_auth" = []))
@@ -1536,20 +1538,27 @@ async fn lock_workflow_reference_packs(
             ))
         })?;
 
-    let mut packs = BTreeSet::from([pack_ref.to_owned()]);
+    let mut foreign_packs = BTreeSet::new();
     let mut references = Vec::new();
     for action_ref in collect_workflow_action_refs(&workflow) {
         let action = ActionRepository::find_by_ref(&mut **transaction, &action_ref).await?;
         if let Some(action) = &action {
             ensure_action_reference_allowed(action, Some(pack_ref), "workflow", workflow_ref)?;
-            packs.insert(action.pack_ref.clone());
+            if action.pack_ref != pack_ref {
+                foreign_packs.insert(action.pack_ref.clone());
+            }
         }
         references.push((action_ref, action.map(|action| (action.id, action.pack))));
     }
-    // Shared graph holders may need packs in common. Lock in a stable order,
-    // before lifecycle authorization or component writes take row locks.
-    for pack in packs {
-        PackRepository::acquire_mutation_lock(transaction, &pack).await?;
+    // Only the destination lock may wait. Take it before holding any foreign
+    // locks so an edit holding the graph lock cannot queue behind a foreign writer.
+    PackRepository::acquire_mutation_lock(transaction, pack_ref).await?;
+    for pack in foreign_packs {
+        if !PackRepository::try_acquire_reference_lock(transaction, &pack).await? {
+            return Err(ApiError::Conflict(format!(
+                "Referenced pack '{pack}' is being modified. Retry the workflow edit."
+            )));
+        }
     }
     Ok(references)
 }
