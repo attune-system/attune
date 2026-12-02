@@ -12,12 +12,12 @@
 
 use anyhow::{anyhow, Result};
 use attune_common::artifact_transport::{
-    sync_local_file_to_transport, ApiTransport, ArtifactFileTransport,
+    sync_local_file_to_transport, ApiTransport, ArtifactFileTransport, VolumeTransport,
 };
 use attune_common::auth::WorkerTokenProvider;
 use attune_common::models::{
-    enums::OwnerType, runtime::RuntimeExecutionConfig, Id, OwnedSensorWorkload, Sensor,
-    SensorProcess, SensorProcessStatus, Trigger,
+    runtime::RuntimeExecutionConfig, Id, OwnedSensorWorkload, Sensor, SensorProcess,
+    SensorProcessStatus, Trigger,
 };
 use attune_common::mq::{Connection, Publisher, PublisherConfig};
 use attune_common::pack_transport::PackFileTransport;
@@ -41,6 +41,7 @@ use attune_common::runtime_cache::{
     purge_pack_runtime_environments, sha256_bytes, RuntimeCacheKey,
 };
 use attune_common::runtime_detection::normalize_runtime_name;
+use attune_common::sensor_file_delivery::SensorFileDelivery;
 use attune_common::system_alert::{emit_core_alert, SystemAlert};
 use attune_common::version_matching::select_best_version;
 use chrono::{DateTime, Utc};
@@ -61,6 +62,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout, Duration};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::api_client::{ApiClient, SensorTokenScope};
@@ -1238,8 +1240,10 @@ impl SensorManager {
         let token_trigger_types = binding.triggers.keys().cloned().collect();
         let executable_snapshot = Some(binding.executable);
 
-        let started = match timeout(
-            SENSOR_STARTUP_TIMEOUT,
+        let started = match timeout(SENSOR_STARTUP_TIMEOUT, async {
+            // Recover earlier staged files under the new assignment before the
+            // new child can start writing files of its own.
+            self.sync_sensor_file_artifacts(&sensor, &workload).await;
             self.start_standalone_sensor(
                 sensor.clone(),
                 token_trigger_types,
@@ -1248,8 +1252,9 @@ impl SensorManager {
                 pack_revision,
                 definition_updated,
                 executable_snapshot,
-            ),
-        )
+            )
+            .await
+        })
         .await
         {
             Ok(result) => result,
@@ -1273,7 +1278,7 @@ impl SensorManager {
         if !*self.inner.running.read().await {
             instance.cancel_token_rotation();
             instance.stop().await;
-            self.sync_sensor_file_artifacts(&sensor, &instance.artifact_transport)
+            self.sync_sensor_file_artifacts(&sensor, &instance.workload)
                 .await;
             self.persist_sensor_process_stopped(&sensor).await;
             let _ = SensorWorkloadRepository::release(&self.inner.db, workload.fence()).await;
@@ -1287,11 +1292,12 @@ impl SensorManager {
         // Store instance
         let token_expires_at = instance.token_expires_at;
         let rotation = instance.token_rotation.clone();
+        let renewal = instance.workload_renewal.clone();
         let replaced = self.inner.sensors.write().await.insert(sensor.id, instance);
         if let Some(mut replaced) = replaced {
             replaced.cancel_token_rotation();
             replaced.stop().await;
-            self.sync_sensor_file_artifacts(&replaced.sensor, &replaced.artifact_transport)
+            self.sync_sensor_file_artifacts(&replaced.sensor, &replaced.workload)
                 .await;
         }
         self.schedule_sensor_token_rotation(
@@ -1300,7 +1306,13 @@ impl SensorManager {
             token_expires_at,
             rotation.clone(),
         );
-        self.schedule_sensor_workload_renewal(sensor.id, sensor.r#ref.clone(), workload, rotation);
+        self.schedule_sensor_workload_renewal(
+            sensor.id,
+            sensor.r#ref.clone(),
+            workload,
+            rotation,
+            renewal,
+        );
 
         info!("Sensor {} started successfully", sensor.r#ref);
 
@@ -2084,14 +2096,25 @@ impl SensorManager {
             .clone()
     }
 
-    async fn sync_sensor_file_artifacts(&self, sensor: &Sensor, transport: &ApiTransport) {
+    async fn sync_sensor_file_artifacts(&self, sensor: &Sensor, workload: &OwnedSensorWorkload) {
         if self.inner.artifact_transport.transport_mode() == "volume" {
             return;
         }
 
-        let versions = match ArtifactVersionRepository::find_staged_files_by_scope_and_owner(
+        match SensorWorkloadRepository::is_current_fence(&self.inner.db, workload.fence()).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!(
+                    "Unable to verify file delivery workload for sensor '{}': {}",
+                    sensor.r#ref, error
+                );
+                return;
+            }
+        }
+
+        let versions = match ArtifactVersionRepository::find_sensor_file_delivery_candidates(
             &self.inner.db,
-            OwnerType::Sensor,
             &sensor.r#ref,
         )
         .await
@@ -2110,16 +2133,54 @@ impl SensorManager {
             return;
         }
 
-        let artifacts_dir = std::path::Path::new(self.inner.artifact_transport.base_dir());
+        let base_dir = self.inner.artifact_transport.base_dir();
+        let artifacts_dir = std::path::Path::new(base_dir);
+        let staging = VolumeTransport::new(base_dir);
         let mut synced_count = 0usize;
 
         for version in versions {
             let Some(file_path) = version.file_path.as_deref() else {
                 continue;
             };
+            match staging.file_exists(file_path).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(attune_common::Error::Io(message))
+                    if message.contains("No such file or directory") =>
+                {
+                    continue
+                }
+                Err(error) => {
+                    warn!(
+                        "Unable to check staged sensor file '{}': {}",
+                        file_path, error
+                    );
+                    continue;
+                }
+            }
+            let delivery = SensorFileDelivery {
+                sensor_id: sensor.id,
+                sensor_ref: sensor.r#ref.clone(),
+                fence: workload.fence(),
+                version: version.id,
+            };
+            let transport = match self
+                .inner
+                .api_client
+                .staged_file_transport(&delivery, base_dir)
+            {
+                Ok(transport) => transport,
+                Err(error) => {
+                    warn!(
+                        "Unable to authorize staged files for sensor '{}': {}",
+                        sensor.r#ref, error
+                    );
+                    return;
+                }
+            };
             match sync_local_file_to_transport(
                 artifacts_dir,
-                transport,
+                &transport,
                 file_path,
                 version.content_type.as_deref(),
             )
@@ -2147,6 +2208,12 @@ impl SensorManager {
                 continue;
             }
             synced_count += 1;
+            if let Err(error) = staging.delete_file(file_path).await {
+                warn!(
+                    "Failed to remove published local staging file '{}' for sensor '{}': {}",
+                    file_path, sensor.r#ref, error
+                );
+            }
         }
 
         if synced_count > 0 {
@@ -2173,6 +2240,7 @@ impl SensorManager {
         if let Some(mut instance) = instance {
             instance.cancel_token_rotation();
             instance.stop().await;
+            instance.workload_renewal.cancel();
             if let Err(error) =
                 SensorWorkloadRepository::release(&self.inner.db, instance.workload.fence()).await
             {
@@ -2512,6 +2580,7 @@ impl SensorManager {
         sensor_ref: String,
         workload: OwnedSensorWorkload,
         rotation: Arc<SensorTokenRotation>,
+        renewal: CancellationToken,
     ) {
         let manager = self.clone();
         tokio::spawn(async move {
@@ -2520,9 +2589,9 @@ impl SensorManager {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {}
-                    _ = rotation.notify.notified() => return,
+                    _ = renewal.cancelled() => return,
                 }
-                if rotation.is_cancelled() {
+                if renewal.is_cancelled() {
                     return;
                 }
 
@@ -2542,9 +2611,11 @@ impl SensorManager {
                             "Stopping sensor {} because its workload is no longer eligible for this worker",
                             sensor_ref
                         );
-                        manager
-                            .stop_current_sensor_rotation(sensor_id, &rotation)
-                            .await;
+                        if !rotation.is_cancelled() {
+                            manager
+                                .stop_current_sensor_rotation(sensor_id, &rotation)
+                                .await;
+                        }
                         return;
                     }
                     Ok(RenewEligibleSensorWorkloadOutcome::OwnershipLost) => {
@@ -2552,9 +2623,11 @@ impl SensorManager {
                             "Stopping sensor {} because workload {} generation {} is no longer owned by this worker",
                             sensor_ref, workload.workload_id, workload.generation
                         );
-                        manager
-                            .stop_current_sensor_rotation(sensor_id, &rotation)
-                            .await;
+                        if !rotation.is_cancelled() {
+                            manager
+                                .stop_current_sensor_rotation(sensor_id, &rotation)
+                                .await;
+                        }
                         return;
                     }
                     Err(error) => {
@@ -2753,10 +2826,11 @@ impl SensorManager {
         let old_fence = old_instance.workload.fence();
         old_instance.cancel_token_rotation();
         old_instance.stop().await;
-        self.sync_sensor_file_artifacts(&old_instance.sensor, &old_instance.artifact_transport)
+        self.sync_sensor_file_artifacts(&old_instance.sensor, &old_instance.workload)
             .await;
         self.persist_sensor_process_stopped(&old_instance.sensor)
             .await;
+        old_instance.workload_renewal.cancel();
         SensorWorkloadRepository::release(&self.inner.db, old_fence).await?;
 
         if !*self.inner.running.read().await {
@@ -2834,9 +2908,10 @@ impl SensorManager {
             let workload_fence = instance.workload.fence();
             instance.cancel_token_rotation();
             instance.stop().await;
-            self.sync_sensor_file_artifacts(&sensor, &instance.artifact_transport)
+            self.sync_sensor_file_artifacts(&sensor, &instance.workload)
                 .await;
             self.persist_sensor_process_stopped(&sensor).await;
+            instance.workload_renewal.cancel();
             if let Err(error) =
                 SensorWorkloadRepository::release(&self.inner.db, workload_fence).await
             {
@@ -2870,7 +2945,7 @@ impl SensorManager {
             return;
         }
 
-        let (workload_fence, artifact_transport) = {
+        let (workload, renewal, artifact_transport) = {
             let sensors = self.inner.sensors.read().await;
             let Some(instance) = sensors.get(&exited.sensor.id).filter(|instance| {
                 Arc::ptr_eq(&instance.token_rotation, &exited.instance_identity)
@@ -2879,11 +2954,12 @@ impl SensorManager {
             };
             instance.cancel_token_rotation();
             (
-                instance.workload.fence(),
+                instance.workload.clone(),
+                instance.workload_renewal.clone(),
                 instance.artifact_transport.clone(),
             )
         };
-        self.sync_sensor_file_artifacts(&exited.sensor, &artifact_transport)
+        self.sync_sensor_file_artifacts(&exited.sensor, &workload)
             .await;
         let manager_running = *self.inner.running.read().await;
         let stderr_excerpt = if !manager_running {
@@ -2905,6 +2981,8 @@ impl SensorManager {
             )
             .await
         };
+        renewal.cancel();
+        let workload_fence = workload.fence();
         if let Err(error) = SensorWorkloadRepository::release(&self.inner.db, workload_fence).await
         {
             warn!(
@@ -3959,6 +4037,8 @@ struct SensorInstance {
     token_expires_at: DateTime<Utc>,
     artifact_transport: Arc<ApiTransport>,
     token_rotation: Arc<SensorTokenRotation>,
+    // Rotation stops with the child; renewal can continue through staged file delivery.
+    workload_renewal: CancellationToken,
     workload: OwnedSensorWorkload,
     pack_revision: PackRevision,
     definition_updated: DateTime<Utc>,
@@ -3993,6 +4073,7 @@ impl SensorInstance {
             token_expires_at: artifact_credential.0,
             artifact_transport: artifact_credential.1,
             token_rotation: Arc::new(SensorTokenRotation::default()),
+            workload_renewal: CancellationToken::new(),
             workload,
             pack_revision,
             definition_updated,
@@ -4047,6 +4128,12 @@ impl SensorInstance {
     /// Get sensor status
     async fn status(&self) -> SensorStatus {
         self.status.read().await.clone()
+    }
+}
+
+impl Drop for SensorInstance {
+    fn drop(&mut self) {
+        self.workload_renewal.cancel();
     }
 }
 
@@ -5060,7 +5147,10 @@ mod tests {
         );
         assert_eq!(instance.definition_updated, definition_updated);
         assert_ne!(instance.sensor.updated, instance.definition_updated);
+        let renewal = instance.workload_renewal.clone();
+        instance.cancel_token_rotation();
         instance.stop().await;
+        assert!(!renewal.is_cancelled());
 
         assert!(instance.stdout_handle.is_none());
         assert!(instance.stderr_handle.is_none());
@@ -5069,6 +5159,8 @@ mod tests {
             status.is_some(),
             "child process should be reaped after stop()"
         );
+        drop(instance);
+        assert!(renewal.is_cancelled());
 
         fs::remove_dir_all(&test_dir).await.unwrap();
     }

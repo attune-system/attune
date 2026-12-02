@@ -1887,10 +1887,14 @@ async fn authorize_artifact_delivery_with_receipts(
             &sensor_ref,
         )
         .await?;
-        crate::artifact_reads::ArtifactReads::authorize_detail_with_prepared_receipts(
-            state, user, artifact, receipts,
-        )
-        .await?
+        if user.claims.token_type == TokenType::Sensor {
+            receipts
+        } else {
+            crate::artifact_reads::ArtifactReads::authorize_detail_with_prepared_receipts(
+                state, user, artifact, receipts,
+            )
+            .await?
+        }
     } else {
         if sensor_log_artifact_parts(&artifact.r#ref).is_some()
             || (artifact.scope == OwnerType::Sensor
@@ -3285,14 +3289,6 @@ pub async fn allocate_file_version_by_ref(
     validate_artifact_ref_request(&artifact_ref)?;
     if user.claims.token_type == TokenType::Sensor {
         let version = reserve_sensor_file_by_ref(&state, &user, &artifact_ref, request).await?;
-        let path = version
-            .file_path
-            .as_deref()
-            .ok_or_else(|| ApiError::InternalServerError("Missing file path".into()))?;
-        VolumeTransport::new(&state.config.artifacts_dir)
-            .ensure_parent_dirs(path)
-            .await
-            .map_err(|error| ApiError::InternalServerError(error.to_string()))?;
         return Ok((
             StatusCode::CREATED,
             Json(ApiResponse::with_message(
@@ -3525,9 +3521,17 @@ async fn reserve_sensor_file_by_ref(
         request.created_by,
     )
     .await?;
+    let path = version
+        .file_path
+        .as_deref()
+        .ok_or_else(|| ApiError::InternalServerError("Missing file path".into()))?;
+    VolumeTransport::new(&state.config.artifacts_dir)
+        .ensure_parent_dirs(path)
+        .await
+        .map_err(|error| ApiError::InternalServerError(error.to_string()))?;
     let deadline = SensorWorkloadRepository::retained_deadline(&mut tx, fence).await?;
-    let deadline = deadline.timestamp().min(user.claims.exp);
-    if deadline <= chrono::Utc::now().timestamp() {
+    let now = chrono::Utc::now();
+    if deadline <= now || user.claims.exp <= now.timestamp() {
         return Err(ApiError::Forbidden("Sensor file authority expired".into()));
     }
     tx.commit().await?;

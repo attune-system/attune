@@ -2817,13 +2817,10 @@ impl ArtifactVersionRepository {
             .map_err(Into::into)
     }
 
-    /// Find staged files for artifacts owned by a specific scope/owner.
-    /// Used by standalone sensor agents to copy locally staged sensor artifacts
-    /// back to the API-accessible artifact transport when a sensor process exits.
-    /// Runtime logs use their own append and seal protocol.
-    pub async fn find_staged_files_by_scope_and_owner<'e, E>(
+    /// Find the sensor's pending files and durable versions with staging paths.
+    /// Including durable versions lets the manager retry interrupted staging cleanup.
+    pub async fn find_sensor_file_delivery_candidates<'e, E>(
         executor: E,
-        scope: OwnerType,
         owner: &str,
     ) -> Result<Vec<ArtifactVersion>>
     where
@@ -2834,15 +2831,15 @@ impl ArtifactVersionRepository {
              FROM artifact_version av \
              JOIN artifact a ON a.id = av.artifact \
              WHERE av.file_path IS NOT NULL \
-               AND av.body_state = 'pending' \
+               AND (av.body_state = 'pending' OR (av.body_state = 'ready' \
+                    AND av.provider_version IS NOT NULL AND av.sha256 IS NOT NULL)) \
                AND av.execution IS NULL \
-               AND a.scope = $1 \
-               AND a.owner = $2 \
-               AND a.classification <> 'runtime_log'",
+               AND a.scope = 'sensor' \
+               AND a.owner = $1 \
+               AND a.classification = 'general'",
             Self::select_columns_with_alias("av")
         );
         sqlx::query_as::<_, ArtifactVersion>(&query)
-            .bind(scope)
             .bind(owner)
             .fetch_all(executor)
             .await

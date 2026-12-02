@@ -74,6 +74,7 @@ async fn sensor_case(mode: u8) -> helpers::Result<()> {
         workload,
         binding,
         artifact,
+        ..
     } = sensor_log_fixture().await?;
     let version = ArtifactVersionRepository::create_log_pending(
         &ctx.pool,

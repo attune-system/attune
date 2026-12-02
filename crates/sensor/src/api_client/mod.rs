@@ -198,6 +198,19 @@ impl ApiClient {
         )?)
     }
 
+    pub(crate) fn staged_file_transport(
+        &self,
+        delivery: &attune_common::sensor_file_delivery::SensorFileDelivery,
+        local_dir: &str,
+    ) -> Result<attune_common::artifact_transport::ApiTransport> {
+        let provider = self
+            .worker_token_provider
+            .as_ref()
+            .context("Sensor file delivery requires a registered worker")?;
+        let token = provider.sensor_file_delivery(delivery)?;
+        self.artifact_transport(&token, local_dir)
+    }
+
     /// Create a sensor token via the API
     ///
     /// This is used internally by the sensor service to provision tokens

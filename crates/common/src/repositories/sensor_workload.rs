@@ -501,6 +501,42 @@ impl SensorWorkloadRepository {
         Ok(workload)
     }
 
+    /// Retain the registered local sensor process and its assignment while it
+    /// publishes a staged file. A disabled sensor may still have a live assignment.
+    pub async fn lock_local_file_delivery(
+        tx: &mut Transaction<'_, Postgres>,
+        delivery: &crate::sensor_file_delivery::SensorFileDelivery,
+    ) -> Result<()> {
+        super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
+        let fence = delivery.fence;
+        let registered: Option<bool> = sqlx::query_scalar(
+            "SELECT TRUE FROM worker WHERE id = $1 AND worker_role = 'sensor'
+             AND meta->>'registration_incarnation' = $2 FOR SHARE",
+        )
+        .bind(fence.worker_id)
+        .bind(fence.worker_instance.to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+        let denied = || Error::PermissionDenied("Sensor file delivery source unavailable".into());
+        if registered.is_none() {
+            return Err(denied());
+        }
+        Self::lock_current_fence_workload(tx, delivery.sensor_id, fence)
+            .await?
+            .ok_or_else(denied)?;
+        let (_, binding, _) = super::sensor_schema::SensorSchemaRepository::find(
+            &mut **tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?
+        .ok_or_else(denied)?;
+        if binding.executable.sensor.r#ref != delivery.sensor_ref {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub async fn retained_deadline(
         conn: &mut PgConnection,
         fence: SensorWorkloadFence,

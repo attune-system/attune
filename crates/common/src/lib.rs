@@ -77,6 +77,7 @@ pub mod schema;
 pub mod schema_type;
 pub mod secret_provenance;
 pub mod secret_values;
+pub mod sensor_file_delivery;
 pub mod sensor_schema;
 pub mod system_alert;
 pub mod template_resolver;

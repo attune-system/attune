@@ -14,6 +14,7 @@ pub(crate) struct FileMutationProof {
     pub log_delivery: Option<attune_common::repositories::log_delivery::LogDeliveryFence>,
     pub workflow_log: Option<attune_common::repositories::workflow_log_outbox::WorkflowLogEffect>,
     pub credential_deadline: i64,
+    pub sensor_deadline: Option<chrono::DateTime<chrono::Utc>>,
     pub process: Option<ValidatedRuntimeAuthority>,
     pub process_delivery: Option<DeliveryEffectFence>,
     pub worker: Option<(DeliveryContext, DeliveryPermit, DeliveryEffectFence)>,
@@ -60,6 +61,14 @@ impl FileMutationProof {
         }
         if let Some(budget) = &self.file_origin_budget {
             budget.ensure_receipts_fresh()?;
+        }
+        if self
+            .sensor_deadline
+            .is_some_and(|deadline| deadline <= chrono::Utc::now())
+        {
+            return Err(ApiError::Forbidden(
+                "Sensor workload expired before file delivery".into(),
+            ));
         }
         require_credential_fresh(self.credential_deadline)
     }
@@ -168,6 +177,10 @@ use crate::{
 /// Trusted marker on append/seal/complete endpoints only, never reads/deletes.
 #[derive(Clone, Copy)]
 pub(crate) struct WorkerDeliveryConsumer;
+
+/// Internal artifact body upload and completion.
+#[derive(Clone, Copy)]
+pub(crate) struct SensorFileDeliveryConsumer;
 
 /// Exact object-log append and seal only; excludes generic file APIs.
 #[derive(Clone, Copy)]

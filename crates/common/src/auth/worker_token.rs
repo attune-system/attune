@@ -88,6 +88,22 @@ impl WorkerTokenProvider {
         self.resolve_token(true)
     }
 
+    pub fn sensor_file_delivery(
+        &self,
+        delivery: &crate::sensor_file_delivery::SensorFileDelivery,
+    ) -> crate::Result<String> {
+        if self.instance_id != delivery.fence.worker_instance {
+            return Err(crate::Error::PermissionDenied(
+                "Sensor file delivery belongs to another process".into(),
+            ));
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::sensor_file_delivery::mint(delivery, &state.worker_id, &self.jwt_config)
+    }
+
     fn resolve_token(&self, force_refresh: bool) -> Result<String, JwtError> {
         let now = Utc::now().timestamp();
         let mut state = self

@@ -295,6 +295,17 @@ impl axum::extract::FromRequestParts<crate::state::SharedState> for RequireAuth<
                 return Err(AuthError::Unauthorized);
             }
         }
+        if claims.scope.as_deref() == Some(attune_common::sensor_file_delivery::SCOPE) {
+            attune_common::sensor_file_delivery::credential(&claims)
+                .map_err(|_| AuthError::InvalidToken)?;
+            if parts
+                .extensions
+                .get::<crate::recorded_files::SensorFileDeliveryConsumer>()
+                .is_none()
+            {
+                return Err(AuthError::Unauthorized);
+            }
+        }
         if claims.token_type != TokenType::Access
             && claims.token_type != TokenType::Sensor
             && claims.token_type != TokenType::Execution

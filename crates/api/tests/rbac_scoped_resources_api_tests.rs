@@ -1075,6 +1075,7 @@ mod artifact_authz_tests {
         for response in [update, append] {
             assert_eq!(response.status(), StatusCode::OK);
             let body: serde_json::Value = response.json().await?;
+            assert_eq!(body["data"]["id"], artifact.id);
             assert!(body["data"].get("data").is_none());
             assert!(body["data"].get("description").is_none());
         }
@@ -1091,6 +1092,7 @@ mod artifact_authz_tests {
             .await?;
         assert_eq!(replace.status(), StatusCode::OK);
         let body: serde_json::Value = replace.json().await?;
+        assert_eq!(body["data"]["id"], artifact.id);
         assert!(body["data"].get("data").is_none());
         assert!(body["data"].get("description").is_none());
         ctx.cleanup().await?;

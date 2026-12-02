@@ -4025,6 +4025,7 @@ fn mime_from_extension(path: &str) -> &'static str {
 /// These are mounted under `/api/v1/internal/files/` in the main router.
 pub fn routes() -> Router<Arc<AppState>> {
     let delivery = axum::Extension(crate::recorded_files::WorkerDeliveryConsumer);
+    let sensor_delivery = axum::Extension(crate::recorded_files::SensorFileDeliveryConsumer);
     let log_delivery = axum::Extension(crate::recorded_files::LogDeliveryConsumer);
     let recorded =
         axum::Extension(crate::auth::middleware::RecordedRuntimeConsumer::ArtifactDataMutation);
@@ -4039,6 +4040,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/internal/files/{*file_path}",
             put(upload_file)
                 .layer::<_, std::convert::Infallible>(delivery)
+                .layer::<_, std::convert::Infallible>(sensor_delivery)
                 .layer(recorded),
         )
         .route(
@@ -4050,15 +4052,20 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/internal/artifacts/complete/{*file_path}",
             post(complete_file)
                 .layer::<_, std::convert::Infallible>(delivery)
+                .layer::<_, std::convert::Infallible>(sensor_delivery)
                 .layer(recorded),
         )
         .route(
             "/internal/artifacts/direct-upload/{*file_path}",
-            post(authorize_direct_artifact_upload).layer(delivery),
+            post(authorize_direct_artifact_upload)
+                .layer::<_, std::convert::Infallible>(delivery)
+                .layer(sensor_delivery),
         )
         .route(
             "/internal/artifact-upload-grants/{grant_token}/complete",
-            post(complete_direct_artifact_upload).layer(delivery),
+            post(complete_direct_artifact_upload)
+                .layer::<_, std::convert::Infallible>(delivery)
+                .layer(sensor_delivery),
         )
         .route(
             "/internal/logs/{artifact_version}/segments/{sequence}",
@@ -5171,6 +5178,32 @@ async fn authorize_version_mutation_source(
     user: &AuthenticatedUser,
     version: &attune_common::models::artifact_version::ArtifactVersion,
 ) -> Result<crate::recorded_files::FileMutationProof, (StatusCode, String)> {
+    if let Some(delivery) = attune_common::sensor_file_delivery::credential(&user.claims)
+        .map_err(map_transport_error)?
+    {
+        if delivery.version != version.id || version.execution.is_some() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Sensor file delivery version mismatch".into(),
+            ));
+        }
+        SensorWorkloadRepository::lock_local_file_delivery(tx, &delivery)
+            .await
+            .map_err(map_transport_error)?;
+        let deadline = SensorWorkloadRepository::retained_deadline(tx, delivery.fence)
+            .await
+            .map_err(map_transport_error)?;
+        return Ok(crate::recorded_files::FileMutationProof {
+            log_delivery: None,
+            workflow_log: None,
+            credential_deadline: user.claims.exp,
+            sensor_deadline: Some(deadline),
+            process: None,
+            process_delivery: None,
+            worker: None,
+            file_origin_budget: None,
+        });
+    }
     if let Some(credential) = attune_common::log_delivery::capture_credential(&user.claims)
         .map_err(map_transport_error)?
     {
@@ -5186,6 +5219,7 @@ async fn authorize_version_mutation_source(
             log_delivery: None,
             workflow_log: None,
             credential_deadline: user.claims.exp.min(deadline.timestamp()),
+            sensor_deadline: None,
             process: None,
             process_delivery: None,
             worker: None,
@@ -5216,6 +5250,7 @@ async fn authorize_version_mutation_source(
             log_delivery: None,
             workflow_log: Some(workflow_log),
             credential_deadline: user.claims.exp,
+            sensor_deadline: None,
             process: None,
             process_delivery: None,
             worker: None,
@@ -5335,6 +5370,7 @@ async fn authorize_version_mutation_source(
         None
     };
     let mut credential_deadline = user.claims.exp;
+    let mut sensor_deadline = None;
     if let Some((execution, attempt)) = attune_common::repositories::delegated_execution::DelegatedExecutionRepository::validate_claims(
         tx, &user.claims,
     ).await.map_err(map_transport_error)? {
@@ -5378,12 +5414,13 @@ async fn authorize_version_mutation_source(
         let end = SensorWorkloadRepository::retained_deadline(tx, fence)
             .await
             .map_err(map_transport_error)?;
-        credential_deadline = credential_deadline.min(end.timestamp());
+        sensor_deadline = Some(end);
     }
     let proof = crate::recorded_files::FileMutationProof {
         log_delivery,
         workflow_log: None,
         credential_deadline,
+        sensor_deadline,
         process,
         process_delivery,
         worker,
@@ -5423,6 +5460,25 @@ async fn authorize_version_mutation_target(
             StatusCode::FORBIDDEN,
             "Artifact is outside the sensor credential scope".into(),
         ));
+    }
+    if let Some(delivery) = attune_common::sensor_file_delivery::credential(&user.claims)
+        .map_err(map_transport_error)?
+    {
+        if artifact.scope != attune_common::models::OwnerType::Sensor
+            || artifact.owner != delivery.sensor_ref
+            || artifact.classification != attune_common::models::ArtifactClassification::General
+            || attune_common::repositories::sensor_schema::SensorSchemaRepository::find_log_generation(
+                &mut **tx, version.id,
+            )
+            .await
+            .map_err(map_transport_error)?
+            .is_some()
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Artifact is outside the sensor file delivery scope".into(),
+            ));
+        }
     }
     if let Some(credential) =
         attune_common::worker_delivery::credential(&user.claims).map_err(map_transport_error)?

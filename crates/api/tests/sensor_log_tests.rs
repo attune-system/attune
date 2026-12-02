@@ -2,6 +2,7 @@ mod helpers;
 
 use attune_api::authz::AuthorizationService;
 use attune_common::{
+    auth::WorkerTokenProvider,
     models::enums::{
         ArtifactClassification, ArtifactType, ArtifactVisibility, OwnerType, RetentionPolicyType,
     },
@@ -26,6 +27,7 @@ struct SensorLogFixture {
     pack: attune_common::models::Pack,
     sensor: attune_common::models::Sensor,
     workload: attune_common::models::OwnedSensorWorkload,
+    manager: WorkerTokenProvider,
     binding: i64,
     artifact: attune_common::models::Artifact,
 }
@@ -33,14 +35,9 @@ struct SensorLogFixture {
 async fn sensor_log_fixture() -> helpers::Result<SensorLogFixture> {
     use attune_common::repositories::{
         component_lifecycle::PackProjectionIds,
-        file_evidence_retention::FileEvidenceRetentionRepository,
         pack::PackRepository,
         runtime::{CreateWorkerInput, WorkerRepository},
-        schema_type::SchemaTypeRepository,
         sensor_schema::SensorSchemaRepository,
-        sensor_workload::{
-            AcquireSensorWorkloadInput, AcquireSensorWorkloadOutcome, SensorWorkloadRepository,
-        },
     };
     let ctx = TestContext::new().await?.with_auth().await?;
     let identity = ctx.user.as_ref().unwrap().id;
@@ -98,7 +95,9 @@ async fn sensor_log_fixture() -> helpers::Result<SensorLogFixture> {
         },
     )
     .await?;
-    let worker = WorkerRepository::create(
+    let manager =
+        WorkerTokenProvider::new(identity, "unregistered", (*ctx.state.jwt_config).clone());
+    let worker = WorkerRepository::register_incarnation(
         &ctx.pool,
         CreateWorkerInput {
             name: "c-sensor-tail-worker".into(),
@@ -110,35 +109,13 @@ async fn sensor_log_fixture() -> helpers::Result<SensorLogFixture> {
             capabilities: Some(json!({})),
             meta: None,
         },
+        attune_common::models::WorkerRole::Sensor,
+        manager.instance_id(),
     )
     .await?;
-    let lease = match SensorWorkloadRepository::acquire_or_renew(
-        &ctx.pool,
-        AcquireSensorWorkloadInput {
-            sensor_id: sensor.id,
-            worker_id: worker.id,
-            worker_instance: uuid::Uuid::new_v4(),
-            lease_seconds: 300,
-        },
-    )
-    .await?
-    {
-        AcquireSensorWorkloadOutcome::Acquired(lease) => lease,
-        _ => panic!("sensor tail fixture lease unavailable"),
-    };
-    let workload = SensorWorkloadRepository::begin_process(&ctx.pool, lease)
-        .await?
-        .unwrap();
-    let mut tx = ctx.pool.begin().await?;
-    FileEvidenceRetentionRepository::lock_capture(&mut tx).await?;
-    SchemaTypeRepository::lock_selection(&mut tx).await?;
-    SensorSchemaRepository::admit(
-        &mut tx,
-        &workload,
-        ctx.state.config.security.encryption_key.as_deref(),
-    )
-    .await?;
-    tx.commit().await?;
+    manager.set_worker_id(worker.id.to_string());
+    let workload =
+        admit_sensor_fixture_workload(&ctx, sensor.id, worker.id, manager.instance_id()).await?;
     let (binding, _, _) =
         SensorSchemaRepository::find(&ctx.pool, workload.workload_id, workload.generation)
             .await?
@@ -166,9 +143,54 @@ async fn sensor_log_fixture() -> helpers::Result<SensorLogFixture> {
         pack,
         sensor,
         workload,
+        manager,
         binding,
         artifact,
     })
+}
+
+async fn admit_sensor_fixture_workload(
+    ctx: &TestContext,
+    sensor_id: i64,
+    worker_id: i64,
+    worker_instance: uuid::Uuid,
+) -> helpers::Result<attune_common::models::OwnedSensorWorkload> {
+    use attune_common::repositories::{
+        file_evidence_retention::FileEvidenceRetentionRepository,
+        schema_type::SchemaTypeRepository,
+        sensor_schema::SensorSchemaRepository,
+        sensor_workload::{
+            AcquireSensorWorkloadInput, AcquireSensorWorkloadOutcome, SensorWorkloadRepository,
+        },
+    };
+    let lease = match SensorWorkloadRepository::acquire_or_renew(
+        &ctx.pool,
+        AcquireSensorWorkloadInput {
+            sensor_id,
+            worker_id,
+            worker_instance,
+            lease_seconds: 300,
+        },
+    )
+    .await?
+    {
+        AcquireSensorWorkloadOutcome::Acquired(lease) => lease,
+        _ => panic!("sensor tail fixture lease unavailable"),
+    };
+    let workload = SensorWorkloadRepository::begin_process(&ctx.pool, lease)
+        .await?
+        .unwrap();
+    let mut tx = ctx.pool.begin().await?;
+    FileEvidenceRetentionRepository::lock_capture(&mut tx).await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    SensorSchemaRepository::admit(
+        &mut tx,
+        &workload,
+        ctx.state.config.security.encryption_key.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(workload)
 }
 
 #[tokio::test]
@@ -187,6 +209,7 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         workload,
         binding,
         artifact,
+        ..
     } = sensor_log_fixture().await?;
     let credential = |reference: &str| {
         generate_sensor_token_with_cache_authority_and_workload_fence(
@@ -232,6 +255,16 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         attune_api::middleware::ApiError::Forbidden(ref message)
             if message == "Sensor log is outside the credential scope"
     ));
+    let own_log = ctx
+        .get(
+            &format!(
+                "/api/v1/artifacts/{}/versions/{}/download",
+                artifact.id, log.version
+            ),
+            Some(&own_token),
+        )
+        .await?;
+    assert_eq!(own_log.status(), StatusCode::NOT_FOUND);
 
     let endpoint = "/api/v1/artifacts/ref/sensor_file_fixture/versions/file";
     let denied = ctx
@@ -242,12 +275,22 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         )
         .await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let blocking_file = std::path::Path::new(&ctx.state.config.artifacts_dir).join("files");
+    tokio::fs::write(&blocking_file, b"file where a directory is required").await?;
+    let allocation_request = json!({"scope":"sensor","owner":sensor.r#ref,"type":"file_text"});
+    let failed = ctx
+        .post(endpoint, allocation_request.clone(), Some(&own_token))
+        .await?;
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    use attune_common::repositories::FindByRef;
+    assert!(
+        ArtifactRepository::find_by_ref(&ctx.pool, "sensor_file_fixture")
+            .await?
+            .is_none()
+    );
+    tokio::fs::remove_file(blocking_file).await?;
     let allocation = ctx
-        .post(
-            endpoint,
-            json!({"scope":"sensor","owner":sensor.r#ref,"type":"file_text"}),
-            Some(&own_token),
-        )
+        .post(endpoint, allocation_request, Some(&own_token))
         .await?;
     assert_eq!(allocation.status(), StatusCode::CREATED);
     let body: Value = allocation.json().await?;
@@ -260,12 +303,9 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         )
         .await?;
     assert_eq!(update.status(), StatusCode::FORBIDDEN);
-    let staged = ArtifactVersionRepository::find_staged_files_by_scope_and_owner(
-        &ctx.pool,
-        OwnerType::Sensor,
-        &sensor.r#ref,
-    )
-    .await?;
+    let staged =
+        ArtifactVersionRepository::find_sensor_file_delivery_candidates(&ctx.pool, &sensor.r#ref)
+            .await?;
     assert_eq!(staged.len(), 1);
     assert_eq!(body["data"]["id"].as_i64(), Some(staged[0].id));
     let path = body["data"]["file_path"].as_str().unwrap();
@@ -287,14 +327,14 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         )
         .await?;
     assert_eq!(response.status(), StatusCode::CREATED);
-    assert!(
-        ArtifactVersionRepository::find_staged_files_by_scope_and_owner(
-            &ctx.pool,
-            OwnerType::Sensor,
-            &sensor.r#ref,
-        )
-        .await?
-        .is_empty()
+    let candidates =
+        ArtifactVersionRepository::find_sensor_file_delivery_candidates(&ctx.pool, &sensor.r#ref)
+            .await?;
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].id, staged[0].id);
+    assert_eq!(
+        candidates[0].body_state,
+        Some(attune_common::models::ArtifactBodyState::Ready)
     );
     use attune_common::repositories::FindById;
     let published = ArtifactRepository::find_by_id(&ctx.pool, staged[0].artifact)
@@ -314,6 +354,164 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
             .await?
             .as_ref(),
         bytes
+    );
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers::Result<()> {
+    use attune_common::auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence;
+    use attune_common::models::ArtifactBodyState;
+    use attune_common::repositories::{
+        artifact::ArtifactVersionRepository, sensor_workload::SensorWorkloadRepository,
+        trigger::UpdateSensorInput,
+    };
+    use attune_common::sensor_file_delivery::SensorFileDelivery;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let SensorLogFixture {
+        ctx,
+        pack,
+        sensor,
+        workload,
+        manager,
+        ..
+    } = sensor_log_fixture().await?;
+    let own_token = generate_sensor_token_with_cache_authority_and_workload_fence(
+        ctx.user.as_ref().unwrap().id,
+        &sensor.r#ref,
+        vec![],
+        Some(&pack.r#ref),
+        &[],
+        &[],
+        workload.fence(),
+        &ctx.state.jwt_config,
+        Some(120),
+    )?;
+    let endpoint = "/api/v1/artifacts/ref/staged_sensor_fixture/versions/file";
+    let request = json!({"scope":"sensor","owner":sensor.r#ref,"type":"file_text"});
+    let mut staged = Vec::new();
+    for _ in 0..2 {
+        let response = ctx
+            .post(endpoint, request.clone(), Some(&own_token))
+            .await?;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body: Value = response.json().await?;
+        staged.push((
+            body["data"]["id"].as_i64().unwrap(),
+            body["data"]["file_path"].as_str().unwrap().to_owned(),
+        ));
+    }
+    let disabled = SensorRepository::update(
+        &ctx.pool,
+        sensor.id,
+        UpdateSensorInput {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(!disabled.enabled);
+
+    let (id, path) = &staged[0];
+    let credential = manager.sensor_file_delivery(&SensorFileDelivery {
+        sensor_id: sensor.id,
+        sensor_ref: sensor.r#ref.clone(),
+        fence: workload.fence(),
+        version: *id,
+    })?;
+    let other_path = &staged[1].1;
+    let app = attune_api::server::Server::new(ctx.state.clone()).router();
+    let bytes = b"staged sensor file";
+    let digest = attune_common::runtime_cache::sha256_bytes(bytes);
+    let grant = ctx
+        .post(
+            &format!("/api/v1/internal/artifacts/direct-upload/{path}"),
+            json!({"size_bytes":bytes.len(),"sha256":digest,"content_type":"text/plain"}),
+            Some(&credential),
+        )
+        .await?;
+    assert_eq!(grant.status(), StatusCode::OK);
+    assert!(matches!(
+        grant.json().await?,
+        attune_common::artifact_transport::DirectUploadResponse::ProxyRequired
+    ));
+    let ordinary_worker = manager.token()?;
+    let upload = |path: &str, token: &str| {
+        Request::put(format!("/api/v1/internal/files/{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-length", bytes.len())
+            .header("x-attune-sha256", &digest)
+            .body(Body::from(bytes.as_slice()))
+    };
+    for (path, token, expected) in [
+        (path, &own_token, StatusCode::UNAUTHORIZED),
+        (path, &ordinary_worker, StatusCode::FORBIDDEN),
+        (other_path, &credential, StatusCode::FORBIDDEN),
+        (path, &credential, StatusCode::CREATED),
+    ] {
+        assert_eq!(
+            app.clone().oneshot(upload(path, token)?).await?.status(),
+            expected
+        );
+    }
+    let ready = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    assert_eq!(ready.body_state, Some(ArtifactBodyState::Ready));
+
+    let read = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/internal/files/{path}"))
+                .header("authorization", format!("Bearer {credential}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(read.status(), StatusCode::FORBIDDEN);
+    let complete = || {
+        Request::post(format!("/api/v1/internal/artifacts/complete/{path}"))
+            .header("authorization", format!("Bearer {credential}"))
+            .body(Body::empty())
+    };
+    let residual = std::path::Path::new(&ctx.state.config.artifacts_dir).join(path);
+    tokio::fs::write(&residual, bytes).await?;
+    assert_eq!(
+        app.clone().oneshot(complete()?).await?.status(),
+        StatusCode::OK
+    );
+    assert!(!tokio::fs::try_exists(residual).await?);
+    assert!(SensorWorkloadRepository::release(&ctx.pool, workload.fence()).await?);
+    assert_eq!(
+        app.clone().oneshot(complete()?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    SensorRepository::update(
+        &ctx.pool,
+        sensor.id,
+        UpdateSensorInput {
+            enabled: Some(true),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let replacement =
+        admit_sensor_fixture_workload(&ctx, sensor.id, workload.worker_id, manager.instance_id())
+            .await?;
+    assert_ne!(replacement.generation, workload.generation);
+    let recovery_credential = manager.sensor_file_delivery(&SensorFileDelivery {
+        sensor_id: sensor.id,
+        sensor_ref: sensor.r#ref,
+        fence: replacement.fence(),
+        version: staged[1].0,
+    })?;
+    assert_eq!(
+        app.oneshot(upload(other_path, &recovery_credential)?)
+            .await?
+            .status(),
+        StatusCode::CREATED
     );
     ctx.cleanup().await?;
     Ok(())
@@ -543,6 +741,7 @@ async fn staged_sensor_log_source_roundtrip_refresh_expiry_and_release() -> help
         workload,
         binding,
         artifact,
+        ..
     } = sensor_log_fixture().await?;
     let version = ArtifactVersionRepository::create_log_pending(
         &ctx.pool,
