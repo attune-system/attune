@@ -208,16 +208,17 @@ impl ArtifactUploadGrantRepository {
         tx: &mut Transaction<'_, Postgres>,
         id: i64,
         settle_until: DateTime<Utc>,
-    ) -> Result<()> {
-        sqlx::query(
+    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+        sqlx::query_as(
             "UPDATE artifact_upload_grant SET settle_until = GREATEST(settle_until, $2) \
-             WHERE id = $1 AND state = 'issued'",
+             WHERE id = $1 AND state = 'issued' AND settle_until > clock_timestamp() \
+             RETURNING settle_until, clock_timestamp()",
         )
         .bind(id)
         .bind(settle_until)
-        .execute(&mut **tx)
-        .await?;
-        Ok(())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(Into::into)
     }
 
     pub async fn mark_expired(pool: &PgPool, limit: i64) -> Result<u64> {

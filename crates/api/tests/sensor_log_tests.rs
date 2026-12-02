@@ -829,6 +829,47 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
             .status(),
         StatusCode::FORBIDDEN
     );
+    let (expired_signature, expired_settlement) =
+        sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>(
+            "UPDATE artifact_upload_grant
+         SET expires_at = clock_timestamp() - INTERVAL '2 seconds',
+             settle_until = clock_timestamp() - INTERVAL '1 second'
+         WHERE id = $1 RETURNING expires_at, settle_until",
+        )
+        .bind(settled.id)
+        .fetch_one(&ctx.pool)
+        .await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(renew(path, &credential)?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let expired = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    assert_eq!(
+        expired.state,
+        attune_common::models::enums::ArtifactUploadGrantState::Issued
+    );
+    assert_eq!(expired.expires_at, expired_signature);
+    assert_eq!(expired.settle_until, expired_settlement);
+
+    // Retrying the original PUT can explicitly issue a new reservation for
+    // the same bytes, even though the in-flight extension was rejected.
+    assert_eq!(
+        app.clone()
+            .oneshot(upload(path, &credential, true)?)
+            .await?
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let replacement_grant = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    assert_eq!(replacement_grant.id, settled.id);
+    assert!(replacement_grant.expires_at > expired.expires_at);
     sqlx::query("UPDATE artifact_upload_grant SET settle_until = expires_at WHERE id = $1")
         .bind(settled.id)
         .execute(&ctx.pool)
@@ -843,7 +884,7 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     let refreshed = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
         .await?
         .unwrap();
-    assert_eq!(refreshed.expires_at, previous_grant.expires_at);
+    assert_eq!(refreshed.expires_at, replacement_grant.expires_at);
     assert_eq!(refreshed.settle_until.timestamp(), claims.exp);
 
     let read = app

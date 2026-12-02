@@ -333,7 +333,7 @@ async fn settled_grant_can_be_renewed_without_replacing_its_identity() {
     let version = pending_version(pool).await;
     let grant_token = Uuid::new_v4();
     let now = Utc::now();
-    ArtifactUploadGrantRepository::create(
+    let original = ArtifactUploadGrantRepository::create(
         pool,
         CreateArtifactUploadGrantInput {
             token: grant_token,
@@ -353,18 +353,17 @@ async fn settled_grant_can_be_renewed_without_replacing_its_identity() {
     let expires_at = now + Duration::minutes(10);
     let settle_until = expires_at + Duration::minutes(5);
     let mut tx = pool.begin().await.unwrap();
-    assert!(ArtifactUploadGrantRepository::renew(
-        &mut tx,
-        ArtifactUploadGrantRepository::find_by_token(pool, grant_token)
+    assert_eq!(
+        ArtifactUploadGrantRepository::extend_settlement(&mut tx, original.id, settle_until)
+            .await
+            .unwrap(),
+        None,
+    );
+    assert!(
+        ArtifactUploadGrantRepository::renew(&mut tx, original.id, expires_at, settle_until,)
             .await
             .unwrap()
-            .unwrap()
-            .id,
-        expires_at,
-        settle_until,
-    )
-    .await
-    .unwrap());
+    );
     tx.commit().await.unwrap();
 
     let renewed = ArtifactUploadGrantRepository::find_by_token(pool, grant_token)

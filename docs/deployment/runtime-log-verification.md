@@ -40,6 +40,9 @@ the remaining deadline to update process state and release their workload.
 The manager runs output-task joins and runtime-directory cleanup alongside
 these operations and waits for local cleanup within the shutdown deadline.
 An unconfirmed stop leaves the existing fence in place until its lease expires.
+A confirmed stop can also leave a stale process row or assignment if the
+database cleanup reaches the shutdown deadline. An unreleased assignment
+becomes eligible for takeover when its lease expires.
 A stopped sensor's drain waits for its previous recovery task to exit within
 the drain deadline. If that wait runs out, the staged files remain for retry.
 Background staged-file recovery streams through the API. While an upload is in
@@ -57,6 +60,9 @@ The database-connected sensor API client requires HTTPS for non-loopback URLs.
 Private networks that deliberately use HTTP can set
 `sensor.allow_insecure_api_http: true` or `ATTUNE__SENSOR__ALLOW_INSECURE_API_HTTP=true`.
 The included Compose sensor services opt in for their internal HTTP endpoints.
+This opt-in permits plaintext traffic to the configured URL, including bearer
+credentials. Use it only when you control both the endpoint and the network
+path. Use HTTPS when the network path cannot be trusted.
 The sensor's default API URL connects directly to the loopback interface.
 Set `ATTUNE_API_URL` when the API binds only to a non-loopback address.
 Direct uploads to object storage honor the configured HTTP proxy independently

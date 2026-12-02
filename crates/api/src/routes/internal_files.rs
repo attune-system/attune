@@ -801,7 +801,7 @@ async fn renew_staged_sensor_upload(
             "Staged artifact is unavailable".into(),
         ));
     }
-    let mut settle_until = None;
+    let mut settlement = None;
     if locked.body_state == Some(ArtifactBodyState::Pending) {
         // A renewal can arrive while the initial PUT is still being admitted.
         if let Some(grant) =
@@ -809,19 +809,24 @@ async fn renew_staged_sensor_upload(
                 .await
                 .map_err(map_repository_error)?
         {
-            if grant.state != ArtifactUploadGrantState::Issued
-                || grant.settle_until <= chrono::Utc::now()
-                || locked.object_key.as_deref() != Some(grant.object_key.as_str())
-            {
+            if locked.object_key.as_deref() != Some(grant.object_key.as_str()) {
                 return Err((
                     StatusCode::CONFLICT,
                     "Staged upload reservation is unavailable".into(),
                 ));
             }
-            ArtifactUploadGrantRepository::extend_settlement(&mut tx, grant.id, deadline)
-                .await
-                .map_err(map_repository_error)?;
-            settle_until = Some(grant.settle_until.max(deadline));
+            let started = std::time::Instant::now();
+            let (settle_until, database_now) =
+                ArtifactUploadGrantRepository::extend_settlement(&mut tx, grant.id, deadline)
+                    .await
+                    .map_err(map_repository_error)?
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::CONFLICT,
+                            "Staged upload reservation is unavailable".into(),
+                        )
+                    })?;
+            settlement = Some((started, settle_until - database_now));
         }
     }
     effect
@@ -830,8 +835,12 @@ async fn renew_staged_sensor_upload(
         .map_err(map_api_error)?;
     effect.commit(tx).await.map_err(map_api_error)?;
     let mut headers = HeaderMap::new();
-    if let Some(settle_until) = settle_until {
-        let remaining = (settle_until - chrono::Utc::now()).num_seconds().max(0);
+    if let Some((started, lifetime)) = settlement {
+        let remaining = lifetime
+            .to_std()
+            .unwrap_or_default()
+            .saturating_sub(started.elapsed())
+            .as_secs();
         headers.insert(
             STAGED_RESERVATION_REMAINING_HEADER,
             remaining.to_string().parse().expect("valid header seconds"),
@@ -3697,10 +3706,23 @@ async fn reserve_proxy_artifact_upload(
                 && grant.content_type == content_type
                 && grant.object_key == object_key =>
         {
-            if grant.state != ArtifactUploadGrantState::Issued
-                || grant.settle_until <= chrono::Utc::now()
-            {
-                if !ArtifactUploadGrantRepository::renew(
+            let reservation_active = if let Some(deadline) = recovery_deadline {
+                ArtifactUploadGrantRepository::extend_settlement(
+                    &mut transaction,
+                    grant.id,
+                    deadline,
+                )
+                .await
+                .map_err(map_repository_error)?
+                .is_some()
+            } else {
+                grant.state == ArtifactUploadGrantState::Issued
+                    && grant.settle_until > chrono::Utc::now()
+            };
+            // A new PUT can explicitly restart a settled reservation for the
+            // same bytes. The in-flight renewal endpoint can only extend it.
+            if !reservation_active
+                && !ArtifactUploadGrantRepository::renew(
                     &mut transaction,
                     grant.id,
                     expires_at,
@@ -3708,17 +3730,8 @@ async fn reserve_proxy_artifact_upload(
                 )
                 .await
                 .map_err(map_repository_error)?
-                {
-                    return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
-                }
-            } else if let Some(deadline) = recovery_deadline.filter(|d| *d > grant.settle_until) {
-                ArtifactUploadGrantRepository::extend_settlement(
-                    &mut transaction,
-                    grant.id,
-                    deadline,
-                )
-                .await
-                .map_err(map_repository_error)?;
+            {
+                return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
             }
         }
         Some(_) => {
