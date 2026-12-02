@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use sqlx::{Executor, PgConnection, PgPool, Postgres, Transaction};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::{
@@ -424,14 +425,18 @@ impl SensorWorkloadRepository {
         .await?;
         let deadline =
             session_deadline.map_or(lease_deadline, |session| session.min(lease_deadline));
-        // The assignment lock excludes release and replacement. Time can still
-        // advance during generation validation and the final commit.
-        let current: bool = sqlx::query_scalar("SELECT $1::timestamptz > clock_timestamp()")
-            .bind(deadline)
+        // Count the whole sampling round trip and commit against the time
+        // remaining according to PostgreSQL. The application clock can differ.
+        let sampling_started = Instant::now();
+        let database_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(current && deadline > Utc::now())
+        Ok(sensor_deadline_is_fresh(
+            deadline,
+            database_now,
+            sampling_started.elapsed(),
+        ))
     }
 
     pub async fn pack_release_for_current_fence(
@@ -715,6 +720,16 @@ impl SensorWorkloadRepository {
     }
 }
 
+fn sensor_deadline_is_fresh(
+    deadline: DateTime<Utc>,
+    database_now: DateTime<Utc>,
+    elapsed: Duration,
+) -> bool {
+    (deadline - database_now)
+        .to_std()
+        .is_ok_and(|remaining| elapsed < remaining)
+}
+
 fn validate_lease_seconds(lease_seconds: i64) -> Result<()> {
     if !(1..=MAX_LEASE_SECONDS).contains(&lease_seconds) {
         return Err(Error::validation(format!(
@@ -726,7 +741,30 @@ fn validate_lease_seconds(lease_seconds: i64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_lease_seconds, MAX_LEASE_SECONDS};
+    use super::{sensor_deadline_is_fresh, validate_lease_seconds, MAX_LEASE_SECONDS};
+    use chrono::{DateTime, TimeDelta};
+    use std::time::Duration;
+
+    #[test]
+    fn sensor_deadline_accounts_for_time_spent_waiting() {
+        let database_now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let deadline = database_now + TimeDelta::milliseconds(900);
+        assert!(sensor_deadline_is_fresh(
+            deadline,
+            database_now,
+            Duration::from_millis(899)
+        ));
+        assert!(!sensor_deadline_is_fresh(
+            deadline,
+            database_now,
+            Duration::from_millis(900)
+        ));
+        assert!(!sensor_deadline_is_fresh(
+            database_now - TimeDelta::milliseconds(1),
+            database_now,
+            Duration::ZERO
+        ));
+    }
 
     #[test]
     fn lease_duration_must_be_positive() {
