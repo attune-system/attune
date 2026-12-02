@@ -2534,21 +2534,29 @@ pub(crate) async fn authorize_queue_item_action(
     }
     let authz = state.authorization_service();
     let grants = authz.effective_grants(user).await?;
-    let context = item_queue_authorization_context(state, user, queue).await?;
+    let mut context = item_queue_authorization_context(state, user, queue).await?;
     if queue_item_operation_allowed(&grants, action, &context) {
         return Ok(());
     }
 
-    authz
-        .authorize(
-            user,
-            AuthorizationCheck {
-                resource: Resource::QueueItems,
-                action,
-                context,
-            },
-        )
-        .await
+    let snapshot = authz.load_snapshot(user).await?;
+    if let Some(snapshot) = &snapshot {
+        context
+            .identity_attributes
+            .clone_from(&snapshot.identity_attributes);
+        if queue_item_operation_allowed(&grants, action, &context) {
+            return Ok(());
+        }
+    }
+    authz.authorize_with_snapshot(
+        user,
+        snapshot.as_ref(),
+        AuthorizationCheck {
+            resource: Resource::QueueItems,
+            action,
+            context,
+        },
+    )
 }
 
 fn queue_item_operation_allowed(
@@ -2569,6 +2577,9 @@ pub(crate) fn queue_item_readable_from_snapshot(
     caller_packs: &[String],
 ) -> bool {
     let mut context = AuthorizationContext::new(snapshot.identity_id);
+    context
+        .identity_attributes
+        .clone_from(&snapshot.identity_attributes);
     context.target_id = Some(queue.id);
     context.target_ref = Some(queue.reference.clone());
     context.pack_ref = queue.pack_ref.clone();
@@ -2582,17 +2593,13 @@ pub(crate) fn queue_item_readable_from_snapshot(
     ) || constrained_queue_item_grant_allowed(grants, action, &context)
         || has_queue_management_grant(&snapshot.grants, &context);
     visible
-        && (queue_item_operation_allowed(grants, action, &context) || {
-            context
-                .identity_attributes
-                .clone_from(&snapshot.identity_attributes);
-            AuthorizationService::is_allowed(
+        && (queue_item_operation_allowed(grants, action, &context)
+            || AuthorizationService::is_allowed(
                 &snapshot.grants,
                 Resource::QueueItems,
                 action,
                 &context,
-            )
-        })
+            ))
 }
 
 async fn filter_visible_queues_for_discovery(
@@ -2638,11 +2645,14 @@ async fn queue_item_visible(
     ) {
         return Ok(true);
     }
-    let grants = state.authorization_service().effective_grants(user).await?;
-    let context = item_queue_authorization_context(state, user, queue).await?;
+    let Some(snapshot) = state.authorization_service().load_snapshot(user).await? else {
+        return Ok(false);
+    };
+    let mut context = item_queue_authorization_context(state, user, queue).await?;
+    context.identity_attributes = snapshot.identity_attributes;
     Ok(
-        constrained_queue_item_grant_allowed(&grants, action, &context)
-            || has_queue_management_access(state, user, queue).await?,
+        constrained_queue_item_grant_allowed(&snapshot.grants, action, &context)
+            || has_queue_management_grant(&snapshot.grants, &context),
     )
 }
 

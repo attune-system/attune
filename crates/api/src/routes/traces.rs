@@ -11,6 +11,7 @@ use axum::{
     Json, Router,
 };
 
+use attune_common::audit::AuditRepository;
 use attune_common::rbac::{Action as RbacAction, AuthorizationContext, Grant, Resource};
 use attune_common::repositories::{
     event::{EnforcementRepository, EventRepository},
@@ -301,11 +302,10 @@ pub async fn get_trace_report(
     let visible_execution_id_list = visible_execution_ids.iter().copied().collect::<Vec<_>>();
     let can_read_queue_items = has_resource_read_grant(&grants, Resource::QueueItems)
         || has_resource_read_grant(&grants, Resource::Queues);
-    let (queue_dispatches, queue_items, has_queue_dispatch) = if can_read_queue_items {
+    let (queue_dispatches, queue_items) = if can_read_queue_items {
         let dispatches =
             WorkQueueDispatchRepository::list_by_executions(&state.db, &visible_execution_id_list)
                 .await?;
-        let has_queue_dispatch = !dispatches.is_empty();
         let mut items =
             WorkQueueItemRepository::list_by_related_executions(&state.db, &execution_ids).await?;
 
@@ -357,14 +357,9 @@ pub async fn get_trace_report(
                 .filter(|id| visible_enforcement_ids.contains(id));
             queue_items.push(response);
         }
-        (queue_dispatches, queue_items, has_queue_dispatch)
+        (queue_dispatches, queue_items)
     } else {
-        // Keep just enough provenance to avoid labeling a visible dispatch as
-        // manual, without loading any queue definitions, items, or dispatch rows.
-        let has_queue_dispatch =
-            WorkQueueDispatchRepository::any_for_executions(&state.db, &visible_execution_id_list)
-                .await?;
-        (Vec::new(), Vec::new(), has_queue_dispatch)
+        (Vec::new(), Vec::new())
     };
 
     let mut origins = Vec::new();
@@ -374,12 +369,19 @@ pub async fn get_trace_report(
     if !queue_items.is_empty() || !queue_dispatches.is_empty() {
         origins.push("work_queue_item".to_string());
     }
-    if !visible_execution_rows.is_empty()
-        && visible_enforcements.is_empty()
-        && !has_queue_dispatch
-        && queue_items.is_empty()
-    {
-        origins.push("manual_execution".to_string());
+    if visible_enforcements.is_empty() && queue_dispatches.is_empty() && queue_items.is_empty() {
+        // Positive evidence avoids inferring origins from hidden queue rows.
+        if let Some(first) = visible_execution_rows.first() {
+            if AuditRepository::has_manual_execution_request(
+                &state.db,
+                &visible_execution_id_list,
+                first.created,
+            )
+            .await?
+            {
+                origins.push("manual_execution".to_string());
+            }
+        }
     }
 
     let mut execution_summaries = Vec::with_capacity(visible_execution_rows.len());

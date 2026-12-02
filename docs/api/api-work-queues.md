@@ -32,6 +32,11 @@ execution credential with authority for the operation on the target queue,
 including for public queues. Execution-scoped calls use server-derived execution
 pack context.
 
+Trace reports include queue origins only when the corresponding items or
+dispatches are visible to the caller. The manual execution label requires a
+retained successful execution request audit record. An origin can remain
+unspecified while the audit record is pending or after it expires.
+
 ## Batch requester grouping
 
 With `batch_mode: batch`, eligible items aggregate across requesters by default.

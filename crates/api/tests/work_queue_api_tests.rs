@@ -13,7 +13,7 @@ use attune_common::{
         execution::{CreateExecutionInput, ExecutionRepository},
         identity::{
             CreatePermissionAssignmentInput, CreatePermissionSetInput, IdentityRepository,
-            PermissionAssignmentRepository, PermissionSetRepository,
+            PermissionAssignmentRepository, PermissionSetRepository, UpdateIdentityInput,
         },
         work_queue::{
             CreateWorkQueueDispatchInput, CreateWorkQueueInput, CreateWorkQueueItemInput,
@@ -1592,6 +1592,56 @@ async fn trace_report_enforces_per_queue_item_visibility() {
         vec![private_item.id],
         "queue manager should see the private queue item in the trace report"
     );
+
+    let item_path = format!(
+        "/api/v1/queues/{}/items/{}",
+        private_queue.r#ref, private_item.id
+    );
+    for (team, status, visible_ids) in [
+        ("ops", StatusCode::OK, vec![private_item.id]),
+        ("other", StatusCode::FORBIDDEN, vec![]),
+    ] {
+        let login = format!("trace_{team}_{suffix}");
+        let token = register_scoped_user(
+            &ctx,
+            &login,
+            json!([
+                {"resource":"queue_items", "actions":["read"], "constraints":{
+                    "refs":[private_queue.r#ref], "attributes":{"team":"ops"}
+                }}
+            ]),
+        )
+        .await
+        .expect("attribute-scoped reader");
+        let identity = IdentityRepository::find_by_login(&ctx.pool, &login)
+            .await
+            .expect("read identity")
+            .expect("reader exists");
+        IdentityRepository::update(
+            &ctx.pool,
+            identity.id,
+            UpdateIdentityInput {
+                attributes: Some(json!({"team": team})),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("set reader attributes");
+        attune_api::authz::AuthorizationService::invalidate_identity_authz_cache(identity.id).await;
+        ctx.get(&item_path, Some(&token))
+            .await
+            .expect("read queue item")
+            .assert_status(status);
+        let body = ctx
+            .get(&format!("/api/v1/traces/{private_trace}"), Some(&token))
+            .await
+            .expect("read trace")
+            .assert_status(StatusCode::OK)
+            .json()
+            .await
+            .expect("trace body");
+        assert_eq!(trace_queue_item_ids(&body), visible_ids);
+    }
 }
 
 async fn create_trace_execution(
@@ -1727,8 +1777,38 @@ async fn trace_report_enforces_per_queue_dispatch_visibility() {
         assert!(trace_origins(&body).is_empty(), "origin is hidden");
     }
 
-    let manual_tag = format!("manual.exec.{suffix}");
-    create_trace_execution(&ctx, &private_queue.dispatch_action_ref, &manual_tag).await;
+    let unknown_tag = format!("unknown.exec.{suffix}");
+    create_trace_execution(&ctx, &private_queue.dispatch_action_ref, &unknown_tag).await;
+    let unknown_body = ctx
+        .get(
+            &format!("/api/v1/traces/{unknown_tag}"),
+            Some(&execution_only),
+        )
+        .await
+        .expect("unattributed execution trace")
+        .assert_status(StatusCode::OK)
+        .json()
+        .await
+        .expect("unattributed trace body");
+    assert!(trace_origins(&unknown_body).is_empty());
+
+    let admin = register_queue_admin(&ctx).await;
+    let manual: serde_json::Value = ctx
+        .post(
+            "/api/v1/executions/execute",
+            json!({"action_ref":private_queue.dispatch_action_ref}),
+            Some(&admin),
+        )
+        .await
+        .expect("manual execution request")
+        .assert_status(StatusCode::CREATED)
+        .json()
+        .await
+        .expect("manual execution body");
+    let manual_tag = manual["data"]["trace_tag"]
+        .as_str()
+        .expect("manual trace tag");
+    ctx.flush_audit().await.expect("persist request provenance");
     let manual_body: serde_json::Value = ctx
         .get(
             &format!("/api/v1/traces/{manual_tag}"),

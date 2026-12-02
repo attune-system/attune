@@ -2492,23 +2492,6 @@ impl Delete for WorkQueueDispatchRepository {
 }
 
 impl WorkQueueDispatchRepository {
-    pub async fn any_for_executions<'e, E>(executor: E, execution_ids: &[Id]) -> Result<bool>
-    where
-        E: Executor<'e, Database = Postgres>,
-    {
-        if execution_ids.is_empty() {
-            return Ok(false);
-        }
-
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM work_queue_dispatch WHERE execution = ANY($1))",
-        )
-        .bind(execution_ids)
-        .fetch_one(executor)
-        .await
-        .map_err(Into::into)
-    }
-
     /// Broker acknowledgement and lease recovery can race a fast completion.
     /// Only the caller that advances the lease owns the dispatched transition.
     pub async fn mark_dispatched_if_leased<'e, E>(executor: E, id: Id) -> Result<bool>
