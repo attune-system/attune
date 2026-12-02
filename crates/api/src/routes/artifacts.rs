@@ -3468,6 +3468,11 @@ async fn reserve_sensor_file_by_ref(
         Some(artifact) => artifact,
         None => {
             authorize_sensor_artifact_owner(user, scope, owner)?;
+            if request.visibility == Some(ArtifactVisibility::Public) {
+                return Err(ApiError::Forbidden(
+                    "Sensor credentials can create only private file artifacts".into(),
+                ));
+            }
             let (retention_policy, retention_limit) = resolve_artifact_retention_on(
                 &mut tx,
                 user,
@@ -3489,9 +3494,7 @@ async fn reserve_sensor_file_by_ref(
                     scope,
                     owner: owner.into(),
                     r#type: kind,
-                    visibility: request.visibility.unwrap_or_else(|| {
-                        default_visibility_for_artifact(kind, ArtifactClassification::General)
-                    }),
+                    visibility: ArtifactVisibility::Private,
                     classification: ArtifactClassification::General,
                     retention_policy,
                     retention_limit,

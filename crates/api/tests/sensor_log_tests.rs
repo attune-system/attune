@@ -342,6 +342,16 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         )
         .await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let public_create = ctx
+        .post(endpoint, json!({"visibility":"public"}), Some(&own_token))
+        .await?;
+    assert_eq!(public_create.status(), StatusCode::FORBIDDEN);
+    use attune_common::repositories::FindByRef;
+    assert!(
+        ArtifactRepository::find_by_ref(&ctx.pool, "sensor_file_fixture")
+            .await?
+            .is_none()
+    );
     let invalid_retention = json!({"retention_limit": 0});
     let invalid_create = ctx
         .post(endpoint, invalid_retention.clone(), Some(&own_token))
@@ -354,7 +364,6 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         .post(endpoint, allocation_request.clone(), Some(&own_token))
         .await?;
     assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    use attune_common::repositories::FindByRef;
     assert!(
         ArtifactRepository::find_by_ref(&ctx.pool, "sensor_file_fixture")
             .await?
@@ -420,6 +429,7 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         .unwrap();
     assert_eq!(published.scope, OwnerType::Sensor);
     assert_eq!(published.owner, sensor.r#ref);
+    assert_eq!(published.visibility, ArtifactVisibility::Private);
     assert_eq!(published.size_bytes, Some(bytes.len() as i64));
     let reuse = ctx
         .post(endpoint, invalid_retention, Some(&own_token))
