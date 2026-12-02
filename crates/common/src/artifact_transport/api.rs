@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     ArtifactFileTransport, BoxAsyncReader, DirectLogSegmentRequest, DirectUploadCompletionRequest,
@@ -311,14 +312,29 @@ impl ApiTransport {
             .file_recovery
             .as_ref()
             .map_or((&self.client, None), |(client, idle)| (client, Some(*idle)));
-        let progress = idle_timeout.map(|_| Arc::new(tokio::sync::Notify::new()));
+        let progress = idle_timeout.map(|idle| {
+            (
+                Arc::new(tokio::sync::Notify::new()),
+                CancellationToken::new(),
+                idle,
+            )
+        });
         let stream_progress = progress.clone();
+        let mut remaining = size;
+        if let Some((_, body_sent, _)) = progress.as_ref().filter(|_| size == 0) {
+            body_sent.cancel();
+        }
         let reader = ReaderStream::with_capacity(file, 64 * 1024).inspect(move |chunk| {
-            if let Some(progress) = stream_progress
-                .as_ref()
-                .filter(|_| chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()))
-            {
-                progress.notify_one();
+            if let (Some((progress, body_sent, _)), Ok(bytes)) = (&stream_progress, chunk) {
+                if !bytes.is_empty() {
+                    progress.notify_one();
+                    // HTTP can stop polling the stream at Content-Length
+                    // without asking for an explicit EOF.
+                    remaining = remaining.saturating_sub(bytes.len() as u64);
+                    if remaining == 0 {
+                        body_sent.cancel();
+                    }
+                }
             }
         });
         let request = async {
@@ -337,11 +353,11 @@ impl ApiTransport {
                 .await
                 .map_err(|error| Error::Io(format!("API streamed upload failed: {error}")))
         };
-        match progress.zip(idle_timeout) {
-            Some((progress, idle_timeout)) => {
-                with_io_idle_timeout(request, &progress, idle_timeout).await
+        match progress {
+            Some((progress, body_sent, idle_timeout)) => {
+                wait_for_staged_upload(request, &progress, &body_sent, idle_timeout).await
             }
-            _ => request.await,
+            None => request.await,
         }
     }
 
@@ -1037,6 +1053,25 @@ async fn with_io_idle_timeout<T>(
     }
 }
 
+async fn wait_for_staged_upload<T>(
+    request: impl std::future::Future<Output = Result<T>>,
+    progress: &tokio::sync::Notify,
+    body_sent: &CancellationToken,
+    idle_timeout: Duration,
+) -> Result<T> {
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        _ = body_sent.cancelled() => {},
+        result = with_io_idle_timeout(&mut request, progress, idle_timeout) => return result,
+    }
+    // The outer renewal loop still enforces the live reservation. Cap the
+    // post-body wait as well, even if renewal can keep extending the lease.
+    tokio::time::timeout(TOKEN_TTL, request)
+        .await
+        .map_err(|_| Error::Io("Staged upload confirmation timed out".into()))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1605,6 +1640,86 @@ mod tests {
         assert!(matches!(
             upload.await.unwrap(),
             Err(Error::Io(message)) if message == "Staged file I/O stalled"
+        ));
+    }
+
+    #[tokio::test]
+    async fn staged_put_survives_slow_confirmation_after_the_body_is_sent() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        crypto_provider::install();
+        let provider = Arc::new(WorkerTokenProvider::new(1, "20", JwtConfig::default()));
+        let fence = crate::models::SensorWorkloadFence {
+            workload_id: 1,
+            worker_id: 20,
+            worker_instance: provider.instance_id(),
+            generation: 2,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("staged.txt");
+        tokio::fs::write(&source, b"file").await.unwrap();
+        let idle = Duration::from_secs(2);
+        let transport = ApiTransport::new_staged_recovery(
+            &base_url,
+            provider,
+            SensorFileDelivery {
+                sensor_id: 1,
+                sensor_ref: "test.sensor".into(),
+                fence,
+                version: 42,
+            },
+            directory.path().to_str().unwrap(),
+            idle,
+        )
+        .unwrap();
+        let upload = tokio::spawn(async move {
+            transport
+                .write_file_from_path("staged.txt", &source, None)
+                .await
+        });
+        let (connection, _) = timeout(idle, listener.accept()).await.unwrap().unwrap();
+        let mut connection = BufReader::new(connection);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(
+                timeout(idle, connection.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    > 0
+            );
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut bytes = [0; 4];
+        timeout(idle, connection.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes, b"file");
+        tokio::time::pause();
+        tokio::time::advance(idle * 2).await;
+        tokio::time::resume();
+        connection
+            .get_mut()
+            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(timeout(idle, upload).await.unwrap().unwrap().unwrap(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_staged_upload_confirmation_is_bounded() {
+        let body_sent = CancellationToken::new();
+        body_sent.cancel();
+        let progress = tokio::sync::Notify::new();
+        assert!(matches!(
+            wait_for_staged_upload(std::future::pending::<Result<()>>(), &progress, &body_sent, Duration::from_secs(1)).await,
+            Err(Error::Io(message)) if message == "Staged upload confirmation timed out"
         ));
     }
 

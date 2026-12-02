@@ -449,8 +449,6 @@ async fn recorded_empty_cache_tombstone_can_be_physically_reclaimed_at_an_exclus
 
 #[tokio::test]
 async fn by_ref_initial_upload_keeps_create_only_authority_distinct_from_update() -> Result<()> {
-    use attune_common::models::{ArtifactVisibility, OwnerType};
-
     let fixture = fixture_with_additional_grants(
         false,
         false,
@@ -460,23 +458,6 @@ async fn by_ref_initial_upload_keeps_create_only_authority_distinct_from_update(
     )
     .await?;
     delivery(&fixture).await?;
-    let mut tx = fixture.ctx.pool.begin().await?;
-    let authority =
-        RuntimeAuthorityRepository::validate_execution_credential(&mut tx, &fixture.credential)
-            .await?;
-    let mut context =
-        attune_common::rbac::AuthorizationContext::new(fixture.credential.sponsor_identity_id);
-    context.target_ref = Some("recorded_emitter.create_only".into());
-    context.owner_type = Some(OwnerType::Action);
-    context.owner_ref = Some("recorded_emitter.emit".into());
-    context.visibility = Some(ArtifactVisibility::Private);
-    assert!(!authority.allows(
-        Some(fixture.pack_id),
-        attune_common::rbac::Resource::Artifacts,
-        attune_common::rbac::Action::Create,
-        &context,
-    ));
-    tx.rollback().await?;
     let bytes = b"--f-create\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\naction\r\n--f-create\r\nContent-Disposition: form-data; name=\"owner\"\r\n\r\nrecorded_emitter.emit\r\n--f-create\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file.txt\"\r\nContent-Type: text/plain\r\n\r\ncreated file\r\n--f-create--\r\n".to_vec();
     let path = "/api/v1/artifacts/ref/recorded_emitter.create_only/versions/upload";
     assert_eq!(

@@ -199,8 +199,14 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
     use attune_common::auth::jwt::{
         generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
     };
+    use attune_common::blob_store::{body_from_bytes, sha256, ObjectKey};
     use attune_common::repositories::{
-        artifact::ArtifactVersionRepository, sensor_schema::SensorSchemaRepository,
+        artifact::ArtifactVersionRepository,
+        identity::{
+            CreatePermissionAssignmentInput, CreatePermissionSetInput,
+            PermissionAssignmentRepository, PermissionSetRepository,
+        },
+        sensor_schema::SensorSchemaRepository,
     };
     let SensorLogFixture {
         ctx,
@@ -237,34 +243,95 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
     )
     .await?;
     SensorSchemaRepository::attach_log_version(&mut tx, log.id, binding).await?;
-    tx.commit().await?;
-    let other_token = credential("other.sensor")?;
-    let other = attune_api::auth::middleware::AuthenticatedUser {
-        claims: validate_token(&other_token, &ctx.state.jwt_config)?,
-    };
-    let error = attune_api::secret_disclosure::authorize_sensor_runtime_log(
-        &ctx.state,
-        &other,
-        log.id,
-        &sensor.r#ref,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        attune_api::middleware::ApiError::Forbidden(ref message)
-            if message == "Sensor log is outside the credential scope"
-    ));
-    let own_log = ctx
-        .get(
-            &format!(
-                "/api/v1/artifacts/{}/versions/{}/download",
-                artifact.id, log.version
-            ),
-            Some(&own_token),
+    const CONTENT: &str = "sensor workload log\n";
+    let key = ObjectKey::new(log.object_key.as_deref().unwrap())?;
+    let stored = ctx
+        .state
+        .blob_store
+        .put(
+            &key,
+            body_from_bytes(axum::body::Bytes::from_static(CONTENT.as_bytes())),
+            sha256(CONTENT.as_bytes()),
         )
         .await?;
+    assert!(ArtifactVersionRepository::mark_body_ready_in_transaction(
+        &mut tx,
+        log.id,
+        stored.provider_version.as_stored(),
+        stored.size as i64,
+        &hex::encode(stored.sha256),
+    )
+    .await?
+    .is_some());
+    assert!(ArtifactVersionRepository::mark_log_ready(&mut *tx, log.id)
+        .await?
+        .is_some());
+    tx.commit().await?;
+    let other_token = credential("other.sensor")?;
+    for (token, expected) in [
+        (
+            &own_token,
+            "Sensor log secret disclosure requires retained identity access",
+        ),
+        (&other_token, "Sensor log is outside the credential scope"),
+    ] {
+        let user = attune_api::auth::middleware::AuthenticatedUser {
+            claims: validate_token(token, &ctx.state.jwt_config)?,
+        };
+        let denied = attune_api::secret_disclosure::authorize_sensor_runtime_log(
+            &ctx.state,
+            &user,
+            log.id,
+            &sensor.r#ref,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(denied, attune_api::middleware::ApiError::Forbidden(ref message) if message == expected),
+            "{denied}"
+        );
+    }
+    let download = format!(
+        "/api/v1/artifacts/{}/versions/{}/download",
+        artifact.id, log.version
+    );
+    let permission = PermissionSetRepository::create(
+        &ctx.pool,
+        CreatePermissionSetInput {
+            r#ref: format!("{}.fixture_log_reader", pack.r#ref),
+            pack: None,
+            pack_ref: None,
+            label: None,
+            description: None,
+            grants: json!([
+                {"resource":"artifacts","actions":["read"],"constraints":{"refs":[artifact.r#ref]}},
+                {"resource":"triggers","actions":["update","decrypt"],"constraints":{"refs":[sensor.r#ref]}},
+                {"resource":"packs","actions":["read"],"constraints":{"refs":[pack.r#ref]}}
+            ]),
+        },
+    )
+    .await?;
+    let identity = ctx.user.as_ref().unwrap().id;
+    PermissionAssignmentRepository::create(
+        &ctx.pool,
+        CreatePermissionAssignmentInput {
+            identity,
+            permset: permission.id,
+        },
+    )
+    .await?;
+    attune_api::authz::AuthorizationService::invalidate_identity_authz_cache(identity).await;
+    attune_api::authz::AuthorizationService::invalidate_permission_set_caches().await;
+    // Pack-scoped diagnostics require a retained identity with decrypt authority.
+    let owner_log = ctx.get(&download, ctx.token()).await?;
+    let status = owner_log.status();
+    let body = owner_log.text().await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, CONTENT);
+    let own_log = ctx.get(&download, Some(&own_token)).await?;
     assert_eq!(own_log.status(), StatusCode::NOT_FOUND);
+    let other_log = ctx.get(&download, Some(&other_token)).await?;
+    assert_eq!(other_log.status(), StatusCode::UNAUTHORIZED);
 
     let endpoint = "/api/v1/artifacts/ref/sensor_file_fixture/versions/file";
     let denied = ctx
