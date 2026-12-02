@@ -960,16 +960,16 @@ export class ArtifactsService {
    * The endpoint:
    * 1. Streams committed immutable log segments when the version has an
    * object-segment log stream.
-   * 2. Streams the immutable published body for ordinary object-backed files.
+   * 2. For published objects, emits `content` then `append` chunks and `done` at EOF.
+   * Assemble both data event types to read the already-published object.
    * 3. For eligible shared files, waits for the file and tails appended bytes.
-   * 4. When no new bytes have appeared for several consecutive checks **and** the
-   * linked execution (if any) has reached a terminal status, it sends a `done`
-   * event and the stream ends.
+   * 4. Eligible shared-file tails end with `done` after several idle checks
+   * once the linked execution, if any, reaches a terminal status.
    * 5. If the client disconnects the stream is cleaned up automatically.
    *
    * **Event types** (SSE `event:` field):
-   * - `content`  – full file content up to the current offset (sent once)
-   * - `append`   – incremental bytes appended since the last event
+   * - `content`  – initial text chunk
+   * - `append`   – subsequent text chunk
    * - `waiting`  – an eligible shared file has not appeared yet
    * - `done`     – no more data expected; stream will close
    * - `error`    – something went wrong; `data` contains a human-readable message

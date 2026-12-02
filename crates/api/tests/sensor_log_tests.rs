@@ -1181,28 +1181,34 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, staged[1].0)
             .await?
             .unwrap();
-    sqlx::query(
-        "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp() - INTERVAL '1 second'
-         WHERE workload = $1",
-    )
-    .bind(workload.workload_id)
-    .execute(&ctx.pool)
-    .await?;
+    let complete_pending = |token: &str| {
+        Request::post(format!("/api/v1/internal/artifacts/complete/{other_path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header(STAGED_UPLOAD_HEADER, "1")
+            .body(Body::empty())
+    };
     assert_eq!(
         app.clone()
-            .oneshot(renew(path, &credential)?)
+            .oneshot(renew(other_path, &previous_credential)?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(SensorWorkloadRepository::is_current_fence(&ctx.pool, workload.fence()).await?);
+    assert!(SensorWorkloadRepository::release(&ctx.pool, workload.fence()).await?);
+    assert_eq!(
+        app.clone()
+            .oneshot(complete_pending(&previous_credential)?)
             .await?
             .status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        app.clone().oneshot(complete()?).await?.status(),
-        StatusCode::FORBIDDEN
-    );
-    assert!(SensorWorkloadRepository::release(&ctx.pool, workload.fence()).await?);
-    assert_eq!(
-        app.clone().oneshot(complete()?).await?.status(),
-        StatusCode::FORBIDDEN
+        ArtifactVersionRepository::find_by_id(&ctx.pool, staged[1].0)
+            .await?
+            .unwrap()
+            .body_state,
+        Some(ArtifactBodyState::Pending)
     );
     SensorRepository::update(
         &ctx.pool,
@@ -1236,15 +1242,32 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
             .unwrap();
     assert_eq!(recovered_reservation.token, prior_reservation.token);
     assert_eq!(
-        app.oneshot(
-            Request::post(format!("/api/v1/internal/artifacts/complete/{other_path}"))
-                .header("authorization", format!("Bearer {recovery_credential}"))
-                .header(STAGED_UPLOAD_HEADER, "1")
-                .body(Body::empty())?,
-        )
-        .await?
-        .status(),
+        app.clone()
+            .oneshot(complete_pending(&recovery_credential)?)
+            .await?
+            .status(),
         StatusCode::OK
+    );
+    sqlx::query(
+        "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp() - INTERVAL '1 second'
+         WHERE workload = $1",
+    )
+    .bind(replacement.workload_id)
+    .execute(&ctx.pool)
+    .await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(renew(other_path, &recovery_credential)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(complete_pending(&recovery_credential)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
     );
     Ok(())
 }

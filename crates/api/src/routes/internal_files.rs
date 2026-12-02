@@ -694,6 +694,9 @@ async fn complete_file(
             .map_err(map_api_error)?;
         clean_completed_staging_file(&state, &file_path, version.id).await;
         effect.commit(tx).await.map_err(map_api_error)?;
+        // Publication belongs to its earlier commit. A stale retry receives
+        // no size acknowledgement and can retry under fresh authority.
+        effect.ensure_fresh().map_err(map_api_error)?;
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-attune-size",
@@ -1330,6 +1333,7 @@ async fn complete_artifact_upload(
                 .await
                 .map_err(map_api_error)?;
             effect.commit(transaction).await.map_err(map_api_error)?;
+            effect.ensure_fresh().map_err(map_api_error)?;
             let mut headers = HeaderMap::new();
             headers.insert("x-attune-size", stored.size.to_string().parse().unwrap());
             return Ok((StatusCode::OK, headers));
@@ -1339,7 +1343,7 @@ async fn complete_artifact_upload(
             "Upload grant was completed with a different object version".to_string(),
         ));
     }
-    if !ArtifactUploadGrantRepository::settlement_is_live(&mut transaction, locked_grant.id)
+    if !ArtifactUploadGrantRepository::settlement_is_live(&mut *transaction, locked_grant.id)
         .await
         .map_err(map_repository_error)?
     {
@@ -1360,11 +1364,11 @@ async fn complete_artifact_upload(
     // may have removed those bytes while a retry reissued the same grant.
     // Confirm the exact provider version within the reclamation fence, with
     // bounded I/O while the transaction owns the version and grant rows.
-    let current = tokio::time::timeout(
+    let current_size = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         state
             .blob_store
-            .head_version(&key, &stored.provider_version),
+            .head_version_size(&key, &stored.provider_version),
     )
     .await
     .map_err(|_| {
@@ -1374,7 +1378,7 @@ async fn complete_artifact_upload(
         )
     })?
     .map_err(map_blob_error)?;
-    if current.as_ref() != Some(&stored) {
+    if current_size != Some(stored.size) {
         return Err((
             StatusCode::CONFLICT,
             "Uploaded object version is unavailable".into(),
@@ -1421,6 +1425,7 @@ async fn complete_artifact_upload(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
+    effect.ensure_fresh().map_err(map_api_error)?;
     let mut headers = HeaderMap::new();
     headers.insert("x-attune-size", stored.size.to_string().parse().unwrap());
     Ok((StatusCode::OK, headers))
@@ -1523,16 +1528,18 @@ async fn authorize_direct_log_segment_upload(
         ArtifactUploadGrantRepository::find_log_segment(&state.db, artifact_version, sequence)
             .await
             .map_err(map_repository_error)?;
+    let settling = match &existing_grant {
+        Some(grant) => ArtifactUploadGrantRepository::settlement_is_live(&state.db, grant.id)
+            .await
+            .map_err(map_repository_error)?,
+        None => false,
+    };
     let (grant_token, expires_at, settle_until, renew_grant) = match &existing_grant {
-        Some(grant)
-            if grant.state == ArtifactUploadGrantState::Issued && grant.expires_at > now =>
-        {
+        Some(grant) if settling && grant.expires_at > now => {
             validate_log_grant_request(grant, &request)?;
             (grant.token, grant.expires_at, grant.settle_until, false)
         }
-        Some(grant)
-            if grant.state == ArtifactUploadGrantState::Issued && grant.settle_until > now =>
-        {
+        Some(grant) if settling => {
             validate_log_grant_request(grant, &request)?;
             return Ok(Json(DirectUploadResponse::ProxyRequired));
         }
@@ -1662,11 +1669,16 @@ async fn authorize_direct_log_segment_upload(
                 {
                     return Err((StatusCode::CONFLICT, "Log upload grant changed".into()));
                 }
-            } else if grant.state != ArtifactUploadGrantState::Issued
-                || grant.expires_at <= now
-                || grant.settle_until <= now
+            } else if !ArtifactUploadGrantRepository::settlement_is_live(
+                &mut *transaction,
+                grant.id,
+            )
+            .await
+            .map_err(map_repository_error)?
             {
-                return Err((StatusCode::CONFLICT, "Log upload grant changed".into()));
+                return Err(log_settlement_expired());
+            } else if grant.expires_at <= now {
+                return Ok(Json(DirectUploadResponse::ProxyRequired));
             }
         }
         None => {
@@ -1848,8 +1860,11 @@ async fn complete_direct_log_segment_upload(
     if locked_version.body_state != Some(ArtifactBodyState::Pending) {
         return Err((StatusCode::CONFLICT, "Log artifact is not pending".into()));
     }
-    if locked_grant.state != ArtifactUploadGrantState::Issued {
-        return Err((StatusCode::CONFLICT, "Log upload grant has expired".into()));
+    if !ArtifactUploadGrantRepository::settlement_is_live(&mut *transaction, locked_grant.id)
+        .await
+        .map_err(map_repository_error)?
+    {
+        return Err(log_settlement_expired());
     }
     let existing = LogStreamRepository::find_segment(&mut transaction, stream.id, sequence)
         .await
@@ -1893,7 +1908,7 @@ async fn complete_direct_log_segment_upload(
     .await
     .map_err(map_repository_error)?
     {
-        return Err((StatusCode::CONFLICT, "Log upload grant changed".into()));
+        return Err(log_settlement_expired());
     }
     effect
         .ensure_fresh_on(&mut transaction)
@@ -2256,8 +2271,9 @@ async fn reserve_proxy_log_upload(
                 && grant.expected_sha256 == sha256
                 && grant.object_key == object_key =>
         {
-            if (grant.state != ArtifactUploadGrantState::Issued
-                || grant.settle_until <= chrono::Utc::now())
+            if !ArtifactUploadGrantRepository::settlement_is_live(&mut *transaction, grant.id)
+                .await
+                .map_err(map_repository_error)?
                 && !ArtifactUploadGrantRepository::renew(
                     &mut transaction,
                     grant.id,
@@ -2320,8 +2336,7 @@ async fn complete_proxy_log_grant(
     if grant.state == ArtifactUploadGrantState::Completed {
         return Ok(());
     }
-    if grant.state != ArtifactUploadGrantState::Issued
-        || grant.expected_sha256 != sha256
+    if grant.expected_sha256 != sha256
         || grant.expected_size != size
         || grant.object_key != object_key
     {
@@ -2334,12 +2349,16 @@ async fn complete_proxy_log_grant(
         .await
         .map_err(map_repository_error)?
     {
-        return Err((
-            StatusCode::CONFLICT,
-            "Log upload grant changed during proxy completion".to_string(),
-        ));
+        return Err(log_settlement_expired());
     }
     Ok(())
+}
+
+fn log_settlement_expired() -> (StatusCode, String) {
+    (
+        StatusCode::CONFLICT,
+        attune_common::artifact_transport::LOG_UPLOAD_SETTLEMENT_EXPIRED.into(),
+    )
 }
 
 fn log_segment_retry_matches(
@@ -5955,13 +5974,21 @@ mod tests {
             key: &ObjectKey,
             version: &ProviderVersion,
         ) -> Result<Option<StoredObject>, BlobStoreError> {
+            self.inner.head_version(key, version).await
+        }
+
+        async fn head_version_size(
+            &self,
+            key: &ObjectKey,
+            version: &ProviderVersion,
+        ) -> Result<Option<u64>, BlobStoreError> {
             if self
                 .missing_pinned_version
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
                 return Ok(None);
             }
-            self.inner.head_version(key, version).await
+            self.inner.head_version_size(key, version).await
         }
 
         async fn delete(

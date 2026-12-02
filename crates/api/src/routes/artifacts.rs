@@ -1771,35 +1771,66 @@ pub async fn download_latest(
 
 fn verified_body_sse(response: axum::response::Response) -> axum::response::Response {
     let stream = futures::stream::unfold(
-        (response.into_body().into_data_stream(), true, false),
-        |(mut body, first, finished)| async move {
-            if finished {
-                return None;
-            }
-            let (event, finished, next_first) = match body.try_next().await {
-                Ok(Some(bytes)) if bytes.is_empty() => {
-                    (Event::default().comment("authorized-wait"), false, first)
-                }
-                Ok(Some(bytes)) => (
-                    Event::default()
-                        .event(if first { "content" } else { "append" })
-                        .data(String::from_utf8_lossy(&bytes)),
-                    false,
-                    false,
-                ),
-                Ok(None) => (Event::default().event("done").data(""), true, false),
-                Err(_) => (
-                    Event::default()
+        Some((
+            response.into_body().into_data_stream(),
+            true,
+            Vec::new(),
+            None::<Event>,
+        )),
+        |state| async move {
+            let (mut body, first, mut pending, terminal) = state?;
+            let next = if let Some(terminal) = terminal {
+                (terminal, None)
+            } else {
+                let terminal = match body.try_next().await {
+                    Ok(Some(bytes)) if bytes.is_empty() => {
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(
+                                Event::default().comment("authorized-wait"),
+                            ),
+                            Some((body, first, pending, None)),
+                        ));
+                    }
+                    Ok(Some(bytes)) => {
+                        pending.extend_from_slice(&bytes);
+                        let incomplete = pending.utf8_chunks().last().map_or(0, |chunk| {
+                            let invalid = chunk.invalid();
+                            if std::str::from_utf8(invalid)
+                                .is_err_and(|error| error.error_len().is_none())
+                            {
+                                invalid.len()
+                            } else {
+                                0
+                            }
+                        });
+                        let end = pending.len() - incomplete;
+                        let event = if end == 0 {
+                            Event::default().comment("authorized-wait")
+                        } else {
+                            Event::default()
+                                .event(if first { "content" } else { "append" })
+                                .data(String::from_utf8_lossy(&pending[..end]))
+                        };
+                        pending.drain(..end);
+                        return Some((Ok(event), Some((body, first && end == 0, pending, None))));
+                    }
+                    Ok(None) => Event::default().event("done").data(""),
+                    Err(_) => Event::default()
                         .event("error")
                         .data("Artifact delivery is unavailable or incomplete"),
-                    true,
-                    false,
-                ),
+                };
+                if pending.is_empty() {
+                    (terminal, None)
+                } else {
+                    (
+                        Event::default()
+                            .event(if first { "content" } else { "append" })
+                            .data(String::from_utf8_lossy(&pending)),
+                        Some((body, false, Vec::new(), Some(terminal))),
+                    )
+                }
             };
-            Some((
-                Ok::<_, std::convert::Infallible>(event),
-                (body, next_first, finished),
-            ))
+            Some((Ok(next.0), next.1))
         },
     );
     Sse::new(stream).into_response()
@@ -4614,16 +4645,16 @@ async fn checked_tail_path(
 /// The endpoint:
 /// 1. Streams committed immutable log segments when the version has an
 ///    object-segment log stream.
-/// 2. Streams the immutable published body for ordinary object-backed files.
+/// 2. For published objects, emits `content` then `append` chunks and `done` at EOF.
+///    Assemble both data event types to read the already-published object.
 /// 3. For eligible shared files, waits for the file and tails appended bytes.
-/// 4. When no new bytes have appeared for several consecutive checks **and** the
-///    linked execution (if any) has reached a terminal status, it sends a `done`
-///    event and the stream ends.
+/// 4. Eligible shared-file tails end with `done` after several idle checks
+///    once the linked execution, if any, reaches a terminal status.
 /// 5. If the client disconnects the stream is cleaned up automatically.
 ///
 /// **Event types** (SSE `event:` field):
-/// - `content`  – full file content up to the current offset (sent once)
-/// - `append`   – incremental bytes appended since the last event
+/// - `content`  – initial text chunk
+/// - `append`   – subsequent text chunk
 /// - `waiting`  – an eligible shared file has not appeared yet
 /// - `done`     – no more data expected; stream will close
 /// - `error`    – something went wrong; `data` contains a human-readable message
@@ -5595,6 +5626,36 @@ fn emit_artifact_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verified_stream_keeps_split_utf8_and_flushes_before_its_terminal_event() {
+        use axum::body::{to_bytes, Bytes};
+        for failed in [false, true] {
+            let mut chunks = vec![
+                Ok(Bytes::from_static(b"prefix \xe2")),
+                Ok(Bytes::new()),
+                Ok(Bytes::from_static(b"\x82\xac tail \xc3")),
+            ];
+            if failed {
+                chunks.push(Err(std::io::Error::other("fixture stream interrupted")));
+            }
+            let response = verified_body_sse(axum::response::Response::new(Body::from_stream(
+                futures::stream::iter(chunks),
+            )));
+            let frames = to_bytes(response.into_body(), 1024).await.unwrap();
+            let frames = std::str::from_utf8(&frames).unwrap();
+            assert!(frames.contains("data: prefix "));
+            assert!(frames.contains(": authorized-wait"));
+            assert!(frames.contains("data: € tail "));
+            let terminal = if failed {
+                "event: error"
+            } else {
+                "event: done"
+            };
+            assert!(frames.contains(&format!("data: �\n\n{terminal}")));
+            assert_eq!(frames.matches('�').count(), 1);
+        }
+    }
 
     #[test]
     fn test_artifact_routes_structure() {

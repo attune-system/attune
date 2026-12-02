@@ -223,6 +223,19 @@ pub trait BlobStore: Send + Sync {
         Ok(object)
     }
 
+    /// Check the pinned provider version and return its size without hashing
+    /// the body. Storage adapters may use a full lookup as a fallback.
+    async fn head_version_size(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<u64>, BlobStoreError> {
+        Ok(self
+            .head_version(key, version)
+            .await?
+            .map(|object| object.size))
+    }
+
     async fn delete(
         &self,
         key: &ObjectKey,
@@ -629,7 +642,7 @@ impl ObjectStoreBlobStore {
             None => {
                 let mut stream = self
                     .store
-                    .get_opts(&self.path(key)?, options.with_head(false))
+                    .get_opts(&self.path(key)?, version.apply(options.with_head(false)))
                     .await
                     .map_err(map_backend_error)?
                     .into_stream();
@@ -922,6 +935,23 @@ impl BlobStore for ObjectStoreBlobStore {
         Ok(Some(object))
     }
 
+    async fn head_version_size(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<u64>, BlobStoreError> {
+        let options = version.apply(GetOptions::new().with_head(true));
+        let result = match self.store.get_opts(&self.path(key)?, options).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(map_backend_error(error)),
+        };
+        if provider_version(&result.meta, self.require_provider_version).as_ref() != Some(version) {
+            return Err(BlobStoreError::VersionMismatch);
+        }
+        Ok(Some(result.meta.size))
+    }
+
     async fn delete(
         &self,
         key: &ObjectKey,
@@ -1182,6 +1212,14 @@ impl BlobStore for FilesystemBlobStore {
         self.inner.head_version(key, version).await
     }
 
+    async fn head_version_size(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<u64>, BlobStoreError> {
+        self.inner.head_version_size(key, version).await
+    }
+
     async fn delete(
         &self,
         key: &ObjectKey,
@@ -1311,6 +1349,14 @@ macro_rules! delegate_cloud_blob_store {
                 version: &ProviderVersion,
             ) -> Result<Option<StoredObject>, BlobStoreError> {
                 self.inner.head_version(key, version).await
+            }
+
+            async fn head_version_size(
+                &self,
+                key: &ObjectKey,
+                version: &ProviderVersion,
+            ) -> Result<Option<u64>, BlobStoreError> {
+                self.inner.head_version_size(key, version).await
             }
 
             async fn delete(

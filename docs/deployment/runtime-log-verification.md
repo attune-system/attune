@@ -57,6 +57,9 @@ gets its own 30-second drain window once a slot opens. The stderr excerpt can
 use up to five seconds within that window while the workload is held. Fenced
 release has a separate five-second bound. Service shutdown retains its shared
 deadline.
+Reconciliation checks for confirmed process-group exit even when the sensor
+has no remaining demand. A targeted stop gives the process-row write and
+workload release separate deadlines.
 During shutdown, confirmed stops that arrive after the drain cutoff skip the
 log wait and use the remaining time to update process state and release their
 workload.
@@ -84,7 +87,9 @@ committing a completed upload.
 An upload can span credential renewals while the workload remains current.
 The API keeps verified bytes private until the manager completes the upload
 with fresh authority. The manager retains the local file until completion
-succeeds. Hashing and request-body streaming stop after five minutes without
+succeeds. An expired credential on a completion retry receives no size
+acknowledgement. Retry with fresh authority to confirm any publication already
+committed. Hashing and request-body streaming stop after five minutes without
 progress. Once the body is sent, the manager waits at most one hour for the
 storage acknowledgement while the reservation remains valid. A retry can reuse
 an already verified object.
@@ -239,6 +244,7 @@ stream.
 post-exit drain and log settlement. Segment uploads and seals retry transient
 failures using `log_segment_retry_max_attempts`,
 `log_segment_retry_attempt_timeout_ms`, and the configured backoff settings.
+An expired segment reservation is retryable with the same sequence and bytes.
 Sealing preserves the exact final manifest on every retry. Shared-file appends
 are not retried because an append acknowledgement can be ambiguous.
 

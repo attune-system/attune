@@ -603,7 +603,9 @@ async fn check_log_segment_response(
     let message = format!(
         "Log segment failed for version {artifact_version} sequence {sequence}: HTTP {status} - {body}"
     );
-    if is_transient_http_status(status) {
+    if is_transient_http_status(status)
+        || (status == reqwest::StatusCode::CONFLICT && body == super::LOG_UPLOAD_SETTLEMENT_EXPIRED)
+    {
         return Err(Error::retryable_transport(message));
     }
     if status == reqwest::StatusCode::CONFLICT {
@@ -1130,6 +1132,27 @@ mod tests {
         assert!(!is_transient_http_status(
             reqwest::StatusCode::UNPROCESSABLE_ENTITY
         ));
+    }
+
+    #[tokio::test]
+    async fn expired_log_settlement_is_retryable_but_other_conflicts_are_not() {
+        let (base, _, server) = spawn_mock_server(vec![
+            MockResponse::new(409, super::super::LOG_UPLOAD_SETTLEMENT_EXPIRED),
+            MockResponse::new(409, "Log sequence is reserved for different bytes"),
+        ])
+        .await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let retry = client.get(&base).send().await.unwrap();
+        assert!(matches!(
+            check_log_segment_response(retry, 1, 0).await,
+            Err(Error::RetryableTransport(_))
+        ));
+        let conflict = client.get(&base).send().await.unwrap();
+        assert!(matches!(
+            check_log_segment_response(conflict, 1, 0).await,
+            Err(Error::LogSegmentConflict)
+        ));
+        server.await.unwrap();
     }
 
     #[tokio::test]

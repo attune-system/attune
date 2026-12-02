@@ -346,6 +346,7 @@ pub fn spawn_stdout_log_task(
             artifact_target,
         );
         let mut buffer = vec![0_u8; 64 * 1024];
+        let mut failure = None;
 
         loop {
             let read = match stdout.read(&mut buffer).await {
@@ -353,12 +354,14 @@ pub fn spawn_stdout_log_task(
                 Ok(read) => read,
                 Err(error) => {
                     warn!(%error, sensor_ref = %sensor_ref, "Failed to read sensor stdout");
+                    failure.get_or_insert(error.into());
                     break;
                 }
             };
             let bytes = &buffer[..read];
             if let Err(e) = writer.write_bytes(bytes).await {
                 warn!("Failed to write sensor {} stdout log: {}", sensor_ref, e);
+                failure.get_or_insert(e);
             }
             if let Some(active_mirror) = mirror.as_mut() {
                 if let Err(error) = active_mirror.push(bytes) {
@@ -379,7 +382,7 @@ pub fn spawn_stdout_log_task(
             warn!("Failed to seal sensor {} stdout log: {}", sensor_ref, error);
         }
         info!("Sensor {} stdout stream closed", sensor_ref);
-        sealed
+        failure.map_or(sealed, Err)
     })
 }
 
@@ -405,6 +408,7 @@ pub fn spawn_stderr_log_task(
             artifact_target,
         );
         let mut buffer = vec![0_u8; 64 * 1024];
+        let mut failure = None;
 
         loop {
             let read = match stderr.read(&mut buffer).await {
@@ -412,12 +416,14 @@ pub fn spawn_stderr_log_task(
                 Ok(read) => read,
                 Err(error) => {
                     warn!(%error, sensor_ref = %sensor_ref, "Failed to read sensor stderr");
+                    failure.get_or_insert(error.into());
                     break;
                 }
             };
             let bytes = &buffer[..read];
             if let Err(e) = writer.write_bytes(bytes).await {
                 warn!("Failed to write sensor {} stderr log: {}", sensor_ref, e);
+                failure.get_or_insert(e);
             }
             if let Some(active_mirror) = mirror.as_mut() {
                 if let Err(error) = active_mirror.push(bytes) {
@@ -438,7 +444,7 @@ pub fn spawn_stderr_log_task(
             warn!("Failed to seal sensor {} stderr log: {}", sensor_ref, error);
         }
         info!("Sensor {} stderr stream closed", sensor_ref);
-        sealed
+        failure.map_or(sealed, Err)
     })
 }
 
