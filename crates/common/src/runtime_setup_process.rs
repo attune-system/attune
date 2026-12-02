@@ -112,36 +112,6 @@ impl SetupProcessTree {
         }
     }
 
-    async fn wait_for_leader(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-
-            // Subscribe before inspecting the child. Signals can coalesce, so
-            // each notification prompts a check of this specific leader.
-            let mut child_exit = signal(SignalKind::child())?;
-            while !self.leader_has_exited()? {
-                child_exit
-                    .recv()
-                    .await
-                    .ok_or_else(|| io::Error::other("Setup process exit notifications stopped"))?;
-            }
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        self.child.wait().await.map(|_| ())
-    }
-
-    fn leader_has_exited(&mut self) -> io::Result<bool> {
-        #[cfg(unix)]
-        return unix_leader_exited(
-            self.group
-                .ok_or_else(|| io::Error::other("No setup process group"))?,
-        );
-        #[cfg(not(unix))]
-        return self.child.try_wait().map(|status| status.is_some());
-    }
-
     async fn reap_leader(&mut self) -> io::Result<ExitStatus> {
         #[cfg(unix)]
         {
@@ -218,25 +188,7 @@ impl SetupProcessTree {
             if !self.resume(deadline)? {
                 return Ok(ActionLeaderState::TimedOut);
             }
-            tokio::select! {
-                biased;
-                result = self.wait_for_leader() => result.map(|()| ActionLeaderState::Exited),
-                _ = cancellation.cancelled() => Ok(ActionLeaderState::Cancelled),
-                _ = async {
-                    match deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    // Prefer an observable exit at the deadline boundary,
-                    // even if its notification has yet to reach our task.
-                    if self.leader_has_exited()? {
-                        Ok(ActionLeaderState::Exited)
-                    } else {
-                        Ok(ActionLeaderState::TimedOut)
-                    }
-                },
-            }
+            observe_action_leader(&mut self, cancellation, deadline).await
         }
         .await;
         let state = observed
@@ -364,6 +316,69 @@ impl SetupProcessTree {
             })
         });
         (result, exit)
+    }
+}
+
+trait LeaderExit {
+    fn wait_for_leader(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+    fn leader_has_exited(&mut self) -> io::Result<bool>;
+}
+
+impl LeaderExit for SetupProcessTree {
+    async fn wait_for_leader(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+
+            // Subscribe before inspecting the child. Signals can coalesce, so
+            // each notification prompts a check of this specific leader.
+            let mut child_exit = signal(SignalKind::child())?;
+            while !self.leader_has_exited()? {
+                child_exit
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::other("Setup process exit notifications stopped"))?;
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        self.child.wait().await.map(|_| ())
+    }
+
+    fn leader_has_exited(&mut self) -> io::Result<bool> {
+        #[cfg(unix)]
+        return unix_leader_exited(
+            self.group
+                .ok_or_else(|| io::Error::other("No setup process group"))?,
+        );
+        #[cfg(not(unix))]
+        return self.child.try_wait().map(|status| status.is_some());
+    }
+}
+
+async fn observe_action_leader(
+    leader: &mut impl LeaderExit,
+    cancellation: &CancellationToken,
+    deadline: Option<tokio::time::Instant>,
+) -> io::Result<ActionLeaderState> {
+    tokio::select! {
+        biased;
+        result = leader.wait_for_leader() => result.map(|()| ActionLeaderState::Exited),
+        _ = cancellation.cancelled() => Ok(ActionLeaderState::Cancelled),
+        _ = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        } => {
+            // Prefer an observable exit at the deadline boundary,
+            // even if its notification has yet to reach our task.
+            if leader.leader_has_exited()? {
+                Ok(ActionLeaderState::Exited)
+            } else {
+                Ok(ActionLeaderState::TimedOut)
+            }
+        },
     }
 }
 
@@ -562,6 +577,39 @@ fn unix_group_has_no_peers(_group: Option<libc::pid_t>) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deadline_rechecks_exit_while_notification_is_pending() {
+        struct PendingExitNotification(bool);
+
+        impl LeaderExit for PendingExitNotification {
+            async fn wait_for_leader(&mut self) -> io::Result<()> {
+                std::future::pending().await
+            }
+
+            fn leader_has_exited(&mut self) -> io::Result<bool> {
+                Ok(self.0)
+            }
+        }
+
+        for (exited, expected) in [
+            (true, ActionLeaderState::Exited),
+            (false, ActionLeaderState::TimedOut),
+        ] {
+            let state = timeout(
+                SHUTDOWN_BUDGET,
+                observe_action_leader(
+                    &mut PendingExitNotification(exited),
+                    &CancellationToken::new(),
+                    Some(tokio::time::Instant::now()),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(state, expected);
+        }
+    }
 
     #[tokio::test]
     async fn setup_capture_reports_first_error_while_other_pipe_is_open() {
