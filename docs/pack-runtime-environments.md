@@ -157,7 +157,8 @@ Pack removal takes an exclusive reservation for the legacy pack namespace
 through commit or rollback. Active setup and actions in that namespace hold
 shared reservations, so removal returns an error while either operation is
 using the tree. A live setup or retained pending marker also blocks removal of
-its ancestor directories.
+its ancestor directories. Readers exclude setup anywhere beneath their
+destination and require confirmed cleanup for any retained descendant marker.
 
 Each legacy installer command has five minutes to run before teardown begins.
 An optional installer may report a normal nonzero exit and let setup continue

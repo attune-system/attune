@@ -494,19 +494,47 @@ fn try_environment_locks(
     while let Some(part) = parts.next() {
         state.push("children");
         state.push(part.as_os_str());
-        let Some(lock) = try_environment_lock(&root, &state, write && parts.peek().is_none())?
-        else {
+        let target = parts.peek().is_none();
+        let Some(lock) = try_environment_lock(&root, &state, write && target)? else {
             return Ok(None);
         };
         locks.push(lock);
+        // Readers reserve their target subtree. Writers register intent at
+        // each ancestor before taking the target exclusively.
+        if write != target {
+            let Some(lock) = try_subtree_access(&root, &state, write)? else {
+                return Ok(None);
+            };
+            locks.push(lock);
+        }
     }
-    if write {
-        require_no_pending_descendants(&root, &state)?;
-    }
+    require_no_pending_descendants(&root, &state)?;
     Ok(Some((root, state, locks)))
 }
 
-/// The caller owns the namespace or destination exclusively before scanning.
+fn try_subtree_access(
+    root: &Path,
+    state: &Path,
+    descendant_writer: bool,
+) -> Result<Option<RuntimeEnvironmentLock>> {
+    let (own, conflicting) = if descendant_writer {
+        ("subtree-writers.lock", "subtree-readers.lock")
+    } else {
+        ("subtree-readers.lock", "subtree-writers.lock")
+    };
+    // Publish our shared reservation before testing the opposing mode. If
+    // both modes arrive together, at most one can finish this check while
+    // its own reservation is held.
+    let Some(held) = try_runtime_lock_file(root, &state.join(own), false)? else {
+        return Ok(None);
+    };
+    let Some(_opposing) = try_runtime_lock_file(root, &state.join(conflicting), true)? else {
+        return Ok(None);
+    };
+    Ok(Some(held))
+}
+
+/// The caller excludes subtree writers before scanning.
 fn require_no_pending_descendants(root: &Path, state: &Path) -> Result<()> {
     let mut remaining = vec![state.join("children")];
     while let Some(children) = remaining.pop() {
@@ -679,12 +707,19 @@ mod tests {
         assert!(try_write_runtime_environment(root, &parent)
             .unwrap()
             .is_none());
+        assert!(try_read_runtime_environment(root, &parent)
+            .unwrap()
+            .is_none());
         writer.mark_pending().unwrap();
         drop(writer);
 
         let ancestor = try_write_runtime_environment(root, &parent);
         assert!(matches!(ancestor, Err(Error::InvalidState(ref message))
             if message.contains("descendant")));
+        assert!(
+            matches!(try_read_runtime_environment(root, &parent), Err(Error::InvalidState(ref message))
+            if message.contains("descendant"))
+        );
         let removal =
             crate::runtime_cache::stage_pack_runtime_environment_removal(root, "example", &[]);
         assert!(matches!(removal, Err(Error::InvalidState(ref message))
@@ -695,6 +730,53 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        assert!(
+            try_read_runtime_environment(root, &root.join("example/node"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn subtree_readers_allow_other_readers_and_exclude_descendant_writers() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let parent = root.join("example/python");
+        let child = parent.join("bin");
+        let sibling = root.join("example/node");
+        let first = try_read_runtime_environment(root, &parent)
+            .unwrap()
+            .unwrap();
+        let second = try_read_runtime_environment(root, &parent)
+            .unwrap()
+            .unwrap();
+        assert!(try_read_runtime_environment(root, &child)
+            .unwrap()
+            .is_some());
+        assert!(try_write_runtime_environment(root, &child)
+            .unwrap()
+            .is_none());
+        assert!(try_write_runtime_environment(root, &sibling)
+            .unwrap()
+            .is_some());
+        drop(first);
+        assert!(try_write_runtime_environment(root, &child)
+            .unwrap()
+            .is_none());
+        drop(second);
+        let writer = try_write_runtime_environment(root, &child)
+            .unwrap()
+            .unwrap();
+        assert!(try_read_runtime_environment(root, &parent)
+            .unwrap()
+            .is_none());
+        assert!(try_write_runtime_environment(root, &parent.join("lib"))
+            .unwrap()
+            .is_some());
+        drop(writer);
+        assert!(try_read_runtime_environment(root, &parent)
+            .unwrap()
+            .is_some());
     }
 
     #[cfg(unix)]

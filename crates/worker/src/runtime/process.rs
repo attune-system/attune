@@ -1090,13 +1090,13 @@ impl ProcessRuntime {
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
 
         // Write the checksum marker so subsequent calls skip the install.
-        if let Err(e) = write_runtime_marker(&marker_path, &current_checksum) {
-            warn!(
-                "Failed to write dependency marker file {}: {}",
+        write_runtime_marker(&marker_path, &current_checksum).map_err(|error| {
+            RuntimeError::SetupError(format!(
+                "Failed to write dependency marker {}: {}",
                 marker_path.display(),
-                e
-            );
-        }
+                error
+            ))
+        })?;
 
         Ok(())
     }
@@ -3923,6 +3923,49 @@ mod tests {
             .await
             .is_err());
         assert!(!env_dir.join(".attune_deps_installed").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keyed_setup_discards_candidate_when_dependency_marker_cannot_be_written() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        let runtime_root = root.path().join("envs");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(pack.join("requirements.txt"), "offline-fixture").unwrap();
+        let mut config = make_dependency_test_config("exit 0");
+        config.environment = make_atomic_test_config(
+            r#"mkdir -p "$1/bin" "$1/.attune_deps_installed" && cp /bin/sh "$1/bin/sh""#,
+        )
+        .environment;
+        let runtime = ProcessRuntime::new(
+            "test".into(),
+            config,
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        let key = RuntimeCacheKey::new(
+            &sha256_bytes(b"release"),
+            &sha256_bytes(b"offline-fixture"),
+            "test",
+            "default",
+            "fixture",
+        )
+        .unwrap();
+        let destination = key.path(&runtime_root);
+
+        let error = runtime
+            .setup_pack_environment_for_execution(&pack, &destination, Some(&key), "pack")
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Failed to write dependency marker"));
+        assert!(!destination.exists());
+        assert!(std::fs::read_dir(destination.parent().unwrap())
+            .unwrap()
+            .next()
+            .is_none());
     }
 
     #[cfg(target_os = "linux")]
