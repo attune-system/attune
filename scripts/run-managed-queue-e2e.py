@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise managed and ad hoc queues on owned PostgreSQL and RabbitMQ."""
+"""Exercise managed work on owned PostgreSQL and RabbitMQ."""
 
 import argparse
 import hashlib
@@ -27,7 +27,14 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binaries", type=Path, required=True)
     parser.add_argument("--evidence-dir", type=Path, required=True)
-    return parser.parse_args()
+    parser.add_argument("--sensor", action="store_true",
+                        help="also run the Bubblewrap sensor lifecycle and managed rule case")
+    parser.add_argument("--runtime-stack-bytes", type=int, default=0,
+                        help="set RUST_MIN_STACK for service processes for a diagnostic run")
+    args = parser.parse_args()
+    if args.runtime_stack_bytes < 0:
+        parser.error("--runtime-stack-bytes must be nonnegative")
+    return args
 
 
 args = arguments()
@@ -49,7 +56,8 @@ except (KeyError, ValueError):
 
 binary_root = args.binaries.resolve(strict=True)
 service_roles = {"api": 15, "notifier": 16, "executor": 65, "worker": 40}
-for service in service_roles:
+services = [*service_roles, "sensor"] if args.sensor else service_roles
+for service in services:
     if not os.access(binary_root / f"attune-{service}", os.X_OK):
         raise SystemExit(f"Missing executable: attune-{service}")
     if not (binary_root / f"attune-{service}").is_file():
@@ -57,6 +65,8 @@ for service in service_roles:
 
 report = Path(tempfile.mkdtemp(prefix="managed-queue-", dir=args.evidence_dir.resolve(strict=True)))
 print("Owned evidence:", report, flush=True)
+if args.runtime_stack_bytes:
+    print(f"Service runtime stack override: {args.runtime_stack_bytes} bytes", flush=True)
 credentials = report / "private"
 credentials.mkdir(mode=0o700)
 roles, processes = [], {}
@@ -130,6 +140,9 @@ def create_admin_fixture(db, login, password):
             "queue_items": "read create update delete decrypt",
             "executions": "read update cancel decrypt",
             "runtimes": "read create update delete",
+            "triggers": "read update",
+            "rules": "read",
+            "enforcements": "read",
             "artifacts": "read create update delete decrypt",
             "events": "read create decrypt",
         }.items()
@@ -174,8 +187,9 @@ def install_owned_profile(cluster, dba, release):
         and not row[0].startswith("_sqlx") and row[0] != "platform_catalog_state"
     ]
     customer_roles = {}
-    for member in members:
-        name = member["role"]
+    membership_by_role = {member["role"]: member for member in members}
+    for name in services:
+        member = membership_by_role.get(name)
         login, password = f"queue_e2e_{name}_{run}", secrets.token_hex(24)
         new_login(cluster, login, password)
         ident = sql.Identifier(login)
@@ -184,11 +198,12 @@ def install_owned_profile(cluster, dba, release):
         dba.execute(sql.SQL("GRANT SELECT,INSERT,UPDATE,DELETE ON {} TO {}").format(
             sql.SQL(",").join(sql.Identifier(table) for table in runtime_tables), ident))
         dba.execute(sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA attune TO {}").format(ident))
-        dba.execute(sql.SQL("GRANT EXECUTE ON FUNCTION report_recorded_consumer(JSONB,UUID,UUID,UUID,INTEGER,BIGINT,BOOLEAN) TO {}").format(ident))
-        if name in ("api", "executor"):
-            dba.execute(sql.SQL("GRANT EXECUTE ON FUNCTION current_recorded_consumer_evidence(UUID) TO {}").format(ident))
-        dba.execute("SELECT bind_recorded_consumer(%s,%s,%s,%s::NAME)",
-                    (rollout, member["instance"], member["boot"], login))
+        if member is not None:
+            dba.execute(sql.SQL("GRANT EXECUTE ON FUNCTION report_recorded_consumer(JSONB,UUID,UUID,UUID,INTEGER,BIGINT,BOOLEAN) TO {}").format(ident))
+            if name in ("api", "executor"):
+                dba.execute(sql.SQL("GRANT EXECUTE ON FUNCTION current_recorded_consumer_evidence(UUID) TO {}").format(ident))
+            dba.execute("SELECT bind_recorded_consumer(%s,%s,%s,%s::NAME)",
+                        (rollout, member["instance"], member["boot"], login))
         with connect(database, login, password) as runtime:
             expect = runtime.execute("SELECT session_user::TEXT,current_user::TEXT,has_schema_privilege('attune','CREATE'),has_table_privilege('recorded_rollout_active','UPDATE'),has_function_privilege('issue_recorded_rollout_receipt(jsonb)','EXECUTE')").fetchone()
             assert expect == (login, login, False, False, False)
@@ -286,7 +301,7 @@ with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5, client_encod
                         for migration in sorted((repo / "migrations").glob("*.sql"))]
             assert history() == expected, "Fresh SQLx ledger differs from the checked-in migrations"
             hashes = []
-            for role in service_roles:
+            for role in services:
                 with (binary_root / f"attune-{role}").open("rb") as executable:
                     hashes.append(hashlib.file_digest(executable, "sha256").digest())
             release = hashlib.sha256(b"".join(hashes)).hexdigest()
@@ -314,17 +329,24 @@ with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5, client_encod
                                     "enable_auth": True, "allow_self_registration": True},
                        "packs_base_dir": paths["packs"], "runtime_envs_dir": paths["envs"],
                        "artifacts_dir": paths["artifacts"], "storage": {"provider": "filesystem", "root": paths["blobs"]},
-                       "packs": {"transport": "volume"}, "artifacts": {"transport": "volume"},
+                       "packs": {"transport": "volume"}, "artifacts": {
+                           "transport": "api" if args.sensor and service in ("sensor", "worker") else "volume",
+                       },
                        "worker": {"name": f"queue-e2e-{run}", "heartbeat_interval": 5, "max_concurrent_tasks": 2},
                        "log": {"level": "info", "console": True}}
                 private_json(private / "config.json", cfg)
-                private_json(private / "identity.json", {
-                    "snapshot": snapshot, "instance": member["instance"], "boot": member["boot"],
-                })
                 process_env = {"PATH": "/usr/local/bin:/usr/bin:/bin",
                                "ATTUNE_CONFIG": str(private / "config.json"),
-                               "ATTUNE_API_URL": f"http://127.0.0.1:{api_port}",
-                               "ATTUNE_RECORDED_CONSUMER_IDENTITY_FILE": str(private / "identity.json")}
+                               "ATTUNE_API_URL": f"http://127.0.0.1:{api_port}"}
+                if member is not None:
+                    private_json(private / "identity.json", {
+                        "snapshot": snapshot, "instance": member["instance"], "boot": member["boot"],
+                    })
+                    process_env["ATTUNE_RECORDED_CONSUMER_IDENTITY_FILE"] = str(private / "identity.json")
+                if args.sensor and service in ("sensor", "worker"):
+                    process_env["ATTUNE_WORKLOAD_SANDBOX"] = "bubblewrap"
+                if args.runtime_stack_bytes:
+                    process_env["RUST_MIN_STACK"] = str(args.runtime_stack_bytes)
                 with (report / f"{service}.log").open("w") as out:
                     processes[service] = subprocess.Popen([str(binary_root / f"attune-{service}")],
                                                          cwd=private, env=process_env,
@@ -344,6 +366,16 @@ with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5, client_encod
                         "ATTUNE_API_BASE_URL": f"http://127.0.0.1:{api_port}",
                         "TEST_USER_LOGIN": app_login, "TEST_USER_PASSWORD": app_password}
             test_env["ATTUNE_TEST_RUN_ID"] = "qe" + run[:18]
+            if args.sensor:
+                test_env["ATTUNE_MANAGED_SENSOR_ROLLOUT"] = "1"
+                node = shutil.which("node", path=test_env["PATH"])
+                if node and not shutil.which("node22", path=test_env["PATH"]):
+                    probe = subprocess.run([node, "--version"], env={"PATH": test_env["PATH"]},
+                                           capture_output=True, check=False, timeout=5)
+                    if probe.returncode == 0 and probe.stdout.startswith(b"v22."):
+                        test_env["ATTUNE_MANAGED_SENSOR_NODE22"] = "1"
+                run_http_tests(test_env, "sensor-http-e2e.log",
+                               "tests/e2e/api/test_managed_sensor_rollout.py")
             managed = "tests/e2e/api/test_worker_native_completion.py::"
             run_http_tests(test_env, "queue-http-e2e.log",
                            managed + "test_worker_managed_queue_completion",
@@ -362,18 +394,19 @@ with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5, client_encod
                     WHERE binding.role=%s AND observed > clock_timestamp() - INTERVAL '30 seconds'
                 )""", (role,)).fetchone()[0]
 
-            for role, sequence in (
+            for role, sequence_name in (
                 ("api", "work_queue_item_configuration_input_id_seq"),
                 ("executor", "work_queue_dispatch_id_seq"),
+                ("executor", "enforcement_id_seq"),
             ):
-                sequence = sql.Identifier("attune", sequence)
+                sequence = sql.Identifier("attune", sequence_name)
                 login = sql.Identifier(profile[role][0])
                 dba.execute(sql.SQL("REVOKE USAGE ON SEQUENCE {} FROM {}").format(sequence, login))
                 bounded_wait(lambda: consumer_withdrawn(role), f"{role} sequence privilege withdrawal", 15)
-                run_http_tests(test_env, f"queue-{role}-sequence-outage-e2e.log", outage_test)
+                run_http_tests(test_env, f"queue-{sequence_name}-outage-e2e.log", outage_test)
                 dba.execute(sql.SQL("GRANT USAGE ON SEQUENCE {} TO {}").format(sequence, login))
                 bounded_wait(live_roles, f"{role} sequence privilege recovery", 15)
-                print(f"Missing {role} sequence privilege denied admission until restored", flush=True)
+                print(f"Missing {role} access to {sequence_name} denied admission until restored", flush=True)
 
             notifier = processes["notifier"]
             notifier.send_signal(signal.SIGINT)
