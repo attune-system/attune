@@ -836,10 +836,9 @@ pub struct SensorConfig {
     #[serde(default)]
     pub allow_insecure_notifier_ws: bool,
 
-    /// Permit bearer-authenticated sensor artifact requests over an explicitly
-    /// trusted HTTP hop, such as the private Docker Compose network.
-    #[serde(default)]
-    pub allow_insecure_artifact_http: bool,
+    /// Exact trusted HTTP origin for sensor artifact requests, including its port.
+    /// Without this exception, the sensor artifact API must use HTTPS.
+    pub insecure_artifact_http_origin: Option<String>,
 
     /// Sensor worker name/identifier (optional, defaults to hostname)
     pub worker_name: Option<String>,
@@ -3295,31 +3294,30 @@ mod tests {
     }
 
     #[test]
-    fn distributable_volume_sensor_can_initialize_its_artifact_client() {
+    fn compose_sensors_can_initialize_their_artifact_clients() {
         use crate::artifact_transport::{ApiTransport, TransportMode};
         let config: Config = serde_yaml_ng::from_str(include_str!(
             "../../../docker/distributable/config.docker.yaml"
         ))
         .unwrap();
         assert_eq!(config.artifacts.transport, TransportMode::Volume);
-        let compose: serde_yaml_ng::Value = serde_yaml_ng::from_str(include_str!(
-            "../../../docker/distributable/docker-compose.yaml"
-        ))
-        .unwrap();
-        let env = &compose["services"]["sensor"]["environment"];
-        let url = env["ATTUNE_API_URL"].as_str().unwrap();
-        let allow_http = env["ATTUNE__SENSOR__ALLOW_INSECURE_ARTIFACT_HTTP"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(url, "http://attune-api:8080");
-        assert!(
-            ApiTransport::new_for_sensor(url, "fixture", &config.artifacts_dir, allow_http).is_ok()
-        );
-        assert!(
-            ApiTransport::new_for_sensor(url, "fixture", &config.artifacts_dir, false).is_err()
-        );
+        for compose in [
+            include_str!("../../../docker-compose.yaml"),
+            include_str!("../../../docker/distributable/docker-compose.yaml"),
+        ] {
+            let compose: serde_yaml_ng::Value = serde_yaml_ng::from_str(compose).unwrap();
+            let env = &compose["services"]["sensor"]["environment"];
+            let url = env["ATTUNE_API_URL"].as_str().unwrap();
+            let origin = env["ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN"].as_str();
+            assert_eq!(origin, Some("http://attune-api:8080"));
+            assert_eq!(origin, Some(url));
+            assert!(
+                ApiTransport::new_for_sensor(url, "fixture", &config.artifacts_dir, origin).is_ok()
+            );
+            assert!(
+                ApiTransport::new_for_sensor(url, "fixture", &config.artifacts_dir, None).is_err()
+            );
+        }
     }
 
     #[test]
@@ -3426,7 +3424,7 @@ mod tests {
         let sensor: SensorConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(sensor.notifier_ws_url.is_none());
         assert!(!sensor.allow_insecure_notifier_ws);
-        assert!(!sensor.allow_insecure_artifact_http);
+        assert!(sensor.insecure_artifact_http_origin.is_none());
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub struct ApiClient {
     /// Optional admin token for authentication (if available)
     admin_token: Option<String>,
     worker_token_provider: Option<Arc<WorkerTokenProvider>>,
-    allow_insecure_artifact_http: bool,
+    insecure_artifact_http_origin: Option<String>,
 }
 
 /// Request to create a sensor token
@@ -165,12 +165,12 @@ impl ApiClient {
             client: Client::new(),
             admin_token,
             worker_token_provider,
-            allow_insecure_artifact_http: false,
+            insecure_artifact_http_origin: None,
         }
     }
 
-    pub(crate) fn with_insecure_artifact_http(mut self, allow: bool) -> Self {
-        self.allow_insecure_artifact_http = allow;
+    pub(crate) fn with_insecure_artifact_http_origin(mut self, origin: Option<String>) -> Self {
+        self.insecure_artifact_http_origin = origin;
         self
     }
 
@@ -203,7 +203,7 @@ impl ApiClient {
                 &self.base_url,
                 token,
                 local_dir,
-                self.allow_insecure_artifact_http,
+                self.insecure_artifact_http_origin.as_deref(),
             )?,
         )
     }

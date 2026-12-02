@@ -3,13 +3,14 @@
 Runtime logs use one of two byte backends. PostgreSQL stores artifact, stream,
 segment, cursor, and retention metadata for both backends.
 
-Sensor artifact clients require HTTPS for API requests and do not follow
-redirects. Set `sensor.allow_insecure_artifact_http` only for a trusted private
-API endpoint.
-The development and distributable Compose services opt in for their fixed
-internal API endpoint. Both sensor log backends use the API to publish and
-seal immutable segments. For a sensor configured with a remote API endpoint,
-use HTTPS and disable the Compose override.
+Sensor artifact clients require HTTPS for API requests unless the API URL
+matches `sensor.insecure_artifact_http_origin`. Clients do not follow redirects.
+Set the exception to a trusted private origin, including the port when it is
+nondefault. The development and distributable Compose services approve only
+`http://attune-api:8080`. This hop relies on the private network to protect the
+sensor bearer and log traffic. Both sensor log backends use the API to publish
+and seal immutable segments. Use HTTPS when the API connection crosses that
+network boundary.
 
 Client-facing presigned uploads require HTTPS. When object storage uses an HTTP
 endpoint, the API proxies the upload through its configured storage connection.

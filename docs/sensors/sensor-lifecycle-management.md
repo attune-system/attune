@@ -84,9 +84,11 @@ comma-separated rule IDs in these headers:
 The core timer applies available configurations, keeps the existing timers for
 unavailable rule IDs, and continues listening for rule updates. An unavailable
 rule without a timer can start one after its configuration becomes available.
-Each successful page retains proof for the protected values it delivered. A
-later page failure leaves that proof available, so retrying the same delivery
-does not spend another slot.
+On an API-first upgrade, older clients that abort the refresh on HTTP 409 keep
+their current schedules until a later successful refresh. A committed page
+retains proof and spends capacity even if the response is lost, a later page
+fails, or the timer cannot install the configuration. An exact retry reuses the
+proof without spending another slot.
 
 To determine if a sensor should be running:
 

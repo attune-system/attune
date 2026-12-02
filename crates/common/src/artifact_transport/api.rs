@@ -61,14 +61,27 @@ pub struct ApiTransport {
     proxy_only_logs: bool,
 }
 
-fn validate_sensor_api_url(url: &str, allow_http: bool) -> Result<()> {
+fn validate_sensor_api_url(url: &str, insecure_http_origin: Option<&str>) -> Result<()> {
     let url = reqwest::Url::parse(url)
         .map_err(|_| Error::configuration("Invalid sensor artifact URL"))?;
-    if url.scheme() == "https" || (allow_http && url.scheme() == "http") {
+    if url.scheme() == "https" {
+        return Ok(());
+    }
+    let approved = insecure_http_origin.and_then(|value| reqwest::Url::parse(value).ok());
+    if url.scheme() == "http"
+        && approved.is_some_and(|origin| {
+            origin.path() == "/"
+                && origin.query().is_none()
+                && origin.fragment().is_none()
+                && origin.username().is_empty()
+                && origin.password().is_none()
+                && origin.origin() == url.origin()
+        })
+    {
         return Ok(());
     }
     Err(Error::configuration(
-        "Sensor artifact delivery requires HTTPS or an explicit sensor.allow_insecure_artifact_http override",
+        "Sensor artifact delivery requires HTTPS or an exact match for sensor.insecure_artifact_http_origin",
     ))
 }
 
@@ -119,9 +132,9 @@ impl ApiTransport {
         api_url: &str,
         auth_token: &str,
         artifacts_dir: &str,
-        allow_insecure_http: bool,
+        insecure_http_origin: Option<&str>,
     ) -> Result<Self> {
-        validate_sensor_api_url(api_url, allow_insecure_http)?;
+        validate_sensor_api_url(api_url, insecure_http_origin)?;
         Self::new_static(api_url, auth_token, artifacts_dir, true)
     }
 
@@ -897,21 +910,29 @@ mod tests {
     use tokio::time::{sleep, timeout, Duration};
 
     #[test]
-    fn sensor_artifact_transport_requires_tls_by_default() {
-        let make =
-            |url, allow_http| ApiTransport::new_for_sensor(url, "fixture", "/tmp", allow_http);
-        assert!(make("http://localhost:8181", false).is_err());
-        assert!(make("http://localhost:8181", true).is_ok());
-        assert!(make("https://localhost:8181", false).is_ok());
-        assert!(make("file:///tmp/fixture", true).is_err());
+    fn sensor_artifact_transport_requires_tls_or_the_approved_http_origin() {
+        let make = |url, origin| ApiTransport::new_for_sensor(url, "fixture", "/tmp", origin);
+        let approved = Some("http://localhost:8181");
+        assert!(make("http://localhost:8181", None).is_err());
+        assert!(make("http://localhost:8181/api", approved).is_ok());
+        assert!(make("http://localhost:8182", approved).is_err());
+        assert!(make("http://api.example:8181", approved).is_err());
+        assert!(make("http://localhost:8181", Some("http://localhost:8181/api")).is_err());
+        assert!(make("https://api.example", approved).is_ok());
+        assert!(make("file:///tmp/fixture", approved).is_err());
     }
 
     #[test]
     fn presigned_uploads_use_https_even_when_the_sensor_api_allows_http() {
         let strict =
-            ApiTransport::new_for_sensor("https://api.example", "fixture", "/tmp", false).unwrap();
-        let allow_http =
-            ApiTransport::new_for_sensor("https://api.example", "fixture", "/tmp", true).unwrap();
+            ApiTransport::new_for_sensor("https://api.example", "fixture", "/tmp", None).unwrap();
+        let allow_http = ApiTransport::new_for_sensor(
+            "http://localhost:8181",
+            "fixture",
+            "/tmp",
+            Some("http://localhost:8181"),
+        )
+        .unwrap();
         let headers = std::collections::BTreeMap::from([("x-test-grant".into(), "bound".into())]);
         assert!(strict
             .direct_upload_request("http://127.0.0.1/object", &headers)
@@ -1265,7 +1286,7 @@ mod tests {
             &base_url,
             "fixture-token",
             directory.path().to_str().unwrap(),
-            true,
+            Some(&base_url),
         )
         .unwrap();
 

@@ -692,7 +692,7 @@ pub struct SensorManagerConfig {
     pub worker_token_provider: Option<Arc<WorkerTokenProvider>>,
     pub notifier_ws_url: String,
     pub allow_insecure_notifier_ws: bool,
-    pub allow_insecure_artifact_http: bool,
+    pub insecure_artifact_http_origin: Option<String>,
     pub mq_url: String,
     pub log_level: String,
     pub log_format: String,
@@ -807,7 +807,7 @@ impl SensorManager {
             .unwrap_or_else(uuid::Uuid::new_v4);
         // Create API client for token provisioning via authenticated internal endpoint.
         let api_client = ApiClient::new(config.api_url.clone(), None, config.worker_token_provider)
-            .with_insecure_artifact_http(config.allow_insecure_artifact_http);
+            .with_insecure_artifact_http_origin(config.insecure_artifact_http_origin);
 
         Self {
             inner: Arc::new(SensorManagerInner {
