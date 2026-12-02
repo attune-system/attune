@@ -359,6 +359,53 @@ mod tests {
         next.close().await.unwrap();
         pool.close().await;
     }
+
+    #[tokio::test]
+    async fn pool_close_drains_a_connection_returned_during_shutdown() {
+        use std::{future::Future, sync::Arc, task::Poll};
+        use tokio::sync::Notify;
+
+        let url = std::env::var("SESSION_TEST_URL").unwrap();
+        let returning = Arc::new(Notify::new());
+        let allow_return = Arc::new(Notify::new());
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .after_release({
+                let returning = returning.clone();
+                let allow_return = allow_return.clone();
+                move |_, _| {
+                    let returning = returning.clone();
+                    let allow_return = allow_return.clone();
+                    Box::pin(async move {
+                        returning.notify_one();
+                        allow_return.notified().await;
+                        Ok(true)
+                    })
+                }
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+
+        drop(pool.acquire().await.unwrap());
+        tokio::time::timeout(Duration::from_secs(10), returning.notified())
+            .await
+            .expect("connection did not reach the release hook");
+
+        let close = pool.close();
+        tokio::pin!(close);
+        std::future::poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        allow_return.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), close)
+            .await
+            .expect("pool shutdown did not finish after releasing the connection");
+        assert_eq!(pool.size(), 0, "pool shutdown left a connection open");
+    }
+
     #[tokio::test]
     async fn interrupted_pool_cleanup_disposes_owned_socket() {
         use std::sync::{

@@ -868,21 +868,26 @@ fn resolve_cwd(
 }
 
 pub fn resolve_executable(binary: &str, environment: &ChildProcessEnvironment) -> Result<PathBuf> {
-    resolve_executable_on_path(binary, environment.get("PATH"))
+    resolve_executable_in_path(binary, environment.get("PATH").unwrap_or_default())
 }
 
-pub(crate) fn resolve_executable_on_path(
+pub(crate) fn resolve_executable_in_path(
     binary: &str,
-    search_path: Option<&std::ffi::OsStr>,
+    search_path: &std::ffi::OsStr,
 ) -> Result<PathBuf> {
     let path = Path::new(binary);
     let candidates = if path.is_absolute() {
         vec![path.to_owned()]
     } else if path.components().count() == 1 {
-        std::env::split_paths(search_path.unwrap_or_default())
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join(binary))
-            .collect()
+        let mut candidates = Vec::new();
+        for directory in std::env::split_paths(search_path).filter(|path| path.is_absolute()) {
+            let candidate = directory.join(binary);
+            if cfg!(windows) && path.extension().is_none() {
+                candidates.push(candidate.with_extension("exe"));
+            }
+            candidates.push(candidate);
+        }
+        candidates
     } else {
         return Err(invalid(
             "Runtime executable must be absolute or a PATH name",

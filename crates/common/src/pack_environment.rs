@@ -10,20 +10,27 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::models::{Runtime, RuntimeVersion};
 use crate::repositories::action::ActionRepository;
-use crate::repositories::runtime::{self, RuntimeRepository};
+use crate::repositories::{pack::PackRepository, runtime::RuntimeRepository};
 use crate::repositories::{FindById as _, FindByRef as _};
 use crate::runtime_detection::normalize_runtime_name;
 use crate::runtime_paths::{
-    checked_path_exists, remove_environment_directory, validate_environment_path,
+    checked_path_exists, lock_legacy_install, remove_environment_directory,
+    try_write_runtime_environment, validate_environment_path, RuntimeEnvironmentLock,
+    RuntimeEnvironmentWriter,
 };
+use crate::runtime_setup_process::{SetupProcessExit, SetupProcessTree};
 use regex::Regex;
 use serde_json::Value as JsonValue;
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction, Type};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use tokio::fs;
+use std::process::{Command, Output};
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
+
+const LEGACY_INSTALL_LEASE_SECS: i64 = 120;
+const LEGACY_INSTALL_RENEW_INTERVAL: Duration = Duration::from_secs(30);
+const LEGACY_INSTALLER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Status of a pack environment
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Type)]
@@ -97,6 +104,7 @@ pub struct CoordinatedPackEnvironment {
     pub install_log: Option<String>,
     pub install_error: Option<String>,
     pub metadata: JsonValue,
+    pub updated: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +189,7 @@ impl PackEnvironmentManager {
             install_log: row.try_get("install_log")?,
             install_error: row.try_get("install_error")?,
             metadata: row.try_get("metadata")?,
+            updated: row.try_get("updated")?,
         })
     }
 
@@ -198,84 +207,235 @@ impl PackEnvironmentManager {
             pack_ref, runtime_ref
         );
 
-        // Check if environment already exists
-        let existing = self.get_environment(pack_id, runtime_id).await?;
-
-        if let Some(env) = existing {
-            let in_current_root = self.is_in_current_root(&env.env_path)?;
-            if in_current_root && !env.env_path.is_empty() {
-                self.validate_legacy_destination(pack_ref, Path::new(&env.env_path))?;
-            }
-            if in_current_root && env.status == PackEnvironmentStatus::Ready {
-                info!("Environment already exists and is ready: {}", env.env_path);
-                return Ok(env);
-            } else if env.status == PackEnvironmentStatus::Installing {
-                if !in_current_root {
-                    return Err(Error::invalid_state(
-                        "An environment install is active under a different runtime root",
-                    ));
-                }
-                warn!(
-                    "Environment is currently installing, returning existing record: {}",
-                    env.env_path
-                );
-                return Ok(env);
-            }
-            // If failed or outdated, we'll recreate
-            info!("Existing environment status: {:?}, recreating", env.status);
-        }
-
-        // Get runtime metadata
-        let runtime = self.get_runtime(runtime_id).await?;
-
-        // Check if this runtime requires an environment
-        if !self.runtime_requires_environment(&runtime)? {
-            info!(
-                "Runtime '{}' does not require a pack-specific environment",
-                runtime_ref
-            );
-            return self
-                .create_no_op_environment(pack_id, pack_ref, runtime_id, runtime_ref)
-                .await;
-        }
-
-        // Calculate environment path
-        let env_path = self.calculate_env_path(pack_ref, &runtime)?;
-
-        // Create or update database record
-        let Some(pack_env) = self
-            .upsert_environment_record(pack_id, pack_ref, runtime_id, runtime_ref, &env_path)
+        let mut tx = self.pool.begin().await?;
+        PackRepository::acquire_mutation_lock(&mut tx, pack_ref).await?;
+        let pack = PackRepository::find_by_id(&mut *tx, pack_id)
             .await?
-        else {
-            let current = self
-                .get_environment(pack_id, runtime_id)
-                .await?
-                .ok_or_else(|| Error::invalid_state("The environment install claim changed"))?;
-            self.validate_legacy_destination(pack_ref, Path::new(&current.env_path))?;
-            return Ok(current);
-        };
-
-        // Install the environment
-        if let Err(error) = self
-            .install_environment(&pack_env, &runtime, pack_path)
-            .await
+            .ok_or_else(|| Error::not_found("pack", "id", pack_id.to_string()))?;
+        if pack.r#ref != pack_ref {
+            return Err(Error::validation(
+                "Legacy environment pack does not match its reference",
+            ));
+        }
+        if let Some((env, active_claim)) =
+            Self::lock_legacy_environment(&mut tx, pack_id, runtime_id).await?
         {
-            if let Err(status_error) = sqlx::query("UPDATE pack_environment SET status = 'failed', install_error = $2 WHERE id = $1 AND status = 'installing'")
-                .bind(pack_env.id)
-                .bind(error.to_string())
-                .execute(&self.pool)
-                .await {
-                    warn!(environment = pack_env.id, %status_error, "Could not persist the environment installation failure");
+            let admitted_path = env.env_path.is_empty()
+                || self
+                    .validate_legacy_destination(pack_ref, Path::new(&env.env_path))
+                    .is_ok();
+            if active_claim {
+                return if admitted_path {
+                    Ok(env)
+                } else {
+                    Err(Error::validation(
+                        "An installer still owns the previous environment",
+                    ))
+                };
+            }
+            if admitted_path && env.status == PackEnvironmentStatus::Ready {
+                return Ok(env);
+            }
+            if !admitted_path {
+                info!(
+                    pack_ref,
+                    runtime_ref, "Replacing an out-of-scope legacy environment record"
+                );
+            }
+        }
+
+        let runtime = Self::get_runtime(&mut *tx, runtime_id).await?;
+        if !self.runtime_requires_environment(&runtime)? {
+            let _filesystem_lock = lock_legacy_install(&self.base_path, pack_ref, false)?;
+            let env =
+                Self::create_no_op_environment(&mut tx, pack_id, pack_ref, runtime_id, runtime_ref)
+                    .await?;
+            tx.commit().await?;
+            return Ok(env);
+        }
+
+        let env_path = self.calculate_env_path(pack_ref, &runtime)?;
+        let filesystem_lock = lock_legacy_install(&self.base_path, pack_ref, true)?
+            .ok_or_else(|| Error::Internal("Missing legacy filesystem installation lock".into()))?;
+        let destination_lock = try_write_runtime_environment(&self.base_path, &env_path)?
+            .ok_or_else(|| {
+                Error::InvalidState("Runtime environment is busy or awaiting setup cleanup".into())
+            })?;
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let pack_env = Self::claim_legacy_environment(
+            &mut tx,
+            pack_id,
+            pack_ref,
+            runtime_id,
+            runtime_ref,
+            &env_path,
+            &attempt,
+        )
+        .await?;
+        tx.commit().await?;
+
+        // This owner keeps both the lease and filesystem lock until installation
+        // finishes, even if the original request stops waiting.
+        let manager = self.clone();
+        let pack_path = pack_path.to_owned();
+        tokio::spawn(async move {
+            manager
+                .run_legacy_install(
+                    pack_env,
+                    runtime,
+                    pack_path,
+                    attempt,
+                    (filesystem_lock, destination_lock),
+                )
+                .await
+        })
+        .await
+        .map_err(|error| Error::Internal(format!("Legacy installer task failed: {error}")))?
+    }
+
+    async fn run_legacy_install(
+        self,
+        pack_env: PackEnvironment,
+        runtime: Runtime,
+        pack_path: PathBuf,
+        attempt: String,
+        locks: (RuntimeEnvironmentLock, RuntimeEnvironmentWriter),
+    ) -> Result<PackEnvironment> {
+        let id = pack_env.id;
+        let installer = self.clone();
+        let runtime_handle = tokio::runtime::Handle::current();
+        let mut task = tokio::task::spawn_blocking(move || {
+            let mut log = String::new();
+            let env_path = Path::new(&pack_env.env_path);
+            let result = locks.1.mark_pending().and_then(|()| {
+                let mut progress = LegacyInstallProgress {
+                    destination_touched: false,
+                    process_exit: None,
+                };
+                let installed = runtime_handle.block_on(installer.install_environment(
+                    &pack_env, &runtime, &pack_path, &mut log, &mut progress,
+                ));
+                if progress.process_exit == Some(SetupProcessExit::Unconfirmed) {
+                    warn!(path = %env_path.display(), "Retained legacy environment pending confirmed installer shutdown");
+                    return installed;
                 }
+                let cleanup = if installed.is_err() && progress.destination_touched {
+                    remove_environment_directory(&installer.base_path, env_path)
+                } else {
+                    Ok(())
+                };
+                let cleared = cleanup.and_then(|()| locks.1.clear_pending());
+                if let Err(error) = &cleared {
+                    warn!(path = %env_path.display(), %error, "Could not clean up legacy installation");
+                }
+                installed.and(cleared)
+            });
+            (result, log, locks)
+        });
+        let mut renew = tokio::time::interval_at(
+            tokio::time::Instant::now() + LEGACY_INSTALL_RENEW_INTERVAL,
+            LEGACY_INSTALL_RENEW_INTERVAL,
+        );
+        renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (result, log, _locks) = loop {
+            tokio::select! {
+                completed = &mut task => {
+                    break completed.map_err(|error| Error::Internal(format!("Legacy installer worker failed: {error}")))?;
+                }
+                _ = renew.tick() => {
+                    let renewed = tokio::time::timeout(Duration::from_secs(10), self.renew_legacy_claim(id, &attempt)).await;
+                    match renewed {
+                        Ok(Ok(true)) => {}
+                        outcome => warn!(id, ?outcome, "Could not renew legacy installation claim"),
+                    }
+                }
+            }
+        };
+        // Record only this attempt's result. The original error is still the
+        // caller's result when the status write also fails.
+        let stored = self
+            .finish_legacy_claim(id, &attempt, &log, result.as_ref().err())
+            .await;
+        if let Err(error) = result {
+            if let Err(status_error) = stored {
+                warn!(id, %status_error, "Failed to record environment installation error");
+            }
             return Err(error);
         }
+        stored
+    }
 
-        // Fetch updated record
-        self.get_environment(pack_id, runtime_id)
-            .await?
-            .ok_or_else(|| {
-                Error::Internal("Environment record not found after installation".to_string())
-            })
+    async fn renew_legacy_claim(&self, id: i64, attempt: &str) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE pack_environment
+             SET claim_expires_at = clock_timestamp() + ($3 * INTERVAL '1 second')
+             WHERE id = $1 AND status = 'installing' AND claimed_by_worker IS NULL
+               AND metadata->>'legacy_install_attempt' = $2 AND claim_expires_at > clock_timestamp()",
+        )
+        .bind(id)
+        .bind(attempt)
+        .bind(LEGACY_INSTALL_LEASE_SECS)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() != 0)
+    }
+
+    async fn finish_legacy_claim(
+        &self,
+        id: i64,
+        attempt: &str,
+        install_log: &str,
+        install_error: Option<&Error>,
+    ) -> Result<PackEnvironment> {
+        let row = sqlx::query(
+            "UPDATE pack_environment
+             SET status = CASE WHEN $4::text IS NULL THEN 'ready'::pack_environment_status_enum
+                               ELSE 'failed'::pack_environment_status_enum END,
+                 installed_at = CASE WHEN $4 IS NULL THEN NOW() ELSE installed_at END,
+                 last_verified = CASE WHEN $4 IS NULL THEN NOW() ELSE last_verified END,
+                 install_log = $3, install_error = $4,
+                 claim_expires_at = NULL, metadata = metadata - 'legacy_install_attempt'
+             WHERE id = $1 AND status = 'installing' AND claimed_by_worker IS NULL
+               AND metadata->>'legacy_install_attempt' = $2 AND claim_expires_at > clock_timestamp()
+             RETURNING id, pack, pack_ref, runtime, runtime_ref, env_path, status,
+                       installed_at, last_verified, install_log, install_error, metadata",
+        )
+        .bind(id)
+        .bind(attempt)
+        .bind(install_log)
+        .bind(install_error.map(ToString::to_string))
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| {
+            Error::validation("Legacy installation no longer owns the environment record")
+        })?;
+        Self::pack_environment_from_row(&row)
+    }
+
+    async fn lock_legacy_environment(
+        tx: &mut Transaction<'_, Postgres>,
+        pack_id: i64,
+        runtime_id: i64,
+    ) -> Result<Option<(PackEnvironment, bool)>> {
+        let row = sqlx::query(
+            "SELECT id, pack, pack_ref, runtime, runtime_ref, env_path, status, installed_at,
+                    last_verified, install_log, install_error, metadata,
+                    COALESCE(status = 'installing' AND claim_expires_at > clock_timestamp(), FALSE) AS active_claim
+             FROM pack_environment
+             WHERE pack = $1 AND runtime = $2 AND runtime_version IS NULL
+             FOR UPDATE",
+        )
+        .bind(pack_id)
+        .bind(runtime_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        row.map(|row| {
+            Ok((
+                Self::pack_environment_from_row(&row)?,
+                row.try_get("active_claim")?,
+            ))
+        })
+        .transpose()
     }
 
     /// Get an existing pack environment
@@ -321,7 +481,7 @@ impl PackEnvironmentManager {
         }
 
         // Get runtime to check executable templates
-        let runtime = self.get_runtime(runtime_id).await?;
+        let runtime = Self::get_runtime(&self.pool, runtime_id).await?;
 
         let executable_path =
             if let Some(templates) = runtime.installers.get("executable_templates") {
@@ -350,33 +510,34 @@ impl PackEnvironmentManager {
     /// Delete a pack environment
     pub async fn delete_environment(&self, pack_id: i64, runtime_id: i64) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query(
-            "SELECT id, pack, pack_ref, runtime, runtime_ref, env_path, status, \
-                    installed_at, last_verified, install_log, install_error, metadata \
-             FROM pack_environment \
-             WHERE pack = $1 AND runtime = $2 AND runtime_version IS NULL FOR UPDATE",
-        )
-        .bind(pack_id)
-        .bind(runtime_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else {
-            tx.commit().await?;
+        let Some(pack) = PackRepository::find_by_id(&mut *tx, pack_id).await? else {
             return Ok(());
         };
-        let env = Self::pack_environment_from_row(&row)?;
-        if env.status == PackEnvironmentStatus::Installing {
-            return Err(Error::invalid_state("An environment install is active"));
+        PackRepository::acquire_mutation_lock(&mut tx, &pack.r#ref).await?;
+        let Some((env, active_claim)) =
+            Self::lock_legacy_environment(&mut tx, pack_id, runtime_id).await?
+        else {
+            return Ok(());
+        };
+        if active_claim {
+            return Err(Error::validation("An installer still owns the environment"));
         }
-
-        info!("Deleting environment: {}", env.env_path);
-
-        if !env.env_path.is_empty() && self.is_in_current_root(&env.env_path)? {
-            let env_path = Path::new(&env.env_path);
-            self.validate_legacy_destination(&env.pack_ref, env_path)?;
-            if env_path.exists() {
-                remove_environment_directory(&self.base_path, env_path)?;
-                info!("Deleted environment directory: {}", env.env_path);
+        let _filesystem_lock = lock_legacy_install(&self.base_path, &pack.r#ref, false)?;
+        if !env.env_path.is_empty() {
+            let path = Path::new(&env.env_path);
+            match self.validate_legacy_destination(&pack.r#ref, path) {
+                Ok(()) => {
+                    let _destination_lock = try_write_runtime_environment(&self.base_path, path)?
+                        .ok_or_else(|| {
+                        Error::InvalidState(
+                            "Runtime environment is busy or awaiting setup cleanup".into(),
+                        )
+                    })?;
+                    remove_environment_directory(&self.base_path, path)?;
+                }
+                Err(error) => {
+                    warn!(pack_id, runtime_id, %error, "Removing only the out-of-scope legacy environment record");
+                }
             }
         }
 
@@ -385,12 +546,6 @@ impl PackEnvironmentManager {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-
-        info!(
-            "Deleted environment record for pack {} runtime {}",
-            pack_id, runtime_id
-        );
-
         Ok(())
     }
 
@@ -404,13 +559,15 @@ impl PackEnvironmentManager {
         if env.status != PackEnvironmentStatus::Ready {
             return Ok(false);
         }
-        if !self.is_in_current_root(&env.env_path)? {
-            return Ok(false);
-        }
 
         // Check if directory exists
         let env_path = PathBuf::from(&env.env_path);
         if !env.env_path.is_empty() {
+            if !absolute_installer_path(&env_path)?
+                .starts_with(absolute_installer_path(&self.base_path)?)
+            {
+                return Ok(false);
+            }
             self.validate_legacy_destination(&env.pack_ref, &env_path)?;
         }
         if !env_path.exists() {
@@ -430,7 +587,6 @@ impl PackEnvironmentManager {
         .bind(env.installed_at)
         .execute(&self.pool)
         .await?;
-
         Ok(result.rows_affected() == 1)
     }
 
@@ -487,16 +643,13 @@ impl PackEnvironmentManager {
     // Private helper methods
     // ========================================================================
 
-    async fn get_runtime(&self, runtime_id: i64) -> Result<Runtime> {
-        let query = format!(
-            "SELECT {} FROM runtime WHERE id = $1",
-            runtime::SELECT_COLUMNS
-        );
-        sqlx::query_as::<_, Runtime>(&query)
-            .bind(runtime_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to fetch runtime: {}", e)))
+    async fn get_runtime<'a>(
+        executor: impl sqlx::Executor<'a, Database = Postgres> + 'a,
+        runtime_id: i64,
+    ) -> Result<Runtime> {
+        RuntimeRepository::find_by_id_including_retired(executor, runtime_id)
+            .await?
+            .ok_or_else(|| Error::not_found("runtime", "id", runtime_id.to_string()))
     }
 
     fn runtime_requires_environment(&self, runtime: &Runtime) -> Result<bool> {
@@ -558,38 +711,39 @@ impl PackEnvironmentManager {
         Ok(())
     }
 
-    fn is_in_current_root(&self, path: &str) -> Result<bool> {
-        Ok(path.is_empty()
-            || absolute_installer_path(Path::new(path))?
-                .starts_with(absolute_installer_path(&self.base_path)?))
-    }
-
-    async fn upsert_environment_record(
-        &self,
+    async fn claim_legacy_environment(
+        tx: &mut Transaction<'_, Postgres>,
         pack_id: i64,
         pack_ref: &str,
         runtime_id: i64,
         runtime_ref: &str,
         env_path: &Path,
-    ) -> Result<Option<PackEnvironment>> {
+        attempt: &str,
+    ) -> Result<PackEnvironment> {
         let env_path_str = env_path.to_string_lossy().to_string();
 
         let row = sqlx::query(
             r#"
             INSERT INTO pack_environment (
                 pack, pack_ref, runtime, runtime_ref, runtime_version, runtime_version_text,
-                env_path, status
+                env_path, status, claim_expires_at, metadata
             )
-            VALUES ($1, $2, $3, $4, NULL, NULL, $5, 'installing')
+            VALUES ($1, $2, $3, $4, NULL, NULL, $5, 'installing',
+                    clock_timestamp() + ($7 * INTERVAL '1 second'),
+                    jsonb_build_object('legacy_install_attempt', $6::text))
             ON CONFLICT (env_key)
             DO UPDATE SET
                 env_path = EXCLUDED.env_path,
                 status = 'installing',
+                manifest_checksum = NULL,
+                claimed_by_worker = NULL,
+                claim_expires_at = EXCLUDED.claim_expires_at,
+                metadata = COALESCE(pack_environment.metadata, '{}'::jsonb) || EXCLUDED.metadata,
                 install_log = NULL,
                 install_error = NULL,
                 updated = NOW()
-            WHERE pack_environment.status <> 'installing'
-              AND (pack_environment.status <> 'ready' OR pack_environment.env_path <> EXCLUDED.env_path)
+            WHERE NOT COALESCE(pack_environment.status = 'installing'
+                AND pack_environment.claim_expires_at > clock_timestamp(), FALSE)
             RETURNING id, pack, pack_ref, runtime, runtime_ref, env_path, status,
                       installed_at, last_verified, install_log, install_error, metadata
             "#,
@@ -599,16 +753,17 @@ impl PackEnvironmentManager {
         .bind(runtime_id)
         .bind(runtime_ref)
         .bind(&env_path_str)
-        .fetch_optional(&self.pool)
-        .await?;
+        .bind(attempt)
+        .bind(LEGACY_INSTALL_LEASE_SECS)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| Error::validation("An installer still owns the environment"))?;
 
-        row.as_ref()
-            .map(Self::pack_environment_from_row)
-            .transpose()
+        Self::pack_environment_from_row(&row)
     }
 
     async fn create_no_op_environment(
-        &self,
+        tx: &mut Transaction<'_, Postgres>,
         pack_id: i64,
         pack_ref: &str,
         runtime_id: i64,
@@ -622,8 +777,13 @@ impl PackEnvironmentManager {
             )
             VALUES ($1, $2, $3, $4, NULL, NULL, '', 'ready', NOW())
             ON CONFLICT (env_key)
-            DO UPDATE SET env_path = '', status = 'ready', installed_at = NOW(), updated = NOW()
-            WHERE pack_environment.status <> 'installing'
+            DO UPDATE SET env_path = '', status = 'ready', claimed_by_worker = NULL,
+                manifest_checksum = NULL,
+                claim_expires_at = NULL, install_error = NULL, install_log = NULL,
+                metadata = metadata - 'legacy_install_attempt',
+                installed_at = NOW(), updated = NOW()
+            WHERE NOT COALESCE(pack_environment.status = 'installing'
+                AND pack_environment.claim_expires_at > clock_timestamp(), FALSE)
             RETURNING id, pack, pack_ref, runtime, runtime_ref, env_path, status,
                       installed_at, last_verified, install_log, install_error, metadata
             "#,
@@ -632,8 +792,9 @@ impl PackEnvironmentManager {
         .bind(pack_ref)
         .bind(runtime_id)
         .bind(runtime_ref)
-        .fetch_one(&self.pool)
-        .await?;
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| Error::validation("An installer still owns the environment"))?;
 
         Self::pack_environment_from_row(&row)
     }
@@ -643,15 +804,21 @@ impl PackEnvironmentManager {
         pack_env: &PackEnvironment,
         runtime: &Runtime,
         pack_path: &Path,
+        install_log: &mut String,
+        progress: &mut LegacyInstallProgress,
     ) -> Result<()> {
         info!("Installing environment: {}", pack_env.env_path);
         let env_path = Path::new(&pack_env.env_path);
         self.validate_legacy_destination(&pack_env.pack_ref, env_path)?;
 
-        let mut install_log = String::new();
-
-        // Create environment directory
-        self.validate_legacy_destination(&pack_env.pack_ref, env_path)?;
+        let installer_actions = self.parse_installer_actions(
+            runtime,
+            &pack_env.pack_ref,
+            &pack_env.runtime_ref,
+            &pack_env.env_path,
+            pack_path,
+        )?;
+        progress.destination_touched = true;
         if env_path.exists() {
             warn!(
                 "Environment directory already exists, removing: {}",
@@ -660,20 +827,11 @@ impl PackEnvironmentManager {
             remove_environment_directory(&self.base_path, env_path)?;
         }
 
-        fs::create_dir_all(&env_path).await.map_err(|e| {
+        std::fs::create_dir_all(env_path).map_err(|e| {
             Error::Internal(format!("Failed to create environment directory: {}", e))
         })?;
 
         install_log.push_str(&format!("Created directory: {}\n", pack_env.env_path));
-
-        // Get installer actions
-        let installer_actions = self.parse_installer_actions(
-            runtime,
-            &pack_env.pack_ref,
-            &pack_env.runtime_ref,
-            &pack_env.env_path,
-            pack_path,
-        )?;
 
         // Execute each installer action in order
         for action in installer_actions {
@@ -694,7 +852,7 @@ impl PackEnvironmentManager {
             }
 
             match self
-                .execute_installer_action(&action, pack_path, env_path)
+                .execute_installer_action(&action, pack_path, env_path, &mut progress.process_exit)
                 .await
             {
                 Ok(output) => {
@@ -707,19 +865,11 @@ impl PackEnvironmentManager {
                     error!("{}", error_msg);
                     install_log.push_str(&format!("\nERROR: {}\n", error_msg));
 
-                    if !action.optional {
-                        // Retain the install claim until the caller records the
-                        // failure, so a retry cannot claim the same row early.
-                        if let Err(status_error) = sqlx::query(
-                            "UPDATE pack_environment SET install_log = $1 WHERE id = $2 AND status = 'installing'"
-                        )
-                        .bind(&install_log)
-                        .bind(pack_env.id)
-                        .execute(&self.pool)
-                        .await {
-                            warn!(environment = pack_env.id, %status_error, "Could not persist the environment installation log");
-                        }
-
+                    if !action.optional
+                        || progress
+                            .process_exit
+                            .is_some_and(|exit| exit != SetupProcessExit::Natural)
+                    {
                         return Err(Error::Internal(error_msg));
                     } else {
                         warn!("Optional installer '{}' failed, continuing", action.name);
@@ -729,17 +879,6 @@ impl PackEnvironmentManager {
         }
 
         self.validate_legacy_destination(&pack_env.pack_ref, env_path)?;
-
-        // Mark as ready
-        sqlx::query(
-            "UPDATE pack_environment SET status = 'ready', installed_at = NOW(), last_verified = NOW(), install_log = $1 WHERE id = $2"
-        )
-        .bind(&install_log)
-        .bind(pack_env.id)
-        .execute(&self.pool)
-        .await?;
-
-        info!("Environment installation complete: {}", pack_env.env_path);
 
         Ok(())
     }
@@ -900,56 +1039,125 @@ impl PackEnvironmentManager {
         action: &InstallerAction,
         pack_path: &Path,
         env_path: &Path,
+        process_exit: &mut Option<SetupProcessExit>,
     ) -> Result<String> {
+        *process_exit = None;
         log_installer_execution(action);
 
         let environment = crate::child_process_environment::ChildProcessEnvironment::default();
-        let executable = if Path::new(&action.command).is_absolute() {
+        let (program, executable) = if Path::new(&action.command).is_absolute() {
             let (root, path) = installer_path(&action.command, pack_path, env_path)?;
-            if !checked_path_exists(&root, &path)? || !path.is_file() {
+            (path.clone(), Some((root, path)))
+        } else if let Some(path) = action.env.get("PATH") {
+            let program = crate::runtime_lifecycle::resolve_executable_in_path(
+                &action.command,
+                std::ffi::OsStr::new(path),
+            )
+            .map_err(|error| Error::validation(error.to_string()))?;
+            let operator_path = environment.get("PATH").unwrap_or_default();
+            let executable = if std::env::split_paths(operator_path)
+                .any(|directory| program.parent() == Some(directory.as_path()))
+            {
+                None
+            } else {
+                Some(installer_path(
+                    &program.to_string_lossy(),
+                    pack_path,
+                    env_path,
+                )?)
+            };
+            (program, executable)
+        } else {
+            let program =
+                crate::runtime_lifecycle::resolve_executable(&action.command, &environment)
+                    .map_err(|error| Error::validation(error.to_string()))?;
+            (program, None)
+        };
+        if let Some((root, path)) = &executable {
+            if !checked_path_exists(root, path)? || !path.is_file() {
                 return Err(Error::validation("Installer executable is missing"));
             }
-            path
-        } else {
-            let mut declared_path = action.env.iter().filter(|(name, _)| {
-                *name == "PATH" || (cfg!(windows) && name.eq_ignore_ascii_case("PATH"))
-            });
-            let path = declared_path
-                .next()
-                .map(|(_, path)| std::ffi::OsStr::new(path));
-            if declared_path.next().is_some() {
-                return Err(Error::validation(
-                    "Installer PATH is declared more than once",
-                ));
-            }
-            crate::runtime_lifecycle::resolve_executable_on_path(
-                &action.command,
-                path.or_else(|| environment.get("PATH")),
-            )
-            .map_err(|error| Error::validation(error.to_string()))?
-        };
-        let mut cmd = Command::new(executable);
-        environment.apply(&mut cmd);
-        cmd.args(&action.args);
-
-        if let Some(cwd) = &action.cwd {
-            let (root, path) = installer_path(cwd, pack_path, env_path)?;
-            if !checked_path_exists(&root, &path)? || !path.is_dir() {
+        }
+        let cwd = action
+            .cwd
+            .as_ref()
+            .map(|path| installer_path(path, pack_path, env_path))
+            .transpose()?;
+        if let Some((root, path)) = cwd.as_ref() {
+            if !checked_path_exists(root, path)? || !path.is_dir() {
                 return Err(Error::validation("Installer working directory is missing"));
             }
+        }
+
+        let mut cmd = Command::new(program);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::{fd::AsRawFd, unix::process::CommandExt};
+            let pack = absolute_installer_path(pack_path)?;
+            let approved_root = |root: &Path| {
+                if root == pack {
+                    (pack.as_path(), true)
+                } else {
+                    (self.base_path.as_path(), false)
+                }
+            };
+
+            let executable = if let Some((root, path)) = &executable {
+                let (anchor, follow_root) = approved_root(root);
+                let file = crate::runtime_paths::open_runtime_file(anchor, path, follow_root)?;
+                cmd = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+                cmd.arg0(&action.command);
+                Some(file)
+            } else {
+                None
+            };
+            let directory = if let Some((root, path)) = &cwd {
+                let (anchor, follow_root) = approved_root(root);
+                Some(crate::runtime_paths::open_runtime_working_directory(
+                    anchor,
+                    path,
+                    follow_root,
+                )?)
+            } else {
+                None
+            };
+            // Keep the selected handles alive through exec. A script's
+            // interpreter needs its executable descriptor to read the script.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if let Some(directory) = &directory {
+                        rustix::process::fchdir(directory)?;
+                    }
+                    if let Some(executable) = &executable {
+                        rustix::io::fcntl_setfd(executable, rustix::io::FdFlags::empty())?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some((_, path)) = cwd {
             cmd.current_dir(path);
         }
+        environment.apply(&mut cmd);
+        cmd.args(&action.args);
 
         for (key, value) in &action.env {
             cmd.env(key, value);
         }
 
-        let output = cmd.output().map_err(|e| {
-            Error::Internal(format!(
-                "Failed to execute command '{}': {}",
-                action.command, e
-            ))
-        })?;
+        if let Some(directory) = executable.as_ref().and_then(|(_, path)| path.parent()) {
+            cmd.env("ATTUNE_INSTALLER_DIR", directory);
+        }
+
+        let output = collect_installer_output(cmd, process_exit, LEGACY_INSTALLER_TIMEOUT)
+            .await
+            .map_err(|e| {
+                Error::Internal(format!(
+                    "Failed to execute command '{}': {}",
+                    action.command, e
+                ))
+            })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1022,55 +1230,43 @@ impl PackEnvironmentManager {
                 runtime_ref = EXCLUDED.runtime_ref,
                 runtime_version = EXCLUDED.runtime_version,
                 runtime_version_text = EXCLUDED.runtime_version_text,
-                env_path = EXCLUDED.env_path,
-                manifest_checksum = EXCLUDED.manifest_checksum,
+                env_path = CASE
+                    WHEN pack_environment.status = 'installing' AND pack_environment.claim_expires_at > statement_timestamp()
+                    THEN pack_environment.env_path ELSE EXCLUDED.env_path
+                END,
+                manifest_checksum = CASE
+                    WHEN pack_environment.status = 'installing' AND pack_environment.claim_expires_at > statement_timestamp()
+                    THEN pack_environment.manifest_checksum ELSE EXCLUDED.manifest_checksum
+                END,
                 status = CASE
-                    WHEN pack_environment.env_path IS DISTINCT FROM EXCLUDED.env_path
-                        OR pack_environment.manifest_checksum IS DISTINCT FROM EXCLUDED.manifest_checksum
-                    THEN CASE
-                        WHEN pack_environment.status = 'installing'
-                            AND pack_environment.claim_expires_at IS NOT NULL
-                            AND pack_environment.claim_expires_at > NOW()
-                        THEN pack_environment.status
-                        ELSE 'outdated'::pack_environment_status_enum
-                    END
-                    ELSE pack_environment.status
+                    WHEN (pack_environment.status = 'installing' AND pack_environment.claim_expires_at > statement_timestamp())
+                        OR (pack_environment.env_path IS NOT DISTINCT FROM EXCLUDED.env_path
+                        AND pack_environment.manifest_checksum IS NOT DISTINCT FROM EXCLUDED.manifest_checksum)
+                    THEN pack_environment.status ELSE 'outdated'::pack_environment_status_enum
                 END,
                 install_error = CASE
-                    WHEN pack_environment.env_path IS DISTINCT FROM EXCLUDED.env_path
-                        OR pack_environment.manifest_checksum IS DISTINCT FROM EXCLUDED.manifest_checksum
-                    THEN NULL
-                    ELSE pack_environment.install_error
+                    WHEN (pack_environment.status = 'installing' AND pack_environment.claim_expires_at > statement_timestamp())
+                        OR (pack_environment.env_path IS NOT DISTINCT FROM EXCLUDED.env_path
+                        AND pack_environment.manifest_checksum IS NOT DISTINCT FROM EXCLUDED.manifest_checksum)
+                    THEN pack_environment.install_error ELSE NULL
                 END,
                 claimed_by_worker = CASE
-                    WHEN pack_environment.env_path IS DISTINCT FROM EXCLUDED.env_path
-                        OR pack_environment.manifest_checksum IS DISTINCT FROM EXCLUDED.manifest_checksum
-                    THEN CASE
-                        WHEN pack_environment.status = 'installing'
-                            AND pack_environment.claim_expires_at IS NOT NULL
-                            AND pack_environment.claim_expires_at > NOW()
-                        THEN pack_environment.claimed_by_worker
-                        ELSE NULL
-                    END
-                    ELSE pack_environment.claimed_by_worker
+                    WHEN (pack_environment.status = 'installing' AND pack_environment.claim_expires_at > statement_timestamp())
+                        OR (pack_environment.env_path IS NOT DISTINCT FROM EXCLUDED.env_path
+                        AND pack_environment.manifest_checksum IS NOT DISTINCT FROM EXCLUDED.manifest_checksum)
+                    THEN pack_environment.claimed_by_worker ELSE NULL
                 END,
                 claim_expires_at = CASE
-                    WHEN pack_environment.env_path IS DISTINCT FROM EXCLUDED.env_path
-                        OR pack_environment.manifest_checksum IS DISTINCT FROM EXCLUDED.manifest_checksum
-                    THEN CASE
-                        WHEN pack_environment.status = 'installing'
-                            AND pack_environment.claim_expires_at IS NOT NULL
-                            AND pack_environment.claim_expires_at > NOW()
-                        THEN pack_environment.claim_expires_at
-                        ELSE NULL
-                    END
-                    ELSE pack_environment.claim_expires_at
+                    WHEN (pack_environment.status = 'installing' AND pack_environment.claim_expires_at > statement_timestamp())
+                        OR (pack_environment.env_path IS NOT DISTINCT FROM EXCLUDED.env_path
+                        AND pack_environment.manifest_checksum IS NOT DISTINCT FROM EXCLUDED.manifest_checksum)
+                    THEN pack_environment.claim_expires_at ELSE NULL
                 END,
                 updated = NOW()
             RETURNING id, pack, pack_ref, runtime, runtime_ref, runtime_version, runtime_version_text,
                       env_key, env_path, status, manifest_checksum, claimed_by_worker,
                       claim_expires_at, installed_at, last_verified, install_log, install_error,
-                      metadata
+                      metadata, updated
             "#,
         )
         .bind(input.pack_id)
@@ -1087,6 +1283,31 @@ impl PackEnvironmentManager {
         Self::coordinated_environment_from_row(&row)
     }
 
+    /// Check readiness of the unversioned destination used by Python pack tests.
+    pub async fn coordinated_environment_ready_for(
+        &self,
+        pack_id: i64,
+        runtime_id: i64,
+        env_path: &Path,
+        manifest_checksum: Option<&str>,
+    ) -> Result<bool> {
+        validate_environment_path(&self.base_path, env_path)?;
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pack_environment
+                 WHERE pack = $1 AND runtime = $2 AND runtime_version IS NULL
+                   AND env_path = $3 AND manifest_checksum IS NOT DISTINCT FROM $4
+                   AND status = 'ready'
+             )",
+        )
+        .bind(pack_id)
+        .bind(runtime_id)
+        .bind(env_path.to_string_lossy())
+        .bind(manifest_checksum)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn get_coordinated_environment(
         &self,
         env_key: &str,
@@ -1096,7 +1317,7 @@ impl PackEnvironmentManager {
             SELECT id, pack, pack_ref, runtime, runtime_ref, runtime_version, runtime_version_text,
                    env_key, env_path, status, manifest_checksum, claimed_by_worker,
                    claim_expires_at, installed_at, last_verified, install_log, install_error,
-                   metadata
+                   metadata, updated
             FROM pack_environment
             WHERE env_key = $1
             "#,
@@ -1114,6 +1335,8 @@ impl PackEnvironmentManager {
         env_key: &str,
         worker_id: i64,
         lease_seconds: i64,
+        env_path: &Path,
+        manifest_checksum: Option<&str>,
     ) -> Result<Option<CoordinatedPackEnvironment>> {
         let row = sqlx::query(
             r#"
@@ -1122,8 +1345,11 @@ impl PackEnvironmentManager {
                 claimed_by_worker = $2,
                 claim_expires_at = NOW() + ($3 * INTERVAL '1 second'),
                 install_error = NULL,
+                metadata = (COALESCE(metadata, '{}'::jsonb) - 'legacy_install_attempt')
+                    || jsonb_build_object('coordinated_install_attempt', $6::text),
                 updated = NOW()
-            WHERE env_key = $1
+            WHERE env_key = $1 AND env_path = $4
+              AND manifest_checksum IS NOT DISTINCT FROM $5
               AND (
                   status IN ('pending', 'failed', 'outdated')
                   OR (status = 'installing' AND (claim_expires_at IS NULL OR claim_expires_at <= NOW()))
@@ -1131,12 +1357,15 @@ impl PackEnvironmentManager {
             RETURNING id, pack, pack_ref, runtime, runtime_ref, runtime_version, runtime_version_text,
                       env_key, env_path, status, manifest_checksum, claimed_by_worker,
                       claim_expires_at, installed_at, last_verified, install_log, install_error,
-                      metadata
+                      metadata, updated
             "#,
         )
         .bind(env_key)
         .bind(worker_id)
         .bind(lease_seconds)
+        .bind(env_path.to_string_lossy())
+        .bind(manifest_checksum)
+        .bind(uuid::Uuid::new_v4().to_string())
         .fetch_optional(&self.pool)
         .await?;
 
@@ -1146,87 +1375,78 @@ impl PackEnvironmentManager {
 
     pub async fn renew_coordinated_environment_claim(
         &self,
-        env_key: &str,
-        worker_id: i64,
+        claim: &CoordinatedPackEnvironment,
         lease_seconds: i64,
     ) -> Result<bool> {
         let updated = sqlx::query(
-            r#"
-            UPDATE pack_environment
-            SET claim_expires_at = NOW() + ($3 * INTERVAL '1 second'),
-                updated = NOW()
-            WHERE env_key = $1
-              AND claimed_by_worker = $2
-              AND status = 'installing'
-            "#,
+            "UPDATE pack_environment
+             SET claim_expires_at = statement_timestamp() + ($6 * INTERVAL '1 second'),
+                 updated = statement_timestamp()
+             WHERE env_key = $1 AND claimed_by_worker = $2 AND env_path = $3
+               AND manifest_checksum IS NOT DISTINCT FROM $4
+               AND metadata->>'coordinated_install_attempt' = $5
+               AND status = 'installing' AND claim_expires_at > statement_timestamp()",
         )
-        .bind(env_key)
-        .bind(worker_id)
+        .bind(&claim.env_key)
+        .bind(claim.claimed_by_worker)
+        .bind(&claim.env_path)
+        .bind(claim.manifest_checksum.as_deref())
+        .bind(claim.metadata["coordinated_install_attempt"].as_str())
         .bind(lease_seconds)
         .execute(&self.pool)
         .await?;
-
         Ok(updated.rows_affected() > 0)
     }
 
     pub async fn mark_coordinated_environment_ready(
         &self,
-        env_key: &str,
-        worker_id: i64,
-        manifest_checksum: Option<&str>,
+        claim: &CoordinatedPackEnvironment,
     ) -> Result<bool> {
-        let updated = sqlx::query(
-            r#"
-            UPDATE pack_environment
-            SET status = 'ready',
-                manifest_checksum = $3,
-                installed_at = NOW(),
-                last_verified = NOW(),
-                claimed_by_worker = NULL,
-                claim_expires_at = NULL,
-                install_error = NULL,
-                updated = NOW()
-            WHERE env_key = $1
-              AND claimed_by_worker = $2
-            "#,
-        )
-        .bind(env_key)
-        .bind(worker_id)
-        .bind(manifest_checksum)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(updated.rows_affected() > 0)
+        self.finish_coordinated_environment(claim, None).await
     }
 
     pub async fn mark_coordinated_environment_failed(
         &self,
-        env_key: &str,
-        worker_id: i64,
+        claim: &CoordinatedPackEnvironment,
         error_message: &str,
     ) -> Result<bool> {
+        self.finish_coordinated_environment(claim, Some(error_message))
+            .await
+    }
+
+    async fn finish_coordinated_environment(
+        &self,
+        claim: &CoordinatedPackEnvironment,
+        install_error: Option<&str>,
+    ) -> Result<bool> {
         let updated = sqlx::query(
-            r#"
-            UPDATE pack_environment
-            SET status = 'failed',
-                install_error = $3,
-                claimed_by_worker = NULL,
-                claim_expires_at = NULL,
-                updated = NOW()
-            WHERE env_key = $1
-              AND claimed_by_worker = $2
-            "#,
+            "UPDATE pack_environment
+             SET status = CASE WHEN $6::text IS NULL THEN 'ready'::pack_environment_status_enum
+                               ELSE 'failed'::pack_environment_status_enum END,
+                 installed_at = CASE WHEN $6 IS NULL THEN NOW() ELSE installed_at END,
+                 last_verified = CASE WHEN $6 IS NULL THEN NOW() ELSE last_verified END,
+                 claimed_by_worker = NULL, claim_expires_at = NULL, install_error = $6,
+                 metadata = metadata - 'coordinated_install_attempt', updated = NOW()
+             WHERE env_key = $1 AND claimed_by_worker = $2 AND env_path = $3
+               AND manifest_checksum IS NOT DISTINCT FROM $4
+               AND metadata->>'coordinated_install_attempt' = $5
+               AND status = 'installing' AND claim_expires_at > statement_timestamp()",
         )
-        .bind(env_key)
-        .bind(worker_id)
-        .bind(error_message)
+        .bind(&claim.env_key)
+        .bind(claim.claimed_by_worker)
+        .bind(&claim.env_path)
+        .bind(claim.manifest_checksum.as_deref())
+        .bind(claim.metadata["coordinated_install_attempt"].as_str())
+        .bind(install_error)
         .execute(&self.pool)
         .await?;
-
         Ok(updated.rows_affected() > 0)
     }
 
-    pub async fn mark_coordinated_environment_outdated(&self, env_key: &str) -> Result<bool> {
+    pub async fn mark_coordinated_environment_outdated(
+        &self,
+        observed: &CoordinatedPackEnvironment,
+    ) -> Result<bool> {
         let updated = sqlx::query(
             r#"
             UPDATE pack_environment
@@ -1234,15 +1454,51 @@ impl PackEnvironmentManager {
                 claimed_by_worker = NULL,
                 claim_expires_at = NULL,
                 updated = NOW()
-            WHERE env_key = $1
+            WHERE env_key = $1 AND status = 'ready' AND env_path = $2
+              AND manifest_checksum IS NOT DISTINCT FROM $3 AND updated = $4
             "#,
         )
-        .bind(env_key)
+        .bind(&observed.env_key)
+        .bind(&observed.env_path)
+        .bind(observed.manifest_checksum.as_deref())
+        .bind(observed.updated)
         .execute(&self.pool)
         .await?;
 
         Ok(updated.rows_affected() > 0)
     }
+}
+
+struct LegacyInstallProgress {
+    destination_touched: bool,
+    process_exit: Option<SetupProcessExit>,
+}
+
+async fn collect_installer_output(
+    command: Command,
+    process_exit: &mut Option<SetupProcessExit>,
+    budget: Duration,
+) -> std::io::Result<Output> {
+    let tree = SetupProcessTree::spawn(command.into())?;
+    *process_exit = Some(SetupProcessExit::Unconfirmed);
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let collect = tree.collect(&cancellation);
+    tokio::pin!(collect);
+    let (result, exit) = tokio::select! {
+        biased;
+        result = &mut collect => result,
+        () = tokio::time::sleep(budget) => {
+            cancellation.cancel();
+            let (_, exit) = collect.await;
+            let error = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Installer exceeded its {budget:?} execution budget"),
+            );
+            (Err(error), exit)
+        }
+    };
+    *process_exit = Some(exit);
+    result
 }
 
 fn resolve_env_path(base_path: &Path, path_str: &str) -> Result<PathBuf> {
@@ -1431,6 +1687,114 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_installer_deadline_collects_confirmed_process_shutdown() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let mut exit = None;
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            collect_installer_output(command, &mut exit, Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(exit, Some(SetupProcessExit::Forced));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_legacy_installer_resolves_bare_exe_within_approved_path() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let tool = pack.join("fixture.exe");
+        std::fs::write(&tool, b"fixture").unwrap();
+        let found =
+            crate::runtime_lifecycle::resolve_executable_in_path("fixture", pack.as_os_str())
+                .unwrap();
+        assert_eq!(found, tool);
+        assert!(
+            installer_path(found.to_str().unwrap(), &pack, &outside.join("environment")).is_ok()
+        );
+
+        std::fs::write(outside.join("fixture.exe"), b"fixture").unwrap();
+        let found =
+            crate::runtime_lifecycle::resolve_executable_in_path("fixture", outside.as_os_str())
+                .unwrap();
+        assert!(installer_path(found.to_str().unwrap(), &pack, &pack.join("environment")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn legacy_installer_launches_a_confined_script_in_its_checked_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        let runtime_root = root.path().join("runtimes");
+        let environment = runtime_root.join("pack/python");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::create_dir_all(&environment).unwrap();
+        std::fs::write(environment.join("label"), "checked workspace").unwrap();
+        std::fs::write(pack.join("sibling"), "script input").unwrap();
+        let script = pack.join("installer");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+IFS= read -r sibling < "$ATTUNE_INSTALLER_DIR/sibling" || [ -n "$sibling" ]
+test "$sibling" = "script input" || exit 1
+IFS= read -r name < label || [ -n "$name" ]
+printf '%s' "$name"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused@localhost/unused")
+            .unwrap();
+        let manager = PackEnvironmentManager::with_base_path(pool, runtime_root);
+        let mut action = InstallerAction {
+            name: "fixture".into(),
+            description: None,
+            command: script.to_str().unwrap().into(),
+            args: vec![],
+            cwd: Some(environment.to_str().unwrap().into()),
+            env: HashMap::new(),
+            order: 0,
+            optional: false,
+            condition: None,
+        };
+        let mut process_exit = None;
+        let output = manager
+            .execute_installer_action(&action, &pack, &environment, &mut process_exit)
+            .await
+            .unwrap();
+        assert!(output.contains("checked workspace"));
+
+        action.command = "installer".into();
+        action.env.insert("PATH".into(), pack.display().to_string());
+        let output = manager
+            .execute_installer_action(&action, &pack, &environment, &mut process_exit)
+            .await
+            .unwrap();
+        assert!(output.contains("checked workspace"));
+
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::copy(&script, outside.join("installer")).unwrap();
+        action
+            .env
+            .insert("PATH".into(), outside.display().to_string());
+        assert!(manager
+            .execute_installer_action(&action, &pack, &environment, &mut process_exit)
+            .await
+            .is_err());
+    }
 
     #[cfg(unix)]
     #[test]

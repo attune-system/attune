@@ -39,6 +39,7 @@ use attune_common::repositories::{
 };
 use attune_common::runtime_cache::{
     purge_pack_runtime_environments, sha256_bytes, RuntimeCacheKey,
+    RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY,
 };
 use attune_common::runtime_detection::normalize_runtime_name;
 use attune_common::sensor_file_delivery::SensorFileDelivery;
@@ -146,7 +147,10 @@ pub(crate) fn resolve_sensor_script(
     pack_dir: &std::path::Path,
     entrypoint: &str,
 ) -> Result<std::path::PathBuf> {
-    let entrypoint = attune_common::artifact_transport::ValidatedRelativePath::new(entrypoint)?;
+    // Registration accepts the conventional relative prefix for legacy scripts.
+    let entrypoint = attune_common::artifact_transport::ValidatedRelativePath::new(
+        entrypoint.trim_start_matches("./"),
+    )?;
     let relative = std::path::Path::new("sensors").join(entrypoint.as_path());
     attune_common::runtime_paths::pack_file(pack_dir, &relative)?
         .ok_or_else(|| anyhow!("Sensor entrypoint is missing from the pack"))
@@ -1534,8 +1538,8 @@ impl SensorManager {
         exec_config: &RuntimeExecutionConfig,
         pack_dir: &std::path::Path,
         runtime_root: &std::path::Path,
-        env_dir: &std::path::Path,
         cache_key: &RuntimeCacheKey,
+        pack_ref: &str,
         cleanup: Option<&StoppedSensorCleanup>,
     ) -> Result<()> {
         if exec_config
@@ -1545,8 +1549,9 @@ impl SensorManager {
         {
             return Ok(());
         }
-        attune_common::runtime_paths::validate_environment_path(runtime_root, env_dir)?;
-        if cache_key.is_ready(env_dir) {
+        let env_dir = cache_key.path(runtime_root);
+        attune_common::runtime_paths::validate_environment_path(runtime_root, &env_dir)?;
+        if cache_key.is_ready(&env_dir) {
             return Ok(());
         }
         if env_dir.exists() {
@@ -1577,7 +1582,7 @@ impl SensorManager {
             )
             .await?;
             attune_common::runtime_paths::validate_environment_path(runtime_root, &temporary)?;
-            attune_common::runtime_paths::validate_environment_path(runtime_root, env_dir)?;
+            attune_common::runtime_paths::validate_environment_path(runtime_root, &env_dir)?;
             if let Some(interpreter_template) = exec_config
                 .environment
                 .as_ref()
@@ -1595,8 +1600,9 @@ impl SensorManager {
                     ));
                 }
             }
+            RuntimeCacheKey::write_candidate_owner(&temporary, pack_ref)?;
             cache_key.write_ready_marker(&temporary)?;
-            cache_key.publish(&temporary, env_dir)?;
+            cache_key.publish(&temporary, &env_dir)?;
             Ok(())
         }
         .await;
@@ -2086,7 +2092,7 @@ impl SensorManager {
         // table, filtered against this sensor worker's reported runtime_versions.
         // If no compatible version is available locally, refuse to start the
         // sensor so a sensor worker that does have it can pick it up.
-        let (version_config_override, version_env_suffix, selected_version) = self
+        let (version, version_env_suffix) = self
             .resolve_runtime_version(
                 &runtime,
                 &sensor,
@@ -2097,9 +2103,21 @@ impl SensorManager {
             .await?;
 
         attune_common::execution_env::validate_runtime_environment(&runtime.execution_config)?;
-        let exec_config = version_config_override
-            .clone()
+        let selected_version = version.as_ref().map(|version| version.version.clone());
+        let exec_config = version
+            .as_ref()
+            .map(|version| version.parsed_execution_config())
             .unwrap_or_else(|| runtime.parsed_execution_config());
+        // Determine whether we need an interpreter or can execute directly.
+        // Determine native vs interpreted purely from the runtime's execution_config.
+        // A native runtime (e.g., core.native) has no interpreter configured —
+        // its binary field is empty. Interpreted runtimes (Python, Node, etc.)
+        // declare their interpreter binary explicitly in execution_config.
+        let interpreter_binary = &exec_config.interpreter.binary;
+        let is_native = interpreter_binary.is_empty()
+            || interpreter_binary == "native"
+            || interpreter_binary == "none";
+
         let sensor_script = if exec_config.lifecycle.is_some() {
             pack_dir.join("sensors").join(&sensor.entrypoint)
         } else {
@@ -2107,9 +2125,21 @@ impl SensorManager {
                 &runtime.r#ref,
                 selected_version.as_deref(),
                 &exec_config,
+                is_native,
                 &self.inner.child_environment,
             )?;
             resolve_sensor_script(&pack_dir, &sensor.entrypoint)?
+        };
+        let exec_config = match version.as_ref() {
+            Some(version) => {
+                crate::sensor_worker_registration::select_sensor_version_interpreter(
+                    version,
+                    exec_config,
+                    &self.inner.child_environment,
+                )
+                .await?
+            }
+            None => exec_config,
         };
         let rt_name = runtime.name.to_lowercase();
         let base_runtime_suffix = runtime
@@ -2181,34 +2211,32 @@ impl SensorManager {
             runtime_env_suffix,
         );
 
-        // Resolve the interpreter: check for a virtualenv/node_modules first,
-        // then fall back to the system interpreter.
-        let dependency_digest = exec_config
-            .dependency_manifest_checksum(&pack_dir)
-            .await?
-            .unwrap_or_else(|| sha256_bytes(&[]));
-        let cache_key = RuntimeCacheKey::new(
-            &pack_revision.digest,
-            &dependency_digest,
-            &rt_name,
-            selected_version.as_deref().unwrap_or("default"),
-            &std::env::var("ATTUNE_WORKER_IMAGE_FORMAT_VERSION")
-                .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
-        )?;
-        let env_dir = prepared_target
-            .as_ref()
-            .map(|target| target.generation.clone())
-            .unwrap_or_else(|| cache_key.path(std::path::Path::new(&self.inner.runtime_envs_dir)));
-        if prepared_target.is_none() {
+        let env_dir = if let Some(target) = prepared_target.as_ref() {
+            target.generation.clone()
+        } else {
+            let dependency_digest = exec_config
+                .dependency_manifest_checksum(&pack_dir)
+                .await?
+                .unwrap_or_else(|| sha256_bytes(&[]));
+            let cache_key = RuntimeCacheKey::for_sensor(
+                &pack_revision.digest,
+                &dependency_digest,
+                &rt_name,
+                selected_version.as_deref().unwrap_or("default"),
+                &std::env::var("ATTUNE_WORKER_IMAGE_FORMAT_VERSION")
+                    .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+                &exec_config,
+            )?;
             let runtime_root = std::path::Path::new(&self.inner.runtime_envs_dir);
+            let env_dir = cache_key.path(runtime_root);
             attune_common::runtime_paths::validate_environment_path(runtime_root, &env_dir)?;
             if let Err(e) = Self::ensure_runtime_environment(
                 &self.inner.child_environment,
                 &exec_config,
                 &pack_dir,
                 runtime_root,
-                &env_dir,
                 &cache_key,
+                pack_ref,
                 Some(&self.inner.stopped_sensor_cleanup),
             )
             .await
@@ -2224,26 +2252,17 @@ impl SensorManager {
                 );
             }
             attune_common::runtime_paths::validate_environment_path(runtime_root, &env_dir)?;
-        }
-        if cache_key.is_ready(&env_dir) {
-            cache_key.write_pack_ref_marker(&env_dir, pack_ref)?;
-        }
+            if cache_key.is_ready(&env_dir) {
+                cache_key.write_pack_ref_marker(&env_dir, pack_ref)?;
+            }
+            env_dir
+        };
 
         let env_dir_opt = if env_dir.exists() {
             Some(env_dir.as_path())
         } else {
             None
         };
-
-        // Determine whether we need an interpreter or can execute directly.
-        // Determine native vs interpreted purely from the runtime's execution_config.
-        // A native runtime (e.g., core.native) has no interpreter configured —
-        // its binary field is empty. Interpreted runtimes (Python, Node, etc.)
-        // declare their interpreter binary explicitly in execution_config.
-        let interpreter_binary = &exec_config.interpreter.binary;
-        let is_native = interpreter_binary.is_empty()
-            || interpreter_binary == "native"
-            || interpreter_binary == "none";
 
         info!(
             sensor_id = sensor.id,
@@ -3330,10 +3349,10 @@ impl SensorManager {
     ///
     /// Returns `(execution_config_override, env_dir_suffix, version_string)`:
     /// - When the sensor declares no constraint AND the runtime has no
-    ///   registered versions, all three are `None` and the parent runtime's
+    ///   registered versions, both are `None` and the parent runtime's
     ///   config is used as-is.
     /// - When the sensor declares a constraint and a matching version is
-    ///   available locally, returns the version's config + per-version env
+    ///   available locally, returns the selected version and per-version env
     ///   suffix (e.g., `"python-3.12"`).
     /// - When the sensor declares a constraint but no compatible version is
     ///   available locally, returns an error so this sensor service refuses
@@ -3345,8 +3364,7 @@ impl SensorManager {
         sensor: &Sensor,
         pinned_versions: Option<&[attune_common::models::RuntimeVersion]>,
     ) -> Result<(
-        Option<RuntimeExecutionConfig>,
-        Option<String>,
+        Option<attune_common::models::RuntimeVersion>,
         Option<String>,
     )> {
         let constraint = sensor.runtime_version_constraint.as_deref();
@@ -3376,7 +3394,7 @@ impl SensorManager {
                     runtime.name,
                 ));
             }
-            return Ok((None, None, None));
+            return Ok((None, None));
         }
 
         let versions = versions
@@ -3397,11 +3415,6 @@ impl SensorManager {
 
         match select_best_version(&local_versions, constraint) {
             Some(selected) => {
-                let version_config = crate::sensor_worker_registration::sensor_version_config(
-                    selected,
-                    &self.inner.child_environment,
-                )
-                .await?;
                 let rt_name = runtime.name.to_lowercase();
                 let env_suffix = format!("{}-{}", rt_name, selected.version);
                 info!(
@@ -3414,11 +3427,7 @@ impl SensorManager {
                     runtime.name,
                     env_suffix,
                 );
-                Ok((
-                    Some(version_config),
-                    Some(env_suffix),
-                    Some(selected.version.clone()),
-                ))
+                Ok((Some(selected.clone()), Some(env_suffix)))
             }
             None => {
                 if let Some(c) = constraint {
@@ -3436,7 +3445,7 @@ impl SensorManager {
                          Using parent runtime config for sensor '{}'.",
                         runtime.name, sensor.r#ref,
                     );
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
             }
         }
@@ -4911,7 +4920,10 @@ impl SensorManager {
                         warn!(sensor_ref = %sensor.r#ref, %error, "Could not finish sensor stop before restarting");
                         continue;
                     }
-                    self.start_sensor_locked(sensor, true).await?;
+                    let sensor_id = sensor.id;
+                    if let Err(error) = self.start_sensor_locked(sensor, true).await {
+                        error!(sensor_id, %error, "Failed to restart sensor during reconciliation");
+                    }
                 }
                 continue;
             }
@@ -4939,17 +4951,7 @@ impl SensorManager {
                     );
                     let sensor_id = sensor.id;
                     if let Err(error) = self.start_sensor_locked(sensor, true).await {
-                        if self
-                            .inner
-                            .unconfirmed_teardown
-                            .lock()
-                            .await
-                            .contains_key(&sensor_id)
-                        {
-                            warn!(sensor_id, %error, "Sensor start awaits confirmed teardown");
-                        } else {
-                            return Err(error);
-                        }
+                        error!(sensor_id, %error, "Failed to start sensor during reconciliation");
                     }
                 }
                 (true, false) => {
@@ -5083,11 +5085,6 @@ impl SensorManager {
             }
         }
 
-        self.inner.pack_transport.remove_pack(pack_ref).await?;
-        self.inner
-            .pack_transport
-            .remove_pack_releases(pack_ref, release_digests)
-            .await?;
         let runtime_root = std::path::Path::new(&self.inner.runtime_envs_dir);
         let recorded_paths = runtime_environment_paths
             .iter()
@@ -5101,7 +5098,17 @@ impl SensorManager {
                 Ok(runtime_root.join(relative))
             })
             .collect::<Result<Vec<_>>>()?;
-        purge_pack_runtime_environments(runtime_root, pack_ref, &recorded_paths)?;
+        if let Err(error) = purge_pack_runtime_environments(runtime_root, pack_ref, &recorded_paths)
+        {
+            deletion_tx.rollback().await?;
+            tokio::time::sleep(RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY).await;
+            return Err(error.into());
+        }
+        self.inner.pack_transport.remove_pack(pack_ref).await?;
+        self.inner
+            .pack_transport
+            .remove_pack_releases(pack_ref, release_digests)
+            .await?;
         deletion_tx.commit().await?;
 
         Ok(())
@@ -5489,10 +5496,15 @@ mod tests {
             resolve_sensor_script(release.path(), "nested/sensor.sh").unwrap(),
             inside
         );
+        assert_eq!(
+            resolve_sensor_script(release.path(), "././nested/sensor.sh").unwrap(),
+            inside
+        );
         for path in [
             sibling.to_str().unwrap(),
             "../outside.sh",
             "linked.sh",
+            "./../outside.sh",
             "missing.sh",
         ] {
             assert!(resolve_sensor_script(release.path(), path).is_err());
