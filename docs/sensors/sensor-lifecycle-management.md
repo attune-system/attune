@@ -67,8 +67,15 @@ Trigger-scoped sensor pages reuse matching bootstrap proof and deliver public
 configuration without creating a delivery record. A changed protected
 configuration requires a retained delivery. A rule whose configuration
 cannot be delivered is omitted from the page. Pagination still advances
-through all candidate rules, including unavailable ones. A new workload
-generation refreshes the bootstrap after the protected delivery limit.
+through all candidate rules, including unavailable ones. Both trigger-scoped
+rule list endpoints return `X-Attune-Sensor-Rule-Delivery-Exhausted` with the
+comma-separated IDs omitted from a page because the generation reached its
+1,024-delivery limit. Continue paging with `pagination.has_next`. A scan that
+sees this header is incomplete. Restart the managed sensor to get a fresh
+workload generation and rescan using its new token. The new bootstrap captures
+the current rule configurations and allows matching rules to reuse that proof.
+The core timer keeps its existing schedule when it encounters the header and
+reports that the sensor needs a restart.
 
 To determine if a sensor should be running:
 

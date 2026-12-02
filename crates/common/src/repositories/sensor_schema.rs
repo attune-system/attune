@@ -24,6 +24,8 @@ pub const ENTITY_SENSOR_GENERATION_RULE_CONFIG: &str = "sensor_generation_rule_c
 pub const ENTITY_SENSOR_RULE_DELIVERY_CONFIG: &str = "sensor_rule_delivery_config";
 pub struct SensorSchemaRepository;
 
+const RULE_DELIVERY_LIMIT: i64 = 1024;
+
 #[derive(Clone)]
 pub struct SensorDisclosureRow {
     pub managing_pack_id: Option<i64>,
@@ -407,16 +409,22 @@ impl SensorSchemaRepository {
             encryption_key,
             false,
         )
-        .await
+        .await?
+        .ok_or_else(|| {
+            Error::validation(
+                "Sensor rule delivery limit reached; restart the sensor to admit a new generation",
+            )
+        })
     }
 
+    /// An exhausted generation returns `None` for a rule that needs a new delivery.
     pub async fn capture_listed_rule_delivery(
         connection: &mut PgConnection,
         generation_id: i64,
         binding: &SensorGenerationBinding,
         rule: &crate::models::Rule,
         encryption_key: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<Option<Value>> {
         Self::prepare_rule_delivery(
             connection,
             generation_id,
@@ -435,7 +443,7 @@ impl SensorSchemaRepository {
         rule: &crate::models::Rule,
         encryption_key: Option<&str>,
         reuse_bootstrap: bool,
-    ) -> Result<Value> {
+    ) -> Result<Option<Value>> {
         super::schema_type::SchemaTypeRepository::lock_selection(&mut *connection).await?;
         binding.validate()?;
         let selected_rule = RuleRepository::find_by_id_for_share(connection, rule.id)
@@ -472,7 +480,7 @@ impl SensorSchemaRepository {
                 Error::validation("Rule trigger was not admitted for this sensor generation")
             })?;
         if reuse_bootstrap && !rule.enabled {
-            return Ok(json!({}));
+            return Ok(Some(json!({})));
         }
         let contract = trigger
             .parameters
@@ -500,7 +508,7 @@ impl SensorSchemaRepository {
         // per-generation budget. An exact bootstrap match already has it.
         if reuse_bootstrap {
             if secrets.is_empty() {
-                return Ok(value);
+                return Ok(Some(value));
             }
             let key = encryption_key.ok_or_else(|| {
                 Error::validation("Secret sensor rule delivery requires encryption")
@@ -545,7 +553,7 @@ impl SensorSchemaRepository {
                     })
                     && restore_secret_values(public.clone(), &retained, key)? == value
                 {
-                    return Ok(value);
+                    return Ok(Some(value));
                 }
             }
         }
@@ -580,7 +588,7 @@ impl SensorSchemaRepository {
         let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM sensor_rule_config_delivery WHERE generation_binding = $1 AND rule = $2 AND fingerprint = $3")
             .bind(generation_id).bind(rule.id).bind(&fingerprint).fetch_optional(&mut *connection).await?;
         if existing.is_some() {
-            return Ok(value);
+            return Ok(Some(value));
         }
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
@@ -588,10 +596,8 @@ impl SensorSchemaRepository {
         .bind(generation_id)
         .fetch_one(&mut *connection)
         .await?;
-        if count >= 1024 {
-            return Err(Error::validation(
-                "Sensor rule delivery limit reached; restart the sensor to admit a new generation",
-            ));
+        if count >= RULE_DELIVERY_LIMIT {
+            return Ok(None);
         }
         let prepared = if secrets.is_empty() {
             Vec::new()
@@ -631,7 +637,7 @@ impl SensorSchemaRepository {
             )
             .await?;
         }
-        Ok(value)
+        Ok(Some(value))
     }
     pub async fn attach_log_version(
         connection: &mut PgConnection,

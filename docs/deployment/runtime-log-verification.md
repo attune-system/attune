@@ -5,11 +5,10 @@ segment, cursor, and retention metadata for both backends.
 
 Sensor artifact clients require HTTPS and do not follow redirects. Set
 `sensor.allow_insecure_artifact_http` only for a trusted private HTTP hop.
-The development Compose configuration opts in for its internal API connection.
-The distributable Compose configuration defaults to the shared volume. If
-you switch it to API transport over the private Compose network, set
-`ATTUNE__SENSOR__ALLOW_INSECURE_ARTIFACT_HTTP=true` in the Compose environment
-or configure an HTTPS API endpoint.
+The development and distributable Compose services opt in for their fixed
+internal API endpoint. Both sensor log backends use the API to publish and
+seal immutable segments. For a sensor configured with a remote API endpoint,
+use HTTPS and disable the Compose override.
 
 ## Select the backend
 

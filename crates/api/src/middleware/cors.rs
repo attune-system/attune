@@ -52,6 +52,7 @@ pub fn create_cors_layer(allowed_origins: Vec<String>) -> CorsLayer {
             header::CONTENT_TYPE,
             header::CONTENT_LENGTH,
             header::ACCEPT,
+            crate::routes::rules::SENSOR_RULE_DELIVERY_EXHAUSTED,
         ])
         // Allow credentials (cookies, authorization headers)
         .allow_credentials(true)

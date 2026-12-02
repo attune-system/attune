@@ -438,6 +438,16 @@ impl ApiClient {
                 ));
             }
 
+            if response
+                .headers()
+                .contains_key("x-attune-sensor-rule-delivery-exhausted")
+            {
+                anyhow::bail!(
+                    "Active rules for trigger {} exceed this sensor generation's delivery budget. Restart the sensor before reconciling its rules",
+                    trigger_ref
+                );
+            }
+
             let page_response: PaginatedRulesResponse = response.json().await.map_err(|error| {
                 anyhow::anyhow!(
                     "Failed to parse active rules response for trigger {} from {}: {}",
@@ -688,6 +698,40 @@ mod tests {
         assert_eq!(event_id, 42);
         assert_eq!(client.get_token().await, "fresh-token");
 
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_list_rules_rejects_an_incomplete_snapshot_after_an_earlier_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert!(request.contains("&page=1&page_size=100"));
+            write_json_response(
+                &mut socket,
+                StatusCode::OK,
+                r#"{"items":[{"id":7,"ref":"core.timer_rule","trigger_ref":"core.intervaltimer","trigger_params":{"interval":5,"unit":"seconds"},"enabled":true}],"pagination":{"has_next":true}}"#,
+            )
+            .await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert!(request.contains("&page=2&page_size=100"));
+            let body = r#"{"items":[],"pagination":{"has_next":false}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-attune-sensor-rule-delivery-exhausted: 8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let client = ApiClient::new(format!("http://{addr}"), non_expired_sensor_token());
+        let error = client
+            .list_active_rules_by_trigger_refs(&["core.intervaltimer"])
+            .await
+            .expect_err("an incomplete page must not replace the active rules");
+        assert!(error.to_string().contains("Restart the sensor"));
         server.await.unwrap();
     }
 

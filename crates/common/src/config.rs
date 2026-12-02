@@ -3295,6 +3295,34 @@ mod tests {
     }
 
     #[test]
+    fn distributable_volume_sensor_can_initialize_its_artifact_client() {
+        use crate::artifact_transport::{ApiTransport, TransportMode};
+        let config: Config = serde_yaml_ng::from_str(include_str!(
+            "../../../docker/distributable/config.docker.yaml"
+        ))
+        .unwrap();
+        assert_eq!(config.artifacts.transport, TransportMode::Volume);
+        let compose: serde_yaml_ng::Value = serde_yaml_ng::from_str(include_str!(
+            "../../../docker/distributable/docker-compose.yaml"
+        ))
+        .unwrap();
+        let env = &compose["services"]["sensor"]["environment"];
+        let url = env["ATTUNE_API_URL"].as_str().unwrap();
+        let allow_http = env["ATTUNE__SENSOR__ALLOW_INSECURE_ARTIFACT_HTTP"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(url, "http://attune-api:8080");
+        assert!(
+            ApiTransport::new_for_sensor(url, "fixture", &config.artifacts_dir, allow_http).is_ok()
+        );
+        assert!(
+            ApiTransport::new_for_sensor(url, "fixture", &config.artifacts_dir, false).is_err()
+        );
+    }
+
+    #[test]
     fn deployed_sensor_accepts_explicit_pack_transport() {
         let config: Config = serde_json::from_value(serde_json::json!({
             "environment": "production",

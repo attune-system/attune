@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -57,6 +57,9 @@ use crate::{
 };
 use attune_common::repositories::event::VisibilityReadScope;
 use attune_common::sensor_schema::SensorGenerationBinding;
+
+pub(crate) const SENSOR_RULE_DELIVERY_EXHAUSTED: HeaderName =
+    HeaderName::from_static("x-attune-sensor-rule-delivery-exhausted");
 
 fn format_sensor_trigger_scope(allowed_trigger_refs: &[String]) -> String {
     if allowed_trigger_refs.is_empty() {
@@ -176,7 +179,7 @@ async fn list_sensor_rules(
     state: &AppState,
     user: &crate::auth::middleware::AuthenticatedUser,
     mut filters: RuleSearchFilters,
-) -> ApiResult<RuleSearchResult> {
+) -> ApiResult<(RuleSearchResult, Vec<i64>)> {
     let trigger_ref = filters.trigger_ref.as_deref().ok_or_else(|| {
         ApiError::Forbidden("Sensor rule listing requires a trigger reference".into())
     })?;
@@ -222,6 +225,7 @@ async fn list_sensor_rules(
     filters.trigger = Some(trigger_id);
     let mut result = RuleRepository::list_search_on(&mut tx, &filters).await?;
     let mut delivered = Vec::with_capacity(result.rows.len());
+    let mut exhausted = Vec::new();
     for mut rule in result.rows {
         let mut delivery = tx.begin().await?;
         rule.trigger_params = match SensorSchemaRepository::capture_listed_rule_delivery(
@@ -234,9 +238,14 @@ async fn list_sensor_rules(
         .await
         .map_err(ApiError::from)
         {
-            Ok(params) => {
+            Ok(Some(params)) => {
                 delivery.commit().await?;
                 params
+            }
+            Ok(None) => {
+                delivery.rollback().await?;
+                exhausted.push(rule.id);
+                continue;
             }
             Err(ApiError::BadRequest(_) | ApiError::Forbidden(_)) => {
                 delivery.rollback().await?;
@@ -262,7 +271,27 @@ async fn list_sensor_rules(
     result.rows = delivered;
     SensorWorkloadRepository::recheck_locked_fence(&mut tx, sensor.id, fence).await?;
     tx.commit().await?;
-    Ok(result)
+    Ok((result, exhausted))
+}
+
+fn rule_list_response(
+    result: RuleSearchResult,
+    pagination: &PaginationParams,
+    exhausted: Vec<i64>,
+) -> (HeaderMap, Json<PaginatedResponse<RuleSummary>>) {
+    let mut headers = HeaderMap::new();
+    if !exhausted.is_empty() {
+        let ids = exhausted.iter().map(i64::to_string).collect::<Vec<_>>();
+        headers.insert(
+            SENSOR_RULE_DELIVERY_EXHAUSTED,
+            HeaderValue::from_str(&ids.join(",")).expect("decimal rule IDs form a valid header"),
+        );
+    }
+    let rules = result.rows.into_iter().map(RuleSummary::from).collect();
+    (
+        headers,
+        Json(PaginatedResponse::new(rules, pagination, result.total)),
+    )
 }
 
 fn admitted_rule_trigger(binding: &SensorGenerationBinding, trigger_ref: &str) -> Option<i64> {
@@ -301,7 +330,9 @@ async fn sensor_rule_trigger_params(
     tag = "rules",
     params(RuleListParams),
     responses(
-        (status = 200, description = "List of rules", body = PaginatedResponse<RuleSummary>),
+        (status = 200, description = "List of rules", body = PaginatedResponse<RuleSummary>,
+            headers(("X-Attune-Sensor-Rule-Delivery-Exhausted" = String,
+                description = "Comma-separated rule IDs omitted because the sensor generation reached its delivery cap"))),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -333,18 +364,15 @@ pub async fn list_rules(
         offset,
     };
 
-    let result = if user.claims.token_type == TokenType::Sensor {
+    let (result, exhausted) = if user.claims.token_type == TokenType::Sensor {
         list_sensor_rules(&state, &user, filters).await?
     } else {
-        RuleRepository::list_search(&state.db, &filters).await?
+        (
+            RuleRepository::list_search(&state.db, &filters).await?,
+            Vec::new(),
+        )
     };
-
-    let paginated_rules: Vec<RuleSummary> =
-        result.rows.into_iter().map(RuleSummary::from).collect();
-
-    let response = PaginatedResponse::new(paginated_rules, &pagination, result.total);
-
-    Ok((StatusCode::OK, Json(response)))
+    Ok(rule_list_response(result, &pagination, exhausted))
 }
 
 /// List enabled rules
@@ -507,7 +535,9 @@ pub async fn list_rules_by_action(
         PaginationParams
     ),
     responses(
-        (status = 200, description = "List of rules using this trigger", body = PaginatedResponse<RuleSummary>),
+        (status = 200, description = "List of rules using this trigger", body = PaginatedResponse<RuleSummary>,
+            headers(("X-Attune-Sensor-Rule-Delivery-Exhausted" = String,
+                description = "Comma-separated rule IDs omitted because the sensor generation reached its delivery cap"))),
         (status = 404, description = "Trigger not found"),
         (status = 500, description = "Internal server error")
     )
@@ -527,7 +557,7 @@ pub async fn list_rules_by_trigger(
         offset: pagination.offset(),
         ..Default::default()
     };
-    let result = if user.claims.token_type == TokenType::Sensor {
+    let (result, exhausted) = if user.claims.token_type == TokenType::Sensor {
         filters.trigger_ref = Some(trigger_ref);
         list_sensor_rules(&state, &user, filters).await?
     } else {
@@ -535,15 +565,12 @@ pub async fn list_rules_by_trigger(
             .await?
             .ok_or_else(|| ApiError::NotFound(format!("Trigger '{}' not found", trigger_ref)))?;
         filters.trigger = Some(trigger.id);
-        RuleRepository::list_search(&state.db, &filters).await?
+        (
+            RuleRepository::list_search(&state.db, &filters).await?,
+            Vec::new(),
+        )
     };
-
-    let paginated_rules: Vec<RuleSummary> =
-        result.rows.into_iter().map(RuleSummary::from).collect();
-
-    let response = PaginatedResponse::new(paginated_rules, &pagination, result.total);
-
-    Ok((StatusCode::OK, Json(response)))
+    Ok(rule_list_response(result, &pagination, exhausted))
 }
 
 /// Get a single rule by reference
@@ -1937,6 +1964,35 @@ mod tests {
     use super::*;
     use crate::auth::middleware::AuthenticatedUser;
     use attune_common::auth::jwt::Claims;
+
+    #[test]
+    fn sensor_rule_list_identifies_exhausted_rules_without_losing_pagination() {
+        let params = PaginationParams {
+            page: 1,
+            page_size: 2,
+        };
+        let (headers, Json(response)) = rule_list_response(
+            RuleSearchResult {
+                rows: Vec::new(),
+                total: 3,
+            },
+            &params,
+            vec![21, 22],
+        );
+        assert_eq!(headers[SENSOR_RULE_DELIVERY_EXHAUSTED], "21,22");
+        assert!(response.items.is_empty());
+        assert!(response.pagination.has_next);
+        assert_eq!(response.pagination.total_items, Some(3));
+        let (headers, _) = rule_list_response(
+            RuleSearchResult {
+                rows: Vec::new(),
+                total: 0,
+            },
+            &params,
+            Vec::new(),
+        );
+        assert!(!headers.contains_key(SENSOR_RULE_DELIVERY_EXHAUSTED));
+    }
 
     #[test]
     fn test_rule_routes_structure() {
