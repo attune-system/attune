@@ -1850,6 +1850,37 @@ async fn trace_report_enforces_per_queue_dispatch_visibility() {
     );
     assert!(trace_origins(&body_without_audit).is_empty());
 
+    let mut audit_lock = ctx
+        .pool
+        .begin()
+        .await
+        .expect("begin audit lock transaction");
+    sqlx::query("LOCK TABLE audit_event IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *audit_lock)
+        .await
+        .expect("block the provenance query");
+    let response_with_blocked_audit = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ctx.get(
+            &format!("/api/v1/traces/{manual_tag}"),
+            Some(&execution_only),
+        ),
+    )
+    .await;
+    audit_lock.rollback().await.expect("release audit lock");
+    let blocked_audit_body: serde_json::Value = response_with_blocked_audit
+        .expect("trace returns while audit storage is locked")
+        .expect("trace response with blocked audit lookup")
+        .assert_status(StatusCode::OK)
+        .json()
+        .await
+        .expect("trace body with blocked audit lookup");
+    assert_eq!(
+        blocked_audit_body["data"]["executions"],
+        manual_body["data"]["executions"]
+    );
+    assert!(trace_origins(&blocked_audit_body).is_empty());
+
     // A caller with queue management access on the private queue sees the dispatch.
     let manager_token = register_scoped_user(
         &ctx,

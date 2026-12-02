@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     extract::{Path, State},
@@ -37,6 +38,8 @@ use crate::dto::{
 };
 use crate::middleware::{ApiError, ApiResult};
 use crate::state::AppState;
+
+const MANUAL_ORIGIN_LOOKUP_BUDGET: Duration = Duration::from_millis(250);
 
 #[utoipa::path(
     get,
@@ -372,16 +375,20 @@ pub async fn get_trace_report(
     if visible_enforcements.is_empty() && queue_dispatches.is_empty() && queue_items.is_empty() {
         // Positive evidence avoids inferring origins from hidden queue rows.
         if let Some(first) = visible_execution_rows.first() {
-            match AuditRepository::has_manual_execution_request(
-                &state.db,
-                &visible_execution_id_list,
-                first.created,
+            match tokio::time::timeout(
+                MANUAL_ORIGIN_LOOKUP_BUDGET,
+                AuditRepository::has_manual_execution_request(
+                    &state.db,
+                    &visible_execution_id_list,
+                    first.created,
+                    MANUAL_ORIGIN_LOOKUP_BUDGET,
+                ),
             )
             .await
             {
-                Ok(true) => origins.push("manual_execution".to_string()),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "Could not determine manual trace origin"),
+                Ok(Ok(true)) => origins.push("manual_execution".to_string()),
+                Ok(Ok(false)) | Err(_) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "Could not determine manual trace origin"),
             }
         }
     }

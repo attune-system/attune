@@ -1,7 +1,8 @@
 //! Read-side queries for audit events.
 
 use chrono::{DateTime, Utc};
-use sqlx::{Executor, Postgres, QueryBuilder};
+use sqlx::{Executor, PgPool, Postgres, QueryBuilder};
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::models::Id;
@@ -54,15 +55,19 @@ const SELECT_COLUMNS: &str = "id, created, category, event_type, outcome, \
 impl AuditRepository {
     /// Positive provenance for a visible execution. The caller supplies only
     /// execution IDs that it may disclose; no audit record or actor data is returned.
-    pub async fn has_manual_execution_request<'e, E>(
-        executor: E,
+    pub async fn has_manual_execution_request(
+        pool: &PgPool,
         execution_ids: &[Id],
         created_after: DateTime<Utc>,
-    ) -> Result<bool>
-    where
-        E: Executor<'e, Database = Postgres>,
-    {
-        sqlx::query_scalar(
+        statement_budget: Duration,
+    ) -> Result<bool> {
+        let mut tx = pool.begin().await?;
+        // Bound server work even if the caller drops its request future.
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(format!("{}ms", statement_budget.as_millis().max(1)))
+            .execute(&mut *tx)
+            .await?;
+        let found = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM audit_event \
              WHERE resource_type = 'executions' AND resource_id = ANY($1) AND created >= $2 \
              AND category = 'execution' AND outcome = 'success' \
@@ -71,9 +76,10 @@ impl AuditRepository {
         .bind(execution_ids)
         .bind(created_after)
         .bind(super::event_type::execution::REQUESTED)
-        .fetch_one(executor)
-        .await
-        .map_err(Into::into)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(found)
     }
 
     /// Insert one pending audit event immediately.
