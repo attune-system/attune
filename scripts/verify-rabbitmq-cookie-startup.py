@@ -264,9 +264,9 @@ def main():
     parser.add_argument("--baseline", action="store_true", help="Prove old root healthcheck fails, then test configured healthcheck")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    # Compose resolves the signing key for the entire bundle, but the probe
-    # starts only RabbitMQ and never passes it that value.
-    compose_env = dict(os.environ, JWT_SECRET="rabbitmq-probe-config-only")
+    # Compose resolves every service, even though this probe starts only RabbitMQ.
+    # Use a fixture value instead of the installation's JWT signing key.
+    compose_env = dict(os.environ, JWT_SECRET=uuid.uuid4().hex + uuid.uuid4().hex)
     config = json.loads(run(
         ["docker", "compose", "-f", str(args.compose_file), "config", "--format", "json"],
         env=compose_env,

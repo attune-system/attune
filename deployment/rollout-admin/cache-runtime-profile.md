@@ -120,10 +120,19 @@ set `ATTUNE_TEST_CACHE_DBA_PYTHON` to its absolute interpreter path when running
 the `recorded_rollout_tests` target. Follow the normal owned PostgreSQL setup and
 unique run-ID instructions in [Running tests](../../docs/testing/running-tests.md),
 with `--nocapture --test-threads=4`. Without that explicit interpreter, the Rust
-fixture executes the same SQL asset directly. The Python driver uses a verified
-loopback TLS frontend for the owned local trust fixture. To exercise native
-database TLS and password authentication, supply an isolated PostgreSQL
-instance with SCRAM and TLS required on TCP. Include `sslmode=verify-full` and,
-for a private CA, `sslrootcert` in the test database URL. The fixture passes
-those settings and the password to the Python driver through its private
-credentials file.
+fixture executes the same SQL asset directly. Run the full target on a
+disposable PostgreSQL instance that accepts plaintext from the test relays.
+The offline client connections to their loopback TLS frontend still verify
+the server certificate and hostname.
+
+To exercise the Python driver against PostgreSQL's own TLS implementation,
+use an isolated instance with SCRAM and TLS required for the DBA login.
+Filter the test target to `cache_boundary::candidate_`. These cases also
+use a plaintext fault relay, so permit that transport for the synthetic
+fixture logins on this disposable instance. Include `sslmode=verify-full`
+and, for a private CA, `sslrootcert` in the test database URL. The fixture
+passes those settings and the password to the Python driver through its
+private credentials file. For this filter, `make db-test-create` is sufficient
+because the fixtures apply their own migrations. Retain shell quoting around
+Make URL values that contain `&` query separators. Run the offline CLI's
+acknowledgement-loss cases in the full-target lane.

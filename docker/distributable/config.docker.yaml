@@ -71,8 +71,9 @@ log:
   mirror_runtime_stderr_to_stdio: false
 
 # Security settings
-# Compose requires JWT_SECRET and passes it as ATTUNE__SECURITY__JWT_SECRET.
-# Supply ATTUNE__SECURITY__ENCRYPTION_KEY for deployments.
+# For Compose, set JWT_SECRET and ENCRYPTION_KEY on the host. Compose maps
+# them to ATTUNE__SECURITY__JWT_SECRET and ATTUNE__SECURITY__ENCRYPTION_KEY.
+# Supply the ATTUNE__ variables directly when launching a service without Compose.
 security:
   jwt_access_expiration: 3600 # 1 hour
   jwt_refresh_expiration: 604800 # 7 days
