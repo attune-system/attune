@@ -165,8 +165,9 @@ with the appropriate read permission.
 
 CLI users can request disclosure with
 `attune execution show ID --include-secret-values` or
-`attune execution result ID --decrypt`. MCP callers use `executions_export` with
-an explicit `output_file`; inline `executions_get` stays redacted. See
+`attune execution result ID --decrypt`. Local stdio MCP callers use
+`executions_export` with an explicit `output_file`. Inline `executions_get`
+stays redacted. See
 [CLI and MCP disclosure](../cli/cli.md#file-only-execution-disclosure-through-mcp).
 
 **Response:** `200 OK`

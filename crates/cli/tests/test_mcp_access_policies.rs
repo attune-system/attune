@@ -184,6 +184,7 @@ fn builtin_full_access_needs_no_file_and_enables_the_complete_stdio_catalog() {
     for name in [
         "actions_execute",
         "executions_cancel",
+        "executions_export",
         "packs_update_config",
         "permission_sets_import",
         "cache_refresh_promote",

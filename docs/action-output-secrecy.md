@@ -96,10 +96,11 @@ attune execution show 123 --include-secret-values
 attune execution result 123 --decrypt
 ```
 
-MCP `executions_export` requires an explicit `output_file` and writes the full
-authorized execution object to a new private file on the MCP server host. The
-tool returns only the path, byte count, and status. MCP `executions_get` remains
-redacted inline. Private-file export currently requires a Unix host. See
+Over local stdio, MCP `executions_export` requires an explicit `output_file` and
+writes the full authorized execution object to a new private file on the MCP
+server host. The tool returns only the path, byte count, and status. MCP
+`executions_get` remains redacted inline. Private-file export currently requires
+a Unix host. See
 [CLI and MCP](cli/cli.md#file-only-execution-disclosure-through-mcp).
 
 Reveal requires execution read/decrypt permission and access to retained,
