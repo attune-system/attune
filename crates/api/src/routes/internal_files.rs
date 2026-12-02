@@ -7988,7 +7988,7 @@ mod tests {
         use attune_common::auth::jwt::{generate_delegated_execution_token, validate_token};
         let attempt =
             attune_common::repositories::delegated_execution::DelegatedExecutionRepository::current_attempt(
-                &mut *state.db.acquire().await.unwrap(),
+                &mut state.db.acquire().await.unwrap(),
                 execution,
             )
             .await
