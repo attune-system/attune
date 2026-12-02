@@ -341,6 +341,7 @@ impl ExecutorService {
             self.inner.publisher.clone(),
             Self::observe_subscription(event_consumer, &mut recorded_subscriptions),
             self.inner.config.security.encryption_key.clone(),
+            recorded_identity.clone(),
         );
         tasks.spawn(async move { event_processor.start().await });
 
@@ -378,7 +379,8 @@ impl ExecutorService {
             self.inner.config.artifacts.log_segment_max_bytes,
             self.inner.config.artifacts.flush_interval_ms,
         )
-        .with_workflow_log_transport(workflow_log_transport.clone());
+        .with_workflow_log_transport(workflow_log_transport.clone())
+        .with_recorded_identity(recorded_identity.clone());
         // Start enforcement processor with its own consumer
         info!("Starting enforcement processor...");
         let enforcements_queue = self
@@ -404,9 +406,8 @@ impl ExecutorService {
             self.inner.pool.clone(),
             self.inner.publisher.clone(),
             Self::observe_subscription(enforcement_consumer, &mut recorded_subscriptions),
-            self.inner.policy_enforcer.clone(),
-            self.inner.queue_manager.clone(),
             self.inner.config.security.encryption_key.clone(),
+            recorded_identity.clone(),
         );
         tasks.spawn(async move { enforcement_processor.start().await });
 
