@@ -77,6 +77,7 @@ const SENSOR_TOKEN_ROTATION_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 const SENSOR_WORKLOAD_LEASE_SECONDS: i64 = 120;
 const SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS: i64 = 900;
 const SENSOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(840);
+const SENSOR_STARTUP_FILE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const SENSOR_WORKLOAD_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 const SENSOR_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(2);
 const SENSOR_RECONCILIATION_MAX_ATTEMPTS: u32 = 3;
@@ -1193,40 +1194,33 @@ impl SensorManager {
             );
             return Ok(());
         };
-        let release_id = workload.pack_release.ok_or_else(|| {
-            anyhow!(
-                "Sensor workload {} has no pinned pack release",
-                workload.workload_id
-            )
-        })?;
-        let release_digest = workload.pack_release_digest.as_deref().ok_or_else(|| {
-            anyhow!(
-                "Sensor workload {} has no pinned pack release digest",
-                workload.workload_id
-            )
-        })?;
-        let pack_revision = match self
-            .ensure_required_pack_local(pack_ref, release_id, release_digest)
-            .await
-        {
-            Ok(revision) => revision,
-            Err(error) => {
-                let _ = SensorWorkloadRepository::release(&self.inner.db, workload.fence()).await;
-                return Err(error);
-            }
-        };
-        let definition_updated = sensor.updated;
-        let mut connection = self.inner.db.acquire().await?;
-        let (binding_id, binding, public_config) =
-            attune_common::repositories::sensor_schema::SensorSchemaRepository::find(
+        let started = async {
+            use attune_common::repositories::sensor_schema::SensorSchemaRepository;
+            let release_id = workload.pack_release.ok_or_else(|| {
+                anyhow!(
+                    "Sensor workload {} has no pinned pack release",
+                    workload.workload_id
+                )
+            })?;
+            let release_digest = workload.pack_release_digest.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "Sensor workload {} has no pinned pack release digest",
+                    workload.workload_id
+                )
+            })?;
+            let pack_revision = self
+                .ensure_required_pack_local(pack_ref, release_id, release_digest)
+                .await?;
+            let definition_updated = sensor.updated;
+            let mut connection = self.inner.db.acquire().await?;
+            let (binding_id, binding, public_config) = SensorSchemaRepository::find(
                 &mut *connection,
                 workload.workload_id,
                 workload.generation,
             )
             .await?
             .ok_or_else(|| anyhow!("Sensor generation binding is unavailable"))?;
-        let config =
-            attune_common::repositories::sensor_schema::SensorSchemaRepository::restore_config(
+            let config = SensorSchemaRepository::restore_config(
                 &mut connection,
                 binding_id,
                 &binding,
@@ -1234,32 +1228,39 @@ impl SensorManager {
                 self.inner.encryption_key.as_deref(),
             )
             .await?;
-        drop(connection);
-        let mut sensor = binding.executable.sensor.clone();
-        sensor.config = Some(config);
-        let token_trigger_types = binding.triggers.keys().cloned().collect();
-        let executable_snapshot = Some(binding.executable);
+            drop(connection);
+            let mut sensor = binding.executable.sensor.clone();
+            sensor.config = Some(config);
+            let token_trigger_types = binding.triggers.keys().cloned().collect();
 
-        let started = match timeout(SENSOR_STARTUP_TIMEOUT, async {
-            // Recover earlier staged files under the new assignment before the
-            // new child can start writing files of its own.
-            self.sync_sensor_file_artifacts(&sensor, &workload).await;
-            self.start_standalone_sensor(
-                sensor.clone(),
-                token_trigger_types,
-                reset_failure_count,
-                workload.clone(),
-                pack_revision,
-                definition_updated,
-                executable_snapshot,
+            // Try before the new child can write files of its own. A slow
+            // transfer leaves staging eligible for the next drain or recovery.
+            if timeout(
+                SENSOR_STARTUP_FILE_RECOVERY_TIMEOUT,
+                self.sync_sensor_file_artifacts(&sensor, &workload),
             )
             .await
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(anyhow!("Sensor {} startup timed out", sensor.r#ref)),
-        };
+            .is_err()
+            {
+                warn!(sensor_ref = %sensor.r#ref, "Staged file recovery timed out");
+            }
+            let sensor_ref = sensor.r#ref.clone();
+            timeout(
+                SENSOR_STARTUP_TIMEOUT,
+                self.start_standalone_sensor(
+                    sensor,
+                    token_trigger_types,
+                    reset_failure_count,
+                    workload.clone(),
+                    pack_revision,
+                    definition_updated,
+                    Some(binding.executable),
+                ),
+            )
+            .await
+            .map_err(|_| anyhow!("Sensor {sensor_ref} startup timed out"))?
+        }
+        .await;
         let mut instance = match started {
             Ok(instance) => instance,
             Err(error) => {
@@ -1278,9 +1279,9 @@ impl SensorManager {
         if !*self.inner.running.read().await {
             instance.cancel_token_rotation();
             instance.stop().await;
-            self.sync_sensor_file_artifacts(&sensor, &instance.workload)
+            self.sync_sensor_file_artifacts(&instance.sensor, &instance.workload)
                 .await;
-            self.persist_sensor_process_stopped(&sensor).await;
+            self.persist_sensor_process_stopped(&instance.sensor).await;
             let _ = SensorWorkloadRepository::release(&self.inner.db, workload.fence()).await;
             debug!(
                 "Terminated sensor {} created concurrently with manager shutdown",
@@ -1291,6 +1292,7 @@ impl SensorManager {
 
         // Store instance
         let token_expires_at = instance.token_expires_at;
+        let workload = instance.workload.clone();
         let rotation = instance.token_rotation.clone();
         let renewal = instance.workload_renewal.clone();
         let replaced = self.inner.sensors.write().await.insert(sensor.id, instance);
@@ -1712,6 +1714,36 @@ impl SensorManager {
             .map_err(|e| anyhow!("Failed to configure sensor process: {}", e))?;
         cmd.kill_on_drop(true);
 
+        // Preparation can consume the original lease. Renew the same live
+        // assignment immediately before launch so bootstrap has a fresh lease.
+        let workload = SensorWorkloadRepository::renew(
+            &self.inner.db,
+            SensorWorkloadLeaseInput {
+                fence: workload.fence(),
+                lease_seconds: SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS,
+            },
+        )
+        .await?
+        .ok_or_else(|| {
+            anyhow!(
+                "Sensor {} workload lease expired or was lost during startup",
+                sensor.r#ref
+            )
+        })?;
+        if !SensorWorkloadRepository::is_current_fence_for_sensor_scope(
+            &self.inner.db,
+            workload.fence(),
+            &sensor.r#ref,
+            pack_ref,
+        )
+        .await?
+            || workload.lease_expires_at <= Utc::now()
+        {
+            return Err(anyhow!(
+                "Sensor {} workload is no longer eligible or held for launch",
+                sensor.r#ref
+            ));
+        };
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

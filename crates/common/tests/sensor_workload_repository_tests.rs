@@ -2634,6 +2634,17 @@ async fn expired_lease_can_be_taken_over() {
     .await
     .expect("expire lease");
 
+    let expired = SensorWorkloadRepository::renew(
+        &pool,
+        SensorWorkloadLeaseInput {
+            fence: old_fence,
+            lease_seconds: LEASE_SECONDS,
+        },
+    )
+    .await
+    .expect("check expired lease before ownership changes");
+    assert!(expired.is_none());
+
     let instance_b = Uuid::new_v4();
     let takeover = acquire(&pool, sensor.id, worker_b.id, instance_b).await;
     assert_eq!(takeover.workload_id, acquired.workload_id);

@@ -195,9 +195,9 @@ assignment is still valid. The credential authorizes internal upload and
 completion only. The sensor child credential still requires an enabled,
 nonretired sensor, and protected logs retain their dedicated disclosure rules.
 On startup, the current manager can retry prior staged files from its local
-storage before launching the child. Published files can be revisited to finish
-staging cleanup. Pending bytes available only on an inaccessible node remain
-unpublished.
+storage for up to 30 seconds before launching the child. Unfinished files are
+eligible for retry, and published files can be revisited to finish staging
+cleanup. Pending bytes available only on an inaccessible node remain unpublished.
 
 ## Execution authority
 

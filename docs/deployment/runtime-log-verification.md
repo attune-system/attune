@@ -22,7 +22,12 @@ workers and configure every API replica with the same S3 or GCS bucket and
 prefix.
 
 The database-connected sensor service uses the sensor's current workload
-credential to append and seal its log segments and upload its staged files.
+credential to append and seal its log segments. For general staged files, the
+registered manager uses a separate delivery credential bound to the exact
+file version and current workload generation. Verify drain after disablement
+through the manager's file delivery and the published version's ready state.
+An eligible manager tries staging recovery for up to 30 seconds before
+starting the child.
 Ordinary Worker credentials can publish files allocated to an execution assigned
 to that worker. Artifact reads use identity, execution, or sensor authorization.
 
