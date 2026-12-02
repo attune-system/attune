@@ -280,6 +280,58 @@ pub(crate) fn rename_runtime_directory(
     Ok(())
 }
 
+/// Keep legacy installer filesystem ownership independent of its database lease.
+pub(crate) fn lock_legacy_install(
+    root: &Path,
+    pack_ref: &str,
+    create: bool,
+) -> Result<Option<std::fs::File>> {
+    use std::fs::TryLockError;
+
+    validate_legacy_pack_namespace(pack_ref)?;
+    let directory = root.join(".legacy-install-locks");
+    let path = directory.join(pack_ref);
+    let exists = confined_environment_path_exists(root, &path)?;
+    if !exists && !create {
+        return Ok(None);
+    }
+    if create {
+        crate::utils::create_shared_dir_all_sync(&directory).map_err(io_error)?;
+    }
+    #[cfg(target_os = "linux")]
+    let lock = {
+        use rustix::fs::{openat, Mode, OFlags};
+        let (parent, leaf) = open_parent_beneath(root, &path, false)?;
+        let mut flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        if create {
+            flags |= OFlags::CREATE;
+        }
+        std::fs::File::from(
+            openat(&parent, leaf, flags, Mode::from_bits_truncate(0o666)).map_err(io_error)?,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path)
+        .map_err(io_error)?;
+    if !lock.metadata().map_err(io_error)?.is_file() {
+        return Err(Error::validation(
+            "Legacy install lock must be a regular file",
+        ));
+    }
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Err(Error::validation(
+            "A legacy installer still owns this pack's environment",
+        )),
+        Err(TryLockError::Error(error)) => Err(io_error(error)),
+    }
+}
+
 /// Reserve the legacy setup name without following links or replacing another attempt.
 pub fn create_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {
     confined_environment_path_exists(root, fence)?;

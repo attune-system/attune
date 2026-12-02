@@ -127,7 +127,10 @@ pub(crate) fn resolve_sensor_script(
     pack_dir: &std::path::Path,
     entrypoint: &str,
 ) -> Result<std::path::PathBuf> {
-    let entrypoint = attune_common::artifact_transport::ValidatedRelativePath::new(entrypoint)?;
+    // Registration accepts the conventional relative prefix for legacy scripts.
+    let entrypoint = attune_common::artifact_transport::ValidatedRelativePath::new(
+        entrypoint.trim_start_matches("./"),
+    )?;
     let relative = std::path::Path::new("sensors").join(entrypoint.as_path());
     attune_common::runtime_paths::pack_file(pack_dir, &relative)?
         .ok_or_else(|| anyhow!("Sensor entrypoint is missing from the pack"))
@@ -4141,10 +4144,15 @@ mod tests {
             resolve_sensor_script(release.path(), "nested/sensor.sh").unwrap(),
             inside
         );
+        assert_eq!(
+            resolve_sensor_script(release.path(), "././nested/sensor.sh").unwrap(),
+            inside
+        );
         for path in [
             sibling.to_str().unwrap(),
             "../outside.sh",
             "linked.sh",
+            "./../outside.sh",
             "missing.sh",
         ] {
             assert!(resolve_sensor_script(release.path(), path).is_err());

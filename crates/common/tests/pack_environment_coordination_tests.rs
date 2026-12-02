@@ -268,7 +268,14 @@ async fn legacy_environment_rebuilds_after_root_change_and_keeps_the_old_directo
             "installers": [{
                 "name": "record-install",
                 "command": "sh",
-                "args": ["-c", "printf installed >> \"$1/count\"", "fixture", "{pack_path}"]
+                "args": ["-c", r#"printf installed >> "$1/count"
+i=0
+while [ ! -f "$1/release" ]; do
+    [ "$i" -lt 200 ] || exit 18
+    i=$((i + 1))
+    sleep 0.05
+done
+"#, "fixture", "{pack_path}"]
             }]
         }))
         .execute(&*pool)
@@ -292,26 +299,85 @@ async fn legacy_environment_rebuilds_after_root_change_and_keeps_the_old_directo
         .await
         .unwrap()
         .unwrap();
-    let current = PackEnvironmentManager::with_base_path(pool.clone(), new_root.clone());
+    let schema = pool.schema().to_owned();
+    let single_connection = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |connection, _| {
+            let schema = schema.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path', quote_ident($1), false)")
+                    .bind(schema)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let current =
+        PackEnvironmentManager::with_base_path(single_connection.clone(), new_root.clone());
     let ensure =
         || current.ensure_environment(pack.id, &pack.r#ref, runtime.id, &runtime.r#ref, &pack_path);
-    assert!(ensure().await.is_err());
+    assert!(ensure()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("An installer still owns"));
     assert!(current
         .delete_environment(pack.id, runtime.id)
         .await
-        .is_err());
+        .unwrap_err()
+        .to_string()
+        .contains("An installer still owns"));
     assert!(previous
         .mark_coordinated_environment_ready(&old.env_key, worker.id, None)
         .await
         .unwrap());
-    let (first, second) = tokio::join!(ensure(), ensure());
-    for record in [first.unwrap(), second.unwrap()] {
-        assert_eq!(record.status, PackEnvironmentStatus::Ready);
-        assert_eq!(
-            std::path::Path::new(&record.env_path),
-            new_root.join(&pack.r#ref).join("python")
-        );
-    }
+    let new_path = new_root.join(&pack.r#ref).join("python");
+    let observe_install = async {
+        let observation = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !pack_path.join("count").is_file() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // A second caller must read the committed claim through the same
+            // single-connection pool while the installer is still running.
+            let installing = ensure().await?;
+            let coordinated = current
+                .upsert_coordinated_environment(UpsertCoordinatedEnvironmentInput {
+                    pack_id: pack.id,
+                    pack_ref: &pack.r#ref,
+                    runtime_id: runtime.id,
+                    runtime_ref: &runtime.r#ref,
+                    runtime_version: None,
+                    env_path: &new_root.join(&pack.r#ref).join("alternate"),
+                    manifest_checksum: Some("alternate-checksum"),
+                })
+                .await?;
+            let blocked = attune_common::runtime_cache::stage_pack_runtime_environment_removal(
+                &new_root,
+                &pack.r#ref,
+                &[],
+            )
+            .is_err();
+            Ok::<_, attune_common::Error>((installing, coordinated, blocked))
+        })
+        .await;
+        std::fs::write(pack_path.join("release"), b"done").unwrap();
+        observation
+    };
+    let (completed, observation) = tokio::join!(ensure(), observe_install);
+    let completed = completed.expect("installer did not finish");
+    let (installing, coordinated, blocked) = observation
+        .expect("installer claim could not be observed while the command was blocked")
+        .unwrap();
+    assert_eq!(installing.status, PackEnvironmentStatus::Installing);
+    assert_eq!(coordinated.status, PackEnvironmentStatus::Installing);
+    assert_eq!(std::path::Path::new(&coordinated.env_path), new_path);
+    assert!(blocked, "pack removal must wait for the installer");
+    assert_eq!(completed.status, PackEnvironmentStatus::Ready);
+    assert_eq!(std::path::Path::new(&completed.env_path), new_path);
+    single_connection.close().await;
     assert_eq!(
         std::fs::read_to_string(pack_path.join("count")).unwrap(),
         "installed"

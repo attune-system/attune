@@ -1,5 +1,5 @@
 use crate::runtime_paths::{
-    checked_path_exists, remove_runtime_directory, rename_runtime_directory,
+    checked_path_exists, lock_legacy_install, remove_runtime_directory, rename_runtime_directory,
 };
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -109,6 +109,11 @@ pub fn purge_pack_runtime_environments(
     pack_ref: &str,
     recorded_paths: &[PathBuf],
 ) -> Result<usize> {
+    let _legacy_install_lock = if matches!(pack_ref, "sha256" | "lifecycle-generations") {
+        None
+    } else {
+        lock_legacy_install(root, pack_ref, false)?
+    };
     let mut validated = validated_pack_runtime_paths(root, pack_ref, recorded_paths)?;
     validated.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     let mut removed = 0;
@@ -125,6 +130,7 @@ pub struct RuntimeEnvironmentRemoval {
     root: PathBuf,
     staged: Vec<(PathBuf, PathBuf)>,
     committed: bool,
+    _legacy_install_lock: Option<fs::File>,
 }
 
 impl RuntimeEnvironmentRemoval {
@@ -159,6 +165,11 @@ pub fn stage_pack_runtime_environment_removal(
     pack_ref: &str,
     recorded_paths: &[PathBuf],
 ) -> Result<RuntimeEnvironmentRemoval> {
+    let legacy_install_lock = if matches!(pack_ref, "sha256" | "lifecycle-generations") {
+        None
+    } else {
+        lock_legacy_install(root, pack_ref, false)?
+    };
     let mut paths = validated_pack_runtime_paths(root, pack_ref, recorded_paths)?;
     paths.sort_by_key(|path| path.components().count());
     let mut top_level_paths = Vec::new();
@@ -175,6 +186,7 @@ pub fn stage_pack_runtime_environment_removal(
         root: root.to_path_buf(),
         staged: Vec::with_capacity(top_level_paths.len()),
         committed: false,
+        _legacy_install_lock: legacy_install_lock,
     };
     for destination in top_level_paths {
         let file_name = destination

@@ -14,7 +14,8 @@ use crate::repositories::{pack::PackRepository, runtime::RuntimeRepository};
 use crate::repositories::{FindById as _, FindByRef as _};
 use crate::runtime_detection::normalize_runtime_name;
 use crate::runtime_paths::{
-    checked_path_exists, remove_environment_directory, validate_environment_path,
+    checked_path_exists, lock_legacy_install, remove_environment_directory,
+    validate_environment_path,
 };
 use regex::Regex;
 use serde_json::Value as JsonValue;
@@ -22,7 +23,11 @@ use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction, Type};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
+
+const LEGACY_INSTALL_LEASE_SECS: i64 = 120;
+const LEGACY_INSTALL_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Status of a pack environment
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Type)]
@@ -236,6 +241,7 @@ impl PackEnvironmentManager {
 
         let runtime = Self::get_runtime(&mut *tx, runtime_id).await?;
         if !self.runtime_requires_environment(&runtime)? {
+            let _filesystem_lock = lock_legacy_install(&self.base_path, pack_ref, false)?;
             let env =
                 Self::create_no_op_environment(&mut tx, pack_id, pack_ref, runtime_id, runtime_ref)
                     .await?;
@@ -244,49 +250,127 @@ impl PackEnvironmentManager {
         }
 
         let env_path = self.calculate_env_path(pack_ref, &runtime)?;
-        let pack_env = Self::upsert_environment_record(
+        let filesystem_lock = lock_legacy_install(&self.base_path, pack_ref, true)?
+            .ok_or_else(|| Error::Internal("Missing legacy filesystem installation lock".into()))?;
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let pack_env = Self::claim_legacy_environment(
             &mut tx,
             pack_id,
             pack_ref,
             runtime_id,
             runtime_ref,
             &env_path,
+            &attempt,
         )
         .await?;
-        let mut install_log = String::new();
-        if let Err(error) = self
-            .install_environment(&pack_env, &runtime, pack_path, &mut install_log)
-            .await
-        {
-            let status_result = async {
-                sqlx::query("UPDATE pack_environment SET status = 'failed', install_error = $2, install_log = $3 WHERE id = $1 AND status = 'pending'")
-                    .bind(pack_env.id)
-                    .bind(error.to_string())
-                    .bind(&install_log)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await
+        tx.commit().await?;
+
+        // This owner keeps both the lease and filesystem lock until installation
+        // finishes, even if the original request stops waiting.
+        let manager = self.clone();
+        let pack_path = pack_path.to_owned();
+        tokio::spawn(async move {
+            manager
+                .run_legacy_install(pack_env, runtime, pack_path, attempt, filesystem_lock)
+                .await
+        })
+        .await
+        .map_err(|error| Error::Internal(format!("Legacy installer task failed: {error}")))?
+    }
+
+    async fn run_legacy_install(
+        self,
+        pack_env: PackEnvironment,
+        runtime: Runtime,
+        pack_path: PathBuf,
+        attempt: String,
+        filesystem_lock: std::fs::File,
+    ) -> Result<PackEnvironment> {
+        let id = pack_env.id;
+        let installer = self.clone();
+        let mut task = tokio::task::spawn_blocking(move || {
+            let mut log = String::new();
+            let result = installer.install_environment(&pack_env, &runtime, &pack_path, &mut log);
+            (result, log, filesystem_lock)
+        });
+        let mut renew = tokio::time::interval_at(
+            tokio::time::Instant::now() + LEGACY_INSTALL_RENEW_INTERVAL,
+            LEGACY_INSTALL_RENEW_INTERVAL,
+        );
+        renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (result, log, _filesystem_lock) = loop {
+            tokio::select! {
+                completed = &mut task => {
+                    break completed.map_err(|error| Error::Internal(format!("Legacy installer worker failed: {error}")))?;
+                }
+                _ = renew.tick() => {
+                    let renewed = tokio::time::timeout(Duration::from_secs(10), self.renew_legacy_claim(id, &attempt)).await;
+                    match renewed {
+                        Ok(Ok(true)) => {}
+                        outcome => warn!(id, ?outcome, "Could not renew legacy installation claim"),
+                    }
+                }
             }
+        };
+        // Record only this attempt's result. The original error is still the
+        // caller's result when the status write also fails.
+        let stored = self
+            .finish_legacy_claim(id, &attempt, &log, result.as_ref().err())
             .await;
-            if let Err(status_error) = status_result {
-                warn!(pack_ref, runtime_ref, %status_error, "Failed to record environment installation error");
+        if let Err(error) = result {
+            if let Err(status_error) = stored {
+                warn!(id, %status_error, "Failed to record environment installation error");
             }
             return Err(error);
         }
+        stored
+    }
 
-        let env = sqlx::query(
-            "UPDATE pack_environment SET status = 'ready', installed_at = NOW(), last_verified = NOW(),
-             install_log = $2 WHERE id = $1
+    async fn renew_legacy_claim(&self, id: i64, attempt: &str) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE pack_environment
+             SET claim_expires_at = clock_timestamp() + ($3 * INTERVAL '1 second')
+             WHERE id = $1 AND status = 'installing' AND claimed_by_worker IS NULL
+               AND metadata->>'legacy_install_attempt' = $2 AND claim_expires_at > clock_timestamp()",
+        )
+        .bind(id)
+        .bind(attempt)
+        .bind(LEGACY_INSTALL_LEASE_SECS)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() != 0)
+    }
+
+    async fn finish_legacy_claim(
+        &self,
+        id: i64,
+        attempt: &str,
+        install_log: &str,
+        install_error: Option<&Error>,
+    ) -> Result<PackEnvironment> {
+        let row = sqlx::query(
+            "UPDATE pack_environment
+             SET status = CASE WHEN $4::text IS NULL THEN 'ready'::pack_environment_status_enum
+                               ELSE 'failed'::pack_environment_status_enum END,
+                 installed_at = CASE WHEN $4 IS NULL THEN NOW() ELSE installed_at END,
+                 last_verified = CASE WHEN $4 IS NULL THEN NOW() ELSE last_verified END,
+                 install_log = $3, install_error = $4,
+                 claim_expires_at = NULL, metadata = metadata - 'legacy_install_attempt'
+             WHERE id = $1 AND status = 'installing' AND claimed_by_worker IS NULL
+               AND metadata->>'legacy_install_attempt' = $2 AND claim_expires_at > clock_timestamp()
              RETURNING id, pack, pack_ref, runtime, runtime_ref, env_path, status,
                        installed_at, last_verified, install_log, install_error, metadata",
         )
-        .bind(pack_env.id)
+        .bind(id)
+        .bind(attempt)
         .bind(install_log)
-        .fetch_one(&mut *tx)
-        .await?;
-        let env = Self::pack_environment_from_row(&env)?;
-        tx.commit().await?;
-        Ok(env)
+        .bind(install_error.map(ToString::to_string))
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| {
+            Error::validation("Legacy installation no longer owns the environment record")
+        })?;
+        Self::pack_environment_from_row(&row)
     }
 
     async fn lock_legacy_environment(
@@ -399,6 +483,7 @@ impl PackEnvironmentManager {
         if active_claim {
             return Err(Error::validation("An installer still owns the environment"));
         }
+        let _filesystem_lock = lock_legacy_install(&self.base_path, &pack.r#ref, false)?;
         if !env.env_path.is_empty() {
             let path = Path::new(&env.env_path);
             match self.validate_legacy_destination(&pack.r#ref, path) {
@@ -569,13 +654,14 @@ impl PackEnvironmentManager {
         Ok(())
     }
 
-    async fn upsert_environment_record(
+    async fn claim_legacy_environment(
         tx: &mut Transaction<'_, Postgres>,
         pack_id: i64,
         pack_ref: &str,
         runtime_id: i64,
         runtime_ref: &str,
         env_path: &Path,
+        attempt: &str,
     ) -> Result<PackEnvironment> {
         let env_path_str = env_path.to_string_lossy().to_string();
 
@@ -583,15 +669,19 @@ impl PackEnvironmentManager {
             r#"
             INSERT INTO pack_environment (
                 pack, pack_ref, runtime, runtime_ref, runtime_version, runtime_version_text,
-                env_path, status
+                env_path, status, claim_expires_at, metadata
             )
-            VALUES ($1, $2, $3, $4, NULL, NULL, $5, 'pending')
+            VALUES ($1, $2, $3, $4, NULL, NULL, $5, 'installing',
+                    clock_timestamp() + ($7 * INTERVAL '1 second'),
+                    jsonb_build_object('legacy_install_attempt', $6::text))
             ON CONFLICT (env_key)
             DO UPDATE SET
                 env_path = EXCLUDED.env_path,
-                status = 'pending',
+                status = 'installing',
+                manifest_checksum = NULL,
                 claimed_by_worker = NULL,
-                claim_expires_at = NULL,
+                claim_expires_at = EXCLUDED.claim_expires_at,
+                metadata = COALESCE(pack_environment.metadata, '{}'::jsonb) || EXCLUDED.metadata,
                 install_log = NULL,
                 install_error = NULL,
                 updated = NOW()
@@ -606,6 +696,8 @@ impl PackEnvironmentManager {
         .bind(runtime_id)
         .bind(runtime_ref)
         .bind(&env_path_str)
+        .bind(attempt)
+        .bind(LEGACY_INSTALL_LEASE_SECS)
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| Error::validation("An installer still owns the environment"))?;
@@ -629,7 +721,9 @@ impl PackEnvironmentManager {
             VALUES ($1, $2, $3, $4, NULL, NULL, '', 'ready', NOW())
             ON CONFLICT (env_key)
             DO UPDATE SET env_path = '', status = 'ready', claimed_by_worker = NULL,
+                manifest_checksum = NULL,
                 claim_expires_at = NULL, install_error = NULL, install_log = NULL,
+                metadata = metadata - 'legacy_install_attempt',
                 installed_at = NOW(), updated = NOW()
             WHERE NOT COALESCE(pack_environment.status = 'installing'
                 AND pack_environment.claim_expires_at > clock_timestamp(), FALSE)
@@ -648,7 +742,7 @@ impl PackEnvironmentManager {
         Self::pack_environment_from_row(&row)
     }
 
-    async fn install_environment(
+    fn install_environment(
         &self,
         pack_env: &PackEnvironment,
         runtime: &Runtime,
@@ -702,10 +796,7 @@ impl PackEnvironmentManager {
                 }
             }
 
-            match self
-                .execute_installer_action(&action, pack_path, env_path)
-                .await
-            {
+            match self.execute_installer_action(&action, pack_path, env_path) {
                 Ok(output) => {
                     install_log.push_str(&format!("\n=== {} ===\n", action.name));
                     install_log.push_str(&output);
@@ -881,7 +972,7 @@ impl PackEnvironmentManager {
         Ok(result)
     }
 
-    async fn execute_installer_action(
+    fn execute_installer_action(
         &self,
         action: &InstallerAction,
         pack_path: &Path,
@@ -1067,8 +1158,22 @@ impl PackEnvironmentManager {
                 runtime_ref = EXCLUDED.runtime_ref,
                 runtime_version = EXCLUDED.runtime_version,
                 runtime_version_text = EXCLUDED.runtime_version_text,
-                env_path = EXCLUDED.env_path,
-                manifest_checksum = EXCLUDED.manifest_checksum,
+                env_path = CASE
+                    WHEN pack_environment.status = 'installing'
+                        AND pack_environment.claimed_by_worker IS NULL
+                        AND pack_environment.claim_expires_at > clock_timestamp()
+                        AND pack_environment.metadata ? 'legacy_install_attempt'
+                    THEN pack_environment.env_path
+                    ELSE EXCLUDED.env_path
+                END,
+                manifest_checksum = CASE
+                    WHEN pack_environment.status = 'installing'
+                        AND pack_environment.claimed_by_worker IS NULL
+                        AND pack_environment.claim_expires_at > clock_timestamp()
+                        AND pack_environment.metadata ? 'legacy_install_attempt'
+                    THEN pack_environment.manifest_checksum
+                    ELSE EXCLUDED.manifest_checksum
+                END,
                 status = CASE
                     WHEN pack_environment.env_path IS DISTINCT FROM EXCLUDED.env_path
                         OR pack_environment.manifest_checksum IS DISTINCT FROM EXCLUDED.manifest_checksum
@@ -1167,6 +1272,7 @@ impl PackEnvironmentManager {
                 claimed_by_worker = $2,
                 claim_expires_at = NOW() + ($3 * INTERVAL '1 second'),
                 install_error = NULL,
+                metadata = metadata - 'legacy_install_attempt',
                 updated = NOW()
             WHERE env_key = $1
               AND (
@@ -1279,7 +1385,7 @@ impl PackEnvironmentManager {
                 claimed_by_worker = NULL,
                 claim_expires_at = NULL,
                 updated = NOW()
-            WHERE env_key = $1
+            WHERE env_key = $1 AND status = 'ready'
             "#,
         )
         .bind(env_key)
@@ -1519,7 +1625,6 @@ printf '%s' "$name"
         };
         let output = manager
             .execute_installer_action(&action, &pack, &environment)
-            .await
             .unwrap();
         assert!(output.contains("checked workspace"));
 
@@ -1527,7 +1632,6 @@ printf '%s' "$name"
         action.env.insert("PATH".into(), pack.display().to_string());
         let output = manager
             .execute_installer_action(&action, &pack, &environment)
-            .await
             .unwrap();
         assert!(output.contains("checked workspace"));
 
@@ -1539,7 +1643,6 @@ printf '%s' "$name"
             .insert("PATH".into(), outside.display().to_string());
         assert!(manager
             .execute_installer_action(&action, &pack, &environment)
-            .await
             .is_err());
     }
 

@@ -58,17 +58,25 @@ struct PendingEnvironment<'a> {
     root: &'a Path,
     path: &'a Path,
     fence: Option<PathBuf>,
+    remove_path: bool,
     settled: bool,
     cleanup_receipt: Option<process_executor::SetupProcessCompletion>,
 }
 
-fn setup_fence(path: &Path) -> PathBuf {
-    let digest = sha256_bytes(path.file_name().unwrap_or_default().as_encoded_bytes());
-    path.with_file_name(format!(".setup-{digest}.pending"))
+fn setup_fence(root: &Path, path: &Path) -> RuntimeResult<PathBuf> {
+    let root = std::path::absolute(root)?;
+    let path = std::path::absolute(path)?;
+    let relative = path
+        .strip_prefix(&root)
+        .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
+    let digest = sha256_bytes(relative.as_os_str().as_encoded_bytes());
+    // Pack removal can rename its namespace, but this reservation stays at the
+    // runtime root and keeps the same destination unavailable to a reinstall.
+    Ok(root.join(".legacy-setup").join(format!("{digest}.pending")))
 }
 
-fn reject_pending_setup(path: &Path) -> RuntimeResult<()> {
-    match setup_fence(path).symlink_metadata() {
+fn reject_pending_setup(root: &Path, path: &Path) -> RuntimeResult<()> {
+    match setup_fence(root, path)?.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
         Ok(_) => Err(RuntimeError::SetupError(format!(
@@ -93,6 +101,7 @@ impl PendingEnvironment<'_> {
         let root = self.root.to_path_buf();
         let path = self.path.to_path_buf();
         let fence = self.fence.take();
+        let remove_path = self.remove_path;
         let receipt = self.cleanup_receipt.take();
         process_executor::spawn_runtime_task(async move {
             if let Some(receipt) = receipt {
@@ -102,7 +111,9 @@ impl PendingEnvironment<'_> {
                 }
             }
             let result = tokio::task::spawn_blocking(move || -> attune_common::Result<()> {
-                remove_environment_directory(&root, &path)?;
+                if remove_path {
+                    remove_environment_directory(&root, &path)?;
+                }
                 if let Some(fence) = fence {
                     remove_environment_setup_fence(&root, &fence)?;
                 }
@@ -538,7 +549,7 @@ impl ProcessRuntime {
             && !content_addressed
             && !self.child_environment.uses_workload_sandbox()
         {
-            let fence = setup_fence(env_dir);
+            let fence = setup_fence(&self.runtime_envs_dir, env_dir)?;
             validate_environment_path(&self.runtime_envs_dir, &fence)
                 .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
             if let Some(parent) = fence.parent() {
@@ -550,11 +561,12 @@ impl ProcessRuntime {
                 root: &self.runtime_envs_dir,
                 path: env_dir,
                 fence: Some(fence),
+                remove_path: false,
                 settled: false,
                 cleanup_receipt: None,
             };
             if let Err(error) = self
-                .setup_pack_environment_in_place(pack_dir, env_dir, &mut pending.cleanup_receipt)
+                .setup_pack_environment_in_place(pack_dir, env_dir, &mut pending)
                 .await
             {
                 let _ = pending.start_cleanup().await;
@@ -587,16 +599,13 @@ impl ProcessRuntime {
             root: &self.runtime_envs_dir,
             path: &temporary,
             fence: None,
+            remove_path: true,
             settled: false,
             cleanup_receipt: None,
         };
         let result = async {
-            self.setup_pack_environment_in_place(
-                pack_dir,
-                &temporary,
-                &mut pending.cleanup_receipt,
-            )
-            .await?;
+            self.setup_pack_environment_in_place(pack_dir, &temporary, &mut pending)
+                .await?;
             if let Some(environment) = self.config.environment.as_ref() {
                 if let Some(interpreter_template) = environment.interpreter_path.as_ref() {
                     let mut vars = HashMap::new();
@@ -644,7 +653,7 @@ impl ProcessRuntime {
         &self,
         pack_dir: &Path,
         env_dir: &Path,
-        cleanup_receipt: &mut Option<process_executor::SetupProcessCompletion>,
+        pending: &mut PendingEnvironment<'_>,
     ) -> RuntimeResult<()> {
         let env_cfg = match &self.config.environment {
             Some(cfg) if cfg.env_type != "none" => cfg,
@@ -666,11 +675,22 @@ impl ProcessRuntime {
         }
 
         if !env_dir.exists() {
-            self.create_environment(env_cfg, pack_dir, env_dir, &vars, cleanup_receipt)
-                .await?;
+            pending.remove_path = true;
+            self.create_environment(
+                env_cfg,
+                pack_dir,
+                env_dir,
+                &vars,
+                &mut pending.cleanup_receipt,
+            )
+            .await?;
         }
-        self.install_dependencies_with_receipt(pack_dir, env_dir, Some(cleanup_receipt))
-            .await
+        self.install_dependencies_with_receipt(
+            pack_dir,
+            env_dir,
+            Some(&mut pending.cleanup_receipt),
+        )
+        .await
     }
 
     /// Check whether an existing environment directory has a broken or missing
@@ -1109,7 +1129,7 @@ impl ProcessRuntime {
         validate_environment_path(&self.runtime_envs_dir, env_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
 
-        reject_pending_setup(env_dir)?;
+        reject_pending_setup(&self.runtime_envs_dir, env_dir)?;
 
         let setup_runtime = ProcessRuntime::new(
             self.runtime_name.clone(),
@@ -1243,7 +1263,7 @@ impl ProcessRuntime {
         .await?;
         validate_environment_path(&self.runtime_envs_dir, &env_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-        reject_pending_setup(&env_dir)?;
+        reject_pending_setup(&self.runtime_envs_dir, &env_dir)?;
         if let Some(key) = cache_key.as_ref().filter(|key| key.is_ready(&env_dir)) {
             key.write_pack_ref_marker(&env_dir, pack_ref)
                 .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
@@ -2626,7 +2646,8 @@ mod tests {
             runtime_root.clone(),
         );
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let fence = setup_fence(&path);
+        let fence = setup_fence(&runtime_root, &path).unwrap();
+        std::fs::create_dir_all(fence.parent().unwrap()).unwrap();
         create_environment_setup_fence(&runtime_root, &fence).unwrap();
         let (stopped, receipt) = tokio::sync::oneshot::channel();
         let tracker = tokio_util::task::TaskTracker::new();
@@ -2635,6 +2656,7 @@ mod tests {
                 root: &runtime_root,
                 path: &path,
                 fence: Some(fence.clone()),
+                remove_path: true,
                 settled: false,
                 cleanup_receipt: Some(receipt),
             });
@@ -2646,6 +2668,18 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("partial"), b"unconfirmed setup").unwrap();
         assert!(retry().await.is_err());
+        let mut removal = attune_common::runtime_cache::stage_pack_runtime_environment_removal(
+            &runtime_root,
+            "pack",
+            &[],
+        )
+        .unwrap();
+        removal.finalize_after_commit().unwrap();
+        assert!(!path.exists());
+        assert!(
+            retry().await.is_err(),
+            "pack removal must not release the setup reservation"
+        );
         stopped.send(true).unwrap();
         tracker.close();
         tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
@@ -2654,6 +2688,37 @@ mod tests {
         assert!(!path.exists());
         retry().await.unwrap();
         assert!(path.join("bin/sh").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_legacy_dependency_update_preserves_an_existing_environment() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(pack.join("requirements.txt"), b"fixture").unwrap();
+        let runtime_root = root.path().join("envs");
+        let destination = runtime_root.join("pack/shell");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::copy("/bin/sh", destination.join("bin/sh")).unwrap();
+        let mut config = make_atomic_test_config("exit 9");
+        config.dependencies = Some(attune_common::models::runtime::DependencyConfig {
+            manifest_file: "requirements.txt".into(),
+            install_command: vec!["/bin/sh".into(), "-c".into(), "exit 17".into()],
+        });
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config,
+            root.path().into(),
+            runtime_root.clone(),
+        );
+
+        assert!(runtime
+            .setup_pack_environment(&pack, &destination)
+            .await
+            .is_err());
+        assert!(destination.join("bin/sh").is_file());
+        assert!(reject_pending_setup(&runtime_root, &destination).is_ok());
     }
 
     #[cfg(unix)]

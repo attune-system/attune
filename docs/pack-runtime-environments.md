@@ -141,8 +141,12 @@ The installer's `cwd` remains independently configurable.
 
 Changing `runtime_envs_dir` rebuilds obsolete legacy environments under the new
 root. Removing their records leaves the old directories for operator cleanup.
-In-place worker setup leaves a `.setup-*.pending` file while the directory is
-unavailable for reuse. The worker clears it after successful setup or confirmed
+Legacy installer actions run outside their database claim transaction. Their
+per-pack filesystem lock remains held until the install and status update
+finish, so a retry or pack removal cannot take over a live installer.
+In-place worker setup reserves the destination with a file in
+`runtime_envs_dir/.legacy-setup/` while the directory is unavailable for reuse.
+Pack removal leaves this reservation in place until cleanup has finished. The worker clears it after successful setup or confirmed
 shutdown and cleanup. If a worker stops before it can confirm cleanup, stop the
 setup processes and remove the incomplete directory before removing its fence.
 
