@@ -3,7 +3,10 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     process::Stdio,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -128,11 +131,18 @@ async fn run_with_database(
     let renewal = tokio::spawn(renew_session(api.clone(), sessions, stop.clone()));
     let database = database
         .map(|database| tokio::spawn(database.run(api.clone(), session.clone(), stop.clone())));
-    let result = reconcile(&api, &session, local, &stop).await;
+    let unconfirmed_teardown = Arc::new(AtomicBool::new(false));
+    let result = reconcile(&api, &session, local, &stop, &unconfirmed_teardown).await;
     stop.cancel();
     renewal.await?;
     if let Some(database) = database {
         database.await?;
+    }
+    if unconfirmed_teardown.load(Ordering::Acquire) {
+        // Withdrawal would revoke the session immediately and allow takeover
+        // even though a child group could still be running.
+        result?;
+        return Err(anyhow!("Sensor manager shutdown has unconfirmed teardown"));
     }
     let current = session.borrow().clone();
     if let Err(error) = api.withdraw(&current).await {
@@ -179,6 +189,7 @@ async fn reconcile(
     session: &Session,
     local: Arc<SensorManagerConfig>,
     stop: &CancellationToken,
+    unconfirmed_teardown: &Arc<AtomicBool>,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
     let mut running = HashSet::new();
@@ -190,6 +201,7 @@ async fn reconcile(
         session,
         &local,
         stop,
+        unconfirmed_teardown,
         &mut tasks,
         &mut running,
         &mut failures,
@@ -209,6 +221,7 @@ async fn reconcile_loop(
     session: &Session,
     local: &Arc<SensorManagerConfig>,
     stop: &CancellationToken,
+    unconfirmed_teardown: &Arc<AtomicBool>,
     tasks: &mut JoinSet<(Id, bool)>,
     running: &mut HashSet<Id>,
     failures: &mut HashMap<Id, (i32, tokio::time::Instant)>,
@@ -275,8 +288,9 @@ async fn reconcile_loop(
                         let session = session.clone();
                         let local = local.clone();
                         let stop = stop.child_token();
+                        let unconfirmed_teardown = unconfirmed_teardown.clone();
                         tasks.spawn(async move {
-                            let failed = match run_generation(&api, &session, &local, sensor, stop).await {
+                            let failed = match run_generation(&api, &session, &local, sensor, stop, &unconfirmed_teardown).await {
                                 Ok(()) => false,
                                 Err(error) => {
                                     warn!(sensor, %error, "Managed sensor generation failed");
@@ -298,6 +312,7 @@ async fn run_generation(
     local: &SensorManagerConfig,
     sensor: Id,
     stop: CancellationToken,
+    unconfirmed_teardown: &AtomicBool,
 ) -> Result<()> {
     let request = Uuid::new_v4();
     let current = session.borrow().clone();
@@ -310,7 +325,6 @@ async fn run_generation(
     }?;
     let fence = launch.fence;
     let child_stop = stop.child_token();
-    let process = launch_sensor(api, session, local, launch, &child_stop);
     let lease = async {
         let mut end = Utc::now() + chrono::Duration::seconds(25);
         loop {
@@ -328,14 +342,31 @@ async fn run_generation(
             }
         }
     };
-    tokio::pin!(process, lease);
-    let result = tokio::select! {
-        result = &mut process => result,
-        _ = &mut lease => {
-            child_stop.cancel();
-            process.await
+    let mut teardown_confirmed = true;
+    let result = {
+        let process = launch_sensor(
+            api,
+            session,
+            local,
+            launch,
+            &child_stop,
+            &mut teardown_confirmed,
+        );
+        tokio::pin!(process, lease);
+        tokio::select! {
+            result = &mut process => result,
+            _ = &mut lease => {
+                child_stop.cancel();
+                process.await
+            }
         }
     };
+    if !teardown_confirmed {
+        unconfirmed_teardown.store(true, Ordering::Release);
+        // Both terminal reports release the workload. Retain the lease until
+        // expiry if the former child or its process group could still run.
+        return result.and(Err(anyhow!("Managed sensor teardown remains unconfirmed")));
+    }
     let report = if result.is_ok() {
         SensorProcessReport::Stopped
     } else {
@@ -373,6 +404,7 @@ async fn launch_sensor(
     local: &SensorManagerConfig,
     launch: SensorLaunch,
     stop: &CancellationToken,
+    teardown_confirmed: &mut bool,
 ) -> Result<()> {
     let executable = launch.executable;
     let sensor = executable.sensor;
@@ -471,7 +503,7 @@ async fn launch_sensor(
             let dir = cache.path(&local.runtimes);
             tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
-                result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &local.runtimes, &dir, &cache) => result?,
+                result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &local.runtimes, &dir, &cache, None) => result?,
             };
             attune_common::runtime_paths::validate_environment_path(&local.runtimes, &dir)?;
             if cache.is_ready(&dir) {
@@ -517,7 +549,9 @@ async fn launch_sensor(
         }
         let mut child = command.kill_on_drop(true).stdin(Stdio::piped())
             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let _group = StartupProcessGuard::new(child.id());
+        *teardown_confirmed = false;
+        let leader = child.id();
+        let mut group = StartupProcessGuard::new(leader);
         let mut output = JoinSet::new();
         let writer = |channel| crate::sensor_log::RotatingLogWriter::new_managed(
             api.clone(), session.clone(), &launch.token, launch.fence, channel,
@@ -550,11 +584,13 @@ async fn launch_sensor(
         } else {
             result
         };
-        if child.id().is_some() {
-            if let Err(error) = terminate_sensor_child(&mut child, &sensor.r#ref).await {
-                warn!(%error, sensor = sensor.id, "Failed to reap managed sensor");
-            }
-        }
+        terminate_sensor_child(&mut child, &sensor.r#ref)
+            .await
+            .context("Failed to reap managed sensor")?;
+        #[cfg(unix)]
+        attune_common::runtime_lifecycle::stop_owned_process_group(leader).await?;
+        *teardown_confirmed = true;
+        group.disarm();
         let joined = async {
             while let Some(result) = output.join_next().await {
                 if let Err(error) = result? {
@@ -568,8 +604,10 @@ async fn launch_sensor(
         }
         result
     }.await;
-    if let Some(target) = target {
-        target.cleanup().await?;
+    if *teardown_confirmed {
+        if let Some(target) = target {
+            target.cleanup().await?;
+        }
     }
     result
 }

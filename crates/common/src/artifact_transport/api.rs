@@ -253,6 +253,10 @@ impl ApiTransport {
     }
 
     fn file_url(&self, file_path: &str) -> Result<String> {
+        self.file_route_url("internal/files", file_path)
+    }
+
+    fn file_route_url(&self, route: &str, file_path: &str) -> Result<String> {
         let file_path = ValidatedRelativePath::new(file_path)?;
         // Percent-encode each path segment individually
         use url::form_urlencoded;
@@ -262,20 +266,15 @@ impl ApiTransport {
             .map(|segment| form_urlencoded::byte_serialize(segment.as_bytes()).collect::<String>())
             .collect::<Vec<_>>()
             .join("/");
-        Ok(format!(
-            "{}/api/v1/internal/files/{}",
-            self.base_url, encoded_path
-        ))
+        Ok(format!("{}/api/v1/{route}/{}", self.base_url, encoded_path))
     }
 
     fn completion_url(&self, file_path: &str) -> Result<String> {
-        let file_url = self.file_url(file_path)?;
-        Ok(file_url.replacen("/internal/files/", "/internal/artifacts/complete/", 1))
+        self.file_route_url("internal/artifacts/complete", file_path)
     }
 
     fn direct_upload_url(&self, file_path: &str) -> Result<String> {
-        let file_url = self.file_url(file_path)?;
-        Ok(file_url.replacen("/internal/files/", "/internal/artifacts/direct-upload/", 1))
+        self.file_route_url("internal/artifacts/direct-upload", file_path)
     }
 
     fn direct_upload_completion_url(&self, grant_token: uuid::Uuid) -> String {
@@ -458,11 +457,7 @@ impl ApiTransport {
         file_path: &str,
         mut deadline: tokio::time::Instant,
     ) -> Result<()> {
-        let url = self.file_url(file_path)?.replacen(
-            "/internal/files/",
-            "/internal/artifacts/renew-staged/",
-            1,
-        );
+        let url = self.file_route_url("internal/artifacts/renew-staged", file_path)?;
         let mut delay = STAGED_UPLOAD_RENEW_INTERVAL;
         loop {
             tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
@@ -1781,6 +1776,37 @@ mod tests {
             transport.completion_url("logs/final.log").unwrap(),
             format!("{base_url}/api/v1/internal/artifacts/complete/logs/final.log")
         );
+    }
+
+    #[test]
+    fn file_routes_preserve_the_entire_api_base_path() {
+        for base in [
+            "https://api.example",
+            "https://api.example/internal/files/gateway",
+        ] {
+            let transport = ApiTransport::new(base, "fixture", "/artifacts").unwrap();
+            let file = "nested/fixture#1.txt";
+            for (route, url) in [
+                ("internal/files", transport.file_url(file)),
+                (
+                    "internal/artifacts/complete",
+                    transport.completion_url(file),
+                ),
+                (
+                    "internal/artifacts/direct-upload",
+                    transport.direct_upload_url(file),
+                ),
+                (
+                    "internal/artifacts/renew-staged",
+                    transport.file_route_url("internal/artifacts/renew-staged", file),
+                ),
+            ] {
+                assert_eq!(
+                    url.unwrap(),
+                    format!("{base}/api/v1/{route}/nested/fixture%231.txt")
+                );
+            }
+        }
     }
 
     #[test]

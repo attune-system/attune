@@ -59,6 +59,7 @@ pub struct MarkSensorProcessFailedInput {
     pub stderr_excerpt: Option<String>,
     pub active_rule_count: i32,
     pub next_restart_at: Option<DateTime<Utc>>,
+    pub workload_fence: Option<crate::models::SensorWorkloadFence>,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +236,7 @@ impl SensorProcessRepository {
                  next_restart_at = $7,
                  updated = NOW()
              WHERE sensor = $8 AND worker = $9
+               AND ($10::jsonb IS NULL OR meta->'workload_fence' = $10)
              RETURNING {SELECT_COLUMNS}"
         ))
         .bind(input.status)
@@ -246,6 +248,7 @@ impl SensorProcessRepository {
         .bind(input.next_restart_at)
         .bind(input.sensor)
         .bind(input.worker)
+        .bind(input.workload_fence.map(sqlx::types::Json))
         .fetch_optional(executor)
         .await?;
 

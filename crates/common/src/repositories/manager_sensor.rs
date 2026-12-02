@@ -337,6 +337,7 @@ impl ManagerSensorRepository {
                     stderr_excerpt: None,
                     active_rule_count,
                     next_restart_at: None,
+                    workload_fence: None,
                 },
             )
             .await?

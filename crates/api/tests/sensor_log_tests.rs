@@ -533,7 +533,17 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
 #[tokio::test]
 async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Result<()> {
     let fixture = sensor_log_fixture().await?;
-    let outcome = AssertUnwindSafe(sensor_metadata_case(&fixture))
+    let outcome = AssertUnwindSafe(sensor_metadata_case(&fixture, false))
+        .catch_unwind()
+        .await;
+    finish_sensor_fixture(fixture.ctx, outcome).await
+}
+
+#[tokio::test]
+async fn releasing_a_live_sensor_workload_revokes_both_artifact_metadata_routes(
+) -> helpers::Result<()> {
+    let fixture = sensor_log_fixture().await?;
+    let outcome = AssertUnwindSafe(sensor_metadata_case(&fixture, true))
         .catch_unwind()
         .await;
     finish_sensor_fixture(fixture.ctx, outcome).await
@@ -646,7 +656,10 @@ async fn sensor_allocation_commit_case(fixture: &SensorLogFixture) -> helpers::R
     Ok(())
 }
 
-async fn sensor_metadata_case(fixture: &SensorLogFixture) -> helpers::Result<()> {
+async fn sensor_metadata_case(
+    fixture: &SensorLogFixture,
+    release_live: bool,
+) -> helpers::Result<()> {
     use attune_common::auth::jwt::{
         generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
     };
@@ -708,6 +721,18 @@ async fn sensor_metadata_case(fixture: &SensorLogFixture) -> helpers::Result<()>
         assert!(body["data"]["size_bytes"].is_null());
     }
     let fence = workload.fence();
+    if release_live {
+        assert!(SensorWorkloadRepository::release(&ctx.pool, fence).await?);
+        assert_eq!(
+            by_id().await.err().unwrap().status_code(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            by_ref().await.err().unwrap().status_code(),
+            StatusCode::NOT_FOUND
+        );
+        return Ok(());
+    }
     let mut barrier = ctx.pool.begin().await?;
     let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *barrier)
@@ -776,15 +801,6 @@ async fn sensor_metadata_case(fixture: &SensorLogFixture) -> helpers::Result<()>
         StatusCode::NOT_FOUND
     );
 
-    assert!(SensorWorkloadRepository::release(&ctx.pool, fence).await?);
-    assert_eq!(
-        by_id().await.err().unwrap().status_code(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        by_ref().await.err().unwrap().status_code(),
-        StatusCode::NOT_FOUND
-    );
     Ok(())
 }
 
@@ -1059,11 +1075,24 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     let single_connection = attune_common::db::Database::new(&pool_config).await?;
     let mut cleanup_state = (*ctx.state).clone();
     cleanup_state.db = single_connection.pool().clone();
+    let mut remote_replica = cleanup_state.clone();
+    let missing = std::path::Path::new(&ctx.state.config.artifacts_dir).join("unmounted-root");
+    std::sync::Arc::make_mut(&mut remote_replica.config).artifacts_dir =
+        missing.to_string_lossy().into_owned();
+    let remote_app = attune_api::server::Server::new(std::sync::Arc::new(remote_replica)).router();
+    let response = remote_app.oneshot(complete()?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["x-attune-size"]
+            .to_str()?
+            .parse::<usize>()?,
+        bytes.len()
+    );
     let cleanup_app = attune_api::server::Server::new(std::sync::Arc::new(cleanup_state)).router();
     tokio::fs::create_dir(&residual).await?;
     assert_eq!(
         cleanup_app.clone().oneshot(complete()?).await?.status(),
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::OK
     );
     let still_ready = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
         .await?

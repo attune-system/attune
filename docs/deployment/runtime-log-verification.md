@@ -47,6 +47,10 @@ failures with backoff under its current lease. On service shutdown, the manager
 stops children before draining their files within a shared deadline. Individual
 sensor drains are limited to 30 seconds. After disablement, publication also
 requires time remaining on the existing lease.
+After confirming process teardown, the manager gives stdout and stderr up to
+five seconds within the drain window to reach EOF, flush, and seal. It retains
+the workload through that attempt. A timeout aborts the log tasks and reports
+incomplete shutdown.
 An unexpected-exit batch shares a 30-second drain budget. The stderr excerpt
 can use up to five seconds within that same window while the workload is
 still held. The fenced release has a separate five-second bound.

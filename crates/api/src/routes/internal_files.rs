@@ -689,10 +689,17 @@ async fn complete_file(
             .ensure_fresh_on(&mut tx)
             .await
             .map_err(map_api_error)?;
-        VolumeTransport::new(&state.config.artifacts_dir)
+        let cleanup = VolumeTransport::new(&state.config.artifacts_dir)
             .delete_file(&file_path)
-            .await
-            .map_err(map_transport_error)?;
+            .await;
+        if let Err(error) = cleanup {
+            if !staged {
+                return Err(map_transport_error(error));
+            }
+            // The staged body was committed to object storage. This replica's
+            // local staging directory can be absent or independently retired.
+            warn!(artifact_version = version.id, %error, "Could not clean up API staging file");
+        }
         effect.commit(tx).await.map_err(map_api_error)?;
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1286,6 +1293,9 @@ async fn complete_artifact_upload(
     }
 
     let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
+    attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::lock_capture(&mut transaction)
+        .await
+        .map_err(map_transport_error)?;
     let effect = authorize_version_mutation(state, &mut transaction, user, &version).await?;
     check_delivery_bounds(
         &mut transaction,
@@ -1342,6 +1352,30 @@ async fn complete_artifact_upload(
         return Err((
             StatusCode::CONFLICT,
             "Artifact body changed before upload completion".to_string(),
+        ));
+    }
+    // The original provider lookup precedes the database locks. Reclamation
+    // may have removed those bytes while a retry reissued the same grant.
+    // Confirm the exact provider version within the reclamation fence, with
+    // bounded I/O while the transaction owns the version and grant rows.
+    let current = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state
+            .blob_store
+            .head_version(&key, &stored.provider_version),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Upload confirmation timed out".into(),
+        )
+    })?
+    .map_err(map_blob_error)?;
+    if current.as_ref() != Some(&stored) {
+        return Err((
+            StatusCode::CONFLICT,
+            "Uploaded object version is unavailable".into(),
         ));
     }
     ObjectMaintenanceRepository::record_uploaded(
@@ -5827,6 +5861,7 @@ mod tests {
         inner: FilesystemBlobStore,
         pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         https: std::sync::atomic::AtomicBool,
+        missing_pinned_version: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Debug for DirectUploadTestStore {
@@ -5914,6 +5949,12 @@ mod tests {
             key: &ObjectKey,
             version: &ProviderVersion,
         ) -> Result<Option<StoredObject>, BlobStoreError> {
+            if self
+                .missing_pinned_version
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(None);
+            }
             self.inner.head_version(key, version).await
         }
 
@@ -6476,6 +6517,7 @@ mod tests {
         };
         let store = Arc::new(DirectUploadTestStore {
             pause: None,
+            missing_pinned_version: std::sync::atomic::AtomicBool::new(false),
             https: std::sync::atomic::AtomicBool::new(false),
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
         });
@@ -6613,6 +6655,24 @@ mod tests {
             .put(&key, body_from_bytes(content.clone().into()), digest)
             .await
             .expect("provider upload");
+        store
+            .missing_pinned_version
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_status_error(
+            complete_artifact_upload(&state, &worker, grant_token, None).await,
+            StatusCode::CONFLICT,
+        );
+        assert_eq!(
+            ArtifactVersionRepository::find_by_id(&state.db, version.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .body_state,
+            Some(ArtifactBodyState::Pending),
+        );
+        store
+            .missing_pinned_version
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
         let response = complete_direct_artifact_upload(
             State(state.clone()),
@@ -7162,6 +7222,7 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let store = Arc::new(DirectUploadTestStore {
+            missing_pinned_version: std::sync::atomic::AtomicBool::new(false),
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
             pause: Some((entered.clone(), release.clone())),
             https: std::sync::atomic::AtomicBool::new(true),
