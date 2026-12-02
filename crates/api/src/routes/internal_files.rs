@@ -1677,7 +1677,7 @@ async fn authorize_direct_log_segment_upload(
             .map_err(map_repository_error)?
             {
                 return Err(log_settlement_expired());
-            } else if grant.expires_at <= now {
+            } else if grant.expires_at <= chrono::Utc::now() {
                 return Ok(Json(DirectUploadResponse::ProxyRequired));
             }
         }
@@ -1709,6 +1709,9 @@ async fn authorize_direct_log_segment_upload(
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
     effect.ensure_fresh().map_err(map_api_error)?;
+    if expires_at <= chrono::Utc::now() {
+        return Ok(Json(DirectUploadResponse::ProxyRequired));
+    }
     Ok(Json(DirectUploadResponse::Upload {
         grant_token,
         method: "PUT".to_string(),

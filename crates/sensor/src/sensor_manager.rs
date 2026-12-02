@@ -682,7 +682,6 @@ pub(crate) async fn terminate_sensor_child(
 pub(crate) struct SensorProcessGroup {
     leader: Option<u32>,
     confirmed: tokio::sync::OnceCell<()>,
-    pending_runtime: Mutex<Option<PendingSensorRuntimeCleanup>>,
 }
 
 struct PendingSensorRuntimeCleanup {
@@ -735,7 +734,6 @@ impl SensorProcessGroup {
         Self {
             leader,
             confirmed: tokio::sync::OnceCell::new(),
-            pending_runtime: Mutex::new(None),
         }
     }
 
@@ -900,7 +898,8 @@ struct SensorManagerInner {
     shutdown: Mutex<CancellationToken>,
     shutdown_handoffs: Mutex<ShutdownHandoffs>,
     stopped_sensor_cleanup: StoppedSensorCleanup,
-    unconfirmed_teardown: Mutex<HashMap<Id, Arc<SensorProcessGroup>>>,
+    unconfirmed_teardown: Mutex<HashMap<Id, PendingSensorTeardown>>,
+    manager_lifecycle: Mutex<()>,
     lifecycle_gate: RwLock<()>,
     lifecycle_locks: Mutex<HashMap<Id, Arc<Mutex<()>>>>,
     reconciliation_notify: Notify,
@@ -936,6 +935,11 @@ struct PendingSensorRestart {
     identity: Arc<SensorTokenRotation>,
     fence: attune_common::models::SensorWorkloadFence,
     cancelled: bool,
+}
+
+struct PendingSensorTeardown {
+    group: Arc<SensorProcessGroup>,
+    instance: Option<SensorInstance>,
 }
 
 enum SensorExitDisposition {
@@ -1031,6 +1035,7 @@ impl SensorManager {
                 shutdown_handoffs: Mutex::new(ShutdownHandoffs::default()),
                 stopped_sensor_cleanup: StoppedSensorCleanup::default(),
                 unconfirmed_teardown: Mutex::new(HashMap::new()),
+                manager_lifecycle: Mutex::new(()),
                 lifecycle_gate: RwLock::new(()),
                 lifecycle_locks: Mutex::new(HashMap::new()),
                 reconciliation_notify: Notify::new(),
@@ -1081,17 +1086,44 @@ impl SensorManager {
     pub async fn start(&self) -> Result<()> {
         info!("Starting sensor manager");
 
-        // Mark as running
-        *self.inner.shutdown.lock().await = CancellationToken::new();
-        self.inner.shutdown_handoffs.lock().await.cleanup = None;
-        self.inner.stopped_sensor_cleanup.tasks.reopen();
-        *self.inner.running.write().await = true;
+        let shutdown = {
+            let _manager = self.inner.manager_lifecycle.lock().await;
+            if *self.inner.running.read().await {
+                return Ok(());
+            }
+            // Quiesce prior producers before reusing the shared cleanup result.
+            let _lifecycle = self.inner.lifecycle_gate.write().await;
+            let cleanup = &self.inner.stopped_sensor_cleanup;
+            if !cleanup.tasks.is_empty() {
+                return Err(anyhow!("Previous sensor manager cleanup is still running"));
+            }
+            cleanup.failed.store(false, Ordering::Release);
+            cleanup.tasks.reopen();
+            let shutdown = CancellationToken::new();
+            *self.inner.shutdown.lock().await = shutdown.clone();
+            self.inner.shutdown_handoffs.lock().await.cleanup = None;
+            *self.inner.running.write().await = true;
+            shutdown
+        };
 
         // Load and start enabled sensors with rule or transport demand.
-        let sensors = self.load_enabled_sensors().await?;
+        let sensors = match self.load_enabled_sensors().await {
+            Ok(sensors) => sensors,
+            Err(error) => {
+                let _manager = self.inner.manager_lifecycle.lock().await;
+                if !shutdown.is_cancelled() {
+                    shutdown.cancel();
+                    *self.inner.running.write().await = false;
+                }
+                return Err(error);
+            }
+        };
         info!("Loaded {} enabled sensor(s)", sensors.len());
 
         for sensor in sensors {
+            if shutdown.is_cancelled() {
+                return Ok(());
+            }
             match self.sensor_should_run(&sensor).await {
                 Ok(true) => {
                     let count = self.sensor_active_rule_count(sensor.id).await.unwrap_or(0);
@@ -1099,7 +1131,10 @@ impl SensorManager {
                         "Starting sensor {} - has {} active rule(s) or transport demand",
                         sensor.r#ref, count
                     );
-                    if let Err(e) = self.start_sensor(sensor, true).await {
+                    if let Err(e) = self
+                        .start_sensor_in_lifecycle(sensor, true, &shutdown)
+                        .await
+                    {
                         error!("Failed to start sensor: {}", e);
                     }
                 }
@@ -1117,15 +1152,16 @@ impl SensorManager {
 
         // Start monitoring loop
         let manager = self.clone();
+        let monitor_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            manager.monitoring_loop().await;
+            manager.monitoring_loop(monitor_shutdown).await;
         });
 
         // Rule lifecycle messages are the fast path; this reconciliation loop
         // covers missed messages or deployments where the API publisher is down.
         let manager = self.clone();
         tokio::spawn(async move {
-            manager.lifecycle_reconciliation_loop().await;
+            manager.lifecycle_reconciliation_loop(shutdown).await;
         });
 
         info!("Sensor manager started");
@@ -1137,6 +1173,9 @@ impl SensorManager {
     pub async fn stop(&self, deadline: Instant) -> Result<()> {
         use futures::StreamExt;
 
+        let _manager = timeout_at(deadline, self.inner.manager_lifecycle.lock())
+            .await
+            .context("Sensor manager lifecycle transition timed out")?;
         info!("Stopping sensor manager");
         let release_reserve =
             (deadline.saturating_duration_since(Instant::now()) / 5).min(Duration::from_secs(5));
@@ -1165,7 +1204,7 @@ impl SensorManager {
                 Ok(Ok(())) => {
                     self.clear_confirmed_teardown(instance.sensor.id, &instance.process_group)
                         .await;
-                    return true;
+                    return None;
                 }
                 Ok(Err(error)) => error,
                 Err(_) => {
@@ -1179,24 +1218,46 @@ impl SensorManager {
                     anyhow!("Sensor stop reached its shutdown cutoff")
                 }
             };
-            self.retain_failed_stop(instance, &error).await;
-            false
+            Some(error)
         }));
         let (shutdown_guard, stopped) = tokio::join!(
             timeout_at(drain_deadline, self.inner.lifecycle_gate.write()),
             stop_children,
         );
-        let mut incomplete = shutdown_guard.is_err()
-            || stopped.contains(&false)
-            || !self.inner.unconfirmed_teardown.lock().await.is_empty();
+        let mut incomplete = shutdown_guard.is_err();
         if shutdown_guard.is_err() {
             warn!("Sensor lifecycle work reached its shutdown cutoff");
         }
-        let mut instances: Vec<_> = instances
-            .into_iter()
-            .zip(stopped)
-            .filter_map(|(instance, stopped)| stopped.then_some(instance))
-            .collect();
+        let mut confirmed = Vec::with_capacity(instances.len());
+        for (instance, error) in instances.into_iter().zip(stopped) {
+            if let Some(error) = error {
+                self.retain_failed_stop(instance, &error).await;
+            } else {
+                confirmed.push(instance);
+            }
+        }
+        let mut instances = confirmed;
+        if shutdown_guard.is_ok() {
+            let pending: Vec<_> = self
+                .inner
+                .unconfirmed_teardown
+                .lock()
+                .await
+                .keys()
+                .copied()
+                .collect();
+            for sensor_id in pending {
+                if let Ok(Ok(Some(mut instance))) = timeout_at(
+                    drain_deadline,
+                    self.take_confirmed_sensor_teardown(sensor_id),
+                )
+                .await
+                {
+                    instance.cleanup_runtime(&self.inner.stopped_sensor_cleanup);
+                    instances.push(instance);
+                }
+            }
+        }
         let pending_restarts: Vec<_> =
             std::mem::take(&mut *self.inner.pending_restarts.lock().await)
                 .into_values()
@@ -1674,7 +1735,21 @@ impl SensorManager {
 
     /// Start a sensor instance
     async fn start_sensor(&self, sensor: Sensor, reset_failure_count: bool) -> Result<()> {
+        let shutdown = self.inner.shutdown.lock().await.clone();
+        self.start_sensor_in_lifecycle(sensor, reset_failure_count, &shutdown)
+            .await
+    }
+
+    async fn start_sensor_in_lifecycle(
+        &self,
+        sensor: Sensor,
+        reset_failure_count: bool,
+        shutdown: &CancellationToken,
+    ) -> Result<()> {
         let _lifecycle_guard = self.inner.lifecycle_gate.read().await;
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
         let sensor_lock = self.sensor_lifecycle_lock(sensor.id).await;
         let _sensor_guard = sensor_lock.lock().await;
         self.start_sensor_locked(sensor, reset_failure_count).await
@@ -1713,8 +1788,8 @@ impl SensorManager {
         // The monitor may have reaped the leader before its exit handler runs.
         // Resolve that instance under the lifecycle lock before admitting another.
         let previous = self.inner.sensors.write().await.remove(&sensor.id);
-        if let Some(mut previous) = previous {
-            self.stop_owned_sensor(&mut previous).await?;
+        if let Some(previous) = previous {
+            let previous = self.stop_removed_sensor(previous).await?;
             self.finish_targeted_sensor_stop(previous).await?;
         }
         let pack_ref = sensor
@@ -1839,8 +1914,8 @@ impl SensorManager {
         let recovery_cutoff = match started {
             Ok(cutoff) => cutoff,
             Err(error) => {
-                if let Some(mut instance) = spawned_instance {
-                    self.stop_owned_sensor(&mut instance).await?;
+                if let Some(instance) = spawned_instance {
+                    let instance = self.stop_removed_sensor(instance).await?;
                     self.finish_targeted_sensor_stop(instance).await?;
                     return Err(error);
                 }
@@ -1878,7 +1953,7 @@ impl SensorManager {
         let running = self.inner.running.read().await;
         if !*running {
             drop(running);
-            self.stop_owned_sensor(&mut instance).await?;
+            let instance = self.stop_removed_sensor(instance).await?;
             self.handoff_stopped_sensor(instance).await;
             debug!(
                 "Terminated sensor {} created concurrently with manager shutdown",
@@ -2835,23 +2910,54 @@ impl SensorManager {
         if group.confirmed.get().is_some() {
             return;
         }
-        unconfirmed.insert(sensor.id, group.clone());
-        warn!(sensor_ref = %sensor.r#ref, %error, "Sensor teardown is unconfirmed; retaining its workload until expiry");
+        unconfirmed
+            .entry(sensor.id)
+            .or_insert_with(|| PendingSensorTeardown {
+                group: group.clone(),
+                instance: None,
+            });
+        warn!(sensor_ref = %sensor.r#ref, %error, "Sensor teardown is unconfirmed; retaining its workload");
     }
 
     async fn confirm_pending_sensor_teardown(&self, sensor_id: Id) -> Result<()> {
-        let pending_teardown = self
-            .inner
-            .unconfirmed_teardown
-            .lock()
-            .await
-            .get(&sensor_id)
-            .cloned();
-        if let Some(group) = pending_teardown {
-            group.observe_exit().await?;
-            self.clear_confirmed_teardown(sensor_id, &group).await;
+        if let Some(mut instance) = self.take_confirmed_sensor_teardown(sensor_id).await? {
+            instance.cleanup_runtime(&self.inner.stopped_sensor_cleanup);
+            self.finish_targeted_sensor_stop(instance).await?;
         }
         Ok(())
+    }
+
+    async fn take_confirmed_sensor_teardown(
+        &self,
+        sensor_id: Id,
+    ) -> Result<Option<SensorInstance>> {
+        let group = {
+            let mut unconfirmed = self.inner.unconfirmed_teardown.lock().await;
+            let Some(teardown) = unconfirmed.get_mut(&sensor_id) else {
+                return Ok(None);
+            };
+            if let Some(child) = teardown
+                .instance
+                .as_mut()
+                .and_then(|instance| instance.child_process.as_mut())
+            {
+                if child.try_wait()?.is_none() {
+                    return Err(anyhow!("Sensor leader teardown remains unconfirmed"));
+                }
+            }
+            teardown.group.clone()
+        };
+        group.observe_exit().await?;
+        let mut unconfirmed = self.inner.unconfirmed_teardown.lock().await;
+        if !unconfirmed
+            .get(&sensor_id)
+            .is_some_and(|pending| Arc::ptr_eq(&pending.group, &group))
+        {
+            return Ok(None);
+        }
+        Ok(unconfirmed
+            .remove(&sensor_id)
+            .and_then(|teardown| teardown.instance))
     }
 
     async fn clear_confirmed_teardown(&self, sensor_id: Id, group: &Arc<SensorProcessGroup>) {
@@ -2861,52 +2967,45 @@ impl SensorManager {
         let mut unconfirmed = self.inner.unconfirmed_teardown.lock().await;
         if unconfirmed
             .get(&sensor_id)
-            .is_some_and(|pending| Arc::ptr_eq(pending, group))
+            .is_some_and(|pending| pending.instance.is_none() && Arc::ptr_eq(&pending.group, group))
         {
             unconfirmed.remove(&sensor_id);
         }
-        drop(unconfirmed);
-        if let Some(runtime) = group.pending_runtime.lock().await.take() {
-            self.inner.stopped_sensor_cleanup.clean_runtime(runtime);
-        }
     }
 
-    async fn retain_failed_stop(&self, instance: &mut SensorInstance, error: &anyhow::Error) {
+    async fn retain_failed_stop(&self, mut instance: SensorInstance, error: &anyhow::Error) {
         let cleanup = &self.inner.stopped_sensor_cleanup;
         instance.workload_renewal.cancel();
         instance.cancel_staged_recovery(cleanup);
         instance.start_log_finalization(cleanup, Instant::now());
-        if let Some(target) = instance.prepared_target.take() {
-            *instance.process_group.pending_runtime.lock().await =
-                Some(PendingSensorRuntimeCleanup {
-                    target,
-                    staged_recovery_stopped: instance.staged_recovery_stopped.clone(),
-                    log_tasks_closed: instance.log_tasks_closed.clone(),
-                });
+        warn!(sensor_ref = %instance.sensor_ref, %error, "Retaining sensor stop until teardown is confirmed");
+        self.inner.unconfirmed_teardown.lock().await.insert(
+            instance.sensor.id,
+            PendingSensorTeardown {
+                group: instance.process_group.clone(),
+                instance: Some(instance),
+            },
+        );
+        self.inner.reconciliation_notify.notify_one();
+    }
+
+    async fn stop_removed_sensor(&self, mut instance: SensorInstance) -> Result<SensorInstance> {
+        if let Err(error) = self.stop_owned_sensor(&mut instance).await {
+            self.retain_failed_stop(instance, &error).await;
+            return Err(error);
         }
-        if instance.process_group.confirmed.get().is_some() {
-            self.clear_confirmed_teardown(instance.sensor.id, &instance.process_group)
-                .await;
-        } else {
-            self.record_unconfirmed_teardown(&instance.sensor, &instance.process_group, error)
-                .await;
-        }
+        Ok(instance)
     }
 
     async fn stop_owned_sensor(&self, instance: &mut SensorInstance) -> Result<()> {
         instance.cancel_token_rotation();
         let deadline = Instant::now() + SENSOR_PROCESS_STOP_TIMEOUT + SENSOR_LOG_DRAIN_TIMEOUT;
-        let stopped = timeout(
+        timeout(
             SENSOR_PROCESS_STOP_TIMEOUT,
             instance.stop(&self.inner.stopped_sensor_cleanup, deadline),
         )
         .await
-        .context("Sensor process termination timed out")
-        .and_then(|result| result);
-        if let Err(error) = stopped {
-            self.retain_failed_stop(instance, &error).await;
-            return Err(error);
-        }
+        .context("Sensor process termination timed out")??;
         self.clear_confirmed_teardown(instance.sensor.id, &instance.process_group)
             .await;
         Ok(())
@@ -2929,6 +3028,19 @@ impl SensorManager {
                 false
             }
         }
+    }
+
+    async fn persist_sensor_backoff(
+        &self,
+        input: MarkSensorProcessFailedInput,
+    ) -> Result<Option<SensorProcess>> {
+        timeout(
+            SENSOR_PROCESS_STATE_WRITE_TIMEOUT,
+            SensorProcessRepository::mark_failed_or_backoff(&self.inner.db, input),
+        )
+        .await
+        .context("Sensor backoff state write reached its deadline")?
+        .map_err(Into::into)
     }
 
     async fn finish_targeted_sensor_stop(&self, instance: SensorInstance) -> Result<()> {
@@ -3803,10 +3915,10 @@ impl SensorManager {
                 &instance.token_rotation
             })
         };
-        let Some(mut old_instance) = old_instance else {
+        let Some(old_instance) = old_instance else {
             return Ok(());
         };
-        self.stop_owned_sensor(&mut old_instance).await?;
+        let old_instance = self.stop_removed_sensor(old_instance).await?;
         self.finish_targeted_sensor_stop(old_instance).await?;
 
         if !*self.inner.running.read().await {
@@ -3902,8 +4014,8 @@ impl SensorManager {
         sensor_id: Id,
         instance: Option<SensorInstance>,
     ) -> Result<()> {
-        if let Some(mut instance) = instance {
-            self.stop_owned_sensor(&mut instance).await?;
+        if let Some(instance) = instance {
+            let instance = self.stop_removed_sensor(instance).await?;
             self.finish_targeted_sensor_stop(instance).await?;
             info!("Sensor {} stopped", sensor_id);
         } else {
@@ -4045,12 +4157,12 @@ impl SensorManager {
                 |instance| &instance.token_rotation,
             )
         };
-        let Some(mut instance) = instance else {
+        let Some(instance) = instance else {
             return;
         };
-        if self.stop_owned_sensor(&mut instance).await.is_err() {
+        let Ok(instance) = self.stop_removed_sensor(instance).await else {
             return;
-        }
+        };
         if shutdown.is_cancelled() || !*self.inner.running.read().await {
             self.handoff_stopped_sensor(instance).await;
             return;
@@ -4100,8 +4212,7 @@ impl SensorManager {
             .unwrap_or(1);
             let backoff_delay = sensor_restart_backoff_delay(current_failure_count);
             let next_restart_at = Utc::now() + duration_to_chrono(backoff_delay);
-            let process = match SensorProcessRepository::mark_failed_or_backoff(
-                &self.inner.db,
+            let process = match self.persist_sensor_backoff(
                 MarkSensorProcessFailedInput {
                     sensor: exited.sensor.id,
                     worker: worker_id,
@@ -4348,9 +4459,8 @@ impl SensorManager {
         let stderr_excerpt =
             Some("Sensor restart failed; inspect its authorized runtime logs".to_string());
 
-        let process = match SensorProcessRepository::mark_failed_or_backoff(
-            &self.inner.db,
-            MarkSensorProcessFailedInput {
+        let process = match self
+            .persist_sensor_backoff(MarkSensorProcessFailedInput {
                 sensor: sensor.id,
                 worker: worker_id,
                 status: SensorProcessStatus::Backoff,
@@ -4361,9 +4471,8 @@ impl SensorManager {
                 active_rule_count,
                 next_restart_at: Some(next_restart_at),
                 workload_fence: Some(fence),
-            },
-        )
-        .await
+            })
+            .await
         {
             Ok(process) => process,
             Err(e) => {
@@ -4603,16 +4712,23 @@ impl SensorManager {
     }
 
     /// Monitoring loop to check sensor health
-    async fn monitoring_loop(&self) {
+    async fn monitoring_loop(&self, shutdown: CancellationToken) {
         let mut interval = interval(Duration::from_secs(60));
 
-        while *self.inner.running.read().await {
-            interval.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => {}
+            }
 
             debug!("Sensor manager monitoring check");
 
             let exited = {
                 let mut sensors = self.inner.sensors.write().await;
+                if shutdown.is_cancelled() {
+                    break;
+                }
                 let mut exited = Vec::new();
 
                 for (sensor_id, instance) in sensors.iter_mut() {
@@ -4669,17 +4785,19 @@ impl SensorManager {
         info!("Sensor manager monitoring loop stopped");
     }
 
-    async fn lifecycle_reconciliation_loop(&self) {
+    async fn lifecycle_reconciliation_loop(&self, shutdown: CancellationToken) {
         let mut interval = interval(SENSOR_RECONCILIATION_INTERVAL);
 
-        while *self.inner.running.read().await {
+        loop {
             tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
                 _ = interval.tick() => {}
                 _ = self.inner.reconciliation_notify.notified() => {}
             }
 
             if let Err(e) =
-                retry_lifecycle_reconciliation(|| self.reconcile_sensor_lifecycles()).await
+                retry_lifecycle_reconciliation(|| self.reconcile_sensor_lifecycles(&shutdown)).await
             {
                 warn!("Sensor lifecycle reconciliation failed: {}", e);
             }
@@ -4688,7 +4806,10 @@ impl SensorManager {
         info!("Sensor lifecycle reconciliation loop stopped");
     }
 
-    async fn reconcile_sensor_lifecycles(&self) -> Result<()> {
+    async fn reconcile_sensor_lifecycles(&self, shutdown: &CancellationToken) -> Result<()> {
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
         let sensors = self.load_enabled_sensors().await?;
         let enabled_sensor_ids = sensors
             .iter()
@@ -4697,11 +4818,17 @@ impl SensorManager {
         let managed_sensor_ids = self.monitored_sensor_ids().await;
         for sensor_id in managed_sensor_ids {
             if !enabled_sensor_ids.contains(&sensor_id) {
+                let _lifecycle_guard = self.inner.lifecycle_gate.read().await;
+                if shutdown.is_cancelled() {
+                    return Ok(());
+                }
+                let sensor_lock = self.sensor_lifecycle_lock(sensor_id).await;
+                let _sensor_guard = sensor_lock.lock().await;
                 info!(
                     "Stopping sensor {} during lifecycle reconciliation because it is disabled or deleted",
                     sensor_id
                 );
-                if let Err(error) = self.stop_sensor(sensor_id).await {
+                if let Err(error) = self.stop_sensor_locked(sensor_id).await {
                     error!(
                         "Failed to stop disabled or deleted sensor during reconciliation: {}",
                         error
@@ -4722,6 +4849,9 @@ impl SensorManager {
 
         for sensor in sensors {
             let _lifecycle_guard = self.inner.lifecycle_gate.read().await;
+            if shutdown.is_cancelled() {
+                return Ok(());
+            }
             let sensor_lock = self.sensor_lifecycle_lock(sensor.id).await;
             let _sensor_guard = sensor_lock.lock().await;
             let needs_teardown = self
@@ -5234,15 +5364,19 @@ impl SensorInstance {
             },
         );
         if teardown.is_ok() {
-            if let Some(target) = self.prepared_target.take() {
-                cleanup.clean_runtime(PendingSensorRuntimeCleanup {
-                    target,
-                    staged_recovery_stopped: self.staged_recovery_stopped.clone(),
-                    log_tasks_closed: self.log_tasks_closed.clone(),
-                });
-            }
+            self.cleanup_runtime(cleanup);
         }
         teardown
+    }
+
+    fn cleanup_runtime(&mut self, cleanup: &StoppedSensorCleanup) {
+        if let Some(target) = self.prepared_target.take() {
+            cleanup.clean_runtime(PendingSensorRuntimeCleanup {
+                target,
+                staged_recovery_stopped: self.staged_recovery_stopped.clone(),
+                log_tasks_closed: self.log_tasks_closed.clone(),
+            });
+        }
     }
 
     fn start_log_finalization(&mut self, cleanup: &StoppedSensorCleanup, deadline: Instant) {
@@ -6548,6 +6682,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn reconcile_once(manager: &SensorManager) -> Result<()> {
+        let shutdown = manager.inner.shutdown.lock().await.clone();
+        manager.reconcile_sensor_lifecycles(&shutdown).await
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn reconciliation_retries_a_failed_no_demand_stop_write() {
         let fixture = shutdown_fixture(2, 1).await;
@@ -6585,7 +6725,7 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        manager.reconcile_sensor_lifecycles().await.unwrap();
+        reconcile_once(manager).await.unwrap();
         assert!(manager.inner.pending_restarts.lock().await.is_empty());
         assert!(!manager.sensor_instance_running(sensor_id).await);
         let row =
@@ -6628,7 +6768,7 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        manager.reconcile_sensor_lifecycles().await.unwrap();
+        reconcile_once(manager).await.unwrap();
         assert!(manager.inner.pending_restarts.lock().await.is_empty());
         let state = SensorProcessRepository::find_by_sensor_and_worker(pool, id, fixture.worker_id)
             .await
@@ -6677,7 +6817,7 @@ mod tests {
         blocker.close().await.unwrap();
         assert!(stopped.unwrap().is_err());
         assert!(released);
-        fixture.manager.reconcile_sensor_lifecycles().await.unwrap();
+        reconcile_once(&fixture.manager).await.unwrap();
         assert!(fixture
             .manager
             .inner
@@ -6911,7 +7051,7 @@ mod tests {
             .unwrap();
         // Demand can return while the cancelled restart still needs cleanup.
         enable_fixture_callback_demand(&fixture, sensor_id).await;
-        manager.reconcile_sensor_lifecycles().await.unwrap();
+        reconcile_once(manager).await.unwrap();
         assert!(!manager.sensor_instance_running(sensor_id).await);
         assert!(!manager
             .inner
@@ -6998,7 +7138,7 @@ mod tests {
             .await;
         *manager.inner.running.write().await = true;
 
-        manager.reconcile_sensor_lifecycles().await.unwrap();
+        reconcile_once(manager).await.unwrap();
         assert!(manager
             .inner
             .unconfirmed_teardown
@@ -7037,7 +7177,7 @@ mod tests {
             .record_unconfirmed_teardown(&sensor, &group, &anyhow!("fixture group member is live"))
             .await;
         *manager.inner.running.write().await = true;
-        manager.reconcile_sensor_lifecycles().await.unwrap();
+        reconcile_once(manager).await.unwrap();
         assert!(manager
             .inner
             .unconfirmed_teardown
@@ -7045,7 +7185,7 @@ mod tests {
             .await
             .contains_key(&id));
         member.kill().await.unwrap();
-        manager.reconcile_sensor_lifecycles().await.unwrap();
+        reconcile_once(manager).await.unwrap();
         assert!(manager.inner.unconfirmed_teardown.lock().await.is_empty());
         assert!(!manager.inner.sensors.read().await.contains_key(&id));
         let pool = fixture.database.pool();
@@ -7063,6 +7203,64 @@ mod tests {
             .await
             .unwrap();
         fixture.database.cleanup().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn targeted_stop_settles_after_the_retained_group_exits() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        let (id, fence) = fixture.assignments[0];
+        let pool = fixture.database.pool();
+        *manager.inner.running.write().await = true;
+        let mut member = Command::new("sleep")
+            .arg("60")
+            .process_group(fixture.child_pids[0])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stopped = manager.stop_sensor(id).await;
+        let held = SensorWorkloadRepository::is_current_fence(pool, fence).await;
+        let before =
+            SensorProcessRepository::find_by_sensor_and_worker(pool, id, fixture.worker_id).await;
+        // The targeted stop can signal the member, but this test owns its reap.
+        member.wait().await.unwrap();
+        let reconciled = reconcile_once(manager).await;
+        let released = SensorWorkloadRepository::is_current_fence(pool, fence).await;
+        let after =
+            SensorProcessRepository::find_by_sensor_and_worker(pool, id, fixture.worker_id).await;
+        let shutdown = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+
+        assert!(stopped.is_err());
+        assert!(held.unwrap());
+        assert_eq!(
+            before.unwrap().unwrap().status,
+            SensorProcessStatus::Running
+        );
+        reconciled.unwrap();
+        assert!(!released.unwrap());
+        let row = after.unwrap().unwrap();
+        assert_eq!(row.status, SensorProcessStatus::Stopped);
+        assert_eq!(row.pid, None);
+        shutdown.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manager_restart_clears_the_previous_cleanup_failure() {
+        let fixture = shutdown_fixture(2, 0).await;
+        let manager = &fixture.manager;
+        let cleanup = &manager.inner.stopped_sensor_cleanup;
+        cleanup.failed.store(true, Ordering::Release);
+        let first_stop = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        let start = manager.start().await;
+        let second_stop = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+
+        assert!(first_stop.is_err());
+        start.unwrap();
+        second_stop.unwrap();
     }
 
     #[cfg(unix)]

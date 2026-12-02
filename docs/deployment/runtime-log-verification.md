@@ -65,10 +65,14 @@ log wait and use the remaining time to update process state and release their
 workload.
 The manager runs output-task joins and runtime-directory cleanup alongside
 these operations and waits for local cleanup within the shutdown deadline.
-An unconfirmed stop leaves the existing fence in place until its lease expires.
+An unconfirmed stop retains the process and workload state. When reconciliation
+confirms the leader is reaped and its process group is gone, it finishes the
+fenced stop even if the sensor has no remaining demand.
 A confirmed stop can also leave a stale process row or assignment if the
-database cleanup reaches the shutdown deadline. An unreleased assignment
-becomes eligible for takeover when its lease expires.
+database cleanup reaches the shutdown deadline. After an unexpected exit, a
+failed release can leave the workload assigned even after the process row shows
+the child has stopped. An unreleased assignment becomes eligible for takeover
+when its lease expires.
 With a one-connection pool, shutdown bounds each release attempt and returns
 the connection between lock-contention retries so late stopped-state writes can
 reach PostgreSQL. The service

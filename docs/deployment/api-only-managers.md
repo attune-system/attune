@@ -182,6 +182,8 @@ generation. If teardown cannot be confirmed, the manager retains the child
 and checks that both the child and its group have exited before starting a
 replacement. A stale process cannot ingest events or write the replacement's
 logs. Sensor log rotation and provenance use existing private sensor artifacts.
+Session expiry or withdrawal revokes API authority immediately. The workload
+remains assigned until its independent lease expires or the owner has already released it.
 
 For protected action logs, the API allocates the exact version and derives an
 independent key from the platform encryption key and the version's server-owned

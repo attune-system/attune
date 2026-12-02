@@ -71,6 +71,19 @@ async fn take_confirmed_teardown(
     Ok(pending.remove(&sensor))
 }
 
+async fn reconcile_retained_teardowns(pending: &PendingTeardowns) {
+    let sensors: Vec<_> = pending.lock().await.keys().copied().collect();
+    for sensor in sensors {
+        if let Ok(Some(teardown)) = take_confirmed_teardown(pending, sensor).await {
+            if let Some(target) = teardown.target {
+                if let Err(error) = target.cleanup().await {
+                    warn!(sensor, %error, "Could not clean up the previous sensor runtime");
+                }
+            }
+        }
+    }
+}
+
 pub struct SensorManagerConfig {
     pub packs: PathBuf,
     pub runtimes: PathBuf,
@@ -165,9 +178,9 @@ async fn run_with_database(
     if let Some(database) = database {
         database.await?;
     }
+    reconcile_retained_teardowns(&unconfirmed_teardown).await;
     if !unconfirmed_teardown.lock().await.is_empty() {
-        // Withdrawal would revoke the session immediately and allow takeover
-        // even though a child group could still be running.
+        // A surviving child group prevents a clean shutdown.
         result?;
         return Err(anyhow!("Sensor manager shutdown has unconfirmed teardown"));
     }
@@ -272,6 +285,7 @@ async fn reconcile_loop(
                 }
             }
             _ = tick.tick() => {
+                reconcile_retained_teardowns(unconfirmed_teardown).await;
                 let current = session.borrow().clone();
                 if tokio::time::Instant::now() >= refresh_at {
                     let refresh = async {
@@ -311,9 +325,9 @@ async fn reconcile_loop(
                 let now = tokio::time::Instant::now();
                 for sensor in available {
                     if !failures.get(&sensor).is_some_and(|(_, until)| *until > now) && !running.contains(&sensor) {
-                        let Ok(prior) = take_confirmed_teardown(unconfirmed_teardown, sensor).await else {
+                        if unconfirmed_teardown.lock().await.contains_key(&sensor) {
                             continue;
-                        };
+                        }
                         running.insert(sensor);
                         let api = api.clone();
                         let session = session.clone();
@@ -321,11 +335,6 @@ async fn reconcile_loop(
                         let stop = stop.child_token();
                         let unconfirmed_teardown = unconfirmed_teardown.clone();
                         tasks.spawn(async move {
-                            if let Some(target) = prior.and_then(|teardown| teardown.target) {
-                                if let Err(error) = target.cleanup().await {
-                                    warn!(sensor, %error, "Could not clean up the previous sensor runtime");
-                                }
-                            }
                             if stop.is_cancelled() {
                                 return (sensor, false);
                             }
@@ -713,10 +722,9 @@ mod tests {
         let blocked = take_confirmed_teardown(&pending, 1).await.is_err();
         let unrelated = take_confirmed_teardown(&pending, 2).await.unwrap();
         group_member.kill().await.unwrap();
-        let confirmed = take_confirmed_teardown(&pending, 1).await.unwrap();
+        reconcile_retained_teardowns(&pending).await;
         assert!(blocked);
         assert!(unrelated.is_none());
-        assert!(confirmed.is_some());
         assert!(pending.lock().await.is_empty());
     }
 }

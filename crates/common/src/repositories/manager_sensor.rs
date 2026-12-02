@@ -73,27 +73,8 @@ impl ManagerSensorRepository {
             if live_owned && already_started {
                 return Err(denied());
             }
-            if let (Some(holder), Some(instance)) = (assignment.worker, assignment.worker_instance)
-            {
-                let revoked: bool = sqlx::query_scalar(
-                    "SELECT s.closed_at IS NOT NULL OR s.expires_at<=clock_timestamp()
-                     FROM manager_sensor_generation g JOIN manager_session s ON s.id=g.manager_session
-                     WHERE g.workload=$1 AND g.generation=$2 AND g.instance=$3 FOR SHARE OF s",
-                ).bind(workload.id).bind(assignment.generation).bind(instance)
-                    .fetch_optional(&mut **tx).await?.unwrap_or(false);
-                if revoked {
-                    SensorWorkloadRepository::release_with_conn(
-                        &mut **tx,
-                        SensorWorkloadFence {
-                            workload_id: workload.id,
-                            generation: assignment.generation,
-                            worker_id: holder,
-                            worker_instance: instance,
-                        },
-                    )
-                    .await?;
-                }
-            }
+            // Revoking a manager session ends its API authority, but its child
+            // may still be running. Respect the assignment's own lease.
             SensorWorkloadRepository::refresh_default_with_conn(tx, sensor).await?;
             let acquired = SensorWorkloadRepository::acquire_or_renew_with_conn(
                 tx,

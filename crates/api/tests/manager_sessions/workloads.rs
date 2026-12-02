@@ -797,7 +797,10 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             event(first.token, fixture.trigger.clone()).await?.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ));
-        control.withdraw(&sensor).await?;
+        sqlx::query("UPDATE manager_session SET expires_at = clock_timestamp() WHERE id = $1")
+            .bind(sensor.id)
+            .execute(pool)
+            .await?;
         assert!(matches!(
             event(next.token, fixture.trigger.clone()).await?.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -812,6 +815,19 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             report_runtime(&control, &replacement, &root, &fixture.environment).await?,
             worker
         );
+        assert!(control
+            .start_sensor(&replacement, fixture.sensor.id, Uuid::new_v4())
+            .await
+            .is_err());
+        let expired = sqlx::query(
+            "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp()
+             WHERE workload = $1 AND generation = $2",
+        )
+        .bind(next.fence.workload_id)
+        .bind(next.fence.generation)
+        .execute(pool)
+        .await?;
+        assert_eq!(expired.rows_affected(), 1);
         let started = control
             .start_sensor(&replacement, fixture.sensor.id, Uuid::new_v4())
             .await?;
