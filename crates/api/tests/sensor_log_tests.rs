@@ -378,18 +378,19 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
 }
 
 #[tokio::test]
-async fn sensor_log_head_checks_ready_version_authority_after_metadata_lookup(
-) -> helpers::Result<()> {
+async fn sensor_log_metadata_checks_authority_after_lookup() -> helpers::Result<()> {
     use attune_common::{
         auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence,
         blob_store::ObjectKey,
+        models::enums::LogStreamBackend,
         repositories::{
-            artifact::ArtifactVersionRepository, sensor_schema::SensorSchemaRepository, Delete,
+            artifact::ArtifactVersionRepository, log_stream::LogStreamRepository,
+            sensor_schema::SensorSchemaRepository, Delete,
         },
     };
     use axum::{
         body::{Body, Bytes},
-        http::Request,
+        http::{header, Method, Request},
     };
     use futures::StreamExt;
     use sha2::{Digest, Sha256};
@@ -437,6 +438,25 @@ async fn sensor_log_head_checks_ready_version_authority_after_metadata_lookup(
     )
     .await?
     .is_some());
+    let sealed = ArtifactVersionRepository::create_file_backed_with_conn(
+        &mut tx,
+        artifact.id,
+        &artifact.r#ref,
+        "text/plain".into(),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    SensorSchemaRepository::attach_log_version(&mut tx, sealed.id, binding).await?;
+    LogStreamRepository::create_with_backend_with_conn(
+        &mut tx,
+        sealed.id,
+        LogStreamBackend::ObjectSegments,
+        1024,
+        1000,
+    )
+    .await?;
     tx.commit().await?;
     let sensor_token = generate_sensor_token_with_cache_authority_and_workload_fence(
         ctx.user.as_ref().unwrap().id,
@@ -449,6 +469,26 @@ async fn sensor_log_head_checks_ready_version_authority_after_metadata_lookup(
         &ctx.state.jwt_config,
         Some(120),
     )?;
+    let app = attune_api::server::Server::new(ctx.state.clone()).router();
+    let segment = b"fixture sealed log";
+    let appended = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/internal/logs/{}/segments/0", sealed.id))
+                .header(header::AUTHORIZATION, format!("Bearer {sensor_token}"))
+                .body(Body::from(segment.as_slice()))?,
+        )
+        .await?;
+    assert_eq!(appended.status(), StatusCode::CREATED);
+    let sealing = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/internal/logs/{}/seal", sealed.id))
+                .header(header::AUTHORIZATION, format!("Bearer {sensor_token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(sealing.status(), StatusCode::OK);
     let permission = PermissionSetRepository::create(
         &ctx.pool,
         CreatePermissionSetInput {
@@ -465,75 +505,105 @@ async fn sensor_log_head_checks_ready_version_authority_after_metadata_lookup(
         },
     )
     .await?;
-    let assignment = PermissionAssignmentRepository::create(
-        &ctx.pool,
-        CreatePermissionAssignmentInput {
-            identity: ctx.user.as_ref().unwrap().id,
-            permset: permission.id,
-        },
-    )
-    .await?;
-    let request = |token: &str| {
-        Request::head(format!(
-            "/api/v1/internal/files/{}",
-            version.file_path.as_deref().unwrap()
-        ))
-        .header("authorization", format!("Bearer {token}"))
-        .body(Body::empty())
+    let ready_path = version.file_path.as_deref().unwrap();
+    let request = |path: &str, method: Method, token: &str| {
+        let mut request = Request::builder()
+            .uri(format!("/api/v1/internal/files/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if method == Method::GET {
+            request = request.header(header::RANGE, "bytes=100-");
+        }
+        request.method(method).body(Body::empty())
     };
-    let app = attune_api::server::Server::new(ctx.state.clone()).router();
     assert_eq!(
-        app.clone().oneshot(request(&sensor_token)?).await?.status(),
+        app.clone()
+            .oneshot(request(ready_path, Method::HEAD, &sensor_token)?)
+            .await?
+            .status(),
         StatusCode::NOT_FOUND
     );
-    let token = helpers::delegated_source::token(
-        &ctx,
-        assignment.identity,
-        std::slice::from_ref(&permission.r#ref),
-    )
-    .await?;
-    let allowed = app.clone().oneshot(request(&token)?).await?;
-    assert_eq!(allowed.status(), StatusCode::OK);
-    assert_eq!(
-        allowed.headers()["content-length"].to_str()?,
-        contents.len().to_string()
-    );
+    for (path, method, status, exposed_header, exposed_value) in [
+        (
+            ready_path,
+            Method::HEAD,
+            StatusCode::OK,
+            header::CONTENT_LENGTH,
+            contents.len().to_string(),
+        ),
+        (
+            ready_path,
+            Method::GET,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            header::CONTENT_RANGE,
+            format!("bytes */{}", contents.len()),
+        ),
+        (
+            sealed.file_path.as_deref().unwrap(),
+            Method::GET,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            header::CONTENT_RANGE,
+            format!("bytes */{}", segment.len()),
+        ),
+    ] {
+        let assignment = PermissionAssignmentRepository::create(
+            &ctx.pool,
+            CreatePermissionAssignmentInput {
+                identity: ctx.user.as_ref().unwrap().id,
+                permset: permission.id,
+            },
+        )
+        .await?;
+        let token = helpers::delegated_source::token(
+            &ctx,
+            assignment.identity,
+            std::slice::from_ref(&permission.r#ref),
+        )
+        .await?;
+        let allowed = app
+            .clone()
+            .oneshot(request(path, method.clone(), &token)?)
+            .await?;
+        assert_eq!(allowed.status(), status);
+        assert_eq!(allowed.headers()[exposed_header].to_str()?, exposed_value);
 
-    let mut lock = ctx.pool.begin().await?;
-    sqlx::query("LOCK TABLE log_stream IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *lock)
-        .await?;
-    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *lock)
-        .await?;
-    let revoke = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                     WHERE $1 = ANY(pg_blocking_pids(pid))
-                       AND query LIKE '%FROM log_stream WHERE artifact_version%')",
-                )
-                .bind(blocker)
-                .fetch_one(&ctx.pool)
-                .await?;
-                if waiting {
-                    return Ok::<_, sqlx::Error>(());
+        let mut lock = ctx.pool.begin().await?;
+        sqlx::query("LOCK TABLE log_stream IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await?;
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *lock)
+            .await?;
+        let revoke = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE $1 = ANY(pg_blocking_pids(pid))
+                           AND query LIKE '%FROM log_stream WHERE artifact_version%')",
+                    )
+                    .bind(blocker)
+                    .fetch_one(&ctx.pool)
+                    .await?;
+                    if waiting {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
-        assert!(PermissionAssignmentRepository::delete(&mut *lock, assignment.id).await?);
-        lock.commit().await?;
-        Ok::<_, Box<dyn std::error::Error>>(())
-    };
-    let request = request(&token)?;
-    let (denied, ()) = tokio::try_join!(async { Ok(app.oneshot(request).await?) }, revoke)?;
-    assert!(matches!(
-        denied.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
-    ));
+            })
+            .await??;
+            assert!(PermissionAssignmentRepository::delete(&mut *lock, assignment.id).await?);
+            lock.commit().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let request = request(path, method, &token)?;
+        let (denied, ()) =
+            tokio::try_join!(async { Ok(app.clone().oneshot(request).await?) }, revoke)?;
+        assert!(matches!(
+            denied.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
+        ));
+        assert!(!denied.headers().contains_key(header::CONTENT_RANGE));
+    }
     ctx.cleanup().await?;
     Ok(())
 }

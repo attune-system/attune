@@ -13,6 +13,8 @@ use HTTPS and disable the Compose override.
 
 Client-facing presigned uploads require HTTPS. When object storage uses an HTTP
 endpoint, the API proxies the upload through its configured storage connection.
+Deploy the API and upload clients from the same release when using HTTP
+storage. An updated client rejects an HTTP grant from an older API.
 
 ## Select the backend
 

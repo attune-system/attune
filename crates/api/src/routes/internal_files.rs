@@ -445,18 +445,17 @@ pub(crate) async fn download_file(
                         "Invalid log size".to_string(),
                     )
                 })?;
-                let range = match resolve_range(&request_headers, size) {
-                    Ok(range) => range,
-                    Err(message) => return Ok(range_not_satisfiable(size, message)),
-                };
-                stream_download_response(
-                    stream_log_stream(&state, stream.id, range.bytes)
-                        .await
-                        .map_err(map_log_stream_read_error)?,
-                    size,
-                    range,
-                    &file_path,
-                )?
+                match resolve_range(&request_headers, size) {
+                    Ok(range) => stream_download_response(
+                        stream_log_stream(&state, stream.id, range.bytes)
+                            .await
+                            .map_err(map_log_stream_read_error)?,
+                        size,
+                        range,
+                        &file_path,
+                    )?,
+                    Err(message) => range_not_satisfiable(size, message),
+                }
             } else if version.body_state == Some(ArtifactBodyState::Ready) {
                 let size = u64::try_from(version.size_bytes.ok_or_else(|| {
                     (
@@ -470,16 +469,15 @@ pub(crate) async fn download_file(
                         "Invalid object size".to_string(),
                     )
                 })?;
-                let range = match resolve_range(&request_headers, size) {
-                    Ok(range) => range,
-                    Err(message) => return Ok(range_not_satisfiable(size, message)),
-                };
-                stream_download_response(
-                    stream_object_body(&state, &version, range.bytes).await?,
-                    size,
-                    range,
-                    &file_path,
-                )?
+                match resolve_range(&request_headers, size) {
+                    Ok(range) => stream_download_response(
+                        stream_object_body(&state, &version, range.bytes).await?,
+                        size,
+                        range,
+                        &file_path,
+                    )?,
+                    Err(message) => range_not_satisfiable(size, message),
+                }
             } else {
                 if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
                     return Err((StatusCode::CONFLICT, "Log stream is not ready".into()));
