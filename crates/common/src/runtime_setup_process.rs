@@ -1,10 +1,13 @@
 //! Process-tree ownership and bounded output drain for runtime setup commands.
 
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -112,16 +115,31 @@ impl SetupProcessTree {
     async fn wait_for_leader(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            let group = self
-                .group
-                .ok_or_else(|| io::Error::other("No setup process group"))?;
-            while !unix_leader_exited(group)? {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            use tokio::signal::unix::{signal, SignalKind};
+
+            // Subscribe before inspecting the child. Signals can coalesce, so
+            // each notification prompts a check of this specific leader.
+            let mut child_exit = signal(SignalKind::child())?;
+            while !self.leader_has_exited()? {
+                child_exit
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::other("Setup process exit notifications stopped"))?;
             }
             Ok(())
         }
         #[cfg(not(unix))]
         self.child.wait().await.map(|_| ())
+    }
+
+    fn leader_has_exited(&mut self) -> io::Result<bool> {
+        #[cfg(unix)]
+        return unix_leader_exited(
+            self.group
+                .ok_or_else(|| io::Error::other("No setup process group"))?,
+        );
+        #[cfg(not(unix))]
+        return self.child.try_wait().map(|status| status.is_some());
     }
 
     async fn reap_leader(&mut self) -> io::Result<ExitStatus> {
@@ -202,20 +220,22 @@ impl SetupProcessTree {
             }
             tokio::select! {
                 biased;
-                result = self.wait_for_leader() => result.map(|()| {
-                    if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
-                        ActionLeaderState::TimedOut
-                    } else {
-                        ActionLeaderState::Exited
-                    }
-                }),
+                result = self.wait_for_leader() => result.map(|()| ActionLeaderState::Exited),
                 _ = cancellation.cancelled() => Ok(ActionLeaderState::Cancelled),
                 _ = async {
                     match deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
-                } => Ok(ActionLeaderState::TimedOut),
+                } => {
+                    // Prefer an observable exit at the deadline boundary,
+                    // even if its notification has yet to reach our task.
+                    if self.leader_has_exited()? {
+                        Ok(ActionLeaderState::Exited)
+                    } else {
+                        Ok(ActionLeaderState::TimedOut)
+                    }
+                },
             }
         }
         .await;
@@ -255,18 +275,19 @@ impl SetupProcessTree {
         let mut stderr = self.child.stderr.take().expect("setup stderr is piped");
         let mut out = Vec::new();
         let mut err = Vec::new();
+        let (report_read_error, mut read_errors) = mpsc::channel(2);
         let mut capture = Box::pin(async {
-            let (stdout, stderr) =
-                tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
-            stdout.and(stderr)
+            tokio::join!(
+                capture_setup_pipe(stdout.read_to_end(&mut out), &report_read_error),
+                capture_setup_pipe(stderr.read_to_end(&mut err), &report_read_error),
+            );
         });
         let mut capture_finished = false;
         let leader = async {
             self.resume(None)?;
             tokio::select! {
                 status = self.wait_for_leader() => status,
-                result = &mut capture => {
-                    capture_finished = true;
+                result = wait_for_setup_capture(capture.as_mut(), &mut read_errors, &mut capture_finished) => {
                     result?;
                     self.wait_for_leader().await
                 }
@@ -286,9 +307,7 @@ impl SetupProcessTree {
                 _ = &mut cancelled => Err(io::Error::new(io::ErrorKind::Interrupted, "Runtime setup cancelled")),
                 result = timeout(SHUTDOWN_BUDGET, async {
                     if !capture_finished {
-                        let output = capture.as_mut().await;
-                        capture_finished = true;
-                        output?;
+                        wait_for_setup_capture(capture.as_mut(), &mut read_errors, &mut capture_finished).await?;
                     }
                     #[cfg(unix)]
                     wait_until_stopped(|| unix_group_has_no_peers(group)).await?;
@@ -345,6 +364,32 @@ impl SetupProcessTree {
             })
         });
         (result, exit)
+    }
+}
+
+async fn capture_setup_pipe(
+    read: impl Future<Output = io::Result<usize>>,
+    errors: &mpsc::Sender<io::Error>,
+) {
+    if let Err(error) = read.await {
+        let _ = errors.try_send(error);
+    }
+}
+
+async fn wait_for_setup_capture(
+    capture: Pin<&mut impl Future<Output = ()>>,
+    errors: &mut mpsc::Receiver<io::Error>,
+    finished: &mut bool,
+) -> io::Result<()> {
+    tokio::select! {
+        Some(error) = errors.recv() => Err(error),
+        () = capture => {
+            *finished = true;
+            match errors.try_recv() {
+                Ok(error) => Err(error),
+                Err(_) => Ok(()),
+            }
+        }
     }
 }
 
@@ -514,10 +559,68 @@ fn unix_group_has_no_peers(_group: Option<libc::pid_t>) -> io::Result<bool> {
     Ok(true)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn setup_capture_reports_first_error_while_other_pipe_is_open() {
+        let (report, mut errors) = mpsc::channel(2);
+        let (close_pipe, pipe_open) = tokio::sync::oneshot::channel();
+        let mut capture = std::pin::pin!(async {
+            tokio::join!(
+                capture_setup_pipe(
+                    async { Err(io::Error::other("stdout read failed")) },
+                    &report
+                ),
+                capture_setup_pipe(
+                    async {
+                        pipe_open.await.unwrap();
+                        Ok(0)
+                    },
+                    &report
+                ),
+            );
+        });
+        let mut finished = false;
+        let error = timeout(
+            SHUTDOWN_BUDGET,
+            wait_for_setup_capture(capture.as_mut(), &mut errors, &mut finished),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.to_string(), "stdout read failed");
+        assert!(!finished);
+        close_pipe.send(()).unwrap();
+        timeout(SHUTDOWN_BUDGET, capture.as_mut()).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_leader_exit_ready_at_deadline_is_not_timed_out() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut tree = SetupProcessTree::spawn(command).unwrap();
+        timeout(SHUTDOWN_BUDGET, tree.wait_for_leader())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut leader = None;
+        let (status, stopped) = tree
+            .finish_action(
+                &CancellationToken::new(),
+                Some(tokio::time::Instant::now()),
+                |state| leader = Some(state),
+            )
+            .await;
+        assert_eq!(leader, Some(ActionLeaderState::Exited));
+        assert!(status.unwrap().success());
+        assert!(stopped);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn leader_exit_remains_waitable_until_group_signal_authority_is_retired() {
         let mut command = Command::new("/bin/sh");

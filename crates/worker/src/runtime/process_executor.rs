@@ -649,70 +649,80 @@ pub(super) async fn execute_streaming_with_ownership(
         Ok(None)
     };
 
-    // Build the wait future that handles timeout, cancellation, and normal completion.
-    //
-    // The reserved owner measures the leader deadline separately from
-    // teardown. It keeps the environment reader while shutdown settles.
-    let mut leader_finished_at = None;
-    let wait = if let ActionProcess::Reserved { leader, owner, .. } = &mut process {
-        let (status, (state, observed_at)) =
-            wait_for_reserved_action(leader, owner, &output_cancel).await;
-        leader_finished_at = Some(observed_at);
-        (
-            status,
-            state == ActionLeaderState::Cancelled,
-            state == ActionLeaderState::TimedOut,
-            stdin_result.ok().flatten(),
-        )
-    } else {
-        match stdin_result {
-            Ok(stdin_write_error) => {
-                match await_execution(process.wait(), cancel_token.as_ref(), execution_deadline)
-                    .await
-                {
-                    Ok(result) => (result, false, false, stdin_write_error),
-                    Err(ExecutionInterrupt::Cancelled) => {
-                        output_cancel.cancel();
-                        (
-                            process.terminate_and_wait("cancel").await,
-                            true,
-                            false,
-                            stdin_write_error,
-                        )
-                    }
-                    Err(ExecutionInterrupt::TimedOut) => {
-                        output_cancel.cancel();
-                        warn!(
-                            "Process timed out after {} seconds, terminating",
-                            timeout_secs.unwrap()
-                        );
-                        (
-                            process.terminate_and_wait("timeout").await,
-                            false,
-                            true,
-                            stdin_write_error,
-                        )
+    // After the reserved leader reports, log delivery can begin while the
+    // owner settles the tree and retains the environment reader.
+    let (settlement, leader_finished_at, mut was_cancelled, was_timed_out, stdin_write_error) =
+        if let ActionProcess::Reserved {
+            leader,
+            owner,
+            cancellation,
+        } = &mut process
+        {
+            let ((state, observed_at), stdin_write_error) =
+                observe_reserved_action(leader, cancellation, stdin_result).await;
+            (
+                ActionSettlement::Reserved(owner),
+                Some(observed_at),
+                state == ActionLeaderState::Cancelled,
+                state == ActionLeaderState::TimedOut,
+                stdin_write_error,
+            )
+        } else {
+            let (status, was_cancelled, was_timed_out, stdin_write_error) = match stdin_result {
+                Ok(stdin_write_error) => {
+                    match await_execution(process.wait(), cancel_token.as_ref(), execution_deadline)
+                        .await
+                    {
+                        Ok(result) => (result, false, false, stdin_write_error),
+                        Err(ExecutionInterrupt::Cancelled) => {
+                            output_cancel.cancel();
+                            (
+                                process.terminate_and_wait("cancel").await,
+                                true,
+                                false,
+                                stdin_write_error,
+                            )
+                        }
+                        Err(ExecutionInterrupt::TimedOut) => {
+                            output_cancel.cancel();
+                            warn!(
+                                "Process timed out after {} seconds, terminating",
+                                timeout_secs.unwrap()
+                            );
+                            (
+                                process.terminate_and_wait("timeout").await,
+                                false,
+                                true,
+                                stdin_write_error,
+                            )
+                        }
                     }
                 }
-            }
-            Err(interrupt) => {
-                output_cancel.cancel();
-                let (was_cancelled, was_timed_out, reason) = match interrupt {
-                    ExecutionInterrupt::Cancelled => (true, false, "cancel"),
-                    ExecutionInterrupt::TimedOut => {
-                        warn!("Process timed out during stdin delivery");
-                        (false, true, "timeout")
-                    }
-                };
-                (
-                    process.terminate_and_wait(reason).await,
-                    was_cancelled,
-                    was_timed_out,
-                    None,
-                )
-            }
-        }
-    };
+                Err(interrupt) => {
+                    output_cancel.cancel();
+                    let (was_cancelled, was_timed_out, reason) = match interrupt {
+                        ExecutionInterrupt::Cancelled => (true, false, "cancel"),
+                        ExecutionInterrupt::TimedOut => {
+                            warn!("Process timed out during stdin delivery");
+                            (false, true, "timeout")
+                        }
+                    };
+                    (
+                        process.terminate_and_wait(reason).await,
+                        was_cancelled,
+                        was_timed_out,
+                        None,
+                    )
+                }
+            };
+            (
+                ActionSettlement::Direct(status),
+                None,
+                was_cancelled,
+                was_timed_out,
+                stdin_write_error,
+            )
+        };
     let wait_elapsed = start.elapsed();
     // Freeze process timing at leader exit, before teardown or log settlement.
     let process_duration = leader_finished_at
@@ -722,8 +732,8 @@ pub(super) async fn execute_streaming_with_ownership(
     let process_wait_elapsed_us = wait_elapsed.as_micros() as u64;
     info!(
         duration_ms,
-        cancelled = wait.1,
-        timed_out = wait.2,
+        cancelled = was_cancelled,
+        timed_out = was_timed_out,
         "Process wait finished"
     );
     let settlement_started = Instant::now();
@@ -732,8 +742,6 @@ pub(super) async fn execute_streaming_with_ownership(
         elapsed_us = process_wait_elapsed_us,
         "Worker lifecycle phase"
     );
-    let (wait_result, mut was_cancelled, was_timed_out, stdin_write_error) = wait;
-
     let output_results = async {
         let (stdout, stderr) = tokio::join!(stdout_task, stderr_task);
         let stdout = stdout.map_err(|error| {
@@ -754,53 +762,58 @@ pub(super) async fn execute_streaming_with_ownership(
     tokio::pin!(output_results);
     let mut logs_incomplete = false;
     let finalization_started = TokioInstant::now();
-    let outputs = if was_cancelled || was_timed_out {
-        output_cancel.cancel();
-        output_results.await?
-    } else {
-        let finalization_deadline = TokioInstant::now()
-            .checked_add(Duration::from_millis(log_finalization_timeout_ms))
-            .unwrap_or_else(TokioInstant::now);
-        let effective_deadline = execution_deadline
-            .map(|deadline| deadline.min(finalization_deadline))
-            .unwrap_or(finalization_deadline);
-        let drain_deadline = finalization_started + POST_EXIT_PIPE_DRAIN_TIMEOUT;
-        let mut drain_expired = false;
-        loop {
-            tokio::select! {
-                result = &mut output_results => break result?,
-                _ = tokio::time::sleep_until(drain_deadline), if !drain_expired => {
-                    drain_expired = true;
-                    pipe_drain.cancel();
-                },
-                _ = async {
-                    if let Some(token) = cancel_token.as_ref() {
-                        token.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
+    let finalize_logs = async {
+        let outputs = if was_cancelled || was_timed_out {
+            output_cancel.cancel();
+            output_results.await
+        } else {
+            let finalization_deadline = TokioInstant::now()
+                .checked_add(Duration::from_millis(log_finalization_timeout_ms))
+                .unwrap_or_else(TokioInstant::now);
+            let effective_deadline = execution_deadline
+                .map(|deadline| deadline.min(finalization_deadline))
+                .unwrap_or(finalization_deadline);
+            let drain_deadline = finalization_started + POST_EXIT_PIPE_DRAIN_TIMEOUT;
+            let mut drain_expired = false;
+            loop {
+                tokio::select! {
+                    result = &mut output_results => break result,
+                    _ = tokio::time::sleep_until(drain_deadline), if !drain_expired => {
+                        drain_expired = true;
+                        pipe_drain.cancel();
+                    },
+                    _ = async {
+                        if let Some(token) = cancel_token.as_ref() {
+                            token.cancelled().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        was_cancelled = true;
+                        logs_incomplete = true;
+                        output_cancel.cancel();
+                        break output_results.await
                     }
-                } => {
-                    was_cancelled = true;
-                    logs_incomplete = true;
-                    output_cancel.cancel();
-                    break output_results.await?
-                }
-                _ = tokio::time::sleep_until(effective_deadline) => {
-                    // The process has already exited. A delivery deadline cannot
-                    // retroactively turn its successful exit into a runtime timeout.
-                    let action_deadline_reached = execution_deadline.is_some_and(|deadline| deadline <= effective_deadline);
-                    logs_incomplete = true;
-                    warn!(budget_ms = log_finalization_timeout_ms, action_deadline_reached,
-                        "Runtime log finalization deadline exceeded; remote outcome may be unknown");
-                    output_cancel.cancel();
-                    break output_results.await?
+                    _ = tokio::time::sleep_until(effective_deadline) => {
+                        // The process has already exited. A delivery deadline cannot
+                        // retroactively turn its successful exit into a runtime timeout.
+                        let action_deadline_reached = execution_deadline.is_some_and(|deadline| deadline <= effective_deadline);
+                        logs_incomplete = true;
+                        warn!(budget_ms = log_finalization_timeout_ms, action_deadline_reached,
+                            "Runtime log finalization deadline exceeded; remote outcome may be unknown");
+                        output_cancel.cancel();
+                        break output_results.await
+                    }
                 }
             }
-        }
+        };
+        (outputs, finalization_started.elapsed())
     };
-    let (stdout_output, stderr_output) = outputs;
+    let (wait_result, (outputs, finalization_elapsed)) =
+        settlement.finish_with_logs(finalize_logs).await;
+    let (stdout_output, stderr_output) = outputs?;
     info!(
-        elapsed_ms = finalization_started.elapsed().as_millis() as u64,
+        elapsed_ms = finalization_elapsed.as_millis() as u64,
         budget_ms = log_finalization_timeout_ms,
         interrupted = logs_incomplete,
         stdout_incomplete = stdout_output.logs_incomplete,
@@ -1091,6 +1104,26 @@ impl StreamingAction {
 
 type ActionLeaderReport = (ActionLeaderState, Instant);
 
+enum ActionSettlement<'a> {
+    Direct(io::Result<std::process::ExitStatus>),
+    Reserved(&'a mut tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>),
+}
+
+impl ActionSettlement<'_> {
+    async fn finish_with_logs<T>(
+        self,
+        finalize_logs: impl Future<Output = T>,
+    ) -> (io::Result<std::process::ExitStatus>, T) {
+        let wait = async {
+            match self {
+                Self::Direct(status) => status,
+                Self::Reserved(owner) => owner.await.map_err(io::Error::other).flatten(),
+            }
+        };
+        tokio::join!(wait, finalize_logs)
+    }
+}
+
 enum ActionProcess {
     Direct {
         child: Box<Child>,
@@ -1104,19 +1137,26 @@ enum ActionProcess {
     },
 }
 
-async fn wait_for_reserved_action(
+async fn observe_reserved_action(
     leader: &mut oneshot::Receiver<ActionLeaderReport>,
-    owner: &mut tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>,
-    output_cancel: &CancellationToken,
-) -> (io::Result<std::process::ExitStatus>, ActionLeaderReport) {
+    cancellation: &CancellationToken,
+    stdin_result: Result<Option<String>, ExecutionInterrupt>,
+) -> (ActionLeaderReport, Option<String>) {
+    let (stdin_write_error, interrupted) = match stdin_result {
+        Ok(error) => (error, None),
+        Err(reason) => {
+            cancellation.cancel();
+            let state = match reason {
+                ExecutionInterrupt::Cancelled => ActionLeaderState::Cancelled,
+                ExecutionInterrupt::TimedOut => ActionLeaderState::TimedOut,
+            };
+            (None, Some((state, Instant::now())))
+        }
+    };
     let report = leader
         .await
         .unwrap_or_else(|_| (ActionLeaderState::Exited, Instant::now()));
-    if report.0 != ActionLeaderState::Exited {
-        output_cancel.cancel();
-    }
-    let status = owner.await.map_err(io::Error::other).flatten();
-    (status, report)
+    (interrupted.unwrap_or(report), stdin_write_error)
 }
 
 impl ActionProcess {
@@ -1619,30 +1659,64 @@ mod tests {
     use tokio::time::{sleep, Duration};
 
     #[tokio::test]
-    async fn reserved_action_leader_exit_is_reported_independently_of_cleanup() {
+    async fn reserved_action_leader_exit_allows_delivery_before_cleanup() {
         let (report, mut leader) = oneshot::channel();
         let (release, finish_cleanup) = oneshot::channel();
         let mut owner = tokio::spawn(async {
             let () = finish_cleanup.await.unwrap();
             Err(io::Error::other("could not confirm shutdown"))
         });
-        let output_cancel = CancellationToken::new();
+        let cancellation = CancellationToken::new();
         let observed_at = Instant::now();
         report
             .send((ActionLeaderState::Exited, observed_at))
             .unwrap();
-        let wait = wait_for_reserved_action(&mut leader, &mut owner, &output_cancel);
-        tokio::pin!(wait);
+        let (report, stdin_error) = timeout(
+            Duration::from_secs(1),
+            observe_reserved_action(&mut leader, &cancellation, Ok(None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report, (ActionLeaderState::Exited, observed_at));
+        assert!(stdin_error.is_none());
+        assert!(!cancellation.is_cancelled());
+        assert!(!owner.is_finished());
 
-        assert!(timeout(Duration::from_millis(20), &mut wait).await.is_err());
-        release.send(()).unwrap();
-        let (status, report) = wait.await;
+        // Delivery releases the synthetic cleanup barrier. Waiting for the
+        // owner first would leave delivery blocked until the test deadline.
+        let (status, sealed) = timeout(
+            Duration::from_secs(1),
+            ActionSettlement::Reserved(&mut owner).finish_with_logs(async {
+                release.send(()).unwrap();
+                true
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             status.unwrap_err().to_string(),
             "could not confirm shutdown"
         );
-        assert_eq!(report, (ActionLeaderState::Exited, observed_at));
-        assert!(!output_cancel.is_cancelled());
+        assert!(sealed);
+    }
+
+    #[tokio::test]
+    async fn reserved_action_stdin_timeout_overrides_leader_exit() {
+        let (report, mut leader) = oneshot::channel();
+        let cancellation = CancellationToken::new();
+        report
+            .send((ActionLeaderState::Exited, Instant::now()))
+            .unwrap();
+
+        let ((state, _), stdin_error) = observe_reserved_action(
+            &mut leader,
+            &cancellation,
+            Err(ExecutionInterrupt::TimedOut),
+        )
+        .await;
+        assert_eq!(state, ActionLeaderState::TimedOut);
+        assert!(stdin_error.is_none());
+        assert!(cancellation.is_cancelled());
     }
 
     #[derive(Debug, Default)]
