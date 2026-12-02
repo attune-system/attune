@@ -62,7 +62,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout, timeout_at, Duration, Instant};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info, warn};
 
 use crate::api_client::{ApiClient, SensorTokenScope};
@@ -828,6 +828,7 @@ struct SensorManagerInner {
     running: Arc<RwLock<bool>>,
     shutdown: Mutex<CancellationToken>,
     shutdown_handoffs: Mutex<ShutdownHandoffs>,
+    stopped_sensor_cleanup: TaskTracker,
     unconfirmed_teardown: Mutex<HashSet<Id>>,
     lifecycle_gate: RwLock<()>,
     lifecycle_locks: Mutex<HashMap<Id, Arc<Mutex<()>>>>,
@@ -893,6 +894,7 @@ impl SensorManager {
                 running: Arc::new(RwLock::new(false)),
                 shutdown: Mutex::new(CancellationToken::new()),
                 shutdown_handoffs: Mutex::new(ShutdownHandoffs::default()),
+                stopped_sensor_cleanup: TaskTracker::new(),
                 unconfirmed_teardown: Mutex::new(HashSet::new()),
                 lifecycle_gate: RwLock::new(()),
                 lifecycle_locks: Mutex::new(HashMap::new()),
@@ -946,6 +948,7 @@ impl SensorManager {
         // Mark as running
         *self.inner.shutdown.lock().await = CancellationToken::new();
         self.inner.shutdown_handoffs.lock().await.cleanup_deadline = None;
+        self.inner.stopped_sensor_cleanup.reopen();
         *self.inner.running.write().await = true;
 
         // Load and start enabled sensors with rule or transport demand.
@@ -1017,7 +1020,12 @@ impl SensorManager {
             instance.cancel_token_rotation();
         }
         let stop_children = futures::future::join_all(instances.iter_mut().map(|instance| async {
-            match timeout_at(drain_deadline, instance.stop()).await {
+            match timeout_at(
+                drain_deadline,
+                instance.stop(&self.inner.stopped_sensor_cleanup),
+            )
+            .await
+            {
                 Ok(Ok(())) => return true,
                 Ok(Err(error)) => {
                     self.record_unconfirmed_teardown(&instance.sensor, &error)
@@ -1093,6 +1101,17 @@ impl SensorManager {
             cleanup.await
         };
         incomplete |= !finished || !self.inner.unconfirmed_teardown.lock().await.is_empty();
+
+        // Local task joins and directory removal run alongside drain and database
+        // cleanup. A stalled join cannot keep a reaped child's workload assigned.
+        self.inner.stopped_sensor_cleanup.close();
+        if timeout_at(deadline, self.inner.stopped_sensor_cleanup.wait())
+            .await
+            .is_err()
+        {
+            warn!("Stopped sensor local cleanup reached the shutdown deadline");
+            incomplete = true;
+        }
 
         if incomplete {
             return Err(anyhow!("Sensor shutdown did not finish all cleanup"));
@@ -2555,7 +2574,7 @@ impl SensorManager {
 
     async fn stop_owned_sensor(&self, instance: &mut SensorInstance) -> Result<()> {
         instance.cancel_token_rotation();
-        if let Err(error) = instance.stop().await {
+        if let Err(error) = instance.stop(&self.inner.stopped_sensor_cleanup).await {
             instance.workload_renewal.cancel();
             self.record_unconfirmed_teardown(&instance.sensor, &error)
                 .await;
@@ -4682,10 +4701,9 @@ impl SensorInstance {
         self.token_rotation.cancel();
     }
 
-    /// Join child output and confirm teardown before handing off the workload.
-    async fn stop(&mut self) -> Result<()> {
-        let recovery = self.staged_file_recovery.take();
-        if let Some(handle) = &recovery {
+    /// Confirm that the process exited and hand local cleanup to the manager.
+    async fn stop(&mut self, cleanup: &TaskTracker) -> Result<()> {
+        if let Some(handle) = &self.staged_file_recovery {
             handle.abort();
         }
         self.status.write().await.running = false;
@@ -4693,26 +4711,36 @@ impl SensorInstance {
             Some(child) => terminate_sensor_child(child, &self.sensor_ref).await,
             None => Ok(()),
         };
-        let mut output_tasks = Vec::new();
-        output_tasks.extend(recovery);
-        for handle in [self.stdout_handle.take(), self.stderr_handle.take()]
-            .into_iter()
-            .flatten()
-        {
-            handle.abort();
-            output_tasks.push(handle);
+        let teardown = match reaped.context("Failed to reap sensor process") {
+            Ok(()) => self.process_group.confirm_exit().await,
+            Err(error) => Err(error),
+        };
+        let tasks = [
+            self.staged_file_recovery.take(),
+            self.stdout_handle.take(),
+            self.stderr_handle.take(),
+        ];
+        for task in tasks.iter().flatten() {
+            task.abort();
         }
-        for task in output_tasks {
-            let _ = task.await;
+        let target = if teardown.is_ok() {
+            self.prepared_target.take()
+        } else {
+            None
+        };
+        if tasks.iter().any(Option::is_some) || target.is_some() {
+            cleanup.spawn(async move {
+                for task in tasks.into_iter().flatten() {
+                    let _ = task.await;
+                }
+                if let Some(target) = target {
+                    if let Err(error) = target.cleanup().await {
+                        error!(%error, "Failed to clean owned sensor runtime generation");
+                    }
+                }
+            });
         }
-        reaped.context("Failed to reap sensor process")?;
-        self.process_group.confirm_exit().await?;
-        if let Some(target) = self.prepared_target.take() {
-            if let Err(error) = target.cleanup().await {
-                error!(%error, "Failed to clean owned sensor runtime generation");
-            }
-        }
-        Ok(())
+        teardown
     }
 
     /// Get sensor status
@@ -4723,7 +4751,14 @@ impl SensorInstance {
 
 impl Drop for SensorInstance {
     fn drop(&mut self) {
-        if let Some(handle) = &self.staged_file_recovery {
+        for handle in [
+            &self.staged_file_recovery,
+            &self.stdout_handle,
+            &self.stderr_handle,
+        ]
+        .into_iter()
+        .flatten()
+        {
             handle.abort();
         }
         self.workload_renewal.cancel();
@@ -5800,7 +5835,10 @@ mod tests {
             .await
             .remove(&sensor)
             .unwrap();
-        instance.stop().await.unwrap();
+        instance
+            .stop(&fixture.manager.inner.stopped_sensor_cleanup)
+            .await
+            .unwrap();
         let manager = fixture.manager.clone();
         let deadline = Instant::now() + Duration::from_secs(25);
         let stop = tokio::spawn(async move { manager.stop(deadline).await });
@@ -5846,6 +5884,68 @@ mod tests {
         assert_eq!(assignment.generation, fence.generation);
         assert_eq!(assignment.worker, None);
         fixture.database.cleanup().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_releases_a_reaped_child_while_output_cleanup_is_pending() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let (sensor, fence) = fixture.assignments[0];
+        let (started, output_running) = tokio::sync::oneshot::channel();
+        let (finish_output, output_finished) = tokio::sync::oneshot::channel::<()>();
+        // An operation already running on the blocking pool cannot be aborted.
+        // This holds the local task join open until the DB effects are verified.
+        let output_task = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = output_finished.blocking_recv();
+        });
+        let previous_output = fixture
+            .manager
+            .inner
+            .sensors
+            .write()
+            .await
+            .get_mut(&sensor)
+            .unwrap()
+            .stdout_handle
+            .replace(output_task);
+        previous_output.unwrap().await.unwrap();
+        output_running.await.unwrap();
+
+        let manager = fixture.manager.clone();
+        let shutdown =
+            tokio::spawn(
+                async move { manager.stop(Instant::now() + Duration::from_secs(10)).await },
+            );
+        let pool = fixture.database.pool();
+        let database_effects = timeout(Duration::from_secs(4), async {
+            loop {
+                let process = SensorProcessRepository::find_by_sensor_and_worker(
+                    pool,
+                    sensor,
+                    fixture.worker_id,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                if process.status == SensorProcessStatus::Stopped
+                    && process.pid.is_none()
+                    && !SensorWorkloadRepository::is_current_fence(pool, fence)
+                        .await
+                        .unwrap()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let was_waiting_for_cleanup = !shutdown.is_finished();
+        finish_output.send(()).unwrap();
+        shutdown.await.unwrap().unwrap();
+        fixture.database.cleanup().await.unwrap();
+        assert!(database_effects.is_ok());
+        assert!(was_waiting_for_cleanup);
     }
 
     #[cfg(unix)]
@@ -5897,7 +5997,10 @@ mod tests {
             .await
             .remove(&sensor)
             .unwrap();
-        instance.stop().await.unwrap();
+        let cleanup = TaskTracker::new();
+        instance.stop(&cleanup).await.unwrap();
+        cleanup.close();
+        cleanup.wait().await;
         assert!(SensorWorkloadRepository::release(pool, old_fence)
             .await
             .unwrap());
@@ -6621,7 +6724,10 @@ mod tests {
             instance.sensor.updated,
             instance.launch_revision.definition_updated
         );
-        instance.stop().await.unwrap();
+        let cleanup = TaskTracker::new();
+        instance.stop(&cleanup).await.unwrap();
+        cleanup.close();
+        cleanup.wait().await;
 
         assert!(instance.stdout_handle.is_none());
         assert!(instance.stderr_handle.is_none());
@@ -6744,7 +6850,10 @@ mod tests {
         }));
         recovery_started.await.unwrap();
         instance.cancel_token_rotation();
-        instance.stop().await.unwrap();
+        let cleanup = TaskTracker::new();
+        instance.stop(&cleanup).await.unwrap();
+        cleanup.close();
+        cleanup.wait().await;
         assert!(!renewal.is_cancelled());
         assert!(instance.staged_file_recovery.is_none());
         assert!(recovery_finished.await.is_err());

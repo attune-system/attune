@@ -37,6 +37,8 @@ can use up to five seconds within that same window while the workload is
 still held. The fenced release has a separate five-second bound.
 During shutdown, confirmed stops that arrive after the drain cutoff can use
 the remaining deadline to update process state and release their workload.
+The manager runs output-task joins and runtime-directory cleanup alongside
+these operations and waits for local cleanup within the shutdown deadline.
 An unconfirmed stop leaves the existing fence in place until its lease expires.
 Background staged-file recovery streams through the API. While an upload is in
 flight, the manager refreshes the storage reservation with an exact-version
