@@ -556,12 +556,6 @@ pub(crate) async fn authorize_artifact_owner(
     Ok(())
 }
 
-/// An update-only permit must not return the previous data payload. Runtime
-/// logs always use the dedicated disclosure path, never a mutation response.
-pub(crate) fn redact_mutation(artifact: &mut attune_common::models::artifact::Artifact) {
-    artifact.data = None;
-}
-
 pub(crate) async fn artifact_read(
     pool: &PgPool,
     user: &AuthenticatedUser,

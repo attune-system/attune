@@ -44,7 +44,6 @@ use eventsource_stream::{Event, Eventsource};
 use futures::{future::join_all, Stream, StreamExt, TryStreamExt};
 use helpers::init_test_env;
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -842,6 +841,7 @@ fn metric(metrics: &str, name: &str) -> u64 {
 #[ignore = "integration test - requires PostgreSQL and versioned S3 storage"]
 async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay() -> Result<()> {
     let harness = Harness::start(&[false]).await?;
+    let execution = harness.create_execution("replica.direct_upload").await?;
     let artifact_ref = format!("direct_upload_{}", uuid::Uuid::new_v4().simple());
     let artifact = ArtifactRepository::create(
         harness.database.pool(),
@@ -866,7 +866,7 @@ async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay
         artifact.id,
         &artifact_ref,
         "application/octet-stream".to_string(),
-        None,
+        Some(execution.id),
         None,
         Some("replica-test".to_string()),
     )
@@ -904,10 +904,40 @@ async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay
         Some(attune_common::models::enums::ArtifactBodyState::Ready)
     );
     assert!(ready.provider_version.as_deref().unwrap().starts_with("v:"));
-    let mut reader = transport.open_reader(&file_path, 0).await?;
-    let mut downloaded = Vec::new();
-    reader.read_to_end(&mut downloaded).await?;
-    assert_eq!(downloaded, content);
+    let permission = PermissionSetRepository::create(
+        harness.database.pool(),
+        CreatePermissionSetInput {
+            r#ref: "fixture.direct_upload_reader".into(),
+            pack: None,
+            pack_ref: None,
+            label: None,
+            description: None,
+            grants: serde_json::json!([
+                {"resource":"artifacts","actions":["read"],"constraints":{"ids":[artifact.id]}}
+            ]),
+        },
+    )
+    .await?;
+    PermissionAssignmentRepository::create(
+        harness.database.pool(),
+        CreatePermissionAssignmentInput {
+            identity: harness.execution_identity,
+            permset: permission.id,
+        },
+    )
+    .await?;
+    let reader =
+        generate_access_token(harness.execution_identity, "artifact-reader", &harness.jwt)?;
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/artifacts/{}/versions/{}/download?version_id={}",
+            harness.replicas[0].url, artifact.id, version.version, version.id
+        ))
+        .bearer_auth(reader)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.bytes().await?.as_ref(), content);
     harness.stop().await
 }
 

@@ -61,6 +61,11 @@ permitted metadata header is absent. Database/internal failures remain real
 request failures rather than successful empty results or masked disclosure denials.
 Stream frames and guarded download chunks retain live revocation/freshness checks.
 Ordinary artifact data/progress reads retain their existing protected semantics.
+Artifact update, progress append, and data replacement return a metadata
+projection. Read the artifact separately to retrieve its current data.
+Sensor credentials allocate files by ref under their active workload and publish
+them through the internal file transport. General artifact mutations require an
+identity or execution credential.
 
 The execution endpoint accepts an optional `type` filter. Progress discovery uses
 `?type=progress&per_page=1`, so it does not depend on where progress appears in an

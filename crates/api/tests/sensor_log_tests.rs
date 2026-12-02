@@ -172,6 +172,154 @@ async fn sensor_log_fixture() -> helpers::Result<SensorLogFixture> {
 }
 
 #[tokio::test]
+async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workload(
+) -> helpers::Result<()> {
+    use attune_common::auth::jwt::{
+        generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
+    };
+    use attune_common::repositories::{
+        artifact::ArtifactVersionRepository, sensor_schema::SensorSchemaRepository,
+    };
+    let SensorLogFixture {
+        ctx,
+        pack,
+        sensor,
+        workload,
+        binding,
+        artifact,
+    } = sensor_log_fixture().await?;
+    let credential = |reference: &str| {
+        generate_sensor_token_with_cache_authority_and_workload_fence(
+            ctx.user.as_ref().unwrap().id,
+            reference,
+            vec![],
+            Some(&pack.r#ref),
+            &[],
+            &[],
+            workload.fence(),
+            &ctx.state.jwt_config,
+            Some(120),
+        )
+    };
+    let own_token = credential(&sensor.r#ref)?;
+    let mut tx = ctx.pool.begin().await?;
+    let log = ArtifactVersionRepository::create_file_backed_with_conn(
+        &mut tx,
+        artifact.id,
+        &artifact.r#ref,
+        "text/plain".into(),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    SensorSchemaRepository::attach_log_version(&mut tx, log.id, binding).await?;
+    tx.commit().await?;
+    let other_token = credential("other.sensor")?;
+    let other = attune_api::auth::middleware::AuthenticatedUser {
+        claims: validate_token(&other_token, &ctx.state.jwt_config)?,
+    };
+    let error = attune_api::secret_disclosure::authorize_sensor_runtime_log(
+        &ctx.state,
+        &other,
+        log.id,
+        &sensor.r#ref,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        attune_api::middleware::ApiError::Forbidden(ref message)
+            if message == "Sensor log is outside the credential scope"
+    ));
+
+    let endpoint = "/api/v1/artifacts/ref/sensor_file_fixture/versions/file";
+    let denied = ctx
+        .post(
+            endpoint,
+            json!({"scope":"sensor","owner":"other.sensor","type":"file_text"}),
+            Some(&own_token),
+        )
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let allocation = ctx
+        .post(
+            endpoint,
+            json!({"scope":"sensor","owner":sensor.r#ref,"type":"file_text"}),
+            Some(&own_token),
+        )
+        .await?;
+    assert_eq!(allocation.status(), StatusCode::CREATED);
+    let body: Value = allocation.json().await?;
+    let artifact_path = format!("/api/v1/artifacts/{}", body["data"]["artifact"]);
+    let update = ctx
+        .put(
+            &artifact_path,
+            json!({"retention_limit":6}),
+            Some(&own_token),
+        )
+        .await?;
+    assert_eq!(update.status(), StatusCode::FORBIDDEN);
+    let staged = ArtifactVersionRepository::find_staged_files_by_scope_and_owner(
+        &ctx.pool,
+        OwnerType::Sensor,
+        &sensor.r#ref,
+    )
+    .await?;
+    assert_eq!(staged.len(), 1);
+    assert_eq!(body["data"]["id"].as_i64(), Some(staged[0].id));
+    let path = body["data"]["file_path"].as_str().unwrap();
+    let app = attune_api::server::Server::new(ctx.state.clone()).router();
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let bytes = b"sensor file fixture";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/internal/files/{path}"))
+                .header("authorization", format!("Bearer {own_token}"))
+                .header("content-length", bytes.len())
+                .header(
+                    "x-attune-sha256",
+                    attune_common::runtime_cache::sha256_bytes(bytes),
+                )
+                .body(Body::from(bytes.as_slice()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert!(
+        ArtifactVersionRepository::find_staged_files_by_scope_and_owner(
+            &ctx.pool,
+            OwnerType::Sensor,
+            &sensor.r#ref,
+        )
+        .await?
+        .is_empty()
+    );
+    use attune_common::repositories::FindById;
+    let published = ArtifactRepository::find_by_id(&ctx.pool, staged[0].artifact)
+        .await?
+        .unwrap();
+    assert_eq!(published.size_bytes, Some(bytes.len() as i64));
+    let response = app
+        .oneshot(
+            Request::get(format!("/api/v1/internal/files/{path}"))
+                .header("authorization", format!("Bearer {own_token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 1024)
+            .await?
+            .as_ref(),
+        bytes
+    );
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn sensor_tail_collects_multiple_versions_and_requires_current_decrypt() -> helpers::Result<()>
 {
     use attune_common::repositories::{
