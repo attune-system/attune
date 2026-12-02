@@ -1,4 +1,9 @@
 import { DashboardCard } from "@/components/dashboard/DashboardCard";
+import {
+  DashboardActionLauncher,
+  type DashboardLauncherTarget,
+} from "@/components/dashboard/DashboardActionLauncher";
+import { isDashboardLauncherCard } from "@/types/dashboard";
 import type {
   DashboardBreakpoint,
   DashboardGridRect,
@@ -10,8 +15,10 @@ interface DashboardPreviewGridProps {
   spec: DashboardSpec;
   breakpoint: string;
   sourceById: Map<string, DashboardSourceResult>;
+  isLoading?: boolean;
   isRefreshing?: boolean;
   onRetry?: () => void;
+  launcherTarget?: DashboardLauncherTarget;
 }
 
 function resolveCardRect(
@@ -58,8 +65,10 @@ export function DashboardPreviewGrid({
   spec,
   breakpoint,
   sourceById,
+  isLoading,
   isRefreshing,
   onRetry,
+  launcherTarget,
 }: DashboardPreviewGridProps) {
   const activeColumns =
     spec.layout.breakpoints[breakpoint]?.columns || spec.layout.columns || 12;
@@ -88,12 +97,36 @@ export function DashboardPreviewGrid({
               gridRow: `${rect.y + 1} / span ${rect.h}`,
             }}
           >
-            <DashboardCard
-              card={card}
-              source={sourceById.get(card.source)}
-              isRefreshing={isRefreshing}
-              onRetry={onRetry}
-            />
+            {isDashboardLauncherCard(card) ? (
+              <DashboardActionLauncher
+                key={JSON.stringify([
+                  launcherTarget?.dashboardId,
+                  launcherTarget?.revision,
+                  card.launcher,
+                ])}
+                card={card}
+                target={launcherTarget}
+              />
+            ) : isLoading ? (
+              <article
+                aria-busy="true"
+                className="h-full rounded-lg border border-gray-200 bg-white p-4"
+              >
+                <h3 className="text-sm font-semibold text-gray-900">
+                  {card.title}
+                </h3>
+                <p className="mt-2 text-xs text-gray-500">
+                  Loading report data…
+                </p>
+              </article>
+            ) : (
+              <DashboardCard
+                card={card}
+                source={sourceById.get(card.source)}
+                isRefreshing={isRefreshing}
+                onRetry={onRetry}
+              />
+            )}
           </div>
         );
       })}

@@ -220,6 +220,45 @@ impl<'a> CompiledContract<'a> {
 
     /// Strict validation only. Templates are ordinary strings in this mode.
     pub fn validate(&self, value: &Value) -> Result<()> {
+        self.validate_against(value, &self.validator)
+    }
+
+    /// Top-level flat fields whose value or descendants may contain secrets.
+    pub fn flat_secret_fields(&self) -> Result<Vec<String>> {
+        if self.contract.context != super::SchemaContext::FlatDocument {
+            return Err(error(ErrorCode::InvalidDefinition, ""));
+        }
+        let properties = self
+            .contract
+            .annotated_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .ok_or_else(|| error(ErrorCode::InvalidDefinition, ""))?;
+        let mut budget = Budget::new(self.contract.limits);
+        let mut fields = Vec::new();
+        for (name, node) in properties {
+            if self.node_declares_secrets(node, &pointer("", name), 1, &mut budget)? {
+                fields.push(name.clone());
+            }
+        }
+        Ok(fields)
+    }
+
+    /// Check the provided values of a flat document that will be completed
+    /// later. Nested required fields and all other value constraints still apply.
+    pub fn validate_partial_flat(&self, value: &Value) -> Result<()> {
+        if self.contract.context != super::SchemaContext::FlatDocument {
+            return Err(error(ErrorCode::InvalidDefinition, ""));
+        }
+        let mut schema = self.contract.validator_schema.clone();
+        schema
+            .as_object_mut()
+            .ok_or_else(|| error(ErrorCode::InvalidDefinition, ""))?
+            .remove("required");
+        self.validate_against(value, &validator(&schema)?)
+    }
+
+    fn validate_against(&self, value: &Value, validator: &jsonschema::Validator) -> Result<()> {
         check_json(
             value,
             self.contract.limits,
@@ -235,7 +274,7 @@ impl<'a> CompiledContract<'a> {
             &mut Walk::validation(self.contract.limits),
         )
         .map_err(|failure| self.sanitize_runtime_error(failure, value))?;
-        self.validator.validate(value).map_err(|failure| {
+        validator.validate(value).map_err(|failure| {
             // Never use Display: it includes the rejected instance in many cases.
             error(
                 ErrorCode::InvalidValue,

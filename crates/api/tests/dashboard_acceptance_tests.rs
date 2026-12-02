@@ -2412,3 +2412,195 @@ async fn cancelled_dashboard_begin_cannot_contaminate_later_api_requests() -> Re
     ctx.cleanup().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority() -> Result<()> {
+    use attune_common::repositories::{
+        action::{ActionRepository, UpdateActionInput},
+        component_lifecycle::PackProjectionIds,
+    };
+    let ctx = TestContext::new().await?;
+    let pack = create_test_pack(&ctx.pool, "launcher_test").await?;
+    let action_ref = "launcher_test.refresh";
+    let action = create_test_action(&ctx.pool, pack.id, &pack.r#ref, action_ref).await?;
+    let action = ActionRepository::update(
+        &ctx.pool,
+        action.id,
+        UpdateActionInput {
+            param_schema: Some(json!({
+                "sandbox_name": {"type": "string", "required": true, "minLength": 1},
+                "sandbox_type": {"type": "string", "enum": ["Developer", "Full"]},
+                "auto_activate": {"type": "boolean", "default": false},
+                "org_credential_key": {"type": "string", "required": true},
+                "credentials": {"type": "object", "properties": {
+                    "token": {"type": "string", "secret": true}
+                }}
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    helpers::activate_test_pack_release_with_projections(
+        &ctx.pool,
+        &pack,
+        &PackProjectionIds {
+            actions: vec![action.id],
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let author = register_user_with_grants(
+        &ctx,
+        "launcher_author",
+        json!([
+            {"resource": "dashboards", "actions": ["read", "create", "update"]},
+            {"resource": "actions", "actions": ["execute"], "constraints": {"refs": [action_ref]}},
+            {"resource": "queue_items", "actions": ["read"]}
+        ]),
+    )
+    .await?;
+    let reader = register_user_with_grants(
+        &ctx,
+        "launcher_reader",
+        json!([{"resource": "dashboards", "actions": ["read"]}]),
+    )
+    .await?;
+
+    let schema = ctx
+        .get(
+            &format!("/api/v1/dashboards/action-schema/{action_ref}"),
+            Some(&author),
+        )
+        .await?;
+    assert_eq!(schema.status(), StatusCode::OK);
+    let schema: Value = schema.json().await?;
+    assert_eq!(schema["data"]["secret_inputs"], json!(["credentials"]));
+    assert_eq!(schema["data"]["defaults"]["auto_activate"], false);
+
+    let mut spec = dashboard_acceptance_fixtures::dashboard_spec(
+        &[("queue_source", "queue_backlog")],
+        &[("queue_card", "queue_source")],
+        None,
+    );
+    spec["cards"].as_array_mut().unwrap().push(json!({
+        "id": "refresh",
+        "title": "Refresh sandbox",
+        "position": {
+            "lg": {"x": 6, "y": 0, "w": 6, "h": 6},
+            "sm": {"x": 0, "y": 4, "w": 4, "h": 6}
+        },
+        "launcher": {
+            "action_ref": action_ref,
+            "layout": "inline",
+            "confirm": true,
+            "inputs": {
+                "sandbox_name": {"mode": "primary", "value": "uat"},
+                "sandbox_type": {"mode": "advanced", "value": "Developer"},
+                "auto_activate": {"mode": "advanced", "value": false},
+                "org_credential_key": {"mode": "fixed", "value": "salesforce.ops"}
+            }
+        }
+    }));
+    let create = |spec: &Value| {
+        json!({
+            "ref": "launcher_test.dashboard",
+            "label": "Launchers",
+            "scope_type": "global",
+            "visibility": "public",
+            "spec_version": 1,
+            "spec": spec
+        })
+    };
+    let mut unsafe_spec = spec.clone();
+    unsafe_spec["cards"][1]["launcher"]["inputs"]["credentials"] =
+        json!({"mode": "fixed", "value": {"token": "do-not-persist"}});
+    let rejected = ctx
+        .post("/api/v1/dashboards", create(&unsafe_spec), Some(&author))
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!rejected.text().await?.contains("do-not-persist"));
+
+    let saved = ctx
+        .post("/api/v1/dashboards", create(&spec), Some(&author))
+        .await?;
+    let status = saved.status();
+    let saved: Value = saved.json().await?;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(
+        saved["data"]["spec"]["cards"][1]["launcher"],
+        spec["cards"][1]["launcher"]
+    );
+    let dashboard_path = "/api/v1/dashboards/launcher_test.dashboard";
+    let data = ctx
+        .post(
+            &format!("{dashboard_path}/data"),
+            json!({"card_ids": ["queue_card", "refresh"]}),
+            Some(&author),
+        )
+        .await?;
+    assert_eq!(data.status(), StatusCode::OK);
+    let data: Value = data.json().await?;
+    assert_eq!(data["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(data["sources"][0]["source_id"], "queue_source");
+
+    let execute_path = format!("{dashboard_path}/cards/refresh/execute");
+    let launch = |parameters: Value| {
+        json!({
+            "dashboard_id": saved["data"]["id"],
+            "expected_revision": saved["data"]["revision"],
+            "parameters": parameters
+        })
+    };
+    let denied = ctx
+        .post(&execute_path, launch(json!({})), Some(&reader))
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    for parameters in [
+        json!({"org_credential_key": "salesforce.other"}),
+        json!({"unlisted": "unexpected"}),
+    ] {
+        let denied = ctx
+            .post(&execute_path, launch(parameters), Some(&author))
+            .await?;
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let started = ctx
+        .post(
+            &execute_path,
+            launch(json!({"sandbox_name": "qa", "sandbox_type": "Full"})),
+            Some(&author),
+        )
+        .await?;
+    let status = started.status();
+    let started: Value = started.json().await?;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    assert_eq!(started["data"]["action_ref"], action_ref);
+    assert_eq!(
+        started["data"]["config"],
+        json!({
+            "sandbox_name": "qa",
+            "sandbox_type": "Full",
+            "auto_activate": false,
+            "org_credential_key": "salesforce.ops"
+        })
+    );
+
+    let mut updated_spec = spec;
+    updated_spec["cards"][1]["launcher"]["inputs"]["sandbox_name"]["value"] = json!("qa2");
+    let updated = ctx
+        .put(
+            dashboard_path,
+            json!({"expected_revision": saved["data"]["revision"], "spec": updated_spec}),
+            Some(&author),
+        )
+        .await?;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let stale = ctx
+        .post(&execute_path, launch(json!({})), Some(&author))
+        .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    ctx.cleanup().await?;
+    Ok(())
+}

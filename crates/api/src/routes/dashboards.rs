@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use validator::Validate;
 
 use attune_common::{
-    dashboard_spec::validate_dashboard_spec,
+    dashboard_spec::{dashboard_launchers, validate_dashboard_spec, DashboardLauncher},
     models::{
         Dashboard, DashboardScopeType, DashboardVisibility, ExecutionStatus, OwnerType,
         SensorProcessStatus, WorkerRole, WorkerStatus,
@@ -32,34 +32,43 @@ use attune_common::{
     repositories::{
         action::ActionRepository,
         analytics::{AnalyticsTimeRange, DashboardBucketKind},
+        executable_snapshot::ExecutableSnapshotRepository,
         rule::RuleRepository,
         runtime::WorkerRepository,
+        schema_contract::SchemaContractRepository,
+        schema_type::SchemaTypeRepository,
         sensor_process::SensorProcessRepository,
         trigger::TriggerRepository,
         work_queue::{WorkQueueItemRepository, WorkQueueRepository},
         AnalyticsRepository,
     },
-    repositories::{Create, Delete, List, Patch, Update},
+    repositories::{Create, Delete, FindByRef, List, Patch, Update},
     schema::RefValidator,
 };
 use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, info};
 
+use super::executions::{admit_execution, DashboardLaunchAdmission};
 use crate::dashboard_data::contracts::{default_source_contracts, SourceContract, SourceType};
 use crate::{
-    auth::middleware::{AuthenticatedUser, RequireAuth},
+    auth::{
+        jwt::TokenType,
+        middleware::{AuthenticatedUser, RequireAuth},
+    },
     authz::{AuthorizationCheck, AuthorizationService},
     dashboard_data::{ActionResultPathAllowList, SafeRef},
     dto::{
         dashboard::{
             CloneDashboardRequest, CreateDashboardRequest, DashboardAuthorizationMode,
             DashboardDataRequest, DashboardDataResponse, DashboardEffectiveTimeRange,
-            DashboardFreshnessMode, DashboardListItemResponse, DashboardMetadataResponse,
-            DashboardSourceCatalogResponse, DashboardSourceContractResponse, DashboardSourceError,
-            DashboardSourceMeta, DashboardSourceParamSchemaResponse, DashboardSourceResult,
-            DashboardSourceStatus, PreviewDashboardRequest, UpdateDashboardRequest,
+            DashboardFreshnessMode, DashboardLaunchRequest, DashboardLauncherSchemaResponse,
+            DashboardListItemResponse, DashboardMetadataResponse, DashboardSourceCatalogResponse,
+            DashboardSourceContractResponse, DashboardSourceError, DashboardSourceMeta,
+            DashboardSourceParamSchemaResponse, DashboardSourceResult, DashboardSourceStatus,
+            PreviewDashboardRequest, UpdateDashboardRequest,
         },
+        execution::{CreateExecutionRequest, ExecutionResponse},
         ApiResponse, SuccessResponse,
     },
     middleware::{ApiError, ApiResult},
@@ -89,7 +98,7 @@ struct DashboardSpecIndex {
     /// This intentionally avoids relying on JSON object key iteration order from
     /// `spec.data_sources`, which is not a stable cross-language contract.
     sources_in_contract_order: Vec<DashboardSourceDef>,
-    card_to_source: HashMap<String, String>,
+    card_to_source: HashMap<String, Option<String>>,
     sources_from_cards_in_order: Vec<String>,
 }
 
@@ -732,6 +741,7 @@ pub async fn create_dashboard(
     authorize_dashboard_create(&state, &user, &shape).await?;
 
     let mut tx = state.db.begin().await?;
+    validate_launcher_presets(&mut tx, &shape.spec).await?;
     ensure_dashboard_scope_available(
         &mut *tx,
         &shape.r#ref,
@@ -853,6 +863,7 @@ pub async fn update_dashboard(
     }
 
     let mut tx = state.db.begin().await?;
+    validate_launcher_presets(&mut tx, &shape.spec).await?;
     ensure_dashboard_scope_available(
         &mut *tx,
         &shape.r#ref,
@@ -965,6 +976,7 @@ pub async fn clone_dashboard(
     authorize_dashboard_create(&state, &user, &shape).await?;
 
     let mut tx = state.db.begin().await?;
+    validate_launcher_presets(&mut tx, &shape.spec).await?;
     ensure_dashboard_scope_available(
         &mut *tx,
         &shape.r#ref,
@@ -1034,6 +1046,11 @@ pub async fn preview_dashboard(
 
     let shape = normalize_create_dashboard_request(&user, request.dashboard)?;
     authorize_dashboard_preview(&state, &user, &shape).await?;
+    if dashboard_launchers(&shape.spec).next().is_some() {
+        let mut tx = state.db.begin().await?;
+        validate_launcher_presets(&mut tx, &shape.spec).await?;
+        tx.commit().await?;
+    }
 
     let now = Utc::now();
     let preview_dashboard = Dashboard {
@@ -1097,6 +1114,176 @@ pub async fn get_dashboard_data(
     Ok((StatusCode::OK, Json(response)))
 }
 
+async fn launcher_input_contract(
+    connection: &mut sqlx::PgConnection,
+    action_id: i64,
+) -> Result<attune_common::value_schema::Contract, ApiError> {
+    let snapshot =
+        ExecutableSnapshotRepository::resolve_for_action(&mut *connection, action_id).await?;
+    Ok(
+        SchemaContractRepository::materialize_action_pair(connection, &snapshot)
+            .await?
+            .input,
+    )
+}
+
+async fn validate_launcher_presets(
+    connection: &mut sqlx::PgConnection,
+    spec: &JsonValue,
+) -> Result<(), ApiError> {
+    let mut launchers = dashboard_launchers(spec).peekable();
+    if launchers.peek().is_none() {
+        return Ok(());
+    }
+    SchemaTypeRepository::lock_selection(&mut *connection).await?;
+    let mut contracts = HashMap::new();
+    for launcher in launchers {
+        let launcher = launcher.map_err(ApiError::UnprocessableEntity)?;
+        let contract = match contracts.entry(launcher.action_ref.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let action = ActionRepository::find_by_ref(&mut *connection, &launcher.action_ref)
+                    .await?
+                    .ok_or_else(|| {
+                        ApiError::UnprocessableEntity(format!(
+                            "Launcher action '{}' is unavailable",
+                            launcher.action_ref
+                        ))
+                    })?;
+                entry.insert(launcher_input_contract(connection, action.id).await?)
+            }
+        };
+        launcher
+            .validate_inputs(contract)
+            .map_err(ApiError::UnprocessableEntity)?;
+    }
+    Ok(())
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/dashboards/action-schema/{action_ref}",
+    tag = "dashboards",
+    params(("action_ref" = String, Path, description = "Action reference")),
+    responses(
+        (status = 200, description = "Action parameter contract for dashboard launchers", body = inline(ApiResponse<DashboardLauncherSchemaResponse>)),
+        (status = 404, description = "Action not available")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_dashboard_launcher_schema(
+    RequireAuth(user): RequireAuth,
+    State(state): State<Arc<AppState>>,
+    Path(action_ref): Path<String>,
+) -> ApiResult<Json<ApiResponse<DashboardLauncherSchemaResponse>>> {
+    let unavailable = || ApiError::NotFound("Launcher action is unavailable".into());
+    let action = ActionRepository::find_by_ref(&state.db, &action_ref)
+        .await?
+        .ok_or_else(unavailable)?;
+    if !super::actions::can_access_action_api(&state, &user, &action, None).await? {
+        return Err(unavailable());
+    }
+    let mut tx = state.db.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    let contract = launcher_input_contract(&mut tx, action.id).await?;
+    let compiled = attune_common::value_schema::CompiledContract::new(&contract)
+        .map_err(|error| ApiError::UnprocessableEntity(error.to_string()))?;
+    let defaults = compiled
+        .apply_defaults(&serde_json::json!({}))
+        .map_err(|error| ApiError::UnprocessableEntity(error.to_string()))?;
+    let secret_inputs = compiled
+        .flat_secret_fields()
+        .map_err(|error| ApiError::UnprocessableEntity(error.to_string()))?;
+    let defaults = defaults
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| !secret_inputs.contains(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    tx.commit().await?;
+    Ok(Json(ApiResponse::new(DashboardLauncherSchemaResponse {
+        contract: serde_json::to_value(contract)
+            .map_err(|_| ApiError::InternalServerError("Invalid launcher contract".into()))?,
+        defaults,
+        secret_inputs,
+    })))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/dashboards/{ref}/cards/{card_id}/execute",
+    tag = "dashboards",
+    params(("ref" = String, Path, description = "Dashboard reference"), ("card_id" = String, Path, description = "Launcher card ID")),
+    request_body = DashboardLaunchRequest,
+    responses(
+        (status = 201, description = "Execution created and queued", body = inline(ApiResponse<ExecutionResponse>)),
+        (status = 400, description = "Invalid execution parameters or launcher override"),
+        (status = 403, description = "Caller cannot access the dashboard or execute the action"),
+        (status = 404, description = "Dashboard or launcher not found"),
+        (status = 409, description = "The dashboard has changed"),
+        (status = 422, description = "Launcher inputs no longer match the action contract")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn execute_dashboard_launcher(
+    RequireAuth(user): RequireAuth,
+    State(state): State<Arc<AppState>>,
+    Path((dashboard_ref, card_id)): Path<(String, String)>,
+    Json(request): Json<DashboardLaunchRequest>,
+) -> ApiResult<impl IntoResponse> {
+    if user.claims.token_type != TokenType::Access {
+        return Err(ApiError::Forbidden(
+            "Dashboard launches require an access credential".into(),
+        ));
+    }
+    let dashboard = resolve_dashboard_for_user(&state, &user, &dashboard_ref).await?;
+    if request.dashboard_id != dashboard.id || request.expected_revision != dashboard.revision {
+        return Err(ApiError::Conflict(
+            "Dashboard changed. Reload it before launching.".into(),
+        ));
+    }
+    let card = dashboard
+        .spec
+        .get("cards")
+        .and_then(JsonValue::as_array)
+        .and_then(|cards| {
+            cards
+                .iter()
+                .find(|card| card.get("id").and_then(JsonValue::as_str) == Some(&card_id))
+        })
+        .ok_or_else(|| ApiError::NotFound("Launcher card not found".into()))?;
+    let launcher = DashboardLauncher::from_card(card)
+        .map_err(ApiError::UnprocessableEntity)?
+        .ok_or_else(|| ApiError::NotFound("Launcher card not found".into()))?;
+    let parameters = launcher
+        .resolve_parameters(request.parameters.into_iter().collect())
+        .map_err(ApiError::BadRequest)?;
+    let execution_request = CreateExecutionRequest {
+        action_ref: launcher.action_ref.clone(),
+        parameters: Some(parameters),
+        env_vars: None,
+        permission_set_refs: None,
+        artifact_retention_policy: None,
+        artifact_retention_limit: None,
+        worker_selector: None,
+        worker_tolerations: None,
+        worker_affinity: None,
+        timeout_seconds: None,
+    };
+    admit_execution(
+        state,
+        user,
+        execution_request,
+        Some(DashboardLaunchAdmission {
+            dashboard,
+            card_id,
+            launcher,
+        }),
+    )
+    .await
+}
+
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/dashboards", get(list_dashboards).post(create_dashboard))
@@ -1106,6 +1293,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/dashboards/preview", post(preview_dashboard))
         .route(
+            "/dashboards/action-schema/{action_ref}",
+            get(get_dashboard_launcher_schema),
+        )
+        .route(
             "/dashboards/{ref}",
             get(get_dashboard)
                 .put(update_dashboard)
@@ -1113,6 +1304,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/dashboards/{ref}/clone", post(clone_dashboard))
         .route("/dashboards/{ref}/data", post(get_dashboard_data))
+        .route(
+            "/dashboards/{ref}/cards/{card_id}/execute",
+            post(execute_dashboard_launcher),
+        )
 }
 
 async fn execute_dashboard_data_request(
@@ -4885,6 +5080,10 @@ fn index_dashboard_spec(spec: &JsonValue) -> Result<DashboardSpecIndex, ApiError
                 )
             })?
             .to_string();
+        if card_object.contains_key("launcher") {
+            card_to_source.insert(card_id, None);
+            continue;
+        }
         let source_id = card_object
             .get("source")
             .and_then(|value| value.as_str())
@@ -4906,7 +5105,7 @@ fn index_dashboard_spec(spec: &JsonValue) -> Result<DashboardSpecIndex, ApiError
         if seen_sources.insert(source_id.clone()) {
             sources_from_cards_in_order.push(source_id.clone());
         }
-        card_to_source.insert(card_id, source_id);
+        card_to_source.insert(card_id, Some(source_id));
     }
 
     Ok(DashboardSpecIndex {
@@ -5044,7 +5243,7 @@ fn resolve_requested_source_ids(
                 .card_to_source
                 .get(card_id)
                 .ok_or_else(|| ApiError::BadRequest(format!("Unknown card id '{}'", card_id)))?;
-            requested.push(source_id.clone());
+            requested.extend(source_id.iter().cloned());
         }
     }
 

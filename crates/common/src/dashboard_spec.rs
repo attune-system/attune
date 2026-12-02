@@ -1,6 +1,156 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value as JsonValue;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value as JsonValue};
+
+use crate::{
+    schema::RefValidator,
+    value_schema::{CompiledContract, Contract},
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardLauncher {
+    pub action_ref: String,
+    pub layout: DashboardLauncherLayout,
+    #[serde(default)]
+    pub confirm: bool,
+    pub inputs: BTreeMap<String, DashboardLauncherInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardLauncherLayout {
+    Inline,
+    Dialog,
+    Presets,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardLauncherInput {
+    pub mode: DashboardLauncherInputMode,
+    // Missing and an explicitly saved JSON null have different semantics.
+    #[serde(default, deserialize_with = "present_value")]
+    pub value: Option<JsonValue>,
+}
+
+fn present_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<JsonValue>, D::Error> {
+    JsonValue::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardLauncherInputMode {
+    Primary,
+    Advanced,
+    Fixed,
+}
+
+impl DashboardLauncher {
+    pub fn from_card(card: &JsonValue) -> Result<Option<Self>, String> {
+        let Some(value) = card.get("launcher") else {
+            return Ok(None);
+        };
+        let id = card
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
+        let invalid = || format!("Dashboard card '{id}' has an invalid launcher configuration");
+        let launcher: Self = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+        if card.get("source").is_some()
+            || card.get("visualization").is_some()
+            || RefValidator::validate_component_ref(&launcher.action_ref).is_err()
+            || launcher.inputs.iter().any(|(name, binding)| {
+                name.is_empty()
+                    || (binding.mode != DashboardLauncherInputMode::Primary
+                        && binding.value.is_none())
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(Some(launcher))
+    }
+
+    pub fn validate_inputs(&self, contract: &Contract) -> Result<(), String> {
+        let properties = contract
+            .annotated_schema
+            .get("properties")
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| "Action does not have a parameter document".to_string())?;
+        for name in self.inputs.keys() {
+            if !properties.contains_key(name) {
+                return Err(format!("Unknown launcher input '{name}'"));
+            }
+        }
+        let saved = JsonValue::Object(
+            self.inputs
+                .iter()
+                .filter_map(|(name, binding)| Some((name.clone(), binding.value.clone()?)))
+                .collect(),
+        );
+        let compiled = CompiledContract::new(contract).map_err(|error| error.to_string())?;
+        if compiled
+            .flat_secret_fields()
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|name| saved.get(name).is_some())
+        {
+            return Err("Dashboard launchers cannot store secret input values".into());
+        }
+        compiled
+            .validate_partial_flat(&saved)
+            .map_err(|error| format!("Invalid launcher preset: {error}"))?;
+        let defaulted = compiled
+            .apply_defaults(&saved)
+            .map_err(|error| error.to_string())?;
+        if let Some(required) = contract
+            .annotated_schema
+            .get("required")
+            .and_then(JsonValue::as_array)
+        {
+            for name in required.iter().filter_map(JsonValue::as_str) {
+                if !self.inputs.contains_key(name) && defaulted.get(name).is_none() {
+                    return Err(format!(
+                        "Required action input '{name}' needs a launcher input"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resolve_parameters(
+        &self,
+        overrides: Map<String, JsonValue>,
+    ) -> Result<JsonValue, String> {
+        for name in overrides.keys() {
+            match self.inputs.get(name) {
+                Some(binding) if binding.mode != DashboardLauncherInputMode::Fixed => {}
+                _ => return Err("Only editable launcher inputs can be supplied".into()),
+            }
+        }
+        let mut parameters = self
+            .inputs
+            .iter()
+            .filter_map(|(name, binding)| Some((name.clone(), binding.value.clone()?)))
+            .collect::<Map<_, _>>();
+        parameters.extend(overrides);
+        Ok(JsonValue::Object(parameters))
+    }
+}
+
+pub fn dashboard_launchers(
+    spec: &JsonValue,
+) -> impl Iterator<Item = Result<DashboardLauncher, String>> + '_ {
+    spec.get("cards")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|card| DashboardLauncher::from_card(card).transpose())
+}
 
 pub fn validate_dashboard_spec(spec: &JsonValue) -> std::result::Result<(), String> {
     let spec_object = spec
@@ -82,15 +232,17 @@ pub fn validate_dashboard_spec(spec: &JsonValue) -> std::result::Result<(), Stri
             ));
         }
 
-        let source_id = card_object
-            .get("source")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| format!("Dashboard card '{}' requires string 'source'", card_id))?;
-        if !data_sources.contains_key(source_id) {
-            return Err(format!(
-                "Dashboard card '{}' references unknown source '{}'",
-                card_id, source_id
-            ));
+        if DashboardLauncher::from_card(card)?.is_none() {
+            let source_id = card_object
+                .get("source")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| format!("Dashboard card '{}' requires string 'source'", card_id))?;
+            if !data_sources.contains_key(source_id) {
+                return Err(format!(
+                    "Dashboard card '{}' references unknown source '{}'",
+                    card_id, source_id
+                ));
+            }
         }
 
         let position = card_object

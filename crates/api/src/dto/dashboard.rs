@@ -14,6 +14,28 @@ use attune_common::schema::RefValidator;
 use crate::dashboard_data::{AuthorizationBasis, FreshnessMode, SourceAvailability, SourceType};
 use crate::dto::runtime::NullableStringPatch;
 
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardLaunchRequest {
+    /// ID of the dashboard shown to the caller.
+    pub dashboard_id: i64,
+    /// Revision shown to the caller. Stale cards must be reloaded before launch.
+    pub expected_revision: i32,
+    /// Values supplied for primary and advanced inputs. The server supplies saved values.
+    #[serde(default)]
+    pub parameters: BTreeMap<String, JsonValue>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DashboardLauncherSchemaResponse {
+    /// Resolved action input contract used to render typed controls.
+    pub contract: JsonValue,
+    /// Effective action defaults.
+    pub defaults: BTreeMap<String, JsonValue>,
+    /// Inputs that may contain secret material at any depth.
+    pub secret_inputs: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct DashboardMetadataResponse {
     pub id: i64,

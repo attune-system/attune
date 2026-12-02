@@ -22,6 +22,7 @@ use tokio::sync::broadcast;
 mod streams;
 
 use attune_common::blob_store::ByteRange;
+use attune_common::dashboard_spec::DashboardLauncher;
 use attune_common::models::enums::ActionReferenceVisibility;
 use attune_common::models::enums::ExecutionStatus;
 use attune_common::models::enums::LogStreamBackend;
@@ -36,6 +37,7 @@ use attune_common::observability::SharedGraphTransactionTrace;
 use attune_common::repositories::{
     action::ActionRepository,
     artifact::{ArtifactRepository, ArtifactVersionRepository},
+    dashboard::DashboardRepository,
     executable_snapshot::ExecutableSnapshotRepository,
     execution::{
         CreateExecutionInput, ExecutionRepository, ExecutionSearchFilters, ExecutionSearchResult,
@@ -111,6 +113,21 @@ pub async fn create_execution(
     RequireAuth(user): RequireAuth,
     Json(request): Json<CreateExecutionRequest>,
 ) -> ApiResult<impl IntoResponse> {
+    admit_execution(state, user, request, None).await
+}
+
+pub(super) struct DashboardLaunchAdmission {
+    pub dashboard: attune_common::models::Dashboard,
+    pub card_id: String,
+    pub launcher: DashboardLauncher,
+}
+
+pub(super) async fn admit_execution(
+    state: Arc<AppState>,
+    user: AuthenticatedUser,
+    request: CreateExecutionRequest,
+    dashboard_launch: Option<DashboardLaunchAdmission>,
+) -> ApiResult<(StatusCode, Json<ApiResponse<ExecutionResponse>>)> {
     if !matches!(
         user.claims.token_type,
         TokenType::Access | TokenType::Execution
@@ -190,6 +207,18 @@ pub async fn create_execution(
         trace.stage("selection_admission");
         attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx)
             .await?;
+        if let Some(launch) = &dashboard_launch {
+            let shown = &launch.dashboard;
+            let current = DashboardRepository::find_by_id_for_share(&mut tx, shown.id)
+                .await?
+                .filter(|dashboard| dashboard.enabled)
+                .ok_or_else(|| ApiError::NotFound("Dashboard is unavailable".into()))?;
+            if current.revision != shown.revision || current.updated != shown.updated {
+                return Err(ApiError::Conflict(
+                    "Dashboard changed. Reload it before launching.".into(),
+                ));
+            }
+        }
         trace.stage("authority");
         let recorded_authority = user.recorded_runtime_authority(&mut tx).await?;
         if let Some(authority) = &recorded_authority {
@@ -292,6 +321,12 @@ pub async fn create_execution(
         };
         let input_contract = attune_common::value_schema::CompiledContract::new(&binding.input)
             .map_err(|error| ApiError::BadRequest(format!("Invalid input contract: {error}")))?;
+        if let Some(launch) = &dashboard_launch {
+            launch
+                .launcher
+                .validate_inputs(&binding.input)
+                .map_err(ApiError::UnprocessableEntity)?;
+        }
         let permission_set_refs = request
             .permission_set_refs
             .clone()
@@ -663,12 +698,19 @@ pub async fn create_execution(
             builder = builder.actor_login(user.login().to_string());
             builder =
                 builder.actor_token_type(format!("{:?}", user.claims.token_type).to_lowercase());
-            let details = serde_json::json!({
+            let mut details = serde_json::json!({
                 "action_ref": response.action_ref,
                 "action_id": action.id,
                 "parent_execution_id": parent_from_token,
                 "executor_identity": executor_identity,
             });
+            if let Some(launch) = &dashboard_launch {
+                details["dashboard"] = serde_json::json!({
+                    "id": launch.dashboard.id,
+                    "revision": launch.dashboard.revision,
+                    "card_id": launch.card_id,
+                });
+            }
             builder = builder.with_details(details);
             state.audit_emitter.emit(builder.build());
         }

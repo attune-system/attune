@@ -905,7 +905,7 @@ async fn filter_api_visible_actions(
         .collect())
 }
 
-async fn can_access_action_api(
+pub(super) async fn can_access_action_api(
     state: &Arc<AppState>,
     user: &AuthenticatedUser,
     action: &ActionModel,

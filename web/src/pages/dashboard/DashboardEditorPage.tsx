@@ -30,6 +30,7 @@ import ErrorDisplay from "@/components/common/ErrorDisplay";
 import { DashboardChartRenderer } from "@/components/dashboard/charts/DashboardChartRenderer";
 import { formatJsonValue } from "@/lib/format-utils";
 import { DashboardPreviewGrid } from "@/components/dashboard/DashboardPreviewGrid";
+import { DashboardLauncherEditor } from "@/components/dashboard/DashboardLauncherEditor";
 import { DashboardPreviewStatusList } from "@/components/dashboard/DashboardPreviewStatusList";
 import { DashboardYamlPanel } from "@/components/dashboard/DashboardYamlPanel";
 import { useAuth } from "@/contexts/AuthContext";
@@ -47,6 +48,7 @@ import { hasPermission } from "@/lib/permissions";
 import type {
   DashboardAuthoringDocument,
   DashboardBreakpoint,
+  DashboardCardSpec,
   DashboardDataRequest,
   DashboardFilterValue,
   DashboardGridRect,
@@ -64,6 +66,7 @@ import {
   dashboardDocumentToUpdateRequest,
   dashboardDocumentToYamlObject,
   dashboardMetadataToDocument,
+  isDashboardLauncherCard,
 } from "@/types/dashboard";
 
 type VisualizationFieldKey =
@@ -815,7 +818,11 @@ function validateDocument(
     if (!card.title.trim()) {
       errors.push(`Card ${card.id || "(unnamed)"} requires a title.`);
     }
-    if (!sourceIds.has(card.source)) {
+    if (isDashboardLauncherCard(card)) {
+      if (!card.launcher.action_ref) {
+        errors.push(`Launcher ${card.id} requires an action.`);
+      }
+    } else if (!sourceIds.has(card.source)) {
       errors.push(
         `Card ${card.id || "(unnamed)"} references unknown source ${card.source}.`,
       );
@@ -1405,12 +1412,12 @@ export default function DashboardEditorPage() {
     });
   };
 
-  const addCard = () => {
+  const addCard = (kind: "report" | "launcher") => {
+    const cardId = generateUniqueId(
+      kind === "launcher" ? "launcher" : "card",
+      draft.spec.cards.map((card) => card.id),
+    );
     updateDraft((current) => {
-      const cardId = generateUniqueId(
-        "card",
-        current.spec.cards.map((card) => card.id),
-      );
       const firstSource = Object.keys(current.spec.data_sources)[0] || "";
       const position = Object.fromEntries(
         Object.entries(current.spec.layout.breakpoints).map(
@@ -1418,23 +1425,40 @@ export default function DashboardEditorPage() {
             breakpointId,
             {
               x: 0,
-              y: current.spec.cards.length * 4,
-              w: Math.min(4, breakpoint.columns),
-              h: 4,
+              y: current.spec.cards.reduce((bottom, card) => {
+                const rect = card.position[breakpointId];
+                return rect ? Math.max(bottom, rect.y + rect.h) : bottom;
+              }, 0),
+              w: Math.min(kind === "launcher" ? 6 : 4, breakpoint.columns),
+              h: kind === "launcher" ? 6 : 4,
             },
           ],
         ),
       ) as Record<string, DashboardGridRect>;
-      current.spec.cards.push({
-        id: cardId,
-        title: "New Card",
-        subtitle: "",
-        source: firstSource,
-        visualization: { type: "table" },
-        position,
-      });
+      const placement = { id: cardId, position };
+      current.spec.cards.push(
+        kind === "launcher"
+          ? {
+              ...placement,
+              title: "New action launcher",
+              launcher: {
+                action_ref: "",
+                layout: "inline",
+                confirm: true,
+                inputs: {},
+              },
+            }
+          : {
+              ...placement,
+              title: "New Card",
+              subtitle: "",
+              source: firstSource,
+              visualization: { type: "table" },
+            },
+      );
       return current;
     });
+    if (kind === "launcher") setActiveCardConfigId(cardId);
   };
 
   const addFilter = () => {
@@ -2567,7 +2591,12 @@ export default function DashboardEditorPage() {
                                               currentSource;
                                             current.spec.cards.forEach(
                                               (card) => {
-                                                if (card.source === sourceId) {
+                                                if (
+                                                  !isDashboardLauncherCard(
+                                                    card,
+                                                  ) &&
+                                                  card.source === sourceId
+                                                ) {
                                                   card.source = nextId;
                                                 }
                                               },
@@ -2820,14 +2849,28 @@ export default function DashboardEditorPage() {
                       positions.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={addCard}
-                    className="inline-flex items-center gap-2 rounded border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50"
-                  >
-                    <Plus className="h-4 w-4" />
-                    Add card
-                  </button>
+                  <details className="relative">
+                    <summary className="inline-flex cursor-pointer items-center gap-2 rounded border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50">
+                      <Plus className="h-4 w-4" /> Add card
+                    </summary>
+                    <div className="absolute right-0 z-10 mt-1 w-44 rounded border border-gray-200 bg-white p-1 shadow-lg">
+                      {(["report", "launcher"] as const).map((kind) => (
+                        <button
+                          key={kind}
+                          type="button"
+                          className="block w-full rounded px-2 py-1.5 text-left text-sm text-gray-700 hover:bg-gray-50"
+                          onClick={(event) => {
+                            event.currentTarget
+                              .closest("details")
+                              ?.removeAttribute("open");
+                            addCard(kind);
+                          }}
+                        >
+                          {kind === "report" ? "Report" : "Action launcher"}
+                        </button>
+                      ))}
+                    </div>
+                  </details>
                 </div>
                 {draft.spec.cards.length === 0 ? (
                   <p className="text-sm text-gray-500">No cards configured.</p>
@@ -2879,25 +2922,29 @@ export default function DashboardEditorPage() {
                             draft.spec.layout.breakpoints,
                             draft.spec.layout.columns,
                           );
-                          const source = draft.spec.data_sources[card.source];
-                          const previewSource = previewSourceMap.get(
-                            card.source,
-                          );
+                          const launcher = isDashboardLauncherCard(card);
+                          const source = launcher
+                            ? undefined
+                            : draft.spec.data_sources[card.source];
+                          const previewSource = launcher
+                            ? undefined
+                            : previewSourceMap.get(card.source);
                           const matchingPreviewSource =
                             source && previewSource?.source_type === source.type
                               ? previewSource
                               : undefined;
-                          const canvasSource =
-                            matchingPreviewSource && matchingPreviewSource.data
+                          const canvasSource = launcher
+                            ? undefined
+                            : matchingPreviewSource?.data
                               ? matchingPreviewSource
                               : sampleSourceForVisualization(
                                   card.visualization.type,
                                 );
                           const rowSample =
-                            Array.isArray(canvasSource.data) &&
+                            Array.isArray(canvasSource?.data) &&
                             canvasSource.data.length > 0
                               ? canvasSource.data[0]
-                              : canvasSource.data &&
+                              : canvasSource?.data &&
                                   !Array.isArray(canvasSource.data)
                                 ? canvasSource.data
                                 : null;
@@ -2910,11 +2957,11 @@ export default function DashboardEditorPage() {
                                 )
                                 .join(" · ")
                             : "No sample data";
-                          const canRenderMiniChart = ![
-                            "table",
-                            "stat",
-                            "kpi",
-                          ].includes(card.visualization.type);
+                          const canRenderMiniChart =
+                            !launcher &&
+                            !["table", "stat", "kpi"].includes(
+                              card.visualization.type,
+                            );
                           const left =
                             rect.x * (layoutUnitWidth + activeLayoutGap);
                           const top =
@@ -2955,16 +3002,25 @@ export default function DashboardEditorPage() {
                               </div>
                               <div className="px-2 pb-1 text-[10px] text-blue-900">
                                 <span className="rounded bg-blue-100 px-1.5 py-0.5 font-medium">
-                                  {card.visualization.type}
+                                  {launcher
+                                    ? "Action launcher"
+                                    : card.visualization.type}
                                 </span>
-                                <span className="ml-1 text-blue-700">
-                                  {matchingPreviewSource?.data
-                                    ? "live preview"
-                                    : "sample"}
-                                </span>
+                                {!launcher && (
+                                  <span className="ml-1 text-blue-700">
+                                    {matchingPreviewSource?.data
+                                      ? "live preview"
+                                      : "sample"}
+                                  </span>
+                                )}
                               </div>
                               <div className="flex-1 min-h-0 px-2 pb-2">
-                                {canRenderMiniChart ? (
+                                {launcher ? (
+                                  <p className="break-all px-1 text-xs text-blue-900">
+                                    {card.launcher.action_ref ||
+                                      "Choose an action"}
+                                  </p>
+                                ) : canRenderMiniChart && canvasSource ? (
                                   <div className="h-full overflow-hidden rounded border border-blue-200 bg-white">
                                     <DashboardChartRenderer
                                       card={card}
@@ -3011,6 +3067,39 @@ export default function DashboardEditorPage() {
                       if (activeCardConfigId !== card.id) {
                         return null;
                       }
+                      if (isDashboardLauncherCard(card)) {
+                        return (
+                          <DashboardLauncherEditor
+                            key={card.id}
+                            card={card}
+                            onClose={() => setActiveCardConfigId(null)}
+                            onApply={(next) => {
+                              updateDraft((current) => {
+                                current.spec.cards[index] = next;
+                                return current;
+                              });
+                              setActiveCardConfigId(null);
+                            }}
+                            onRemove={() => {
+                              updateDraft((current) => {
+                                current.spec.cards.splice(index, 1);
+                                return current;
+                              });
+                              setActiveCardConfigId(null);
+                            }}
+                          />
+                        );
+                      }
+                      const updateReport = (
+                        edit: (report: DashboardCardSpec) => void,
+                      ) => {
+                        updateDraft((current) => {
+                          const report = current.spec.cards[index];
+                          if (report && !isDashboardLauncherCard(report))
+                            edit(report);
+                          return current;
+                        });
+                      };
                       const source = draft.spec.data_sources[card.source];
                       const contract = source
                         ? resolveSourceContract(
@@ -3187,10 +3276,9 @@ export default function DashboardEditorPage() {
                                         <select
                                           value={card.source}
                                           onChange={(event) =>
-                                            updateDraft((current) => {
-                                              current.spec.cards[index].source =
+                                            updateReport((report) => {
+                                              report.source =
                                                 event.target.value;
-                                              return current;
                                             })
                                           }
                                           className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3214,12 +3302,11 @@ export default function DashboardEditorPage() {
                                         <select
                                           value={card.visualization.type}
                                           onChange={(event) =>
-                                            updateDraft((current) => {
+                                            updateReport((report) => {
                                               const nextType =
                                                 event.target.value;
                                               const visualization =
-                                                current.spec.cards[index]
-                                                  .visualization;
+                                                report.visualization;
                                               visualization.type = nextType;
 
                                               if (nextType === "kpi") {
@@ -3268,8 +3355,6 @@ export default function DashboardEditorPage() {
                                                 visualization.format =
                                                   undefined;
                                               }
-
-                                              return current;
                                             })
                                           }
                                           className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3319,13 +3404,10 @@ export default function DashboardEditorPage() {
                                             card.visualization[field.key] ?? ""
                                           }
                                           onChange={(value) =>
-                                            updateDraft((current) => {
+                                            updateReport((report) => {
                                               const nextValue = value.trim();
-                                              current.spec.cards[
-                                                index
-                                              ].visualization[field.key] =
+                                              report.visualization[field.key] =
                                                 nextValue || undefined;
-                                              return current;
                                             })
                                           }
                                           suggestions={
@@ -3349,14 +3431,11 @@ export default function DashboardEditorPage() {
                                         <select
                                           value={selectedDisplayFormat}
                                           onChange={(event) =>
-                                            updateDraft((current) => {
+                                            updateReport((report) => {
                                               const nextValue =
                                                 event.target.value.trim();
-                                              current.spec.cards[
-                                                index
-                                              ].visualization.format =
+                                              report.visualization.format =
                                                 nextValue || undefined;
-                                              return current;
                                             })
                                           }
                                           className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3400,10 +3479,9 @@ export default function DashboardEditorPage() {
                                           <select
                                             value={kpiMode}
                                             onChange={(event) =>
-                                              updateDraft((current) => {
+                                              updateReport((report) => {
                                                 const visualization =
-                                                  current.spec.cards[index]
-                                                    .visualization;
+                                                  report.visualization;
                                                 const currentMin =
                                                   visualization.min ?? 0;
                                                 const currentMax = Math.max(
@@ -3432,7 +3510,6 @@ export default function DashboardEditorPage() {
                                                     nextThresholds.badStart,
                                                     nextMode,
                                                   );
-                                                return current;
                                               })
                                             }
                                             className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3453,10 +3530,9 @@ export default function DashboardEditorPage() {
                                             type="number"
                                             value={kpiMin}
                                             onChange={(event) =>
-                                              updateDraft((current) => {
+                                              updateReport((report) => {
                                                 const visualization =
-                                                  current.spec.cards[index]
-                                                    .visualization;
+                                                  report.visualization;
                                                 const nextMin =
                                                   Number(event.target.value) ||
                                                   0;
@@ -3488,7 +3564,6 @@ export default function DashboardEditorPage() {
                                                     nextThresholds.badStart,
                                                     nextMode,
                                                   );
-                                                return current;
                                               })
                                             }
                                             className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3502,10 +3577,9 @@ export default function DashboardEditorPage() {
                                             type="number"
                                             value={kpiMax}
                                             onChange={(event) =>
-                                              updateDraft((current) => {
+                                              updateReport((report) => {
                                                 const visualization =
-                                                  current.spec.cards[index]
-                                                    .visualization;
+                                                  report.visualization;
                                                 const currentMin =
                                                   visualization.min ?? 0;
                                                 const nextMax = Math.max(
@@ -3536,7 +3610,6 @@ export default function DashboardEditorPage() {
                                                     nextThresholds.badStart,
                                                     nextMode,
                                                   );
-                                                return current;
                                               })
                                             }
                                             className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3550,10 +3623,9 @@ export default function DashboardEditorPage() {
                                             type="number"
                                             value={kpiCautionStart}
                                             onChange={(event) =>
-                                              updateDraft((current) => {
+                                              updateReport((report) => {
                                                 const visualization =
-                                                  current.spec.cards[index]
-                                                    .visualization;
+                                                  report.visualization;
                                                 const currentMin =
                                                   visualization.min ?? 0;
                                                 const currentMax =
@@ -3583,7 +3655,6 @@ export default function DashboardEditorPage() {
                                                     currentThresholds.badStart,
                                                     nextMode,
                                                   );
-                                                return current;
                                               })
                                             }
                                             className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3599,10 +3670,9 @@ export default function DashboardEditorPage() {
                                             type="number"
                                             value={kpiBadStart}
                                             onChange={(event) =>
-                                              updateDraft((current) => {
+                                              updateReport((report) => {
                                                 const visualization =
-                                                  current.spec.cards[index]
-                                                    .visualization;
+                                                  report.visualization;
                                                 const currentMin =
                                                   visualization.min ?? 0;
                                                 const currentMax =
@@ -3632,7 +3702,6 @@ export default function DashboardEditorPage() {
                                                     nextBad,
                                                     nextMode,
                                                   );
-                                                return current;
                                               })
                                             }
                                             className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3651,10 +3720,9 @@ export default function DashboardEditorPage() {
                                         <select
                                           value={gaugeMode}
                                           onChange={(event) =>
-                                            updateDraft((current) => {
+                                            updateReport((report) => {
                                               const visualization =
-                                                current.spec.cards[index]
-                                                  .visualization;
+                                                report.visualization;
                                               const currentMin =
                                                 visualization.min ?? 0;
                                               const currentMax =
@@ -3694,7 +3762,6 @@ export default function DashboardEditorPage() {
                                                     nextMode,
                                                   );
                                               }
-                                              return current;
                                             })
                                           }
                                           className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3718,10 +3785,9 @@ export default function DashboardEditorPage() {
                                           type="number"
                                           value={gaugeMin}
                                           onChange={(event) =>
-                                            updateDraft((current) => {
+                                            updateReport((report) => {
                                               const visualization =
-                                                current.spec.cards[index]
-                                                  .visualization;
+                                                report.visualization;
                                               const nextMin =
                                                 Number(event.target.value) || 0;
                                               const nextMax = Math.max(
@@ -3768,7 +3834,6 @@ export default function DashboardEditorPage() {
                                                     ),
                                                   );
                                               }
-                                              return current;
                                             })
                                           }
                                           className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3782,10 +3847,9 @@ export default function DashboardEditorPage() {
                                           type="number"
                                           value={gaugeMax}
                                           onChange={(event) =>
-                                            updateDraft((current) => {
+                                            updateReport((report) => {
                                               const visualization =
-                                                current.spec.cards[index]
-                                                  .visualization;
+                                                report.visualization;
                                               const currentMin =
                                                 visualization.min ?? 0;
                                               const nextMax = Math.max(
@@ -3832,7 +3896,6 @@ export default function DashboardEditorPage() {
                                                     ),
                                                   );
                                               }
-                                              return current;
                                             })
                                           }
                                           className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3848,10 +3911,9 @@ export default function DashboardEditorPage() {
                                               type="number"
                                               value={warningStart}
                                               onChange={(event) =>
-                                                updateDraft((current) => {
+                                                updateReport((report) => {
                                                   const visualization =
-                                                    current.spec.cards[index]
-                                                      .visualization;
+                                                    report.visualization;
                                                   const currentMin =
                                                     visualization.min ?? 0;
                                                   const currentMax =
@@ -3876,7 +3938,6 @@ export default function DashboardEditorPage() {
                                                         visualization,
                                                       ),
                                                     );
-                                                  return current;
                                                 })
                                               }
                                               className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3892,10 +3953,9 @@ export default function DashboardEditorPage() {
                                               type="number"
                                               value={badStart}
                                               onChange={(event) =>
-                                                updateDraft((current) => {
+                                                updateReport((report) => {
                                                   const visualization =
-                                                    current.spec.cards[index]
-                                                      .visualization;
+                                                    report.visualization;
                                                   const currentMin =
                                                     visualization.min ?? 0;
                                                   const currentMax =
@@ -3920,7 +3980,6 @@ export default function DashboardEditorPage() {
                                                         visualization,
                                                       ),
                                                     );
-                                                  return current;
                                                 })
                                               }
                                               className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3938,10 +3997,9 @@ export default function DashboardEditorPage() {
                                               type="number"
                                               value={lowerWarningStart}
                                               onChange={(event) =>
-                                                updateDraft((current) => {
+                                                updateReport((report) => {
                                                   const visualization =
-                                                    current.spec.cards[index]
-                                                      .visualization;
+                                                    report.visualization;
                                                   const currentMin =
                                                     visualization.min ?? 0;
                                                   const currentMax =
@@ -3965,7 +4023,6 @@ export default function DashboardEditorPage() {
                                                       currentThresholds.goodEnd,
                                                       currentThresholds.upperWarningEnd,
                                                     );
-                                                  return current;
                                                 })
                                               }
                                               className="w-full rounded border border-gray-300 px-3 py-2"
@@ -3979,10 +4036,9 @@ export default function DashboardEditorPage() {
                                               type="number"
                                               value={goodStart}
                                               onChange={(event) =>
-                                                updateDraft((current) => {
+                                                updateReport((report) => {
                                                   const visualization =
-                                                    current.spec.cards[index]
-                                                      .visualization;
+                                                    report.visualization;
                                                   const currentMin =
                                                     visualization.min ?? 0;
                                                   const currentMax =
@@ -4006,7 +4062,6 @@ export default function DashboardEditorPage() {
                                                       currentThresholds.goodEnd,
                                                       currentThresholds.upperWarningEnd,
                                                     );
-                                                  return current;
                                                 })
                                               }
                                               className="w-full rounded border border-gray-300 px-3 py-2"
@@ -4020,10 +4075,9 @@ export default function DashboardEditorPage() {
                                               type="number"
                                               value={goodEnd}
                                               onChange={(event) =>
-                                                updateDraft((current) => {
+                                                updateReport((report) => {
                                                   const visualization =
-                                                    current.spec.cards[index]
-                                                      .visualization;
+                                                    report.visualization;
                                                   const currentMin =
                                                     visualization.min ?? 0;
                                                   const currentMax =
@@ -4047,7 +4101,6 @@ export default function DashboardEditorPage() {
                                                       nextGoodEnd,
                                                       currentThresholds.upperWarningEnd,
                                                     );
-                                                  return current;
                                                 })
                                               }
                                               className="w-full rounded border border-gray-300 px-3 py-2"
@@ -4061,10 +4114,9 @@ export default function DashboardEditorPage() {
                                               type="number"
                                               value={upperWarningEnd}
                                               onChange={(event) =>
-                                                updateDraft((current) => {
+                                                updateReport((report) => {
                                                   const visualization =
-                                                    current.spec.cards[index]
-                                                      .visualization;
+                                                    report.visualization;
                                                   const currentMin =
                                                     visualization.min ?? 0;
                                                   const currentMax =
@@ -4088,7 +4140,6 @@ export default function DashboardEditorPage() {
                                                       currentThresholds.goodEnd,
                                                       nextUpperWarningEnd,
                                                     );
-                                                  return current;
                                                 })
                                               }
                                               className="w-full rounded border border-gray-300 px-3 py-2"
