@@ -51,9 +51,11 @@ After confirming process teardown, the manager gives stdout and stderr up to
 five seconds within the drain window to reach EOF, flush, and seal. It retains
 the workload through that attempt. A timeout aborts the log tasks and reports
 incomplete shutdown.
-An unexpected-exit batch shares a 30-second drain budget. The stderr excerpt
-can use up to five seconds within that same window while the workload is
-still held. The fenced release has a separate five-second bound.
+The manager handles up to four unexpected exits concurrently. A queued exit
+gets its own 30-second drain window once a slot opens. The stderr excerpt can
+use up to five seconds within that window while the workload is held. Fenced
+release has a separate five-second bound. Service shutdown retains its shared
+deadline.
 During shutdown, confirmed stops that arrive after the drain cutoff can use
 the remaining deadline to update process state and release their workload.
 The manager runs output-task joins and runtime-directory cleanup alongside
@@ -62,8 +64,9 @@ An unconfirmed stop leaves the existing fence in place until its lease expires.
 A confirmed stop can also leave a stale process row or assignment if the
 database cleanup reaches the shutdown deadline. An unreleased assignment
 becomes eligible for takeover when its lease expires.
-With a one-connection pool, shutdown bounds the time a release can wait on a
-database lock so late stopped-state writes can reach PostgreSQL. The service
+With a one-connection pool, shutdown bounds each release attempt and returns
+the connection between lock-contention retries so late stopped-state writes can
+reach PostgreSQL. The service
 returns an error if the manager cannot complete shutdown.
 A stopped sensor's drain waits for its previous recovery task to exit within
 the drain deadline. If that wait runs out, the staged files remain for retry.
