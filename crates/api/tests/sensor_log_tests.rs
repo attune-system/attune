@@ -1090,7 +1090,7 @@ async fn sensor_log_metadata_lookup_case(fixture: &SensorLogFixture) -> helpers:
         None,
     )
     .await?;
-    SensorSchemaRepository::attach_log_version(&mut tx, sealed.id, binding).await?;
+    SensorSchemaRepository::attach_log_version(&mut tx, sealed.id, *binding).await?;
     LogStreamRepository::create_with_backend_with_conn(
         &mut tx,
         sealed.id,
