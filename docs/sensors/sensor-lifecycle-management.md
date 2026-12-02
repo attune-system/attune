@@ -157,10 +157,12 @@ STOPPED <──(token revoked)──< STOPPING <──(rule disabled/deleted)─
 
 For API-backed standalone sensor artifacts, the manager attempts final file
 synchronization while the departing generation still owns its workload. The
-same manager waits for exit cleanup before admitting a replacement. If a lease
-expires or the workload is reclaimed first, the API rejects the old credential
-and the manager has no durable retry for unsynchronized files. Runtime log
-segments use their own append and seal protocol.
+same manager waits for exit cleanup before admitting a replacement. On an
+unexpected exit, the final sync and stderr read share a 30-second budget. The
+manager logs a warning on timeout and proceeds with workload release and cleanup.
+If a lease expires or the workload is reclaimed first, the API rejects the old
+credential. The manager has no durable retry for unsynchronized files. Runtime
+log segments use their own append and seal protocol.
 
 #### `handle_rule_change(trigger_id)`
 

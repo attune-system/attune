@@ -75,6 +75,7 @@ const SENSOR_TOKEN_ROTATION_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 const SENSOR_WORKLOAD_LEASE_SECONDS: i64 = 120;
 const SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS: i64 = 900;
 const SENSOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(840);
+const SENSOR_EXIT_ARTIFACT_TIMEOUT: Duration = Duration::from_secs(30);
 const SENSOR_WORKLOAD_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 const SENSOR_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(2);
 const SENSOR_RECONCILIATION_MAX_ATTEMPTS: u32 = 3;
@@ -2944,27 +2945,39 @@ impl SensorManager {
                 instance.artifact_transport.clone(),
             )
         };
-        self.sync_sensor_file_artifacts(&exited.sensor, &artifact_transport)
-            .await;
-        let manager_running = *self.inner.running.read().await;
-        let stderr_excerpt = if !manager_running {
-            None
-        } else if exited
-            .instance_identity
-            .sensitive_logs
-            .load(Ordering::Acquire)
-        {
-            Some("Sensor diagnostics are protected; inspect its authorized runtime logs".into())
-        } else {
-            self.read_sensor_stderr_excerpt(
-                &exited.sensor.r#ref,
-                exited
-                    .instance_identity
-                    .generation_binding
-                    .load(Ordering::Acquire),
-                &artifact_transport,
-            )
-            .await
+        let exit_io = async {
+            self.sync_sensor_file_artifacts(&exited.sensor, &artifact_transport)
+                .await;
+            if !*self.inner.running.read().await {
+                None
+            } else if exited
+                .instance_identity
+                .sensitive_logs
+                .load(Ordering::Acquire)
+            {
+                Some("Sensor diagnostics are protected; inspect its authorized runtime logs".into())
+            } else {
+                self.read_sensor_stderr_excerpt(
+                    &exited.sensor.r#ref,
+                    exited
+                        .instance_identity
+                        .generation_binding
+                        .load(Ordering::Acquire),
+                    &artifact_transport,
+                )
+                .await
+            }
+        };
+        let stderr_excerpt = match timeout(SENSOR_EXIT_ARTIFACT_TIMEOUT, exit_io).await {
+            Ok(excerpt) => excerpt,
+            Err(_) => {
+                warn!(
+                    sensor_ref = %exited.sensor.r#ref,
+                    budget_secs = SENSOR_EXIT_ARTIFACT_TIMEOUT.as_secs(),
+                    "Sensor exit artifact sync or diagnostics exceeded the deadline"
+                );
+                None
+            }
         };
         if let Err(error) = SensorWorkloadRepository::release(&self.inner.db, workload_fence).await
         {
