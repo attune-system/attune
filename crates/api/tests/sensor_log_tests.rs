@@ -441,6 +441,32 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     let bytes = b"sensor file fixture";
+    tokio::fs::write(
+        std::path::Path::new(&ctx.state.config.artifacts_dir).join(path),
+        bytes,
+    )
+    .await?;
+    for (method, uri) in [
+        (
+            "GET",
+            format!("{artifact_path}/versions/{}/download", staged[0].version),
+        ),
+        ("GET", format!("{artifact_path}/download")),
+        ("GET", format!("/api/v1/internal/files/{path}")),
+        ("HEAD", format!("/api/v1/internal/files/{path}")),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {own_token}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
     let missing_digest = app
         .clone()
         .oneshot(

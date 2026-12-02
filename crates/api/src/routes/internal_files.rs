@@ -497,8 +497,8 @@ pub(crate) async fn download_file(
                     Err(message) => range_not_satisfiable(size, message),
                 }
             } else {
-                if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
-                    return Err((StatusCode::CONFLICT, "Log stream is not ready".into()));
+                if version.body_state == Some(ArtifactBodyState::Pending) {
+                    return Err((StatusCode::CONFLICT, "Artifact file is not ready".into()));
                 }
                 stream_volume_download(&state.config.artifacts_dir, &file_path, &request_headers)
                     .await?
@@ -4177,7 +4177,7 @@ pub(crate) async fn check_file(
                 version.size_bytes.unwrap_or(0),
                 mime_from_extension(&file_path),
             ));
-        } else if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
+        } else if version.body_state == Some(ArtifactBodyState::Pending) {
             return Err(StatusCode::CONFLICT);
         }
         if metadata.is_none() {

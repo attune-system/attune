@@ -1552,6 +1552,7 @@ pub async fn download_version(
     if let Some(response) = protected_file_response(&state, &user, &ver, &request_headers).await? {
         return Ok(response);
     }
+    require_published_file(&ver)?;
 
     if artifact.classification != ArtifactClassification::RuntimeLog {
         emit_artifact_audit(
@@ -1589,7 +1590,7 @@ pub async fn download_version(
         )));
     }
 
-    // Unmigrated or pending file-backed version: read from staging/disk.
+    // Unmigrated file-backed versions still read from disk.
     if let Some(ref file_path) = ver.file_path {
         let response = serve_file_from_disk(
             &state.config.artifacts_dir,
@@ -1684,6 +1685,7 @@ pub async fn download_latest(
     if let Some(response) = protected_file_response(&state, &user, &ver, &request_headers).await? {
         return Ok(response);
     }
+    require_published_file(&ver)?;
 
     if artifact.classification != ArtifactClassification::RuntimeLog {
         emit_artifact_audit(
@@ -1719,7 +1721,7 @@ pub async fn download_latest(
         )));
     }
 
-    // Unmigrated or pending file-backed version: read from staging/disk.
+    // Unmigrated file-backed versions still read from disk.
     if let Some(ref file_path) = ver.file_path {
         if sensor_log_artifact_parts(&artifact.r#ref).is_some() {
             match serve_file_from_disk(
@@ -2164,6 +2166,15 @@ fn protected_log_marker(
     version.meta.as_ref().is_some_and(|meta| {
         meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
     })
+}
+
+fn require_published_file(
+    version: &attune_common::models::artifact_version::ArtifactVersion,
+) -> ApiResult<()> {
+    if version.file_path.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
+        return Err(ApiError::Conflict("Artifact file is not ready".into()));
+    }
+    Ok(())
 }
 
 /// This diagnostic is disclosed only after selected-version content authorization.
