@@ -1549,6 +1549,7 @@ pub mod trigger {
         pub worker_instance: uuid::Uuid,
         pub generation: i64,
         pub lease_expires_at: DateTime<Utc>,
+        pub definition_updated: DateTime<Utc>,
         pub pack_release: Option<Id>,
         pub pack_release_digest: Option<String>,
         pub executable_snapshot: Option<JsonDict>,

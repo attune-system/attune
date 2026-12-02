@@ -25,6 +25,7 @@ use attune_common::{
         manager_assignment::{
             ManagerAssignmentRepository, ManagerCompletionReceipt, MANAGER_COMPLETION_SOURCE,
         },
+        recorded_consumer_observations::RecordedConsumerIdentity,
         work_queue::{
             UpdateWorkQueueDispatchInput, UpdateWorkQueueItemInput, WorkQueueDispatchRepository,
             WorkQueueItemRepository, WorkQueueItemSearchFilters, WorkQueueRepository,
@@ -65,6 +66,7 @@ pub struct CompletionListener {
     workflow_log_segment_max_bytes: usize,
     workflow_log_flush_interval_ms: u64,
     encryption_key: Option<String>,
+    recorded_identity: Option<Arc<RecordedConsumerIdentity>>,
     metadata_caches: Arc<SchedulerMetadataCaches>,
 }
 
@@ -169,6 +171,7 @@ impl CompletionListener {
             workflow_log_segment_max_bytes,
             workflow_log_flush_interval_ms,
             encryption_key,
+            recorded_identity: None,
             metadata_caches,
         }
     }
@@ -178,6 +181,14 @@ impl CompletionListener {
         workflow_log_transport: Arc<dyn attune_common::artifact_transport::ArtifactFileTransport>,
     ) -> Self {
         self.workflow_log_transport = workflow_log_transport;
+        self
+    }
+
+    pub(crate) fn with_recorded_identity(
+        mut self,
+        identity: Option<Arc<RecordedConsumerIdentity>>,
+    ) -> Self {
+        self.recorded_identity = identity;
         self
     }
 
@@ -204,6 +215,7 @@ impl CompletionListener {
         let round_robin_counter = self.round_robin_counter.clone();
         let artifacts_dir = self.artifacts_dir.clone();
         let encryption_key = self.encryption_key.clone();
+        let recorded_identity = self.recorded_identity.clone();
         let metadata_caches = self.metadata_caches.clone();
         let workflow_log_transport = self.workflow_log_transport.clone();
         let workflow_log_segment_max_bytes = self.workflow_log_segment_max_bytes;
@@ -216,6 +228,7 @@ impl CompletionListener {
             let round_robin_counter = round_robin_counter.clone();
             let artifacts_dir = artifacts_dir.clone();
             let encryption_key = encryption_key.clone();
+            let recorded_identity = recorded_identity.clone();
             let metadata_caches = metadata_caches.clone();
             let workflow_log_transport = workflow_log_transport.clone();
 
@@ -256,6 +269,7 @@ impl CompletionListener {
                     workflow_log_segment_max_bytes,
                     workflow_log_flush_interval_ms,
                     encryption_key.as_deref(),
+                    recorded_identity.as_deref(),
                     &metadata_caches,
                     keyed,
                     &envelope,
@@ -327,6 +341,7 @@ impl CompletionListener {
         workflow_log_segment_max_bytes: usize,
         workflow_log_flush_interval_ms: u64,
         encryption_key: Option<&'a str>,
+        recorded_identity: Option<&'a RecordedConsumerIdentity>,
         metadata_caches: &'a SchedulerMetadataCaches,
         keyed: bool,
         envelope: &'a MessageEnvelope<ExecutionCompletedPayload>,
@@ -386,6 +401,7 @@ impl CompletionListener {
                         publisher,
                         exec,
                         encryption_key,
+                        recorded_identity,
                     )
                     .await
                     {
