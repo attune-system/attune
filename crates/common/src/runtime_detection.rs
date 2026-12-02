@@ -83,7 +83,10 @@ pub fn require_legacy_sensor_runtime(
     environment: &ChildProcessEnvironment,
 ) -> Result<()> {
     if is_native
-        && config.environment.is_none()
+        && config
+            .environment
+            .as_ref()
+            .is_none_or(|environment| environment.env_type == "none")
         && config.dependencies.is_none()
         && config.env_vars.is_empty()
     {
@@ -779,6 +782,19 @@ mod tests {
                     .is_err()
             );
         }
+        let mut noop: RuntimeExecutionConfig = serde_json::from_value(json!({
+            "interpreter": {"binary": "native", "args": []},
+            "environment": {"env_type": "none", "dir_name": "unused", "create_command": []}
+        }))
+        .unwrap();
+        assert!(require_legacy_sensor_runtime("fixture.native", None, &noop, true, &empty).is_ok());
+        assert!(
+            require_legacy_sensor_runtime("fixture.native", None, &noop, false, &empty).is_err()
+        );
+        noop.environment.as_mut().unwrap().env_type = "virtualenv".into();
+        assert!(
+            require_legacy_sensor_runtime("fixture.native", None, &noop, true, &empty).is_err()
+        );
         let admitted = admitted_legacy_environment(json!({
             "runtime_ref": "fixture.python", "version": null, "sensor_execution_config": config,
         }));

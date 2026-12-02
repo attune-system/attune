@@ -15,7 +15,8 @@ use crate::repositories::{FindById as _, FindByRef as _};
 use crate::runtime_detection::normalize_runtime_name;
 use crate::runtime_paths::{
     checked_path_exists, lock_legacy_install, remove_environment_directory,
-    validate_environment_path,
+    try_write_runtime_environment, validate_environment_path, RuntimeEnvironmentLock,
+    RuntimeEnvironmentWriter,
 };
 use regex::Regex;
 use serde_json::Value as JsonValue;
@@ -252,6 +253,10 @@ impl PackEnvironmentManager {
         let env_path = self.calculate_env_path(pack_ref, &runtime)?;
         let filesystem_lock = lock_legacy_install(&self.base_path, pack_ref, true)?
             .ok_or_else(|| Error::Internal("Missing legacy filesystem installation lock".into()))?;
+        let destination_lock = try_write_runtime_environment(&self.base_path, &env_path)?
+            .ok_or_else(|| {
+                Error::InvalidState("Runtime environment is busy or awaiting setup cleanup".into())
+            })?;
         let attempt = uuid::Uuid::new_v4().to_string();
         let pack_env = Self::claim_legacy_environment(
             &mut tx,
@@ -271,7 +276,13 @@ impl PackEnvironmentManager {
         let pack_path = pack_path.to_owned();
         tokio::spawn(async move {
             manager
-                .run_legacy_install(pack_env, runtime, pack_path, attempt, filesystem_lock)
+                .run_legacy_install(
+                    pack_env,
+                    runtime,
+                    pack_path,
+                    attempt,
+                    (filesystem_lock, destination_lock),
+                )
                 .await
         })
         .await
@@ -284,21 +295,26 @@ impl PackEnvironmentManager {
         runtime: Runtime,
         pack_path: PathBuf,
         attempt: String,
-        filesystem_lock: std::fs::File,
+        locks: (RuntimeEnvironmentLock, RuntimeEnvironmentWriter),
     ) -> Result<PackEnvironment> {
         let id = pack_env.id;
         let installer = self.clone();
         let mut task = tokio::task::spawn_blocking(move || {
             let mut log = String::new();
-            let result = installer.install_environment(&pack_env, &runtime, &pack_path, &mut log);
-            (result, log, filesystem_lock)
+            let result = locks.1.mark_pending().and_then(|()| {
+                let installed =
+                    installer.install_environment(&pack_env, &runtime, &pack_path, &mut log);
+                let cleared = locks.1.clear_pending();
+                installed.and(cleared)
+            });
+            (result, log, locks)
         });
         let mut renew = tokio::time::interval_at(
             tokio::time::Instant::now() + LEGACY_INSTALL_RENEW_INTERVAL,
             LEGACY_INSTALL_RENEW_INTERVAL,
         );
         renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let (result, log, _filesystem_lock) = loop {
+        let (result, log, _locks) = loop {
             tokio::select! {
                 completed = &mut task => {
                     break completed.map_err(|error| Error::Internal(format!("Legacy installer worker failed: {error}")))?;
@@ -487,7 +503,15 @@ impl PackEnvironmentManager {
         if !env.env_path.is_empty() {
             let path = Path::new(&env.env_path);
             match self.validate_legacy_destination(&pack.r#ref, path) {
-                Ok(()) => remove_environment_directory(&self.base_path, path)?,
+                Ok(()) => {
+                    let _destination_lock = try_write_runtime_environment(&self.base_path, path)?
+                        .ok_or_else(|| {
+                        Error::InvalidState(
+                            "Runtime environment is busy or awaiting setup cleanup".into(),
+                        )
+                    })?;
+                    remove_environment_directory(&self.base_path, path)?;
+                }
                 Err(error) => {
                     warn!(pack_id, runtime_id, %error, "Removing only the out-of-scope legacy environment record");
                 }
@@ -1161,7 +1185,7 @@ impl PackEnvironmentManager {
                 env_path = CASE
                     WHEN pack_environment.status = 'installing'
                         AND pack_environment.claimed_by_worker IS NULL
-                        AND pack_environment.claim_expires_at > clock_timestamp()
+                        AND pack_environment.claim_expires_at > statement_timestamp()
                         AND pack_environment.metadata ? 'legacy_install_attempt'
                     THEN pack_environment.env_path
                     ELSE EXCLUDED.env_path
@@ -1169,7 +1193,7 @@ impl PackEnvironmentManager {
                 manifest_checksum = CASE
                     WHEN pack_environment.status = 'installing'
                         AND pack_environment.claimed_by_worker IS NULL
-                        AND pack_environment.claim_expires_at > clock_timestamp()
+                        AND pack_environment.claim_expires_at > statement_timestamp()
                         AND pack_environment.metadata ? 'legacy_install_attempt'
                     THEN pack_environment.manifest_checksum
                     ELSE EXCLUDED.manifest_checksum
@@ -1180,7 +1204,7 @@ impl PackEnvironmentManager {
                     THEN CASE
                         WHEN pack_environment.status = 'installing'
                             AND pack_environment.claim_expires_at IS NOT NULL
-                            AND pack_environment.claim_expires_at > NOW()
+                            AND pack_environment.claim_expires_at > statement_timestamp()
                         THEN pack_environment.status
                         ELSE 'outdated'::pack_environment_status_enum
                     END
@@ -1198,7 +1222,7 @@ impl PackEnvironmentManager {
                     THEN CASE
                         WHEN pack_environment.status = 'installing'
                             AND pack_environment.claim_expires_at IS NOT NULL
-                            AND pack_environment.claim_expires_at > NOW()
+                            AND pack_environment.claim_expires_at > statement_timestamp()
                         THEN pack_environment.claimed_by_worker
                         ELSE NULL
                     END
@@ -1210,7 +1234,7 @@ impl PackEnvironmentManager {
                     THEN CASE
                         WHEN pack_environment.status = 'installing'
                             AND pack_environment.claim_expires_at IS NOT NULL
-                            AND pack_environment.claim_expires_at > NOW()
+                            AND pack_environment.claim_expires_at > statement_timestamp()
                         THEN pack_environment.claim_expires_at
                         ELSE NULL
                     END

@@ -58,4 +58,6 @@ jobs:
       - name: Test Windows runtime setup ownership
         env:
           ATTUNE_TEST_RUN_ID: winruntimesetup
-        run: cargo test --locked --package attune-worker --lib windows_setup_ -- --test-threads=4
+        run: |
+          cargo test --locked --package attune-common --lib windows_legacy_environment_reservation -- --test-threads=4
+          cargo test --locked --package attune-worker --lib windows_setup_ -- --test-threads=4

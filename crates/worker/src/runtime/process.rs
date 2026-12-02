@@ -26,8 +26,9 @@ use attune_common::runtime_cache::{
     read_runtime_marker, sha256_bytes, write_runtime_marker, RuntimeCacheKey, READY_MARKER,
 };
 use attune_common::runtime_paths::{
-    create_environment_setup_fence, pack_environment_path, quarantine_environment_directory,
-    remove_environment_directory, remove_environment_setup_fence, validate_environment_path,
+    pack_environment_path, quarantine_environment_directory, remove_environment_directory,
+    try_read_runtime_environment, try_write_runtime_environment, validate_environment_path,
+    RuntimeEnvironmentReader, RuntimeEnvironmentWriter,
 };
 use std::collections::HashMap;
 use std::env;
@@ -57,39 +58,74 @@ fn get_env_setup_lock(env_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
 struct PendingEnvironment<'a> {
     root: &'a Path,
     path: &'a Path,
-    fence: Option<PathBuf>,
+    reservation: Option<Arc<RuntimeEnvironmentWriter>>,
+    in_place: bool,
     remove_path: bool,
     settled: bool,
     cleanup_receipt: Option<process_executor::SetupProcessCompletion>,
 }
 
-fn setup_fence(root: &Path, path: &Path) -> RuntimeResult<PathBuf> {
-    let root = std::path::absolute(root)?;
-    let path = std::path::absolute(path)?;
-    let relative = path
-        .strip_prefix(&root)
-        .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-    let digest = sha256_bytes(relative.as_os_str().as_encoded_bytes());
-    // Pack removal can rename its namespace, but this reservation stays at the
-    // runtime root and keeps the same destination unavailable to a reinstall.
-    Ok(root.join(".legacy-setup").join(format!("{digest}.pending")))
+fn setup_busy(path: &Path) -> RuntimeError {
+    RuntimeError::SetupError(format!(
+        "Runtime environment {} is busy or awaiting setup cleanup",
+        path.display()
+    ))
 }
 
-fn reject_pending_setup(root: &Path, path: &Path) -> RuntimeResult<()> {
-    match setup_fence(root, path)?.symlink_metadata() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(_) => Err(RuntimeError::SetupError(format!(
-            "Runtime environment {} has unfinished setup or cleanup",
-            path.display()
-        ))),
+fn content_addressed_environment(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case("sha256")
+            } else {
+                name == "sha256"
+            }
+        })
+}
+
+fn environment_is_ready(path: &Path, cache_key: Option<&RuntimeCacheKey>) -> bool {
+    cache_key.map(|key| key.is_ready(path)).unwrap_or_else(|| {
+        read_runtime_marker(&path.join(READY_MARKER)).is_ok_and(|value| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy() == value.trim())
+        })
+    })
+}
+
+impl<'a> PendingEnvironment<'a> {
+    fn in_place(
+        root: &'a Path,
+        path: &'a Path,
+        reservation: Arc<RuntimeEnvironmentWriter>,
+    ) -> RuntimeResult<Self> {
+        reservation
+            .mark_pending()
+            .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
+        Ok(Self {
+            root,
+            path,
+            reservation: Some(reservation),
+            in_place: true,
+            remove_path: false,
+            settled: false,
+            cleanup_receipt: None,
+        })
     }
-}
 
-impl PendingEnvironment<'_> {
+    async fn complete(mut self, result: RuntimeResult<()>) -> RuntimeResult<()> {
+        if result.is_ok() && self.in_place {
+            return self.finish();
+        }
+        let _ = self.start_cleanup().await;
+        result
+    }
+
     fn finish(&mut self) -> RuntimeResult<()> {
-        if let Some(fence) = &self.fence {
-            remove_environment_setup_fence(self.root, fence)
+        if let Some(reservation) = &self.reservation {
+            reservation
+                .clear_pending()
                 .map_err(|error| RuntimeError::CleanupError(error.to_string()))?;
         }
         self.settled = true;
@@ -100,7 +136,8 @@ impl PendingEnvironment<'_> {
         self.settled = true;
         let root = self.root.to_path_buf();
         let path = self.path.to_path_buf();
-        let fence = self.fence.take();
+        let reservation = self.reservation.take();
+        let in_place = self.in_place;
         let remove_path = self.remove_path;
         let receipt = self.cleanup_receipt.take();
         process_executor::spawn_runtime_task(async move {
@@ -114,8 +151,8 @@ impl PendingEnvironment<'_> {
                 if remove_path {
                     remove_environment_directory(&root, &path)?;
                 }
-                if let Some(fence) = fence {
-                    remove_environment_setup_fence(&root, &fence)?;
+                if let Some(reservation) = reservation.filter(|_| in_place) {
+                    reservation.clear_pending()?;
                 }
                 Ok(())
             })
@@ -511,13 +548,31 @@ impl ProcessRuntime {
             .await
     }
 
+    pub(crate) fn uses_legacy_environment_lock(&self, env_dir: &Path) -> bool {
+        self.config
+            .environment
+            .as_ref()
+            .is_some_and(|environment| environment.env_type != "none")
+            && !content_addressed_environment(env_dir)
+    }
+
+    pub(crate) fn try_reserve_environment_setup(
+        &self,
+        env_dir: &Path,
+    ) -> RuntimeResult<Option<Arc<RuntimeEnvironmentWriter>>> {
+        try_write_runtime_environment(&self.runtime_envs_dir, env_dir)
+            .map(|lock| lock.map(Arc::new))
+            .map_err(|error| RuntimeError::SetupError(error.to_string()))
+    }
+
     pub(crate) async fn setup_pack_environment_for_pack(
         &self,
         pack_dir: &Path,
         env_dir: &Path,
         pack_ref: &str,
+        reservation: Option<Arc<RuntimeEnvironmentWriter>>,
     ) -> RuntimeResult<()> {
-        self.setup_pack_environment_with_key(pack_dir, env_dir, None, Some(pack_ref))
+        self.setup_pack_environment_reserved(pack_dir, env_dir, None, Some(pack_ref), reservation)
             .await
     }
 
@@ -527,6 +582,26 @@ impl ProcessRuntime {
         env_dir: &Path,
         cache_key: Option<&RuntimeCacheKey>,
         pack_ref: Option<&str>,
+    ) -> RuntimeResult<()> {
+        let reservation = if self.uses_legacy_environment_lock(env_dir) {
+            Some(
+                self.try_reserve_environment_setup(env_dir)?
+                    .ok_or_else(|| setup_busy(env_dir))?,
+            )
+        } else {
+            None
+        };
+        self.setup_pack_environment_reserved(pack_dir, env_dir, cache_key, pack_ref, reservation)
+            .await
+    }
+
+    async fn setup_pack_environment_reserved(
+        &self,
+        pack_dir: &Path,
+        env_dir: &Path,
+        cache_key: Option<&RuntimeCacheKey>,
+        pack_ref: Option<&str>,
+        reservation: Option<Arc<RuntimeEnvironmentWriter>>,
     ) -> RuntimeResult<()> {
         if self
             .config
@@ -541,46 +616,26 @@ impl ProcessRuntime {
         self.config
             .dependency_manifest_path(pack_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-        let content_addressed = env_dir
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "sha256");
-        if cache_key.is_none()
-            && !content_addressed
-            && !self.child_environment.uses_workload_sandbox()
+        let content_addressed = content_addressed_environment(env_dir);
+        if self.uses_legacy_environment_lock(env_dir) && reservation.is_none() {
+            return Err(setup_busy(env_dir));
+        }
+        if let Some(reservation) = reservation
+            .as_ref()
+            .filter(|_| !self.child_environment.uses_workload_sandbox())
         {
-            let fence = setup_fence(&self.runtime_envs_dir, env_dir)?;
-            validate_environment_path(&self.runtime_envs_dir, &fence)
-                .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-            if let Some(parent) = fence.parent() {
-                attune_common::utils::create_shared_dir_all_sync(parent)?;
-            }
-            create_environment_setup_fence(&self.runtime_envs_dir, &fence)
-                .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-            let mut pending = PendingEnvironment {
-                root: &self.runtime_envs_dir,
-                path: env_dir,
-                fence: Some(fence),
-                remove_path: false,
-                settled: false,
-                cleanup_receipt: None,
-            };
-            if let Err(error) = self
+            let mut pending = PendingEnvironment::in_place(
+                &self.runtime_envs_dir,
+                env_dir,
+                Arc::clone(reservation),
+            )?;
+            let result = self
                 .setup_pack_environment_in_place(pack_dir, env_dir, &mut pending)
-                .await
-            {
-                let _ = pending.start_cleanup().await;
-                return Err(error);
-            }
-            return pending.finish();
+                .await;
+            return pending.complete(result).await;
         }
         let marker = env_dir.file_name().unwrap_or_default().to_string_lossy();
-        let is_ready = |path: &Path| {
-            cache_key.map(|key| key.is_ready(path)).unwrap_or_else(|| {
-                read_runtime_marker(&path.join(READY_MARKER))
-                    .is_ok_and(|value| value.trim() == marker)
-            })
-        };
+        let is_ready = |path: &Path| environment_is_ready(path, cache_key);
         if is_ready(env_dir) {
             return Ok(());
         }
@@ -598,7 +653,8 @@ impl ProcessRuntime {
         let mut pending = PendingEnvironment {
             root: &self.runtime_envs_dir,
             path: &temporary,
-            fence: None,
+            reservation,
+            in_place: false,
             remove_path: true,
             settled: false,
             cleanup_receipt: None,
@@ -645,8 +701,7 @@ impl ProcessRuntime {
             Ok(())
         }
         .await;
-        let _ = pending.start_cleanup().await;
-        result
+        pending.complete(result).await
     }
 
     async fn setup_pack_environment_in_place(
@@ -854,8 +909,24 @@ impl ProcessRuntime {
     /// * `pack_dir` - Absolute path to the pack directory (for manifest files)
     /// * `env_dir` - Absolute path to the environment directory
     pub async fn install_dependencies(&self, pack_dir: &Path, env_dir: &Path) -> RuntimeResult<()> {
-        self.install_dependencies_with_receipt(pack_dir, env_dir, None)
-            .await
+        if self.config.dependencies.is_none() || content_addressed_environment(env_dir) {
+            return self
+                .install_dependencies_with_receipt(pack_dir, env_dir, None)
+                .await;
+        }
+        let reservation = self
+            .try_reserve_environment_setup(env_dir)?
+            .ok_or_else(|| setup_busy(env_dir))?;
+        let mut pending =
+            PendingEnvironment::in_place(&self.runtime_envs_dir, env_dir, reservation)?;
+        let result = self
+            .install_dependencies_with_receipt(
+                pack_dir,
+                env_dir,
+                Some(&mut pending.cleanup_receipt),
+            )
+            .await;
+        pending.complete(result).await
     }
 
     async fn install_dependencies_with_receipt(
@@ -1129,8 +1200,6 @@ impl ProcessRuntime {
         validate_environment_path(&self.runtime_envs_dir, env_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
 
-        reject_pending_setup(&self.runtime_envs_dir, env_dir)?;
-
         let setup_runtime = ProcessRuntime::new(
             self.runtime_name.clone(),
             effective_config.clone(),
@@ -1139,6 +1208,9 @@ impl ProcessRuntime {
         )
         .with_child_environment(self.child_environment.clone());
         if self.child_environment.uses_workload_sandbox() {
+            if environment_is_ready(env_dir, cache_key) {
+                return Ok(());
+            }
             return setup_runtime
                 .setup_pack_environment_with_key(
                     pack_dir,
@@ -1164,13 +1236,14 @@ impl ProcessRuntime {
                         .symlink_metadata()
                         .is_ok_and(|metadata| metadata.file_type().is_symlink())
             });
-        if env_dir.exists() && broken_interpreter {
+        let uses_legacy_lock = setup_runtime.uses_legacy_environment_lock(env_dir);
+        if env_dir.exists() && broken_interpreter && !uses_legacy_lock {
             if let Err(error) = self.retire_owned_environment(env_dir).await {
                 warn!(action_ref, %error, "Failed to retire broken runtime environment");
             }
         }
 
-        if !env_dir.exists() {
+        if !env_dir.exists() || (uses_legacy_lock && broken_interpreter) {
             if let Err(error) = setup_runtime
                 .setup_pack_environment_with_key(
                     pack_dir,
@@ -1211,7 +1284,7 @@ impl ProcessRuntime {
         config: &RuntimeExecutionConfig,
         version: Option<&str>,
         env_suffix: Option<&str>,
-    ) -> RuntimeResult<(Option<PathBuf>, PathBuf)> {
+    ) -> RuntimeResult<(Option<PathBuf>, PathBuf, Option<RuntimeEnvironmentReader>)> {
         if config
             .environment
             .as_ref()
@@ -1220,7 +1293,11 @@ impl ProcessRuntime {
             config
                 .dependency_manifest_path(pack_dir)
                 .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-            return Ok((None, config.resolve_interpreter_with_env(pack_dir, None)));
+            return Ok((
+                None,
+                config.resolve_interpreter_with_env(pack_dir, None),
+                None,
+            ));
         }
         let dependency_digest = config
             .dependency_manifest_checksum(pack_dir)
@@ -1263,13 +1340,21 @@ impl ProcessRuntime {
         .await?;
         validate_environment_path(&self.runtime_envs_dir, &env_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
-        reject_pending_setup(&self.runtime_envs_dir, &env_dir)?;
+        let read_lock = if cache_key.is_none() {
+            Some(
+                try_read_runtime_environment(&self.runtime_envs_dir, &env_dir)
+                    .map_err(|error| RuntimeError::SetupError(error.to_string()))?
+                    .ok_or_else(|| setup_busy(&env_dir))?,
+            )
+        } else {
+            None
+        };
         if let Some(key) = cache_key.as_ref().filter(|key| key.is_ready(&env_dir)) {
             key.write_pack_ref_marker(&env_dir, pack_ref)
                 .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
         }
         let interpreter = config.resolve_interpreter_with_env(pack_dir, Some(&env_dir));
-        Ok((Some(env_dir), interpreter))
+        Ok((Some(env_dir), interpreter, read_lock))
     }
 }
 
@@ -1377,20 +1462,22 @@ impl Runtime for ProcessRuntime {
             let prepare_config = |config, version, suffix| {
                 self.prepare_legacy_execution(&context, &pack_dir, config, version, suffix)
             };
-            let (env_dir, interpreter) =
+            let (env_dir, interpreter, read_lock) =
                 prepare_config(config, version, context.runtime_env_dir_suffix.as_deref()).await?;
             if self.interpreter_is_available(&interpreter) {
-                return Ok((config, version, env_dir, interpreter));
+                return Ok((config, version, env_dir, interpreter, read_lock));
             }
+            drop(read_lock);
             if context.runtime_config_override.is_some() {
                 warn!(
                     action_ref = %context.action_ref,
                     version,
                     "Selected interpreter unavailable, trying the base runtime"
                 );
-                let (env_dir, interpreter) = prepare_config(&self.config, None, None).await?;
+                let (env_dir, interpreter, read_lock) =
+                    prepare_config(&self.config, None, None).await?;
                 if self.interpreter_is_available(&interpreter) {
-                    return Ok((&self.config, None, env_dir, interpreter));
+                    return Ok((&self.config, None, env_dir, interpreter, read_lock));
                 }
             }
             Err(RuntimeError::SetupError(format!(
@@ -1399,7 +1486,7 @@ impl Runtime for ProcessRuntime {
                 context.action_ref,
             )))
         };
-        let (effective_config, selected_runtime_version, env_dir, interpreter) = tokio::select! {
+        let (effective_config, selected_runtime_version, env_dir, interpreter, _environment_reader) = tokio::select! {
             biased;
             _ = action_cancelled(context.cancel_token.as_ref()) => {
                 return Ok(interrupted_legacy_execution(started, context.timeout, false));
@@ -2646,24 +2733,22 @@ mod tests {
             runtime_root.clone(),
         );
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let fence = setup_fence(&runtime_root, &path).unwrap();
-        std::fs::create_dir_all(fence.parent().unwrap()).unwrap();
-        create_environment_setup_fence(&runtime_root, &fence).unwrap();
+        let reservation = runtime
+            .try_reserve_environment_setup(&path)
+            .unwrap()
+            .unwrap();
         let (stopped, receipt) = tokio::sync::oneshot::channel();
         let tracker = tokio_util::task::TaskTracker::new();
         process_executor::track_runtime_tasks(tracker.clone(), async {
-            drop(PendingEnvironment {
-                root: &runtime_root,
-                path: &path,
-                fence: Some(fence.clone()),
-                remove_path: true,
-                settled: false,
-                cleanup_receipt: Some(receipt),
-            });
+            let mut pending =
+                PendingEnvironment::in_place(&runtime_root, &path, reservation).unwrap();
+            pending.remove_path = true;
+            pending.cleanup_receipt = Some(receipt);
+            drop(pending);
         })
         .await;
-        let retry =
-            || runtime.ensure_runtime_environment("pack.action", &pack, &path, &config, None);
+        let context = ExecutionContext::test_context("pack.action".into(), Some("exit 0".into()));
+        let retry = || runtime.prepare_legacy_execution(&context, &pack, &config, None, None);
         assert!(retry().await.is_err());
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("partial"), b"unconfirmed setup").unwrap();
@@ -2718,7 +2803,45 @@ mod tests {
             .await
             .is_err());
         assert!(destination.join("bin/sh").is_file());
-        assert!(reject_pending_setup(&runtime_root, &destination).is_ok());
+        assert!(try_read_runtime_environment(&runtime_root, &destination)
+            .unwrap()
+            .is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_legacy_launch_excludes_in_place_setup() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("envs");
+        let destination = runtime_root.join("pack/shell");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::copy("/bin/sh", destination.join("bin/sh")).unwrap();
+        let config = make_atomic_test_config("exit 9");
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config.clone(),
+            root.path().into(),
+            runtime_root,
+        );
+        let context = ExecutionContext::test_context("pack.action".into(), Some("exit 0".into()));
+
+        let prepared = runtime
+            .prepare_legacy_execution(&context, &pack, &config, None, None)
+            .await
+            .unwrap();
+        assert!(runtime
+            .setup_pack_environment(&pack, &destination)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("busy"));
+        drop(prepared);
+        runtime
+            .setup_pack_environment(&pack, &destination)
+            .await
+            .unwrap();
     }
 
     #[cfg(unix)]

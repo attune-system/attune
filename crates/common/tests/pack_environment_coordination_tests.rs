@@ -335,6 +335,18 @@ done
         .await
         .unwrap());
     let new_path = new_root.join(&pack.r#ref).join("python");
+    let pending = attune_common::runtime_paths::try_write_runtime_environment(&new_root, &new_path)
+        .unwrap()
+        .unwrap();
+    pending.mark_pending().unwrap();
+    assert!(ensure()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("busy or awaiting setup cleanup"));
+    assert!(!new_path.exists());
+    pending.clear_pending().unwrap();
+    drop(pending);
     let observe_install = async {
         let observation = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !pack_path.join("count").is_file() {
@@ -359,7 +371,8 @@ done
                 &pack.r#ref,
                 &[],
             )
-            .is_err();
+            .err()
+            .is_some_and(|error| error.to_string().contains("A legacy installer still owns"));
             Ok::<_, attune_common::Error>((installing, coordinated, blocked))
         })
         .await;
@@ -373,10 +386,20 @@ done
         .unwrap();
     assert_eq!(installing.status, PackEnvironmentStatus::Installing);
     assert_eq!(coordinated.status, PackEnvironmentStatus::Installing);
+    assert_eq!(coordinated.manifest_checksum, None);
     assert_eq!(std::path::Path::new(&coordinated.env_path), new_path);
     assert!(blocked, "pack removal must wait for the installer");
     assert_eq!(completed.status, PackEnvironmentStatus::Ready);
     assert_eq!(std::path::Path::new(&completed.env_path), new_path);
+    let staged = attune_common::runtime_cache::stage_pack_runtime_environment_removal(
+        &new_root,
+        &pack.r#ref,
+        &[],
+    )
+    .expect("pack should be removable when the installer releases its lock");
+    assert!(!new_path.exists());
+    drop(staged);
+    assert!(new_path.is_dir());
     single_connection.close().await;
     assert_eq!(
         std::fs::read_to_string(pack_path.join("count")).unwrap(),

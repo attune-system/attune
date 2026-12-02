@@ -58,7 +58,22 @@ pub fn pack_file(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
 /// Validate a persisted or generated environment path, including a destination
 /// that does not exist yet. Direct children may be shared namespace roots.
 pub fn validate_environment_path(root: &Path, destination: &Path) -> Result<()> {
-    if confined_environment_path_exists(root, destination)? && !destination.is_dir() {
+    let (absolute_root, absolute_path) = absolute_paths(root, destination)?;
+    let namespace = absolute_path
+        .strip_prefix(&absolute_root)
+        .ok()
+        .and_then(|path| path.components().next())
+        .and_then(|component| component.as_os_str().to_str());
+    if namespace.is_some_and(|name| {
+        [".legacy-setup", ".legacy-install-locks"]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    }) {
+        return Err(Error::validation(
+            "Runtime environment overlaps setup ownership metadata",
+        ));
+    }
+    if confined_environment_path_exists(&absolute_root, &absolute_path)? && !destination.is_dir() {
         return Err(Error::validation(
             "Runtime environment destination must be a directory",
         ));
@@ -66,10 +81,15 @@ pub fn validate_environment_path(root: &Path, destination: &Path) -> Result<()> 
     Ok(())
 }
 
+fn absolute_paths(root: &Path, destination: &Path) -> Result<(PathBuf, PathBuf)> {
+    Ok((
+        std::path::absolute(root).map_err(io_error)?,
+        std::path::absolute(destination).map_err(io_error)?,
+    ))
+}
+
 fn confined_environment_path_exists(root: &Path, destination: &Path) -> Result<bool> {
-    let root = std::path::absolute(root).map_err(|error| Error::io(error.to_string()))?;
-    let destination =
-        std::path::absolute(destination).map_err(|error| Error::io(error.to_string()))?;
+    let (root, destination) = absolute_paths(root, destination)?;
     let relative = destination.strip_prefix(&root).map_err(|_| {
         Error::validation("Runtime environment must remain under the runtime environment root")
     })?;
@@ -285,7 +305,7 @@ pub(crate) fn lock_legacy_install(
     root: &Path,
     pack_ref: &str,
     create: bool,
-) -> Result<Option<std::fs::File>> {
+) -> Result<Option<RuntimeEnvironmentLock>> {
     use std::fs::TryLockError;
 
     validate_legacy_pack_namespace(pack_ref)?;
@@ -298,10 +318,22 @@ pub(crate) fn lock_legacy_install(
     if create {
         crate::utils::create_shared_dir_all_sync(&directory).map_err(io_error)?;
     }
+    let lock = open_setup_lock_file(root, &path, create)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(RuntimeEnvironmentLock(lock))),
+        Err(TryLockError::WouldBlock) => Err(Error::validation(
+            "A legacy installer still owns this pack's environment",
+        )),
+        Err(TryLockError::Error(error)) => Err(io_error(error)),
+    }
+}
+
+fn open_setup_lock_file(root: &Path, path: &Path, create: bool) -> Result<std::fs::File> {
+    confined_environment_path_exists(root, path)?;
     #[cfg(target_os = "linux")]
     let lock = {
         use rustix::fs::{openat, Mode, OFlags};
-        let (parent, leaf) = open_parent_beneath(root, &path, false)?;
+        let (parent, leaf) = open_parent_beneath(root, path, false)?;
         let mut flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         if create {
             flags |= OFlags::CREATE;
@@ -320,20 +352,116 @@ pub(crate) fn lock_legacy_install(
         .map_err(io_error)?;
     if !lock.metadata().map_err(io_error)?.is_file() {
         return Err(Error::validation(
-            "Legacy install lock must be a regular file",
+            "Runtime setup lock must be a regular file",
         ));
     }
-    match lock.try_lock() {
-        Ok(()) => Ok(Some(lock)),
-        Err(TryLockError::WouldBlock) => Err(Error::validation(
-            "A legacy installer still owns this pack's environment",
-        )),
+    Ok(lock)
+}
+
+pub(crate) struct RuntimeEnvironmentLock(std::fs::File);
+
+impl Drop for RuntimeEnvironmentLock {
+    fn drop(&mut self) {
+        // On Unix a concurrently forked child can briefly share this file
+        // description until exec. Release ownership even if that copy is open.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "Failed to release runtime environment lock");
+        }
+    }
+}
+
+/// Holds a shared reservation while a legacy environment is in use.
+pub struct RuntimeEnvironmentReader {
+    _lock: RuntimeEnvironmentLock,
+}
+
+/// Holds an exclusive reservation through setup and through any deferred cleanup.
+pub struct RuntimeEnvironmentWriter {
+    _lock: RuntimeEnvironmentLock,
+    root: PathBuf,
+    pending: PathBuf,
+}
+
+impl RuntimeEnvironmentWriter {
+    /// Persist the reservation before an in-place command starts. If the owner
+    /// cannot confirm shutdown, dropping the lock leaves this marker in place.
+    pub fn mark_pending(&self) -> Result<()> {
+        create_environment_setup_fence(&self.root, &self.pending)
+    }
+
+    pub fn clear_pending(&self) -> Result<()> {
+        remove_environment_setup_fence(&self.root, &self.pending)
+    }
+}
+
+pub fn try_write_runtime_environment(
+    root: &Path,
+    path: &Path,
+) -> Result<Option<RuntimeEnvironmentWriter>> {
+    let (root, state) = runtime_setup_state(root, path)?;
+    let pending = state.join("pending");
+    let file = try_environment_lock(&root, &state, true)?;
+    Ok(file.map(|file| RuntimeEnvironmentWriter {
+        _lock: file,
+        root,
+        pending,
+    }))
+}
+
+pub fn try_read_runtime_environment(
+    root: &Path,
+    path: &Path,
+) -> Result<Option<RuntimeEnvironmentReader>> {
+    let (root, state) = runtime_setup_state(root, path)?;
+    Ok(try_environment_lock(&root, &state, false)?
+        .map(|lock| RuntimeEnvironmentReader { _lock: lock }))
+}
+
+fn runtime_setup_state(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf)> {
+    validate_environment_path(root, path)?;
+    let (root, path) = absolute_paths(root, path)?;
+    let relative = path.strip_prefix(&root).map_err(io_error)?;
+    let mut state = root.join(".legacy-setup");
+    // Let the filesystem compare names, including case-insensitive spellings of
+    // empty destinations. Keep control files out of the mirrored names.
+    for part in relative.components() {
+        state.push("children");
+        state.push(part.as_os_str());
+    }
+    Ok((root, state))
+}
+
+fn try_environment_lock(
+    root: &Path,
+    state: &Path,
+    write: bool,
+) -> Result<Option<RuntimeEnvironmentLock>> {
+    use std::fs::TryLockError;
+
+    let lock_path = state.join("owner.lock");
+    confined_environment_path_exists(root, &lock_path)?;
+    crate::utils::create_shared_dir_all_sync(state).map_err(io_error)?;
+    let lock = open_setup_lock_file(root, &lock_path, true)?;
+    let locked = if write {
+        lock.try_lock()
+    } else {
+        lock.try_lock_shared()
+    };
+    match locked {
+        Ok(()) => {
+            let lock = RuntimeEnvironmentLock(lock);
+            if confined_environment_path_exists(root, &state.join("pending"))? {
+                return Ok(None);
+            }
+            Ok(Some(lock))
+        }
+        Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(io_error(error)),
     }
 }
 
 /// Reserve the legacy setup name without following links or replacing another attempt.
-pub fn create_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {
+fn create_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {
     confined_environment_path_exists(root, fence)?;
     #[cfg(target_os = "linux")]
     {
@@ -356,7 +484,7 @@ pub fn create_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn remove_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {
+fn remove_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {
     confined_environment_path_exists(root, fence)?;
     #[cfg(target_os = "linux")]
     {
@@ -388,6 +516,77 @@ pub fn quarantine_environment_directory(
 mod tests {
     use super::*;
     use crate::models::runtime::{DependencyConfig, RuntimeExecutionConfig};
+
+    #[test]
+    fn legacy_environment_reservations_exclude_writers_and_keep_unconfirmed_paths_reserved() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("example/python");
+        let reader = try_read_runtime_environment(root.path(), &path)
+            .unwrap()
+            .unwrap();
+        assert!(try_read_runtime_environment(root.path(), &path)
+            .unwrap()
+            .is_some());
+        assert!(try_write_runtime_environment(root.path(), &path)
+            .unwrap()
+            .is_none());
+        drop(reader);
+
+        let writer = try_write_runtime_environment(root.path(), &path)
+            .unwrap()
+            .unwrap();
+        assert!(try_read_runtime_environment(root.path(), &path)
+            .unwrap()
+            .is_none());
+        writer.mark_pending().unwrap();
+        drop(writer);
+        assert!(try_write_runtime_environment(root.path(), &path)
+            .unwrap()
+            .is_none());
+        assert!(try_read_runtime_environment(root.path(), &path)
+            .unwrap()
+            .is_none());
+        assert!(
+            try_write_runtime_environment(root.path(), &root.path().join("example/node"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_environment_releases_ownership_with_an_open_descriptor_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("example/python");
+        let writer = try_write_runtime_environment(root.path(), &path)
+            .unwrap()
+            .unwrap();
+        let descriptor_copy = writer._lock.0.try_clone().unwrap();
+        drop(writer);
+        assert!(try_read_runtime_environment(root.path(), &path)
+            .unwrap()
+            .is_some());
+        drop(descriptor_copy);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_legacy_environment_reservation_matches_case_insensitive_destinations() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("demo/Python");
+        let equivalent = root.path().join("DEMO/python");
+        let writer = try_write_runtime_environment(root.path(), &first)
+            .unwrap()
+            .unwrap();
+        assert!(!first.exists());
+        assert!(try_write_runtime_environment(root.path(), &equivalent)
+            .unwrap()
+            .is_none());
+        drop(writer);
+        assert!(try_write_runtime_environment(root.path(), &equivalent)
+            .unwrap()
+            .is_some());
+    }
 
     #[test]
     fn legacy_destination_requires_an_owned_subdirectory() {

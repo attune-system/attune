@@ -941,6 +941,19 @@ async fn coordinate_environment_setup(
     worker_can_claim: bool,
     pack_dir: &Path,
 ) -> std::result::Result<CoordinateSetupOutcome, String> {
+    // Claiming a database lease does not authorize writes to an in-place
+    // destination that a reader or an older installer still owns.
+    let reservation = if process_runtime.uses_legacy_environment_lock(env_dir) {
+        let Some(reservation) = process_runtime
+            .try_reserve_environment_setup(env_dir)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(CoordinateSetupOutcome::Skipped);
+        };
+        Some(reservation)
+    } else {
+        None
+    };
     let coordinated = env_manager
         .upsert_coordinated_environment(UpsertCoordinatedEnvironmentInput {
             pack_id,
@@ -1051,7 +1064,7 @@ async fn coordinate_environment_setup(
         );
 
         let install_result = process_runtime
-            .setup_pack_environment_for_pack(pack_dir, env_dir, pack_ref)
+            .setup_pack_environment_for_pack(pack_dir, env_dir, pack_ref, reservation.clone())
             .await
             .map_err(|error| error.to_string())
             .and_then(|()| mark_coordinated_cache_owner(env_dir, pack_ref));
@@ -1490,6 +1503,56 @@ fn parse_runtime_filter(val: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    #[tokio::test]
+    async fn coordinated_environment_defers_database_takeover_while_destination_is_reserved() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("pack/python");
+        let config = serde_json::from_value(serde_json::json!({
+            "interpreter": {"binary": "python3"},
+            "environment": {"env_type": "virtualenv"}
+        }))
+        .unwrap();
+        let runtime = ProcessRuntime::new(
+            "python".into(),
+            config,
+            root.path().into(),
+            root.path().into(),
+        );
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused@localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let manager = PackEnvironmentManager::with_base_path(pool, root.path().into());
+        let writer =
+            attune_common::runtime_paths::try_write_runtime_environment(root.path(), &destination)
+                .unwrap()
+                .unwrap();
+
+        let coordinate = || {
+            coordinate_environment_setup(
+                &manager,
+                None,
+                &runtime,
+                1,
+                "pack",
+                2,
+                "pack.python",
+                None,
+                "python",
+                &destination,
+                None,
+                true,
+                root.path(),
+            )
+        };
+        assert!(matches!(
+            coordinate().await.unwrap(),
+            CoordinateSetupOutcome::Skipped
+        ));
+        drop(writer);
+        assert!(coordinate().await.err().unwrap().contains("closed pool"));
+    }
 
     #[test]
     fn test_parse_runtime_filter_values() {

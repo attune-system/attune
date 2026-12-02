@@ -144,11 +144,20 @@ root. Removing their records leaves the old directories for operator cleanup.
 Legacy installer actions run outside their database claim transaction. Their
 per-pack filesystem lock remains held until the install and status update
 finish, so a retry or pack removal cannot take over a live installer.
-In-place worker setup reserves the destination with a file in
-`runtime_envs_dir/.legacy-setup/` while the directory is unavailable for reuse.
-Pack removal leaves this reservation in place until cleanup has finished. The worker clears it after successful setup or confirmed
-shutdown and cleanup. If a worker stops before it can confirm cleanup, stop the
-setup processes and remove the incomplete directory before removing its fence.
+Legacy installers and workers use the same exclusive filesystem reservation
+for each mutable destination under `runtime_envs_dir/.legacy-setup/`. An action
+using that destination acquires a shared reservation from final interpreter
+selection through launch and execution. A setup that still owns the destination
+causes other users to defer or report that the environment is busy.
+
+Pack removal leaves this reservation in place until cleanup finishes. In-place
+setup also records a pending marker that survives a process crash. The owner
+clears the marker after setup completes or after confirmed shutdown and cleanup.
+If setup cannot confirm shutdown, stop all setup processes and remove the
+incomplete directory before clearing its pending marker. For example,
+`demo/python` uses `.legacy-setup/children/demo/children/python/pending`.
+During an upgrade or rollback, stop workers using the older layout before
+sharing the runtime root with workers using reservations.
 
 ## Runtime-Specific Configuration
 

@@ -1,5 +1,6 @@
 use crate::runtime_paths::{
     checked_path_exists, lock_legacy_install, remove_runtime_directory, rename_runtime_directory,
+    RuntimeEnvironmentLock,
 };
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -130,7 +131,7 @@ pub struct RuntimeEnvironmentRemoval {
     root: PathBuf,
     staged: Vec<(PathBuf, PathBuf)>,
     committed: bool,
-    _legacy_install_lock: Option<fs::File>,
+    _legacy_install_lock: Option<RuntimeEnvironmentLock>,
 }
 
 impl RuntimeEnvironmentRemoval {
