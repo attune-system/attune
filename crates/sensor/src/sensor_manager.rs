@@ -77,7 +77,8 @@ const SENSOR_TOKEN_ROTATION_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 const SENSOR_WORKLOAD_LEASE_SECONDS: i64 = 120;
 const SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS: i64 = 900;
 const SENSOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(840);
-const SENSOR_STARTUP_FILE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const SENSOR_FILE_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+const SENSOR_EXIT_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(5);
 const SENSOR_WORKLOAD_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 const SENSOR_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(2);
 const SENSOR_RECONCILIATION_MAX_ATTEMPTS: u32 = 3;
@@ -1235,15 +1236,7 @@ impl SensorManager {
 
             // Try before the new child can write files of its own. A slow
             // transfer leaves staging eligible for the next drain or recovery.
-            if timeout(
-                SENSOR_STARTUP_FILE_RECOVERY_TIMEOUT,
-                self.sync_sensor_file_artifacts(&sensor, &workload),
-            )
-            .await
-            .is_err()
-            {
-                warn!(sensor_ref = %sensor.r#ref, "Staged file recovery timed out");
-            }
+            self.sync_sensor_file_artifacts(&sensor, &workload).await;
             let sensor_ref = sensor.r#ref.clone();
             timeout(
                 SENSOR_STARTUP_TIMEOUT,
@@ -2133,6 +2126,18 @@ impl SensorManager {
             return;
         }
 
+        if timeout(
+            SENSOR_FILE_SYNC_TIMEOUT,
+            self.sync_staged_sensor_files(sensor, workload),
+        )
+        .await
+        .is_err()
+        {
+            warn!(sensor_ref = %sensor.r#ref, "Staged file synchronization timed out");
+        }
+    }
+
+    async fn sync_staged_sensor_files(&self, sensor: &Sensor, workload: &OwnedSensorWorkload) {
         match SensorWorkloadRepository::is_current_fence(&self.inner.db, workload.fence()).await {
             Ok(true) => {}
             Ok(false) => return,
@@ -2639,11 +2644,13 @@ impl SensorManager {
                 {
                     Ok(RenewEligibleSensorWorkloadOutcome::Renewed(_)) => {}
                     Ok(RenewEligibleSensorWorkloadOutcome::Ineligible) => {
-                        warn!(
-                            "Stopping sensor {} because its workload is no longer eligible for this worker",
-                            sensor_ref
-                        );
+                        // A disabled or otherwise ineligible child cannot keep
+                        // its lease. The manager can drain while it still holds it.
                         if !rotation.is_cancelled() {
+                            warn!(
+                                "Stopping sensor {} because its workload is no longer eligible for this worker",
+                                sensor_ref
+                            );
                             manager
                                 .stop_current_sensor_rotation(sensor_id, &rotation)
                                 .await;
@@ -3003,15 +3010,22 @@ impl SensorManager {
         {
             Some("Sensor diagnostics are protected; inspect its authorized runtime logs".into())
         } else {
-            self.read_sensor_stderr_excerpt(
-                &exited.sensor.r#ref,
-                exited
-                    .instance_identity
-                    .generation_binding
-                    .load(Ordering::Acquire),
-                &artifact_transport,
+            timeout(
+                SENSOR_EXIT_DIAGNOSTICS_TIMEOUT,
+                self.read_sensor_stderr_excerpt(
+                    &exited.sensor.r#ref,
+                    exited
+                        .instance_identity
+                        .generation_binding
+                        .load(Ordering::Acquire),
+                    &artifact_transport,
+                ),
             )
             .await
+            .unwrap_or_else(|_| {
+                warn!(sensor_ref = %exited.sensor.r#ref, "Sensor exit diagnostics timed out");
+                None
+            })
         };
         renewal.cancel();
         let workload_fence = workload.fence();

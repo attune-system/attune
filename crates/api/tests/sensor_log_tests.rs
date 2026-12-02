@@ -477,12 +477,42 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
             .body(Body::empty())
     };
     let residual = std::path::Path::new(&ctx.state.config.artifacts_dir).join(path);
+    let mut pool_config = ctx.state.config.database.clone();
+    pool_config.max_connections = 1;
+    pool_config.min_connections = 0;
+    pool_config.connect_timeout = 2;
+    let single_connection = attune_common::db::Database::new(&pool_config).await?;
+    let mut cleanup_state = (*ctx.state).clone();
+    cleanup_state.db = single_connection.pool().clone();
+    let cleanup_app = attune_api::server::Server::new(std::sync::Arc::new(cleanup_state)).router();
+    tokio::fs::create_dir(&residual).await?;
+    assert_eq!(
+        cleanup_app.clone().oneshot(complete()?).await?.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let still_ready = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    assert_eq!(still_ready.body_state, Some(ArtifactBodyState::Ready));
+    tokio::fs::remove_dir(&residual).await?;
     tokio::fs::write(&residual, bytes).await?;
     assert_eq!(
-        app.clone().oneshot(complete()?).await?.status(),
+        cleanup_app.oneshot(complete()?).await?.status(),
         StatusCode::OK
     );
+    single_connection.close().await;
     assert!(!tokio::fs::try_exists(residual).await?);
+    sqlx::query(
+        "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp() - INTERVAL '1 second'
+         WHERE workload = $1",
+    )
+    .bind(workload.workload_id)
+    .execute(&ctx.pool)
+    .await?;
+    assert_eq!(
+        app.clone().oneshot(complete()?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
     assert!(SensorWorkloadRepository::release(&ctx.pool, workload.fence()).await?);
     assert_eq!(
         app.clone().oneshot(complete()?).await?.status(),

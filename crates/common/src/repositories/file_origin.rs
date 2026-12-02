@@ -193,9 +193,12 @@ impl FileOriginRepository {
         Ok(origin)
     }
 
-    pub async fn body(pool: &PgPool, version: i64) -> Result<Option<FileBody>> {
+    pub async fn body(
+        executor: impl sqlx::PgExecutor<'_>,
+        version: i64,
+    ) -> Result<Option<FileBody>> {
         Ok(sqlx::query_as("SELECT artifact_version,origin_read,plaintext_bytes,plaintext_sha256,ciphertext_bytes,ciphertext_sha256,authenticated_manifest FROM artifact_file_body WHERE artifact_version=$1")
-            .bind(version).fetch_optional(pool).await?)
+            .bind(version).fetch_optional(executor).await?)
     }
 
     /// Worker completion may inspect a closed registry; it never reopens acquisition.

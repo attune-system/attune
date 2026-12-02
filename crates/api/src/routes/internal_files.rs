@@ -635,7 +635,7 @@ async fn complete_file(
         let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
         let effect = authorize_version_mutation(&state, &mut tx, &user, &version).await?;
         let delivery_size = attune_common::repositories::file_origin::FileOriginRepository::body(
-            &state.db, version.id,
+            &mut *tx, version.id,
         )
         .await
         .map_err(map_transport_error)?
@@ -650,13 +650,14 @@ async fn complete_file(
             },
         )
         .await?;
-        let _ = VolumeTransport::new(&state.config.artifacts_dir)
-            .delete_file(&file_path)
-            .await;
         effect
             .ensure_fresh_on(&mut tx)
             .await
             .map_err(map_api_error)?;
+        VolumeTransport::new(&state.config.artifacts_dir)
+            .delete_file(&file_path)
+            .await
+            .map_err(map_transport_error)?;
         effect.commit(tx).await.map_err(map_api_error)?;
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -680,9 +681,10 @@ async fn complete_file(
     .await
     .map_err(map_transport_error)?;
     publish_file_authorized(&state, &user, &version, &staged_path).await?;
-    let _ = VolumeTransport::new(&state.config.artifacts_dir)
+    VolumeTransport::new(&state.config.artifacts_dir)
         .delete_file(&file_path)
-        .await;
+        .await
+        .map_err(map_transport_error)?;
     let ready = ArtifactVersionRepository::find_by_id(&state.db, version.id)
         .await
         .map_err(map_repository_error)?
@@ -994,6 +996,8 @@ async fn authorize_direct_artifact_upload(
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
 
+    // The committed grant and handoff of its signed URL are separate effects.
+    effect.ensure_fresh().map_err(map_api_error)?;
     Ok(Json(DirectUploadResponse::Upload {
         grant_token,
         method: "PUT".to_string(),
@@ -1492,6 +1496,7 @@ async fn authorize_direct_log_segment_upload(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
+    effect.ensure_fresh().map_err(map_api_error)?;
     Ok(Json(DirectUploadResponse::Upload {
         grant_token,
         method: "PUT".to_string(),
@@ -3117,7 +3122,7 @@ async fn publish_stream_owned(
                 .map_err(map_repository_error)?
                 .ok_or_else(|| (StatusCode::FORBIDDEN, "File version unavailable".into()))?;
         if current.body_state == Some(ArtifactBodyState::Ready) {
-            let proof = FileOriginRepository::body(&state.db, version.id)
+            let proof = FileOriginRepository::body(&mut *preparation, version.id)
                 .await
                 .map_err(map_transport_error)?
                 .ok_or_else(|| (StatusCode::FORBIDDEN, "Ready file proof unavailable".into()))?;

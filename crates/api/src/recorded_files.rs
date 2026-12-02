@@ -40,8 +40,9 @@ impl FileMutationProof {
         &self,
         transaction: sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> ApiResult<()> {
+        self.ensure_fresh()?;
         transaction.commit().await?;
-        self.ensure_fresh()
+        Ok(())
     }
     pub(crate) fn ensure_fresh(&self) -> ApiResult<()> {
         if let Some(fence) = &self.log_delivery {
@@ -154,6 +155,48 @@ mod freshness_tests {
         assert!(super::require_credential_fresh(0).is_err());
         assert!(super::require_credential_fresh(chrono::Utc::now().timestamp() - 1).is_err());
         assert!(super::require_credential_fresh(i64::MAX).is_ok());
+    }
+
+    #[tokio::test]
+    async fn expired_sensor_delivery_rolls_back_before_commit() {
+        use attune_common::{config::Config, test_database::TestDatabase};
+        use sqlx::Connection;
+
+        let config_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.test.yaml");
+        let config = Config::load_from_file(config_path).expect("test config");
+        let database = TestDatabase::create(&config.database)
+            .await
+            .expect("test database")
+            .with_cleanup_on_drop();
+        let mut conn = database.pool().acquire().await.unwrap();
+        let mut transaction = conn.begin().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE sensor_delivery_commit_probe (id BIGINT)")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let proof = super::FileMutationProof {
+            log_delivery: None,
+            workflow_log: None,
+            credential_deadline: i64::MAX,
+            sensor_deadline: Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
+            process: None,
+            process_delivery: None,
+            worker: None,
+            file_origin_budget: None,
+        };
+        assert!(matches!(
+            proof.commit(transaction).await,
+            Err(crate::middleware::ApiError::Forbidden(_))
+        ));
+        let committed: bool = sqlx::query_scalar(
+            "SELECT to_regclass('pg_temp.sensor_delivery_commit_probe') IS NOT NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert!(!committed);
+        drop(conn);
+        database.cleanup().await.unwrap();
     }
 }
 pub(crate) async fn authorize_body_mutation(

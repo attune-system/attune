@@ -190,14 +190,16 @@ workload generations, worker assignments, and recorded consumer restrictions.
 The database-connected sensor manager uses a separate file-delivery credential
 to drain staged general artifacts. Each credential binds an allocated version
 to the registered process incarnation and its current sensor workload
-generation. A manager can finish a staged version after disablement while its
-assignment is still valid. The credential authorizes internal upload and
+generation. A manager can finish a staged version after disablement within the
+remaining lease. The manager stops periodic renewal when a sensor is disabled
+or otherwise ineligible. The credential authorizes internal upload and
 completion only. The sensor child credential still requires an enabled,
 nonretired sensor, and protected logs retain their dedicated disclosure rules.
 On startup, the current manager can retry prior staged files from its local
-storage for up to 30 seconds before launching the child. Unfinished files are
-eligible for retry, and published files can be revisited to finish staging
-cleanup. Pending bytes available only on an inaccessible node remain unpublished.
+storage before launching the child. Startup recovery and shutdown drain each
+have a 30-second synchronization limit. Unfinished files are eligible for
+retry, and published files can be revisited to finish staging cleanup. Pending
+bytes available only on an inaccessible node remain unpublished.
 
 ## Execution authority
 

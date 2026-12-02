@@ -62,7 +62,9 @@ request failures rather than successful empty results or masked disclosure denia
 Stream frames and guarded download chunks retain live revocation/freshness checks.
 Ordinary artifact data/progress reads retain their existing protected semantics.
 Artifact update, progress append, and data replacement return a metadata
-projection. Read the artifact separately to retrieve its current data.
+projection. A separate GET retrieves the current data for callers authorized to
+read the artifact. A caller with update permission alone may receive 404 on
+that GET after a successful mutation.
 Sensor credentials allocate files by ref under their active workload and publish
 them through the internal file transport. General artifact mutations require an
 identity or execution credential.

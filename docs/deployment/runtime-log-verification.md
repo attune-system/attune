@@ -27,7 +27,8 @@ registered manager uses a separate delivery credential bound to the exact
 file version and current workload generation. Verify drain after disablement
 through the manager's file delivery and the published version's ready state.
 An eligible manager tries staging recovery for up to 30 seconds before
-starting the child.
+starting the child and bounds each shutdown drain to 30 seconds. After
+disablement, publication also requires time remaining on the existing lease.
 Ordinary Worker credentials can publish files allocated to an execution assigned
 to that worker. Artifact reads use identity, execution, or sensor authorization.
 
