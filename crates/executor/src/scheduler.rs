@@ -181,11 +181,10 @@ fn standard_cache_read_allowed(
             })
 }
 
-fn named_cache_permission_refs_are_delegated(requested: &[String], delegated: &[String]) -> bool {
-    requested.iter().all(|reference| {
-        reference == attune_common::auth::jwt::STANDARD_EXECUTION_ACCESS_REF
-            || delegated.contains(reference)
-    })
+fn cache_permission_refs_are_delegated(requested: &[String], delegated: &[String]) -> bool {
+    requested
+        .iter()
+        .all(|reference| delegated.contains(reference))
 }
 
 fn cache_generation_is_stale(
@@ -3568,6 +3567,11 @@ impl ExecutionScheduler {
             attune_common::Error::PermissionDenied(_) | attune_common::Error::AuthenticationFailed(_) => CacheIterationInitializationError::Logical(CacheIterationInitializationFailure::NotAuthorized),
             other => CacheIterationInitializationError::infrastructure(other),
         })?;
+        if !cache_permission_refs_are_delegated(refs, &selection.selected_refs) {
+            return Err(CacheIterationInitializationError::Logical(
+                CacheIterationInitializationFailure::NotAuthorized,
+            ));
+        }
         let identity_id = selection
             .owner
             .ok_or(CacheIterationInitializationError::Logical(
@@ -5472,16 +5476,6 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 },
             )?;
         let recorded=attune_common::repositories::execution_admission::ExecutionAdmissionRepository::is_recorded(conn,parent_execution.id).await.map_err(CacheIterationInitializationError::infrastructure)?;
-        if !recorded
-            && !named_cache_permission_refs_are_delegated(
-                &permission_set_refs,
-                &parent_execution.permission_set_refs,
-            )
-        {
-            return Err(CacheIterationInitializationError::Logical(
-                CacheIterationInitializationFailure::NotAuthorized,
-            ));
-        }
         // Capture source/approval deadlines before any cache target/pin waits.
         let selection = if recorded {
             Some(attune_common::repositories::execution_admission::ExecutionAdmissionRepository::workflow_child(conn, parent_execution.id, &task_node.name, task_snapshot, &permission_set_refs).await.map_err(CacheIterationInitializationError::infrastructure)?)
@@ -14299,19 +14293,23 @@ true,
     }
 
     #[test]
-    fn named_cache_permissions_must_be_delegated_by_parent() {
+    fn cache_read_permissions_must_be_delegated_by_parent() {
         let standard = attune_common::auth::jwt::STANDARD_EXECUTION_ACCESS_REF.to_string();
         let delegated = vec!["cache.reader".to_string(), standard.clone()];
-        assert!(named_cache_permission_refs_are_delegated(
+        assert!(cache_permission_refs_are_delegated(
             &["cache.reader".to_string()],
             &delegated,
         ));
-        assert!(named_cache_permission_refs_are_delegated(&[standard], &[],));
-        assert!(!named_cache_permission_refs_are_delegated(
+        assert!(cache_permission_refs_are_delegated(
+            std::slice::from_ref(&standard),
+            &delegated
+        ));
+        assert!(!cache_permission_refs_are_delegated(&[standard], &[]));
+        assert!(!cache_permission_refs_are_delegated(
             &["cache.admin".to_string()],
             &delegated,
         ));
-        assert!(!named_cache_permission_refs_are_delegated(
+        assert!(!cache_permission_refs_are_delegated(
             &["cache.reader".to_string(), "cache.admin".to_string()],
             &delegated,
         ));

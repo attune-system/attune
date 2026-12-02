@@ -290,6 +290,10 @@ fn check_parameter_origins<'a>(
     depth: usize,
 ) -> futures::future::BoxFuture<'a, Result<()>> {
     Box::pin(async move {
+        use crate::repositories::{
+            event_origin::{EVENT_SOURCE_CONFIG, EVENT_SOURCE_PAYLOAD},
+            immutable_input_origin::ImmutableInputOriginRepository,
+        };
         use crate::secret_provenance::{SecretOrigin, SecretProvenance};
         let denied =
             || Error::PermissionDenied("Execution secret origins are not authorized".into());
@@ -329,6 +333,18 @@ fn check_parameter_origins<'a>(
             VerifiedKeyOrigins::default()
         };
         for origin in provenance.origins {
+            if workflow
+                && matches!(&origin, SecretOrigin::Entity { entity_type, .. }
+                if matches!(entity_type.as_str(), EVENT_SOURCE_PAYLOAD | EVENT_SOURCE_CONFIG))
+            {
+                ImmutableInputOriginRepository::require(
+                    connection,
+                    authorities,
+                    std::slice::from_ref(&origin),
+                )
+                .await?;
+                continue;
+            }
             if let OriginCheck::Recorded(execution) = check {
                 if crate::repositories::declared_input::DeclaredInputRepository::delivery_allowed(
                     connection,
@@ -472,6 +488,28 @@ fn check_parameter_origins<'a>(
                             .ok_or_else(denied)?;
                         if !binding.matches_owner(&owner) {
                             return Err(denied());
+                        }
+                        if workflow {
+                            use crate::repositories::runtime_target::{
+                                RuntimeTarget, RuntimeTargetRepository,
+                            };
+                            let authority = authorities.first().ok_or_else(denied)?;
+                            let event = RuntimeTargetRepository::resolve(
+                                connection,
+                                RuntimeTarget::Event {
+                                    id: owner.id,
+                                    created: owner.created,
+                                },
+                                authority.identity_id,
+                            )
+                            .await?
+                            .ok_or_else(denied)?;
+                            if [Action::Read, Action::Decrypt]
+                                .into_iter()
+                                .any(|action| !authority.allows_input_origin_target(&event, action))
+                            {
+                                return Err(denied());
+                            }
                         }
                     }
                     use crate::repositories::execution_secret_value::ExecutionSecretValueRepository as Secrets;

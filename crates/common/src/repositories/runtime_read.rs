@@ -457,6 +457,141 @@ impl RuntimeReadRepository {
         Ok(ids.into_iter().collect())
     }
 
+    /// Check the surviving target of an ordinary read. The immutable read
+    /// graph, original grants and caller's authority are checked separately.
+    pub(crate) async fn target_available(
+        conn: &mut PgConnection,
+        target: &RuntimeReadTarget,
+        principal: Id,
+    ) -> Result<bool> {
+        use super::runtime_target::{RuntimeTarget, RuntimeTargetRepository};
+
+        let (artifact, owner, executions): (Id, &RuntimeReadOwner, &[Id]) = match target {
+            RuntimeReadTarget::ExecutionMetadata { execution }
+            | RuntimeReadTarget::Execution { execution } => {
+                return Ok(RuntimeTargetRepository::resolve(
+                    conn,
+                    RuntimeTarget::Execution(*execution),
+                    principal,
+                )
+                .await?
+                .is_some());
+            }
+            RuntimeReadTarget::Artifact {
+                artifact,
+                owner,
+                executions,
+            } => (*artifact, owner, executions),
+            RuntimeReadTarget::ArtifactVersion {
+                artifact,
+                owner,
+                execution,
+                ..
+            } => (*artifact, owner, execution.as_slice()),
+            RuntimeReadTarget::LiveLog {
+                artifact,
+                owner,
+                execution,
+                ..
+            } => (*artifact, owner, std::slice::from_ref(execution)),
+        };
+        for execution in executions {
+            if RuntimeTargetRepository::resolve(
+                conn,
+                RuntimeTarget::Execution(*execution),
+                principal,
+            )
+            .await?
+            .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        let Some(current) =
+            RuntimeTargetRepository::resolve(conn, RuntimeTarget::Artifact(artifact), principal)
+                .await?
+        else {
+            return Ok(false);
+        };
+        if RuntimeReadOwner::of(&current) != *owner {
+            return Ok(false);
+        }
+        match target {
+            RuntimeReadTarget::ArtifactVersion {
+                version,
+                execution,
+                encrypted_manifest,
+                ..
+            } => {
+                Self::artifact_version_available(
+                    conn,
+                    artifact,
+                    *version,
+                    *execution,
+                    encrypted_manifest.as_deref(),
+                )
+                .await
+            }
+            RuntimeReadTarget::LiveLog {
+                version,
+                execution,
+                stream,
+                ..
+            } => {
+                match Self::validate_log_target(conn, artifact, *version, *execution, *stream).await
+                {
+                    Ok(()) => Ok(true),
+                    Err(Error::PermissionDenied(_) | Error::NotFound { .. }) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            _ => Ok(true),
+        }
+    }
+
+    pub(crate) async fn artifact_version_available(
+        conn: &mut PgConnection,
+        artifact: Id,
+        version: Id,
+        execution: Option<Id>,
+        encrypted_manifest: Option<&str>,
+    ) -> Result<bool> {
+        use super::artifact::ArtifactVersionRepository as Versions;
+        use crate::models::ArtifactBodyState;
+
+        let Some(row) = Versions::find_pinned_for_share(conn, version).await? else {
+            return Ok(false);
+        };
+        if row.artifact != artifact
+            || row.execution != execution
+            || matches!(
+                row.body_state,
+                Some(
+                    ArtifactBodyState::Pending
+                        | ArtifactBodyState::Deleting
+                        | ArtifactBodyState::CleanupClaimed
+                )
+            )
+        {
+            return Ok(false);
+        }
+        let manifest = row
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("encrypted_log_manifest"))
+            .and_then(serde_json::Value::as_str);
+        let encoded = row
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("log_encoding"))
+            .and_then(serde_json::Value::as_str)
+            == Some(crate::runtime_read_log::ENCODING);
+        if encrypted_manifest != manifest || encoded != encrypted_manifest.is_some() {
+            return Ok(false);
+        }
+        Ok(!encoded || Versions::log_is_sealed(conn, version).await?)
+    }
+
     /// Structural check only. No read/decrypt authority is inferred from a live
     /// stream or a Ready body. Callers must authorize the actual targets too.
     pub async fn validate_log_target(

@@ -3812,6 +3812,168 @@ async fn delegated_workflow_restore_requires_live_key_and_active_owner() {
 }
 
 #[tokio::test]
+async fn delegated_workflow_event_restore_requires_read_and_decrypt() {
+    delegated_workflow_event_restore_case(false).await;
+}
+
+#[tokio::test]
+async fn delegated_workflow_canonical_event_restore_requires_read_and_decrypt() {
+    delegated_workflow_event_restore_case(true).await;
+}
+
+async fn delegated_workflow_event_restore_case(canonical: bool) {
+    use attune_common::{
+        repositories::{
+            delegated_execution::DelegatedExecutionRepository as Delegated,
+            event::CreateEventInput,
+            event_origin::{EventOriginRepository, EVENT_SOURCE_PAYLOAD},
+            event_schema::EventSchemaRepository,
+            trigger::{CreateTriggerInput, TriggerRepository},
+        },
+        secret_provenance::{SecretOrigin, SecretProvenance},
+        secret_values::{
+            prepare_secret_values, redaction_marker, SecretSource, SecretValueInput,
+            ENTITY_EXECUTION_CONFIG,
+        },
+    };
+    let (db, snapshot, _, owner) = fixture().await;
+    let trigger = TriggerRepository::create(
+        &db,
+        CreateTriggerInput {
+            r#ref: "fixture.workflow_event".into(),
+            pack: None,
+            pack_ref: None,
+            label: "Workflow event".into(),
+            description: None,
+            enabled: true,
+            param_schema: None,
+            out_schema: Some(json!({"value":{"type":"string","secret":true}})),
+            event_config_schema: None,
+            sensor: None,
+            sensor_ref: None,
+            is_adhoc: true,
+            reference_visibility: Default::default(),
+            reference_allowed_pack_refs: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let master = "owned-workflow-event-restore-encryption-key";
+    let event = EventSchemaRepository::create_internal(
+        db.pool(),
+        CreateEventInput {
+            trigger: Some(trigger.id),
+            trigger_ref: trigger.r#ref.clone(),
+            payload: Some(json!({"value":"fixture"})),
+            config: None,
+            trace_tag: None,
+            source: None,
+            source_ref: None,
+            rule: None,
+            rule_ref: None,
+        },
+        Some(master),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let execution = delegated_fixture_execution(&mut tx, &snapshot, owner, vec![], None).await;
+    Delegated::select(&mut tx, execution.id, None)
+        .await
+        .unwrap();
+    let config = json!({"input":redaction_marker()});
+    let provenance = if canonical {
+        let source = EventOriginRepository::source_id(db.pool(), event.id, event.created)
+            .await
+            .unwrap();
+        SecretProvenance {
+            origins: vec![SecretOrigin::Entity {
+                entity_type: EVENT_SOURCE_PAYLOAD.into(),
+                entity_id: source,
+                path: "/value".into(),
+            }],
+            templates: vec![],
+        }
+    } else {
+        SecretSource::EventPayload {
+            event_id: event.id,
+            path: "/value".into(),
+        }
+        .provenance()
+    };
+    let fields = prepare_secret_values(
+        vec![SecretValueInput {
+            json_path: "/input".into(),
+            value: json!("fixture"),
+            source_kind: "provenance".into(),
+            source_ref: Some(serde_json::to_string(&provenance).unwrap()),
+        }],
+        master,
+    )
+    .unwrap();
+    ExecutionRepository::initialize_config_with_conn(
+        &mut tx,
+        execution.id,
+        None,
+        &snapshot,
+        Some(config.clone()),
+        &fields,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assign_input_grants(
+        &db,
+        owner,
+        "workflow_event_read",
+        json!([
+            {"resource":"events","actions":["read"],"constraints":{"ids":[event.id]}}
+        ]),
+    )
+    .await;
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        Delegated::restore_workflow_value(
+            &mut tx,
+            execution.id,
+            ENTITY_EXECUTION_CONFIG,
+            execution.id,
+            config.clone(),
+            Some(master)
+        )
+        .await,
+        Err(attune_common::Error::PermissionDenied(_))
+    ));
+    tx.rollback().await.unwrap();
+
+    assign_input_grants(
+        &db,
+        owner,
+        "workflow_event_decrypt",
+        json!([
+            {"resource":"events","actions":["decrypt"],"constraints":{"ids":[event.id]}}
+        ]),
+    )
+    .await;
+    let mut tx = db.begin().await.unwrap();
+    let (restored, _) = Delegated::restore_workflow_value(
+        &mut tx,
+        execution.id,
+        ENTITY_EXECUTION_CONFIG,
+        execution.id,
+        config,
+        Some(master),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored["input"], "fixture");
+    tx.rollback().await.unwrap();
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn delegated_authority_is_explicit_immutable_and_attempt_fenced() {
     attune_common::auth::crypto_provider::install();
     use attune_common::{

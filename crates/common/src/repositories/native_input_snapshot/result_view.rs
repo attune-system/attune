@@ -108,6 +108,7 @@ pub struct PreparedNativeResultView {
     pub(crate) value: Value,
     pub(crate) task_name: String,
     pub(crate) fence: ApprovalEffectFence,
+    unavailable_fields: BTreeSet<String>,
     pub(super) source: ResultViewSource,
     pub(super) archived: bool,
 }
@@ -116,7 +117,7 @@ impl PreparedNativeResultView {
         NativeResultSelectionGuard {
             task: self.source.task_name.clone(),
             mappings: self.source.mappings.clone(),
-            unavailable: self.source.unavailable_fields.clone(),
+            unavailable: self.unavailable_fields.clone(),
         }
     }
     pub fn snapshot(&self) -> Id {
@@ -473,6 +474,7 @@ impl NativeInputSnapshotRepository {
             value,
             task_name: source.task_name.clone(),
             fence,
+            unavailable_fields: source.unavailable_fields.clone(),
             source,
             archived: false,
         })
@@ -506,30 +508,36 @@ impl NativeInputSnapshotRepository {
             .intersect(&ApprovalEffectFence::from_input_approval(
                 body.approval_deadline,
             )?);
+        fence = fence.intersect(&result_parent_fence(conn, &source.parents, key).await?);
+        let mut unavailable_fields = source.unavailable_fields.clone();
         for field in &source.field_disclosures {
-            if !field_sources_available(conn, source.execution, &field.origins, false).await? {
-                return Err(denied());
+            if result_field_available(conn, source.execution, field).await? {
+                let field_fence = ApprovalEffectFence::from_input_approval(field.deadline)?
+                    .intersect(&result_parent_fence(conn, &field.parents, key).await?);
+                fence = fence.intersect(&field_fence);
+            } else {
+                unavailable_fields.insert(field.path.clone());
             }
-            fence = fence.intersect(&ApprovalEffectFence::from_input_approval(field.deadline)?);
         }
-        let parents = source.parents.iter().chain(
-            source
-                .field_disclosures
-                .iter()
-                .flat_map(|field| &field.parents),
-        );
-        for (parent, site) in parents {
-            let origin = SecretOrigin::Entity {
-                entity_type: site.kind.origin_kind(site.purpose),
-                entity_id: *parent,
-                path: site.path.clone(),
-            };
-            fence = fence.intersect(
-                InheritedInputRepository::receipt_context(conn, site, &origin, key)
-                    .await?
-                    .accepted_fence(),
-            );
-        }
+        let value = if unavailable_fields == source.unavailable_fields {
+            value
+        } else {
+            // Keep the authenticated storage and its pointer mappings intact.
+            // The new projection can omit aliases of a withheld field.
+            let restored = restore_available_fields(&source, &unavailable_fields, key)?;
+            if unavailable_fields.contains("") {
+                restored
+            } else {
+                let (value, mappings) = project(&restored)?;
+                if mappings
+                    .iter()
+                    .any(|mapping| !source.mappings.contains(mapping))
+                {
+                    return Err(denied());
+                }
+                value
+            }
+        };
         fence.ensure_fresh_on(conn).await?;
         Ok(PreparedNativeResultView {
             transaction: transaction(conn).await?,
@@ -538,6 +546,7 @@ impl NativeInputSnapshotRepository {
             value,
             task_name: source.task_name.clone(),
             fence,
+            unavailable_fields,
             source,
             archived: true,
         })
@@ -783,6 +792,20 @@ async fn field_sources_available(
                 if !matches!(state, Some(None)) {
                     return Ok(false);
                 }
+                if !receipt_leaf {
+                    let record = RuntimeAuthorityRepository::execution_admission(conn, child)
+                        .await?
+                        .ok_or_else(denied)?;
+                    if !super::super::runtime_read::RuntimeReadRepository::target_available(
+                        conn,
+                        &read.target,
+                        record.authority.owner.sponsor_identity_id,
+                    )
+                    .await?
+                    {
+                        return Ok(false);
+                    }
+                }
                 pending.extend(
                     read.provenance
                         .into_iter()
@@ -809,6 +832,9 @@ async fn field_sources_available(
                 entity_type.as_str(),
                 "execution_config" | "execution_result" | "workflow_variables"
             ) {
+                if receipt_leaf {
+                    continue;
+                }
                 let owner_exists: bool = if entity_type == "workflow_variables" {
                     sqlx::query_scalar(
                         "SELECT EXISTS(SELECT 1 FROM workflow_execution WHERE execution=$1)",
@@ -998,6 +1024,38 @@ async fn field_sources_available(
         }
     }
     Ok(true)
+}
+
+async fn result_field_available(
+    conn: &mut PgConnection,
+    execution: Id,
+    field: &ResultFieldDisclosure,
+) -> Result<bool> {
+    Ok(field
+        .deadline
+        .is_none_or(|deadline| deadline > chrono::Utc::now())
+        && field_sources_available(conn, execution, &field.origins, false).await?)
+}
+
+async fn result_parent_fence(
+    conn: &mut PgConnection,
+    parents: &[(Id, InputSite)],
+    key: &str,
+) -> Result<ApprovalEffectFence> {
+    let mut fence = ApprovalEffectFence::from_input_approval(None)?;
+    for (receipt, site) in parents {
+        let origin = SecretOrigin::Entity {
+            entity_type: site.kind.origin_kind(site.purpose),
+            entity_id: *receipt,
+            path: site.path.clone(),
+        };
+        let context = Box::pin(InheritedInputRepository::receipt_context(
+            conn, site, &origin, key,
+        ))
+        .await?;
+        fence = fence.intersect(context.accepted_fence());
+    }
+    Ok(fence)
 }
 
 async fn inquiry_source_available(
@@ -1560,23 +1618,14 @@ pub(super) async fn selection_evidence(
         .iter()
         .filter(|field| covers(&field.path, &actual) || covers(&actual, &field.path))
     {
-        if !field_sources_available(conn, source.execution, &field.origins, false).await? {
+        if !result_field_available(conn, source.execution, field).await? {
             return Err(denied());
         }
         fence = fence.intersect(&ApprovalEffectFence::from_input_approval(field.deadline)?);
-        for (receipt, site) in &field.parents {
-            let origin = SecretOrigin::Entity {
-                entity_type: site.kind.origin_kind(site.purpose),
-                entity_id: *receipt,
-                path: site.path.clone(),
-            };
-            let context = Box::pin(InheritedInputRepository::receipt_context(
-                conn, site, &origin, key,
-            ))
-            .await?;
-            fence = fence.intersect(context.accepted_fence());
-            if !parents.contains(&(*receipt, site.clone())) {
-                parents.push((*receipt, site.clone()));
+        fence = fence.intersect(&result_parent_fence(conn, &field.parents, key).await?);
+        for parent in &field.parents {
+            if !parents.contains(parent) {
+                parents.push(parent.clone());
             }
         }
         for origin in &field.origins {
@@ -1606,16 +1655,7 @@ pub(super) async fn validate_value(
 }
 pub(super) fn original_value(source: &ResultViewSource, key: &str) -> Result<Value> {
     validate_storage(source)?;
-    let raw = crate::secret_values::restore_secret_values(
-        source.raw.clone(),
-        &source
-            .fields
-            .iter()
-            .filter(|field| !source.unavailable_fields.contains(&field.json_path))
-            .map(ArchivedField::stored)
-            .collect::<Vec<_>>(),
-        key,
-    )?;
+    let raw = restore_available_fields(source, &source.unavailable_fields, key)?;
     let mut check = raw.clone();
     for path in &source.unavailable_fields {
         let value = check.pointer_mut(path).ok_or_else(denied)?;
@@ -1663,6 +1703,23 @@ pub(super) fn original_value(source: &ResultViewSource, key: &str) -> Result<Val
         crate::value_schema::CompiledContract::new(&contract).map_err(|_| denied())?;
     }
     Ok(expected)
+}
+
+fn restore_available_fields(
+    source: &ResultViewSource,
+    unavailable: &BTreeSet<String>,
+    key: &str,
+) -> Result<Value> {
+    crate::secret_values::restore_secret_values(
+        source.raw.clone(),
+        &source
+            .fields
+            .iter()
+            .filter(|field| !unavailable.contains(&field.json_path))
+            .map(ArchivedField::stored)
+            .collect::<Vec<_>>(),
+        key,
+    )
 }
 pub(super) async fn require_release(
     conn: &mut PgConnection,
