@@ -2695,6 +2695,7 @@ async fn handle_pack_test(
                 worker_id,
                 &payload.pack_ref,
                 packs_base_dir,
+                &pack_dir,
                 runtime_envs_dir,
                 child_environment,
             )

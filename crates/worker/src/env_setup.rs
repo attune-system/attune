@@ -412,6 +412,7 @@ pub(crate) async fn prepare_python_test_runtime(
     worker_id: i64,
     pack_ref: &str,
     packs_base_dir: &Path,
+    pack_dir: &Path,
     runtime_envs_dir: &Path,
     child_environment: &ChildProcessEnvironment,
 ) -> attune_common::error::Result<(
@@ -431,7 +432,6 @@ pub(crate) async fn prepare_python_test_runtime(
                 "Worker {worker_id} is unavailable to prepare Python tests for pack '{pack_ref}'"
             ))
         })?;
-    let pack_dir = packs_base_dir.join(pack_ref);
     let runtime_name = normalize_runtime_name(&runtime.name);
     let env_dir = attune_common::runtime_paths::pack_environment_path(
         runtime_envs_dir,
@@ -439,7 +439,7 @@ pub(crate) async fn prepare_python_test_runtime(
         &runtime_name,
     )?;
     let exec_config = runtime.parsed_execution_config();
-    let manifest_checksum = exec_config.dependency_manifest_checksum(&pack_dir).await?;
+    let manifest_checksum = exec_config.dependency_manifest_checksum(pack_dir).await?;
     let process_runtime = ProcessRuntime::new(
         runtime_name.clone(),
         exec_config.clone(),
@@ -450,7 +450,7 @@ pub(crate) async fn prepare_python_test_runtime(
     let env_manager =
         PackEnvironmentManager::with_base_path(db_pool.clone(), runtime_envs_dir.to_path_buf());
 
-    let deadline = tokio::time::Instant::now() + PYTHON_TEST_SETUP_WAIT;
+    let mut contention_deadline = None;
     let uses_lock = process_runtime.uses_legacy_environment_lock(&env_dir);
     loop {
         let reader = if uses_lock {
@@ -459,7 +459,7 @@ pub(crate) async fn prepare_python_test_runtime(
             None
         };
         if (!uses_lock || reader.is_some())
-            && !target_needs_reinstall(&process_runtime, &pack_dir, &env_dir)
+            && !target_needs_reinstall(&process_runtime, pack_dir, &env_dir)
             && env_manager
                 .coordinated_environment_ready_for(
                     pack.id,
@@ -470,13 +470,18 @@ pub(crate) async fn prepare_python_test_runtime(
                 .await?
         {
             return Ok((
-                exec_config.resolve_interpreter_with_env(&pack_dir, Some(&env_dir)),
+                exec_config.resolve_interpreter_with_env(pack_dir, Some(&env_dir)),
                 reader,
             ));
         }
         drop(reader);
 
-        coordinate_environment_setup(
+        if contention_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(attune_common::Error::InvalidState(format!(
+                "Timed out waiting for the Python test environment for pack '{pack_ref}'"
+            )));
+        }
+        let outcome = coordinate_environment_setup(
             &env_manager,
             Some(&worker),
             &process_runtime,
@@ -489,19 +494,19 @@ pub(crate) async fn prepare_python_test_runtime(
             &env_dir,
             manifest_checksum.as_deref(),
             true,
-            &pack_dir,
+            pack_dir,
         )
         .await
         .map_err(attune_common::Error::Internal)?;
 
         let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(attune_common::Error::InvalidState(format!(
-                "Timed out waiting for the Python test environment for pack '{pack_ref}'"
-            )));
-        }
-        tokio::time::sleep_until(deadline.min(now + Duration::from_millis(INSTALL_CLAIM_WAIT_MS)))
+        let deadline = *contention_deadline.get_or_insert(now + PYTHON_TEST_SETUP_WAIT);
+        if outcome == CoordinateSetupOutcome::Deferred {
+            tokio::time::sleep_until(
+                deadline.min(now + Duration::from_millis(INSTALL_CLAIM_WAIT_MS)),
+            )
             .await;
+        }
     }
 }
 
@@ -1080,9 +1085,13 @@ async fn coordinate_environment_setup(
             .setup_pack_environment_for_pack(pack_dir, env_dir, pack_ref, reservation.clone())
             .await
             .map_err(|error| error.to_string())
-            .and_then(|()| mark_coordinated_cache_owner(env_dir, pack_ref));
+            .and_then(|()| {
+                if target_needs_reinstall(process_runtime, pack_dir, env_dir) {
+                    return Err("Runtime setup did not produce a usable environment".into());
+                }
+                mark_coordinated_cache_owner(env_dir, pack_ref)
+            });
         let _ = renewer.send(());
-
         match install_result {
             Ok(()) => {
                 let published = env_manager
@@ -1151,35 +1160,7 @@ fn target_needs_reinstall(
     pack_dir: &Path,
     env_dir: &Path,
 ) -> bool {
-    let config = process_runtime.config();
-    if config
-        .environment
-        .as_ref()
-        .is_none_or(|environment| environment.env_type == "none")
-    {
-        return false;
-    }
-
-    if !env_dir.exists() {
-        return true;
-    }
-
-    if let Some(env_cfg) = &config.environment {
-        if let Some(interpreter_template) = &env_cfg.interpreter_path {
-            let mut vars = HashMap::new();
-            vars.insert("env_dir", env_dir.to_string_lossy().to_string());
-            vars.insert("pack_dir", pack_dir.to_string_lossy().to_string());
-            let resolved = attune_common::models::runtime::RuntimeExecutionConfig::resolve_template(
-                interpreter_template,
-                &vars,
-            );
-            if !std::path::Path::new(&resolved).is_file() {
-                return true;
-            }
-        }
-    }
-
-    false
+    ProcessRuntime::environment_needs_setup(process_runtime.config(), pack_dir, env_dir)
 }
 
 fn runtime_environment_path(

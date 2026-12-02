@@ -23,9 +23,8 @@ use serde_json::Value as JsonValue;
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction, Type};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tracing::{debug, error, info, warn};
 
 const LEGACY_INSTALL_LEASE_SECS: i64 = 120;
@@ -103,6 +102,7 @@ pub struct CoordinatedPackEnvironment {
     pub install_log: Option<String>,
     pub install_error: Option<String>,
     pub metadata: JsonValue,
+    pub updated: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +187,7 @@ impl PackEnvironmentManager {
             install_log: row.try_get("install_log")?,
             install_error: row.try_get("install_error")?,
             metadata: row.try_get("metadata")?,
+            updated: row.try_get("updated")?,
         })
     }
 
@@ -1253,7 +1254,7 @@ impl PackEnvironmentManager {
             RETURNING id, pack, pack_ref, runtime, runtime_ref, runtime_version, runtime_version_text,
                       env_key, env_path, status, manifest_checksum, claimed_by_worker,
                       claim_expires_at, installed_at, last_verified, install_log, install_error,
-                      metadata
+                      metadata, updated
             "#,
         )
         .bind(input.pack_id)
@@ -1304,7 +1305,7 @@ impl PackEnvironmentManager {
             SELECT id, pack, pack_ref, runtime, runtime_ref, runtime_version, runtime_version_text,
                    env_key, env_path, status, manifest_checksum, claimed_by_worker,
                    claim_expires_at, installed_at, last_verified, install_log, install_error,
-                   metadata
+                   metadata, updated
             FROM pack_environment
             WHERE env_key = $1
             "#,
@@ -1344,7 +1345,7 @@ impl PackEnvironmentManager {
             RETURNING id, pack, pack_ref, runtime, runtime_ref, runtime_version, runtime_version_text,
                       env_key, env_path, status, manifest_checksum, claimed_by_worker,
                       claim_expires_at, installed_at, last_verified, install_log, install_error,
-                      metadata
+                      metadata, updated
             "#,
         )
         .bind(env_key)
@@ -1442,12 +1443,13 @@ impl PackEnvironmentManager {
                 claim_expires_at = NULL,
                 updated = NOW()
             WHERE env_key = $1 AND status = 'ready' AND env_path = $2
-              AND manifest_checksum IS NOT DISTINCT FROM $3
+              AND manifest_checksum IS NOT DISTINCT FROM $3 AND updated = $4
             "#,
         )
         .bind(&observed.env_key)
         .bind(&observed.env_path)
         .bind(observed.manifest_checksum.as_deref())
+        .bind(observed.updated)
         .execute(&self.pool)
         .await?;
 
@@ -1464,84 +1466,11 @@ async fn collect_installer_output(
     command: Command,
     shutdown_confirmed: &mut bool,
 ) -> std::io::Result<Output> {
-    use std::io;
-
-    let mut command = tokio::process::Command::from(command);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-    #[cfg(not(windows))]
-    let mut child = command.spawn()?;
-    #[cfg(windows)]
-    let (mut child, job) =
-        crate::runtime_windows_process::WindowsProcessTree::spawn_suspended_setup(&mut command)?;
-
+    let (mut child, tree) = crate::runtime_setup_process::SetupProcessTree::spawn(command.into())?;
     *shutdown_confirmed = false;
-    #[cfg(unix)]
-    let group = child.id();
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let status = {
-        let mut stdout = child.stdout.take().expect("installer stdout is piped");
-        let mut stderr = child.stderr.take().expect("installer stderr is piped");
-        let capture =
-            async { tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)) };
-        tokio::pin!(capture);
-        let mut captured = false;
-        let status = async {
-            #[cfg(windows)]
-            crate::runtime_windows_process::resume_suspended_setup_thread(
-                child
-                    .id()
-                    .ok_or_else(|| io::Error::other("No suspended installer process ID"))?,
-            )?;
-            tokio::select! {
-                status = child.wait() => status,
-                result = &mut capture => {
-                    result?;
-                    captured = true;
-                    child.wait().await
-                }
-            }
-        }
-        .await;
-        if status.is_err() {
-            let _ = child.start_kill();
-        }
-        #[cfg(unix)]
-        let stopped = crate::runtime_lifecycle::stop_owned_process_group(group)
-            .await
-            .is_ok();
-        #[cfg(windows)]
-        let stopped = job.stop_setup().await.is_ok();
-        #[cfg(not(any(unix, windows)))]
-        let stopped = false;
-        let reaped = status.is_ok()
-            || tokio::time::timeout(Duration::from_secs(1), child.wait())
-                .await
-                .is_ok_and(|result| result.is_ok());
-        *shutdown_confirmed = stopped && reaped;
-        let status = status?;
-        if !captured {
-            // A process outside the supervised tree can keep a pipe open.
-            // Keep the original nonzero exit when draining the pipe fails.
-            let capture_result = tokio::time::timeout(Duration::from_secs(1), capture).await;
-            if status.success() {
-                capture_result
-                    .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
-            }
-        }
-        status
-    };
-    Ok(Output {
-        status,
-        stdout: out,
-        stderr: err,
-    })
+    let (result, stopped) = tree.collect(&mut child, None).await;
+    *shutdown_confirmed = stopped;
+    result
 }
 
 fn resolve_env_path(base_path: &Path, path_str: &str) -> Result<PathBuf> {
@@ -1730,6 +1659,31 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_legacy_installer_resolves_bare_exe_within_approved_path() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let tool = pack.join("fixture.exe");
+        std::fs::write(&tool, b"fixture").unwrap();
+        let found =
+            crate::runtime_lifecycle::resolve_executable_in_path("fixture", pack.as_os_str())
+                .unwrap();
+        assert_eq!(found, tool);
+        assert!(
+            installer_path(found.to_str().unwrap(), &pack, &outside.join("environment")).is_ok()
+        );
+
+        std::fs::write(outside.join("fixture.exe"), b"fixture").unwrap();
+        let found =
+            crate::runtime_lifecycle::resolve_executable_in_path("fixture", outside.as_os_str())
+                .unwrap();
+        assert!(installer_path(found.to_str().unwrap(), &pack, &pack.join("environment")).is_err());
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

@@ -879,10 +879,15 @@ pub(crate) fn resolve_executable_in_path(
     let candidates = if path.is_absolute() {
         vec![path.to_owned()]
     } else if path.components().count() == 1 {
-        std::env::split_paths(search_path)
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join(binary))
-            .collect()
+        let mut candidates = Vec::new();
+        for directory in std::env::split_paths(search_path).filter(|path| path.is_absolute()) {
+            let candidate = directory.join(binary);
+            if cfg!(windows) && path.extension().is_none() {
+                candidates.push(candidate.with_extension("exe"));
+            }
+            candidates.push(candidate);
+        }
+        candidates
     } else {
         return Err(invalid(
             "Runtime executable must be absolute or a PATH name",

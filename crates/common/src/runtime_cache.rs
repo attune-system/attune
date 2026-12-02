@@ -1,6 +1,6 @@
 use crate::runtime_paths::{
-    checked_path_exists, lock_legacy_install, remove_runtime_directory, rename_runtime_directory,
-    RuntimeEnvironmentLock,
+    checked_path_exists, lock_legacy_install, lock_legacy_namespace_for_removal,
+    remove_runtime_directory, rename_runtime_directory, RuntimeEnvironmentLock,
 };
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -110,11 +110,7 @@ pub fn purge_pack_runtime_environments(
     pack_ref: &str,
     recorded_paths: &[PathBuf],
 ) -> Result<usize> {
-    let _legacy_install_lock = if matches!(pack_ref, "sha256" | "lifecycle-generations") {
-        None
-    } else {
-        lock_legacy_install(root, pack_ref, false)?
-    };
+    let _locks = lock_pack_environment_removal(root, pack_ref)?;
     let mut validated = validated_pack_runtime_paths(root, pack_ref, recorded_paths)?;
     validated.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     let mut removed = 0;
@@ -131,7 +127,7 @@ pub struct RuntimeEnvironmentRemoval {
     root: PathBuf,
     staged: Vec<(PathBuf, PathBuf)>,
     committed: bool,
-    _legacy_install_lock: Option<RuntimeEnvironmentLock>,
+    _locks: Vec<RuntimeEnvironmentLock>,
 }
 
 impl RuntimeEnvironmentRemoval {
@@ -166,11 +162,7 @@ pub fn stage_pack_runtime_environment_removal(
     pack_ref: &str,
     recorded_paths: &[PathBuf],
 ) -> Result<RuntimeEnvironmentRemoval> {
-    let legacy_install_lock = if matches!(pack_ref, "sha256" | "lifecycle-generations") {
-        None
-    } else {
-        lock_legacy_install(root, pack_ref, false)?
-    };
+    let locks = lock_pack_environment_removal(root, pack_ref)?;
     let mut paths = validated_pack_runtime_paths(root, pack_ref, recorded_paths)?;
     paths.sort_by_key(|path| path.components().count());
     let mut top_level_paths = Vec::new();
@@ -187,7 +179,7 @@ pub fn stage_pack_runtime_environment_removal(
         root: root.to_path_buf(),
         staged: Vec::with_capacity(top_level_paths.len()),
         committed: false,
-        _legacy_install_lock: legacy_install_lock,
+        _locks: locks,
     };
     for destination in top_level_paths {
         let file_name = destination
@@ -200,6 +192,20 @@ pub fn stage_pack_runtime_environment_removal(
         removal.staged.push((destination, backup));
     }
     Ok(removal)
+}
+
+fn lock_pack_environment_removal(
+    root: &Path,
+    pack_ref: &str,
+) -> Result<Vec<RuntimeEnvironmentLock>> {
+    if matches!(pack_ref, "sha256" | "lifecycle-generations") {
+        return Ok(Vec::new());
+    }
+    let mut locks: Vec<_> = lock_legacy_install(root, pack_ref, false)?
+        .into_iter()
+        .collect();
+    locks.push(lock_legacy_namespace_for_removal(root, pack_ref)?);
+    Ok(locks)
 }
 
 fn validated_pack_runtime_paths(
@@ -648,6 +654,50 @@ mod tests {
     }
 
     #[test]
+    fn pack_removal_excludes_legacy_readers_and_writers_until_rollback() {
+        use crate::runtime_paths::{try_read_runtime_environment, try_write_runtime_environment};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let environment = root.join("example/python");
+        fs::create_dir_all(&environment).unwrap();
+
+        let reader = try_read_runtime_environment(root, &environment)
+            .unwrap()
+            .unwrap();
+        let error = stage_pack_runtime_environment_removal(root, "example", &[])
+            .err()
+            .expect("a descendant reader prevents staging");
+        assert!(
+            matches!(error, Error::InvalidState(ref message) if message.contains("namespace is in use"))
+        );
+        drop(reader);
+
+        let writer = try_write_runtime_environment(root, &environment)
+            .unwrap()
+            .unwrap();
+        let error = purge_pack_runtime_environments(root, "example", &[]).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidState(ref message) if message.contains("namespace is in use"))
+        );
+        drop(writer);
+
+        let removal = stage_pack_runtime_environment_removal(root, "example", &[]).unwrap();
+        assert!(!environment.exists());
+        assert!(try_read_runtime_environment(root, &environment)
+            .unwrap()
+            .is_none());
+        assert!(try_write_runtime_environment(root, &environment)
+            .unwrap()
+            .is_none());
+        drop(removal);
+        assert!(environment.is_dir());
+        assert!(try_write_runtime_environment(root, &environment)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn staged_runtime_environment_removal_deletes_backups_after_commit() {
         let temp = TempDir::new().unwrap();
         let root = temp.path().join("runtime_envs");
@@ -660,7 +710,11 @@ mod tests {
         drop(removal);
 
         assert!(!root.join("removed_pack").exists());
-        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        let remaining: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(remaining, [".legacy-setup"]);
     }
 
     #[test]

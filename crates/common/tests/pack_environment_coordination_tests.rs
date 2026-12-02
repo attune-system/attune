@@ -358,6 +358,47 @@ async fn coordinated_finish_is_fenced_to_the_claimed_destination_and_attempt() {
         .coordinated_environment_ready_for(pack.id, runtime.id, &original_path, None)
         .await
         .unwrap());
+
+    assert!(replacement
+        .mark_coordinated_environment_outdated(&record)
+        .await
+        .unwrap());
+    let first = replacement
+        .claim_coordinated_environment(&record.env_key, worker.id, 300, &replacement_path, None)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "UPDATE pack_environment SET claim_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(first.id)
+    .execute(&*pool)
+    .await
+    .unwrap();
+    let current = replacement
+        .claim_coordinated_environment(&record.env_key, worker.id, 300, &replacement_path, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.env_path, current.env_path);
+    assert_eq!(first.manifest_checksum, current.manifest_checksum);
+    assert_eq!(first.claimed_by_worker, current.claimed_by_worker);
+    assert!(!replacement
+        .mark_coordinated_environment_ready(&first)
+        .await
+        .unwrap());
+    assert!(!replacement
+        .mark_coordinated_environment_failed(&first, "stale attempt")
+        .await
+        .unwrap());
+    assert!(replacement
+        .mark_coordinated_environment_ready(&current)
+        .await
+        .unwrap());
+    assert!(!replacement
+        .mark_coordinated_environment_outdated(&record)
+        .await
+        .unwrap());
 }
 
 #[cfg(unix)]
@@ -543,7 +584,7 @@ async fn legacy_install_returns_the_original_error_if_status_storage_fails() {
             "installers": [{
                 "name": "fixture-failure",
                 "command": "sh",
-                "args": ["-c", r#"mkdir -p "$1/bin" && cp /bin/sh "$1/bin/python"; exit 17"#, "fixture", "{env_path}"]
+                "args": ["-c", r#"mkdir -p "$1/bin" && cp /bin/sh "$1/bin/python" || exit 19; exit 17"#, "fixture", "{env_path}"]
             }]
         }))
         .execute(&*pool)

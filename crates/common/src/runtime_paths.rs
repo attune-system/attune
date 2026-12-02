@@ -381,11 +381,13 @@ impl Drop for RuntimeEnvironmentLock {
 /// Holds a shared reservation while a legacy environment is in use.
 pub struct RuntimeEnvironmentReader {
     _lock: RuntimeEnvironmentLock,
+    _namespace: RuntimeEnvironmentLock,
 }
 
 /// Holds an exclusive reservation through setup and through any deferred cleanup.
 pub struct RuntimeEnvironmentWriter {
     _lock: RuntimeEnvironmentLock,
+    _namespace: RuntimeEnvironmentLock,
     root: PathBuf,
     pending: PathBuf,
 }
@@ -407,10 +409,14 @@ pub fn try_write_runtime_environment(
     path: &Path,
 ) -> Result<Option<RuntimeEnvironmentWriter>> {
     let (root, state) = runtime_setup_state(root, path)?;
+    let Some(namespace) = try_lock_runtime_namespace(&root, path, false)? else {
+        return Ok(None);
+    };
     let pending = state.join("pending");
     let file = try_environment_lock(&root, &state, true)?;
     Ok(file.map(|file| RuntimeEnvironmentWriter {
         _lock: file,
+        _namespace: namespace,
         root,
         pending,
     }))
@@ -421,8 +427,42 @@ pub fn try_read_runtime_environment(
     path: &Path,
 ) -> Result<Option<RuntimeEnvironmentReader>> {
     let (root, state) = runtime_setup_state(root, path)?;
-    Ok(try_environment_lock(&root, &state, false)?
-        .map(|lock| RuntimeEnvironmentReader { _lock: lock }))
+    let Some(namespace) = try_lock_runtime_namespace(&root, path, false)? else {
+        return Ok(None);
+    };
+    Ok(
+        try_environment_lock(&root, &state, false)?.map(|lock| RuntimeEnvironmentReader {
+            _lock: lock,
+            _namespace: namespace,
+        }),
+    )
+}
+
+pub(crate) fn lock_legacy_namespace_for_removal(
+    root: &Path,
+    pack_ref: &str,
+) -> Result<RuntimeEnvironmentLock> {
+    validate_legacy_pack_namespace(pack_ref)?;
+    try_lock_runtime_namespace(root, &root.join(pack_ref), true)?
+        .ok_or_else(|| Error::InvalidState("Runtime environment namespace is in use".into()))
+}
+
+fn try_lock_runtime_namespace(
+    root: &Path,
+    path: &Path,
+    write: bool,
+) -> Result<Option<RuntimeEnvironmentLock>> {
+    let (root, path) = absolute_paths(root, path)?;
+    let namespace = path
+        .strip_prefix(&root)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .ok_or_else(|| Error::validation("Runtime environment has no namespace"))?;
+    let lock = root
+        .join(".legacy-setup/children")
+        .join(namespace.as_os_str())
+        .join("namespace.lock");
+    try_runtime_lock_file(&root, &lock, write)
 }
 
 fn runtime_setup_state(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -444,27 +484,35 @@ fn try_environment_lock(
     state: &Path,
     write: bool,
 ) -> Result<Option<RuntimeEnvironmentLock>> {
+    let lock = try_runtime_lock_file(root, &state.join("owner.lock"), write)?;
+    if lock.is_some() && confined_environment_path_exists(root, &state.join("pending"))? {
+        return Err(Error::InvalidState(
+            "Runtime environment requires confirmed setup cleanup".into(),
+        ));
+    }
+    Ok(lock)
+}
+
+fn try_runtime_lock_file(
+    root: &Path,
+    lock_path: &Path,
+    write: bool,
+) -> Result<Option<RuntimeEnvironmentLock>> {
     use std::fs::TryLockError;
 
-    let lock_path = state.join("owner.lock");
-    confined_environment_path_exists(root, &lock_path)?;
-    crate::utils::create_shared_dir_all_sync(state).map_err(io_error)?;
-    let lock = open_setup_lock_file(root, &lock_path, true)?;
+    confined_environment_path_exists(root, lock_path)?;
+    let directory = lock_path
+        .parent()
+        .ok_or_else(|| Error::validation("Runtime lock has no parent directory"))?;
+    crate::utils::create_shared_dir_all_sync(directory).map_err(io_error)?;
+    let lock = open_setup_lock_file(root, lock_path, true)?;
     let locked = if write {
         lock.try_lock()
     } else {
         lock.try_lock_shared()
     };
     match locked {
-        Ok(()) => {
-            let lock = RuntimeEnvironmentLock(lock);
-            if confined_environment_path_exists(root, &state.join("pending"))? {
-                return Err(Error::InvalidState(
-                    "Runtime environment requires confirmed setup cleanup".into(),
-                ));
-            }
-            Ok(Some(lock))
-        }
+        Ok(()) => Ok(Some(RuntimeEnvironmentLock(lock))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(io_error(error)),
     }

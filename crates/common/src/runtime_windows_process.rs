@@ -98,6 +98,10 @@ impl WindowsProcessTree {
         Ok(accounting.ActiveProcesses)
     }
 
+    pub fn is_stopped(&self) -> io::Result<bool> {
+        Ok(self.active_processes()? == 0)
+    }
+
     pub async fn stop_setup(&self) -> io::Result<()> {
         if self.active_processes()? == 0 {
             return Ok(());

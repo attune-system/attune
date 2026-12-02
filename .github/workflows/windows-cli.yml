@@ -65,7 +65,11 @@ jobs:
       - name: Test native runtime paths and reservations
         env:
           ATTUNE_TEST_RUN_ID: winruntimepaths
-        run: 'cargo test --locked --package attune-common --lib runtime_paths::tests:: -- --test-threads=4'
+        run: 'cargo test --locked --package attune-common --lib -- runtime_paths::tests:: runtime_cache::tests::pack_removal_excludes_legacy_readers_and_writers_until_rollback --test-threads=4'
+      - name: Test native legacy installer lookup
+        env:
+          ATTUNE_TEST_RUN_ID: wininstallerlookup
+        run: cargo test --locked --package attune-common --lib windows_legacy_installer_ -- --test-threads=4
       - name: Test Windows runtime setup ownership
         env:
           ATTUNE_TEST_RUN_ID: winruntimesetup

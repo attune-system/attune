@@ -150,10 +150,16 @@ using that destination acquires a shared reservation from final interpreter
 selection through launch and execution. A setup that still owns the destination
 causes background setup to defer. A legacy action waits for an active writer
 within its execution deadline and cancellation token. Python pack tests wait
-for confirmed readiness before selecting an interpreter.
+for confirmed readiness before selecting an interpreter from the environment
+prepared using the pinned pack release.
 
-Pack removal leaves this reservation in place until cleanup finishes. In-place
-setup also records a pending marker that survives a process crash. The owner
+Pack removal takes an exclusive reservation for the legacy pack namespace
+through commit or rollback. Active setup and actions in that namespace hold
+shared reservations, so removal returns an error while either operation is
+using the tree. Setup succeeds only after the installer exits successfully,
+its process tree finishes naturally, and its output pipes close.
+
+In-place setup records a pending marker that survives a process crash. The owner
 clears the marker after setup completes or after confirmed shutdown and cleanup.
 If setup cannot confirm shutdown, stop all setup processes and remove the
 incomplete directory before clearing its pending marker. For example,

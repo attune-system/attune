@@ -25,7 +25,7 @@ use attune_common::output_policy::{
 };
 use attune_common::runtime_log_mirror::{RuntimeLogMirror, RuntimeLogSource, RuntimeLogStream};
 #[cfg(windows)]
-use attune_common::runtime_windows_process::{resume_suspended_setup_thread, WindowsProcessTree};
+use attune_common::runtime_windows_process::WindowsProcessTree;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -1031,53 +1031,27 @@ pub(crate) type SetupProcessCompletion = tokio::sync::oneshot::Receiver<bool>;
 
 struct CancelSetupOnDrop {
     cancelled: CancellationToken,
-    #[cfg(unix)]
-    group: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    #[cfg(windows)]
-    process_tree: std::sync::Arc<WindowsProcessTree>,
+    tree: std::sync::Arc<attune_common::runtime_setup_process::SetupProcessTree>,
     armed: bool,
 }
 
 impl Drop for CancelSetupOnDrop {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
+        if self.armed {
+            self.tree.terminate();
+            self.cancelled.cancel();
         }
-        #[cfg(unix)]
-        {
-            let group = self.group.swap(0, std::sync::atomic::Ordering::AcqRel);
-            if group != 0 {
-                kill_process_group_or_process(group, KILL_SIGNAL);
-            }
-        }
-        #[cfg(windows)]
-        self.process_tree.terminate();
-        self.cancelled.cancel();
     }
 }
 
 /// Run setup/install commands with a tracked owner that can reap the process
 /// after its caller is cancelled. A cleanup receipt also covers descendants.
 pub(crate) async fn run_command_output_owned(
-    mut command: Command,
+    command: Command,
     cleanup_receipt: Option<&mut Option<SetupProcessCompletion>>,
 ) -> io::Result<std::process::Output> {
-    configure_child_process(&mut command)?;
-    command
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(not(windows))]
-    let mut child = command.spawn()?;
-    #[cfg(windows)]
-    let (mut child, process_tree) = WindowsProcessTree::spawn_suspended_setup(&mut command)?;
-    #[cfg(windows)]
-    let process_tree = std::sync::Arc::new(process_tree);
-    #[cfg(unix)]
-    let group = child.id();
-    #[cfg(unix)]
-    let owned_group = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(group.unwrap_or(0)));
+    let (mut child, tree) = attune_common::runtime_setup_process::SetupProcessTree::spawn(command)?;
+    let tree = std::sync::Arc::new(tree);
     let (finished, receipt) = tokio::sync::oneshot::channel();
     if let Some(cleanup_receipt) = cleanup_receipt {
         *cleanup_receipt = Some(receipt);
@@ -1085,82 +1059,13 @@ pub(crate) async fn run_command_output_owned(
     let cancelled = CancellationToken::new();
     let mut cancel_on_drop = CancelSetupOnDrop {
         cancelled: cancelled.clone(),
-        #[cfg(unix)]
-        group: owned_group.clone(),
-        #[cfg(windows)]
-        process_tree: process_tree.clone(),
+        tree: tree.clone(),
         armed: true,
     };
 
     let owner = spawn_runtime_task(async move {
-        #[cfg(unix)]
-        let mut process_group_guard = KillProcessGroupOnDrop(group);
-        let mut stdout = child.stdout.take().expect("setup stdout is piped");
-        let mut stderr = child.stderr.take().expect("setup stderr is piped");
-        let mut stdout_bytes = Vec::new();
-        let mut stderr_bytes = Vec::new();
-        let result = async {
-            #[cfg(windows)]
-            {
-                // Establish receipt ownership before making setup executable.
-                let pid = child.id().ok_or_else(|| io::Error::other("No suspended setup process ID"))?;
-                resume_suspended_setup_thread(pid)?;
-            }
-            tokio::select! {
-            biased;
-            _ = cancelled.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "Runtime setup cancelled")),
-            result = async {
-                let (status, _, _) = tokio::try_join!(
-                    child.wait(),
-                    stdout.read_to_end(&mut stdout_bytes),
-                    stderr.read_to_end(&mut stderr_bytes),
-                )?;
-                Ok(std::process::Output { status, stdout: stdout_bytes, stderr: stderr_bytes })
-            } => result,
-            }
-        }.await;
-
-        if result.is_err() {
-            #[cfg(unix)]
-            if let Some(pid) = group {
-                kill_process_group_or_process(pid, KILL_SIGNAL);
-            }
-            #[cfg(windows)]
-            process_tree.terminate();
-            let _ = child.start_kill();
-        }
-        let reaped = result.is_ok()
-            || timeout(POST_EXIT_PIPE_DRAIN_TIMEOUT, child.wait())
-                .await
-                .is_ok_and(|status| status.is_ok());
-        #[cfg(unix)]
-        let stopped = reaped
-            && attune_common::runtime_lifecycle::stop_owned_process_group(group)
-                .await
-                .is_ok();
-        #[cfg(windows)]
-        let stopped = {
-            let stopped = process_tree.stop_setup().await;
-            if let Err(error) = &stopped {
-                warn!(%error, "Could not confirm runtime setup job shutdown");
-            }
-            reaped && stopped.is_ok()
-        };
-        #[cfg(not(any(unix, windows)))]
-        let stopped = reaped;
-        #[cfg(unix)]
-        {
-            owned_group.store(0, std::sync::atomic::Ordering::Release);
-            if stopped {
-                process_group_guard.0 = None;
-            }
-        }
+        let (result, stopped) = tree.collect(&mut child, Some(&cancelled)).await;
         let _ = finished.send(stopped);
-        if !stopped && result.is_ok() {
-            return Err(io::Error::other(
-                "Runtime setup process shutdown could not be confirmed",
-            ));
-        }
         result
     });
     let result = owner.await.map_err(io::Error::other);
@@ -1397,6 +1302,9 @@ const WINDOWS_SETUP_FIXTURE_DIR: &str = "ATTUNE_WINDOWS_SETUP_FIXTURE_DIR";
 const WINDOWS_SETUP_FIXTURE_DESCENDANT: &str = "ATTUNE_WINDOWS_SETUP_FIXTURE_DESCENDANT";
 
 #[cfg(all(test, windows))]
+const WINDOWS_SETUP_FIXTURE_KEEP_STDOUT: &str = "ATTUNE_WINDOWS_SETUP_FIXTURE_KEEP_STDOUT";
+
+#[cfg(all(test, windows))]
 #[test]
 fn windows_setup_child_fixture() {
     let Some(root) = std::env::var_os(WINDOWS_SETUP_FIXTURE_DIR) else {
@@ -1408,6 +1316,11 @@ fn windows_setup_child_fixture() {
     }
 
     let root = Path::new(&root);
+    let stdout = if std::env::var_os(WINDOWS_SETUP_FIXTURE_KEEP_STDOUT).is_some() {
+        std::process::Stdio::inherit()
+    } else {
+        std::process::Stdio::null()
+    };
     let mut descendant = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1415,7 +1328,7 @@ fn windows_setup_child_fixture() {
         ])
         .env(WINDOWS_SETUP_FIXTURE_DESCENDANT, "1")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(stdout)
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -1441,6 +1354,13 @@ fn windows_setup_child_fixture() {
 #[cfg(all(test, windows))]
 #[tokio::test]
 async fn windows_setup_receipt_waits_until_descendant_exits() {
+    for inherit_stdout in [false, true] {
+        check_windows_setup_descendant(inherit_stdout).await;
+    }
+}
+
+#[cfg(all(test, windows))]
+async fn check_windows_setup_descendant(inherit_stdout: bool) {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
@@ -1456,6 +1376,10 @@ async fn windows_setup_receipt_waits_until_descendant_exits() {
         ])
         .env(WINDOWS_SETUP_FIXTURE_DIR, root.path())
         .env_remove(WINDOWS_SETUP_FIXTURE_DESCENDANT);
+    command.env_remove(WINDOWS_SETUP_FIXTURE_KEEP_STDOUT);
+    if inherit_stdout {
+        command.env(WINDOWS_SETUP_FIXTURE_KEEP_STDOUT, "1");
+    }
     let mut receipt = None;
     let observe_descendant = async {
         let handle = timeout(Duration::from_secs(5), async {
@@ -1488,12 +1412,8 @@ async fn windows_setup_receipt_waits_until_descendant_exits() {
         ),
         observe_descendant,
     );
-    let output = output.unwrap().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let error = output.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     let descendant = descendant.unwrap().unwrap();
     assert!(receipt.unwrap().await.unwrap());
     assert_eq!(
