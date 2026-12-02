@@ -47,13 +47,15 @@ is closed to new items.
 
 `POST /api/v1/queues/{ref}/step` takes no body and returns `202 Accepted` when
 the executor has a step to process. The executor creates one execution using
-the queue's normal priority, batching, concurrency, and delay rules. Items
-added after the request wait for a later step or for automatic processing.
+the queue's normal priority, batching, concurrency, and delay rules, including
+the 256-item dispatch limit. Items added after the request wait for a later
+step or for automatic processing.
 `GET /api/v1/queues/{ref}` reports `manual_dispatch_pending` while the step is
-waiting. A step returns `409 Conflict` if processing is enabled, no items are
-ready, or another step is pending. Re-enabling processing clears a pending
-step. If the eligible backlog is removed before dispatch, the step expires
-without creating an execution.
+waiting and `manual_dispatch_waiting_for_rollout` when pack-managed dispatch
+is waiting for coordinated runtime readiness. A step returns `409 Conflict`
+if processing is enabled, no items are ready, or another step is pending.
+Re-enabling processing clears a pending step. If the executor finds no
+eligible items, it clears the step.
 
 ## Batch requester grouping
 

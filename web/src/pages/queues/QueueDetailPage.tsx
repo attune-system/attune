@@ -651,7 +651,9 @@ export function QueueDetailPage() {
               </button>
               {queue.manual_dispatch_pending && (
                 <span role="status" className="text-sm text-gray-600">
-                  Waiting to dispatch
+                  {queue.manual_dispatch_waiting_for_rollout
+                    ? "Waiting for runtime services to be ready"
+                    : "Waiting to dispatch"}
                 </span>
               )}
             </div>

@@ -1306,6 +1306,95 @@ async fn work_queue_dispatch_repository_tracks_active_and_terminal_dispatches() 
 }
 
 #[tokio::test]
+async fn manual_step_excludes_items_from_an_older_enqueue_transaction() {
+    let (db, queue) = create_queue_fixture().await;
+    WorkQueueRepository::update(
+        &db,
+        queue.id,
+        UpdateWorkQueueInput {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let input = |priority| CreateWorkQueueItemInput {
+        queue: queue.id,
+        queue_ref: queue.r#ref.clone(),
+        item_key: None,
+        priority,
+        status: WorkQueueItemStatus::Queued,
+        payload: json!({"order_id": priority}),
+        metadata: json!({}),
+        trace_tag: None,
+        enqueue_source: "test".into(),
+        requested_by_identity: None,
+        requested_by_execution: None,
+        requested_by_enforcement: None,
+        leased_execution: None,
+        lease_token: None,
+        lease_expires_at: None,
+        attempt_count: 0,
+        last_error: None,
+        ack_summary: None,
+    };
+    let head = WorkQueueItemRepository::create(&db, input(1))
+        .await
+        .unwrap();
+    let mut later_enqueue = db.begin().await.unwrap();
+    let enqueue_started_at: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
+        .fetch_one(&mut *later_enqueue)
+        .await
+        .unwrap();
+
+    let mut step = db.begin().await.unwrap();
+    WorkQueueRepository::find_by_id_for_update(&mut step, queue.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let through_item = WorkQueueItemRepository::latest_ready_item_id(&mut step, queue.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(through_item, head.id);
+    assert!(
+        WorkQueueRepository::request_manual_dispatch(&mut step, queue.id, through_item)
+            .await
+            .unwrap()
+    );
+    step.commit().await.unwrap();
+    let late = WorkQueueItemRepository::create(&mut *later_enqueue, input(100))
+        .await
+        .unwrap();
+    assert_eq!(late.created, enqueue_started_at);
+    later_enqueue.commit().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    let leased = WorkQueueItemRepository::lease_next_manual_batch(
+        &mut tx,
+        LeaseWorkQueueItemsInput {
+            queue: queue.id,
+            ready_statuses: vec![WorkQueueItemStatus::Queued],
+            limit: 2,
+            batch_coalescing: None,
+            separate_requesters: false,
+            leased_execution: None,
+            lease_token: Uuid::new_v4(),
+            lease_expires_at: Utc::now() + Duration::minutes(5),
+        },
+        through_item,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        leased.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [head.id]
+    );
+    tx.rollback().await.unwrap();
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn readiness_hints_only_include_selected_queues_with_dispatchable_statuses() {
     let (db, empty) = create_queue_fixture().await;
     let mut selected = vec![empty.id];

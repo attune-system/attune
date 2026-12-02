@@ -209,38 +209,46 @@ impl List for WorkQueueRepository {
 
 impl WorkQueueRepository {
     /// The caller holds the queue row lock through the request.
-    pub async fn request_manual_dispatch(connection: &mut PgConnection, queue: Id) -> Result<bool> {
+    pub async fn request_manual_dispatch(
+        connection: &mut PgConnection,
+        queue: Id,
+        through_item: Id,
+    ) -> Result<bool> {
         let result = sqlx::query(
-            "INSERT INTO work_queue_manual_dispatch (queue)
-             SELECT q.id FROM work_queue q WHERE q.id = $1
+            "INSERT INTO work_queue_manual_dispatch (queue, through_item)
+             SELECT q.id, $2 FROM work_queue q WHERE q.id = $1
                AND NOT q.effective_enabled AND NOT q.omission_disabled AND q.retired_at IS NULL
              ON CONFLICT (queue) DO NOTHING",
         )
         .bind(queue)
+        .bind(through_item)
         .execute(connection)
         .await?;
         Ok(result.rows_affected() == 1)
     }
 
-    pub async fn manual_dispatch_requested_at<'e, E>(
-        executor: E,
-        queue: Id,
-    ) -> Result<Option<DateTime<Utc>>>
+    pub async fn manual_dispatch_item_limit<'e, E>(executor: E, queue: Id) -> Result<Option<Id>>
     where
         E: Executor<'e, Database = Postgres>,
     {
         Ok(sqlx::query_scalar(
-            "SELECT requested_at FROM work_queue_manual_dispatch WHERE queue = $1",
+            "SELECT through_item FROM work_queue_manual_dispatch WHERE queue = $1",
         )
         .bind(queue)
         .fetch_optional(executor)
         .await?)
     }
 
-    pub async fn pending_manual_dispatches(pool: &PgPool) -> Result<Vec<Id>> {
+    pub async fn pending_manual_dispatches(
+        pool: &PgPool,
+        after_queue: Id,
+        limit: u32,
+    ) -> Result<Vec<Id>> {
         Ok(sqlx::query_scalar(
-            "SELECT queue FROM work_queue_manual_dispatch ORDER BY requested_at, queue",
+            "SELECT queue FROM work_queue_manual_dispatch WHERE queue > $1 ORDER BY queue LIMIT $2",
         )
+        .bind(after_queue)
+        .bind(i64::from(limit))
         .fetch_all(pool)
         .await?)
     }
@@ -1239,20 +1247,33 @@ impl Create for WorkQueueItemRepository {
 }
 
 impl WorkQueueItemRepository {
+    /// The caller holds the queue lock, excluding new item IDs until commit.
+    pub async fn latest_ready_item_id(
+        connection: &mut PgConnection,
+        queue: Id,
+    ) -> Result<Option<Id>> {
+        Ok(sqlx::query_scalar(
+            "SELECT MAX(id) FROM work_queue_item WHERE queue = $1 AND status IN ('queued', 'retry')",
+        )
+        .bind(queue)
+        .fetch_one(connection)
+        .await?)
+    }
+
     pub async fn has_ready_items(
         connection: &mut PgConnection,
         queue: Id,
-        ready_before: Option<DateTime<Utc>>,
+        through_item: Id,
     ) -> Result<bool> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM work_queue_item
                 WHERE queue = $1 AND status IN ('queued', 'retry')
-                  AND ($2::TIMESTAMPTZ IS NULL OR created <= $2)
+                  AND id <= $2
             )",
         )
         .bind(queue)
-        .bind(ready_before)
+        .bind(through_item)
         .fetch_one(connection)
         .await?)
     }
@@ -1337,13 +1358,16 @@ impl WorkQueueItemRepository {
                 Utc::now().timestamp_millis(),
             )?);
         }
+        // Acquire the queue lock before the INSERT allocates an item ID. A
+        // manual step holds the conflicting lock when it captures its cutoff.
         let query = format!(
-            "INSERT INTO work_queue_item \
+            "WITH owner AS MATERIALIZED (SELECT id FROM work_queue WHERE id = $1 FOR KEY SHARE) \
+             INSERT INTO work_queue_item \
               (queue, queue_ref, pack_release, pack_release_digest, executable_snapshot, item_key, priority, status, payload, metadata, trace_tag, enqueue_source, \
               requested_by_identity, requested_by_execution, requested_by_enforcement, \
               leased_execution, lease_token, lease_expires_at, attempt_count, last_error, \
                ack_summary, schema_binding) \
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) \
+               SELECT owner.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22 FROM owner \
              RETURNING {}",
             WORK_QUEUE_ITEM_SELECT_COLUMNS
         );
@@ -2127,9 +2151,9 @@ impl WorkQueueItemRepository {
     pub async fn lease_next_manual_batch(
         connection: &mut PgConnection,
         input: LeaseWorkQueueItemsInput,
-        requested_at: DateTime<Utc>,
+        through_item: Id,
     ) -> Result<Vec<WorkQueueItem>> {
-        Self::lease_batch(connection, input, None, Some(requested_at)).await
+        Self::lease_batch(connection, input, None, Some(through_item)).await
     }
 
     /// Select a managed queue's next item before resolving its admitted
@@ -2137,16 +2161,16 @@ impl WorkQueueItemRepository {
     pub async fn lock_next_dispatch_item(
         connection: &mut sqlx::PgConnection,
         queue: Id,
-        ready_before: Option<DateTime<Utc>>,
+        through_item: Option<Id>,
     ) -> Result<Option<WorkQueueItem>> {
         Ok(sqlx::query_as(&format!(
             "SELECT {WORK_QUEUE_ITEM_SELECT_COLUMNS} FROM work_queue_item \
              WHERE queue = $1 AND status IN ('queued', 'retry') \
-               AND ($2::TIMESTAMPTZ IS NULL OR created <= $2) \
+               AND ($2::BIGINT IS NULL OR id <= $2) \
              ORDER BY priority DESC, created ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED"
         ))
         .bind(queue)
-        .bind(ready_before)
+        .bind(through_item)
         .fetch_optional(connection)
         .await?)
     }
@@ -2156,19 +2180,19 @@ impl WorkQueueItemRepository {
         connection: &mut sqlx::PgConnection,
         mut input: LeaseWorkQueueItemsInput,
         anchor: Id,
-        ready_before: Option<DateTime<Utc>>,
+        through_item: Option<Id>,
     ) -> Result<Vec<WorkQueueItem>> {
         input.limit = input
             .limit
             .min(super::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS as i64);
-        Self::lease_batch(connection, input, Some(anchor), ready_before).await
+        Self::lease_batch(connection, input, Some(anchor), through_item).await
     }
 
     async fn lease_batch<'e, E>(
         executor: E,
         input: LeaseWorkQueueItemsInput,
         anchor: Option<Id>,
-        ready_before: Option<DateTime<Utc>>,
+        through_item: Option<Id>,
     ) -> Result<Vec<WorkQueueItem>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -2217,7 +2241,7 @@ impl WorkQueueItemRepository {
                 WHERE queue = $1
                   AND status = ANY($2::work_queue_item_status_enum[])
                   AND ($11::BIGINT IS NULL OR id = $11)
-                  AND ($12::TIMESTAMPTZ IS NULL OR created <= $12)
+                  AND ($12::BIGINT IS NULL OR id <= $12)
                 ORDER BY priority DESC, created ASC, id ASC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -2231,7 +2255,7 @@ impl WorkQueueItemRepository {
                 WHERE item.queue = $1
                   AND item.status = ANY($2::work_queue_item_status_enum[])
                   AND item.id <> anchor.id
-                  AND ($12::TIMESTAMPTZ IS NULL OR item.created <= $12)
+                  AND ($12::BIGINT IS NULL OR item.id <= $12)
                   AND (NOT $10 OR item.historical_requester_identity IS NOT DISTINCT FROM anchor.historical_requester_identity)
                   AND item.pack_release IS NOT DISTINCT FROM anchor.pack_release
                   AND item.pack_release_digest IS NOT DISTINCT FROM anchor.pack_release_digest
@@ -2299,7 +2323,7 @@ impl WorkQueueItemRepository {
             .bind(across_priorities)
             .bind(input.separate_requesters)
             .bind(anchor)
-            .bind(ready_before)
+            .bind(through_item)
             .fetch_all(executor)
             .await
             .map_err(Into::into)

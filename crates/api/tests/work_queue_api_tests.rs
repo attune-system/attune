@@ -29,6 +29,8 @@ use attune_common::{
 };
 
 mod helpers;
+#[path = "work_queue_api/manual_rollout.rs"]
+mod manual_rollout;
 #[path = "recorded_consumers/pre_admitted_queue.rs"]
 mod pre_admitted_queue;
 
@@ -1482,6 +1484,7 @@ async fn queue_api_allows_pack_queue_labels_and_flags_but_blocks_deletion() {
         .await
         .unwrap();
     assert_eq!(stepped["data"]["manual_dispatch_pending"], true);
+    assert_eq!(stepped["data"]["manual_dispatch_waiting_for_rollout"], true);
     assert_eq!(stepped["data"]["enabled"], false);
     assert_eq!(
         ctx.put(&queue_url, json!({"enabled": true}), scoped_token)
@@ -1505,7 +1508,7 @@ async fn queue_api_allows_pack_queue_labels_and_flags_but_blocks_deletion() {
         StatusCode::OK
     );
     assert!(
-        WorkQueueRepository::manual_dispatch_requested_at(&ctx.pool, queue.id)
+        WorkQueueRepository::manual_dispatch_item_limit(&ctx.pool, queue.id)
             .await
             .unwrap()
             .is_none()
@@ -1549,6 +1552,7 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
     use attune_common::{
         models::WorkQueueItemStatus,
         mq::{Connection, MessageQueueConfig, Publisher, PublisherConfig},
+        repositories::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS,
         repositories::work_queue::WorkQueueDispatchSearchFilters,
     };
     use attune_executor::queue_dispatcher::WorkQueueDispatcher;
@@ -1560,8 +1564,17 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
     let (_pack, action) =
         create_pack_with_action(&ctx, "step_fixture", "step_fixture.dispatch").await;
     let mut queues = Vec::new();
-    for (mode, expected_count) in [("single", 1), ("batch", 2)] {
-        let queue_ref = format!("step_fixture.{mode}");
+    for (case, mode, batch_size, expected_count) in [
+        ("single", "single", 2, 1),
+        ("batch", "batch", 2, 2),
+        (
+            "large",
+            "batch",
+            MAX_ACCEPTED_BATCH_ITEMS + 2,
+            MAX_ACCEPTED_BATCH_ITEMS,
+        ),
+    ] {
+        let queue_ref = format!("step_fixture.{case}");
         let queue_url = format!("/api/v1/queues/{queue_ref}");
         let create = ctx
             .post(
@@ -1574,7 +1587,7 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
                     "batch_mode": mode,
                     "config": { "dispatch": {
                         "concurrency": {"source": "literal", "value": 4},
-                        "batch_size": {"source": "literal", "value": 2}
+                        "batch_size": {"source": "literal", "value": batch_size}
                     }}
                 }),
                 token,
@@ -1602,15 +1615,36 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
         );
         let high = enqueue(3).await?;
         let medium = enqueue(2).await?;
+        let mut items = vec![high, medium, low];
+        if case == "large" {
+            let backlog = vec![json!({"priority": 0, "payload": {}}); batch_size - items.len()];
+            let response = ctx
+                .post(
+                    &format!("{queue_url}/items/bulk"),
+                    json!({"items": backlog}),
+                    token,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let body: serde_json::Value = response.json().await?;
+            items.extend(
+                body["data"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["id"].as_i64().unwrap()),
+            );
+        }
         let step = ctx
             .post(&format!("{queue_url}/step"), json!(null), token)
             .await?;
         assert_eq!(step.status(), StatusCode::ACCEPTED);
         let late = enqueue(4).await?;
+        items.push(late);
         let queue = WorkQueueRepository::find_by_ref(&ctx.pool, &queue_ref)
             .await?
             .unwrap();
-        queues.push((queue.id, expected_count, [high, medium, low, late]));
+        queues.push((queue.id, expected_count, items));
     }
 
     let connection = Connection::connect(&broker_url).await?;
@@ -1663,9 +1697,9 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
             })
             .await??;
             assert_eq!(dispatched.len(), 1);
-            assert_eq!(dispatched[0].leased_item_count, expected_count);
+            assert_eq!(dispatched[0].leased_item_count as usize, expected_count);
             assert!(
-                WorkQueueRepository::manual_dispatch_requested_at(&ctx.pool, queue_id)
+                WorkQueueRepository::manual_dispatch_item_limit(&ctx.pool, queue_id)
                     .await?
                     .is_none()
             );
@@ -1673,7 +1707,7 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
                 let item = WorkQueueItemRepository::find_by_id(&ctx.pool, id)
                     .await?
                     .unwrap();
-                if index < expected_count as usize {
+                if index < expected_count {
                     assert_eq!(item.leased_execution, Some(dispatched[0].execution));
                 } else {
                     assert_eq!(item.status, WorkQueueItemStatus::Queued);

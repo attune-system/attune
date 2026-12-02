@@ -231,6 +231,7 @@ impl RecordedConsumerObservations {
                       ('execution_key_read_origin', ARRAY['SELECT','INSERT'], FALSE),
                       ('key', ARRAY['SELECT','INSERT','UPDATE','DELETE'], TRUE),
                       ('work_queue', ARRAY['SELECT'], TRUE),
+                      ('work_queue_manual_dispatch', ARRAY['SELECT','INSERT','DELETE'], FALSE),
                       ('work_queue_item', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('work_queue_item_runtime_admission', ARRAY['SELECT','INSERT'], TRUE),
                       ('work_queue_item_configuration_input', ARRAY['SELECT','INSERT'], TRUE),
@@ -302,6 +303,7 @@ impl RecordedConsumerObservations {
                       ('workflow_log_outbox', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('workflow_task_wait', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('work_queue', ARRAY['SELECT'], TRUE),
+                      ('work_queue_manual_dispatch', ARRAY['SELECT','DELETE'], FALSE),
                       ('work_queue_item', ARRAY['SELECT','UPDATE'], TRUE),
                       ('work_queue_dispatch', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('work_queue_item_configuration_input', ARRAY['SELECT'], TRUE)
@@ -435,6 +437,25 @@ impl RecordedConsumerObservations {
         transaction: &mut Transaction<'_, Postgres>,
     ) -> Result<RecordedRolloutReadiness> {
         Self::read(transaction, None).await?.validate()
+    }
+
+    /// Queue detail can report a blocked step even on installations where
+    /// coordinated rollout evidence has not been provisioned.
+    pub async fn ready_for_dispatch(transaction: &mut Transaction<'_, Postgres>) -> Result<bool> {
+        let can_read: bool = sqlx::query_scalar(
+            "SELECT COALESCE(has_function_privilege(
+                to_regprocedure('current_recorded_consumer_evidence(uuid)'), 'EXECUTE'), FALSE)",
+        )
+        .fetch_one(&mut **transaction)
+        .await?;
+        if !can_read {
+            return Ok(false);
+        }
+        match Self::require_current(transaction).await {
+            Ok(_) => Ok(true),
+            Err(Error::PermissionDenied(_)) => Ok(false),
+            Err(other) => Err(other),
+        }
     }
 
     async fn read(

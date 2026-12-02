@@ -2,7 +2,7 @@
 -- same transaction that creates the dispatch and leases its items.
 CREATE TABLE work_queue_manual_dispatch (
     queue BIGINT PRIMARY KEY REFERENCES work_queue(id) ON DELETE CASCADE,
-    requested_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+    through_item BIGINT NOT NULL
 );
 
 CREATE FUNCTION cancel_work_queue_manual_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$

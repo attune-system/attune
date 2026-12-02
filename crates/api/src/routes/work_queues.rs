@@ -35,6 +35,7 @@ use attune_common::{
         identity::IdentityRepository,
         key::KeyRepository,
         pack::PackRepository,
+        recorded_consumer_observations::RecordedConsumerObservations,
         runtime_target::ComponentTarget,
         schema_type::SchemaTypeRepository,
         work_queue::{
@@ -234,10 +235,7 @@ pub async fn get_queue(
             .await?
             .ok_or_else(|| ApiError::NotFound("Queue unavailable".into()))?;
         let mut response = recorded::queue_response(queue);
-        response.manual_dispatch_pending =
-            WorkQueueRepository::manual_dispatch_requested_at(&mut *tx, response.id)
-                .await?
-                .is_some();
+        populate_manual_dispatch_status(&mut tx, &mut response).await?;
         return Ok((StatusCode::OK, Json(ApiResponse::new(response))));
     }
 
@@ -255,10 +253,8 @@ pub async fn get_queue(
     let resolved_dispatch_tuning = resolve_queue_dispatch_tuning(&state, &user, &queue).await?;
     let mut response =
         WorkQueueResponse::from_with_resolved_tuning(queue, resolved_dispatch_tuning);
-    response.manual_dispatch_pending =
-        WorkQueueRepository::manual_dispatch_requested_at(&state.db, response.id)
-            .await?
-            .is_some();
+    let mut tx = state.db.begin().await?;
+    populate_manual_dispatch_status(&mut tx, &mut response).await?;
     Ok((StatusCode::OK, Json(ApiResponse::new(response))))
 }
 
@@ -653,10 +649,7 @@ pub async fn update_queue(
     } else {
         WorkQueueResponse::from(queue)
     };
-    response.manual_dispatch_pending =
-        WorkQueueRepository::manual_dispatch_requested_at(&mut *transaction, response.id)
-            .await?
-            .is_some();
+    populate_manual_dispatch_status(&mut transaction, &mut response).await?;
     transaction.commit().await?;
 
     Ok((
@@ -706,10 +699,12 @@ pub async fn step_queue(
             "Disable processing before stepping this queue".into(),
         ));
     }
-    if !WorkQueueItemRepository::has_ready_items(&mut tx, queue.id, None).await? {
+    let Some(through_item) =
+        WorkQueueItemRepository::latest_ready_item_id(&mut tx, queue.id).await?
+    else {
         return Err(ApiError::Conflict("This queue has no ready items".into()));
-    }
-    if !WorkQueueRepository::request_manual_dispatch(&mut tx, queue.id).await? {
+    };
+    if !WorkQueueRepository::request_manual_dispatch(&mut tx, queue.id, through_item).await? {
         return Err(ApiError::Conflict(
             "This queue already has a pending step or is unavailable for manual dispatch".into(),
         ));
@@ -723,6 +718,20 @@ pub async fn step_queue(
         StatusCode::ACCEPTED,
         Json(SuccessResponse::new("Manual queue dispatch requested")),
     ))
+}
+
+async fn populate_manual_dispatch_status(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    response: &mut WorkQueueResponse,
+) -> ApiResult<()> {
+    response.manual_dispatch_pending =
+        WorkQueueRepository::manual_dispatch_item_limit(&mut **tx, response.id)
+            .await?
+            .is_some();
+    response.manual_dispatch_waiting_for_rollout = response.manual_dispatch_pending
+        && !response.is_adhoc
+        && !RecordedConsumerObservations::ready_for_dispatch(tx).await?;
+    Ok(())
 }
 
 #[utoipa::path(

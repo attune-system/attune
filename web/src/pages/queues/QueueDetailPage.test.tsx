@@ -16,6 +16,7 @@ let queueIsAdhoc = true;
 let queueEnabled = true;
 let queueBatchMode = WorkQueueBatchMode.SINGLE;
 let manualDispatchPending = false;
+let manualDispatchWaitingForRollout = false;
 let actionResult: { data?: { data: Record<string, unknown> }; error?: Error };
 
 const updateQueue = {
@@ -49,6 +50,7 @@ vi.mock("@/hooks/useQueues", () => ({
         description: "Incoming operational work",
         enabled: queueEnabled,
         manual_dispatch_pending: manualDispatchPending,
+        manual_dispatch_waiting_for_rollout: manualDispatchWaitingForRollout,
         accepting_new_items: true,
         dispatch_action_ref: "ops.process_item",
         trace_tag_template: null,
@@ -115,6 +117,7 @@ describe("QueueDetailPage", () => {
     queueEnabled = true;
     queueBatchMode = WorkQueueBatchMode.SINGLE;
     manualDispatchPending = false;
+    manualDispatchWaitingForRollout = false;
     actionResult = {};
     updateQueue.mutateAsync.mockReset();
     stepQueue.mutateAsync.mockReset();
@@ -226,5 +229,20 @@ describe("QueueDetailPage", () => {
       screen.getByRole("button", { name: "Dispatch next batch" }),
     ).toBeDisabled();
     expect(screen.getByText("Waiting to dispatch")).toBeInTheDocument();
+  });
+
+  it("explains when a pending step needs coordinated runtime readiness", () => {
+    currentUser.effective_permissions = [
+      { resource: "queues", actions: ["update"] },
+    ];
+    queueIsAdhoc = false;
+    queueEnabled = false;
+    manualDispatchPending = true;
+    manualDispatchWaitingForRollout = true;
+    renderPage();
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Waiting for runtime services to be ready",
+    );
   });
 });

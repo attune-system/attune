@@ -19,6 +19,7 @@ use attune_common::{
     },
     mq::{ExecutionRequestedPayload, MessageEnvelope, MessageType, Publisher},
     repositories::{
+        accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS,
         execution::{CreateExecutionInput, ExecutionRepository},
         execution_secret_value::ExecutionSecretValueRepository,
         key::KeyRepository,
@@ -121,22 +122,17 @@ impl WorkQueueDispatcher {
             self.config.poll_interval, self.config.lease_duration
         );
 
+        let mut manual_after_queue = 0;
         loop {
-            if let Err(error) = self.poll_once().await {
+            if let Err(error) = self.poll_once(&mut manual_after_queue).await {
                 error!("Work queue dispatch poll failed: {error:#}");
             }
             tokio::time::sleep(self.config.poll_interval).await;
         }
     }
 
-    async fn poll_once(&self) -> Result<()> {
+    async fn poll_once(&self, manual_after_queue: &mut i64) -> Result<()> {
         self.reconcile_leased_dispatches().await?;
-
-        for queue_id in WorkQueueRepository::pending_manual_dispatches(&self.pool).await? {
-            if let Err(error) = self.dispatch_manual_batch(queue_id).await {
-                error!("Failed to dispatch manual step for queue {queue_id}: {error:#}");
-            }
-        }
 
         let queues = WorkQueueRepository::search(
             &self.pool,
@@ -166,6 +162,24 @@ impl WorkQueueDispatcher {
                     "Failed to dispatch queued work for queue '{}' ({}): {error:#}",
                     queue.r#ref, queue.id
                 );
+            }
+        }
+
+        let pending = WorkQueueRepository::pending_manual_dispatches(
+            &self.pool,
+            *manual_after_queue,
+            MAX_QUEUES_PER_POLL,
+        )
+        .await?;
+        // Walk all outstanding requests even when earlier queues stay blocked.
+        *manual_after_queue = if pending.len() == MAX_QUEUES_PER_POLL as usize {
+            pending.last().copied().unwrap_or(0)
+        } else {
+            0
+        };
+        for queue_id in pending {
+            if let Err(error) = self.dispatch_manual_batch(queue_id).await {
+                error!("Failed to dispatch manual step for queue {queue_id}: {error:#}");
             }
         }
 
@@ -584,11 +598,11 @@ impl WorkQueueDispatcher {
         queue: &WorkQueue,
         identity: &RecordedConsumerIdentity,
         encryption_key: Option<&str>,
-        requested_at: Option<chrono::DateTime<Utc>>,
+        through_item: Option<i64>,
     ) -> Result<Option<(WorkQueue, ResolvedQueueContext, i64)>> {
         identity.require_current(tx, ConsumerRole::Executor).await?;
         let Some(anchor) =
-            WorkQueueItemRepository::lock_next_dispatch_item(tx, queue.id, requested_at).await?
+            WorkQueueItemRepository::lock_next_dispatch_item(tx, queue.id, through_item).await?
         else {
             return Ok(None);
         };
@@ -672,20 +686,18 @@ impl WorkQueueDispatcher {
         if queue.retired_at.is_some() || queue.enabled == manual {
             return Ok(None);
         }
-        let requested_at = if manual {
-            let Some(requested_at) =
-                WorkQueueRepository::manual_dispatch_requested_at(&mut *tx, queue_id).await?
+        let through_item = if manual {
+            let Some(through_item) =
+                WorkQueueRepository::manual_dispatch_item_limit(&mut *tx, queue_id).await?
             else {
                 return Ok(None);
             };
-            if !WorkQueueItemRepository::has_ready_items(&mut tx, queue_id, Some(requested_at))
-                .await?
-            {
+            if !WorkQueueItemRepository::has_ready_items(&mut tx, queue_id, through_item).await? {
                 WorkQueueRepository::consume_manual_dispatch(&mut tx, queue_id).await?;
                 tx.commit().await?;
                 return Ok(None);
             }
-            Some(requested_at)
+            Some(through_item)
         } else {
             None
         };
@@ -700,7 +712,7 @@ impl WorkQueueDispatcher {
                 &queue,
                 identity,
                 encryption_key,
-                requested_at,
+                through_item,
             )
             .await?
             else {
@@ -729,7 +741,7 @@ impl WorkQueueDispatcher {
         let batch_limit = if queue.batch_mode == attune_common::models::WorkQueueBatchMode::Single {
             1
         } else {
-            context.batch_size.max(1)
+            context.batch_size.clamp(1, MAX_ACCEPTED_BATCH_ITEMS as u32)
         };
         let lease = LeaseWorkQueueItemsInput {
             separate_requesters: context
@@ -754,11 +766,11 @@ impl WorkQueueDispatcher {
                 &mut tx,
                 lease,
                 anchor,
-                requested_at,
+                through_item,
             )
             .await?
-        } else if let Some(requested_at) = requested_at {
-            WorkQueueItemRepository::lease_next_manual_batch(&mut tx, lease, requested_at).await?
+        } else if let Some(through_item) = through_item {
+            WorkQueueItemRepository::lease_next_manual_batch(&mut tx, lease, through_item).await?
         } else {
             WorkQueueItemRepository::lease_next_batch(&mut *tx, lease).await?
         };
