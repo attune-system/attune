@@ -246,7 +246,28 @@ impl axum::extract::FromRequestParts<crate::state::SharedState> for RequireAuth<
         {
             user.claims
         } else {
-            extract_claims(&parts.headers, &state.jwt_config)?
+            match extract_claims(&parts.headers, &state.jwt_config) {
+                Err(AuthError::InvalidToken)
+                    if parts
+                        .extensions
+                        .get::<crate::recorded_files::SensorFileDeliveryConsumer>()
+                        .is_some() =>
+                {
+                    let token = parts
+                        .headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(extract_token_from_header)
+                        .ok_or(AuthError::InvalidToken)?;
+                    let claims = attune_common::sensor_file_delivery::validate_token(
+                        token,
+                        &state.jwt_config,
+                    )
+                    .map_err(|_| AuthError::InvalidToken)?;
+                    return Ok(RequireAuth(AuthenticatedUser::from_claims(claims)));
+                }
+                result => result?,
+            }
         };
 
         if claims.scope.as_deref() == Some(attune_common::log_delivery::CAPTURE_LOG_SCOPE) {
@@ -296,15 +317,7 @@ impl axum::extract::FromRequestParts<crate::state::SharedState> for RequireAuth<
             }
         }
         if claims.scope.as_deref() == Some(attune_common::sensor_file_delivery::SCOPE) {
-            attune_common::sensor_file_delivery::credential(&claims)
-                .map_err(|_| AuthError::InvalidToken)?;
-            if parts
-                .extensions
-                .get::<crate::recorded_files::SensorFileDeliveryConsumer>()
-                .is_none()
-            {
-                return Err(AuthError::Unauthorized);
-            }
+            return Err(AuthError::InvalidToken);
         }
         if claims.token_type != TokenType::Access
             && claims.token_type != TokenType::Sensor

@@ -457,7 +457,9 @@ impl ValidatedRuntimeAuthority {
         action: Action,
         context: &AuthorizationContext,
     ) -> bool {
-        if self.ensure_fresh().is_err() {
+        // Artifact authorization requires the canonical owner and visibility
+        // of a repository-resolved target.
+        if resource == Resource::Artifacts || self.ensure_fresh().is_err() {
             return false;
         }
         self.record.authority.grants.iter().any(|grant| {

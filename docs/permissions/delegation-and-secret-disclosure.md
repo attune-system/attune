@@ -197,9 +197,10 @@ completion only. The sensor child credential still requires an enabled,
 nonretired sensor, and protected logs retain their dedicated disclosure rules.
 On startup, the current manager can retry prior staged files from its local
 storage before launching the child. Startup recovery and shutdown drain each
-have a 30-second synchronization limit. Unfinished files are eligible for
-retry, and published files can be revisited to finish staging cleanup. Pending
-bytes available only on an inaccessible node remain unpublished.
+have a 30-second synchronization limit. After a timeout, the same manager's
+next pass starts after the last attempted version and wraps around to retry
+unfinished files. Published files can be revisited to finish staging cleanup.
+Pending bytes available only on an inaccessible node remain unpublished.
 
 ## Execution authority
 

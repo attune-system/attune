@@ -66,7 +66,8 @@ projection. A separate GET retrieves the current data for callers authorized to
 read the artifact. A caller with update permission alone may receive 404 on
 that GET after a successful mutation.
 Sensor credentials allocate files by ref under their active workload and publish
-them through the internal file transport. General artifact mutations require an
+them through the internal file transport. New allocations default to sensor
+scope and the caller's sensor ref. General artifact mutations require an
 identity or execution credential.
 
 The execution endpoint accepts an optional `type` filter. Progress discovery uses
@@ -145,7 +146,10 @@ Create, metadata update/delete, progress append, data replacement, JSON version
 creation and version deletion retain the credential and target locks through
 commit. Owner transfers require authority on the destination too. Recorded JSON
 versions retain the credential's own execution attribution and cannot claim a
-different execution. Mutation responses omit existing artifact data. File
-allocation/upload mutations remain denied to recorded credentials until
-converted, and production worker issuance remains gated on complete consumer and
-completion readiness.
+different execution. Mutation responses omit existing artifact data. Recorded
+execution credentials can allocate through `POST /api/v1/artifacts/ref/{ref}/versions/file`
+or submit multipart content through `POST /api/v1/artifacts/ref/{ref}/versions/upload`.
+Both routes require live recorded authority for artifact Create on a new ref or
+Update on an existing artifact. The version is attributed to the credential's
+execution and completion retains the recorded source and version binding.
+Production worker issuance remains gated on complete consumer and completion readiness.

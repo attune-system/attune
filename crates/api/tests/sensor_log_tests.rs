@@ -277,7 +277,7 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let blocking_file = std::path::Path::new(&ctx.state.config.artifacts_dir).join("files");
     tokio::fs::write(&blocking_file, b"file where a directory is required").await?;
-    let allocation_request = json!({"scope":"sensor","owner":sensor.r#ref,"type":"file_text"});
+    let allocation_request = json!({});
     let failed = ctx
         .post(endpoint, allocation_request.clone(), Some(&own_token))
         .await?;
@@ -340,6 +340,8 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
     let published = ArtifactRepository::find_by_id(&ctx.pool, staged[0].artifact)
         .await?
         .unwrap();
+    assert_eq!(published.scope, OwnerType::Sensor);
+    assert_eq!(published.owner, sensor.r#ref);
     assert_eq!(published.size_bytes, Some(bytes.len() as i64));
     let response = app
         .oneshot(
@@ -422,6 +424,7 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
         fence: workload.fence(),
         version: *id,
     })?;
+    assert!(attune_common::auth::jwt::validate_token(&credential, &ctx.state.jwt_config).is_err());
     let other_path = &staged[1].1;
     let app = attune_api::server::Server::new(ctx.state.clone()).router();
     let bytes = b"staged sensor file";
@@ -470,7 +473,7 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
                 .body(Body::empty())?,
         )
         .await?;
-    assert_eq!(read.status(), StatusCode::FORBIDDEN);
+    assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
     let complete = || {
         Request::post(format!("/api/v1/internal/artifacts/complete/{path}"))
             .header("authorization", format!("Bearer {credential}"))

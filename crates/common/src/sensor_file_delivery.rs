@@ -8,6 +8,14 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const SCOPE: &str = "sensor_file_delivery";
+const AUDIENCE: &str = "attune:sensor-file-delivery";
+
+#[derive(Serialize)]
+struct DeliveryClaims<'a> {
+    #[serde(flatten)]
+    claims: &'a Claims,
+    aud: &'static str,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +53,24 @@ pub fn credential(claims: &Claims) -> Result<Option<SensorFileDelivery>> {
     Ok(Some(delivery))
 }
 
+pub fn validate_token(token: &str, config: &JwtConfig) -> Result<Claims> {
+    // The generic JWT validator, including older API replicas, rejects this
+    // audience. Only the file-delivery consumer opts in to acceptance.
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.set_audience(&[AUDIENCE]);
+    validation.set_required_spec_claims(&["exp", "aud"]);
+    let claims = jsonwebtoken::decode::<Claims>(
+        token,
+        &jsonwebtoken::DecodingKey::from_secret(config.secret.as_bytes()),
+        &validation,
+    )
+    .map_err(|_| Error::PermissionDenied("Invalid sensor file delivery token".into()))?
+    .claims;
+    credential(&claims)?
+        .ok_or_else(|| Error::PermissionDenied("Sensor file delivery scope required".into()))?;
+    Ok(claims)
+}
+
 pub(crate) fn mint(
     delivery: &SensorFileDelivery,
     worker: &str,
@@ -66,7 +92,10 @@ pub(crate) fn mint(
     };
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
-        &claims,
+        &DeliveryClaims {
+            claims: &claims,
+            aud: AUDIENCE,
+        },
         &jsonwebtoken::EncodingKey::from_secret(config.secret.as_bytes()),
     )
     .map_err(|_| Error::PermissionDenied("Unable to sign sensor file delivery credential".into()))

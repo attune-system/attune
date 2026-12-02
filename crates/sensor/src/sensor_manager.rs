@@ -763,6 +763,7 @@ struct SensorManagerInner {
     runtime_envs_dir: String,
     pack_transport: Arc<dyn PackFileTransport>,
     local_pack_revisions: RwLock<HashMap<String, PackRevision>>,
+    staged_file_cursors: Mutex<HashMap<Id, Id>>,
     pack_sync_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     artifact_transport: Arc<dyn ArtifactFileTransport>,
     sensor_log_config: crate::sensor_log::SensorLogConfig,
@@ -815,6 +816,7 @@ impl SensorManager {
                 runtime_envs_dir: config.runtime_envs_dir,
                 pack_transport: config.pack_transport,
                 local_pack_revisions: RwLock::new(HashMap::new()),
+                staged_file_cursors: Mutex::new(HashMap::new()),
                 pack_sync_locks: Mutex::new(HashMap::new()),
                 artifact_transport: config.artifact_transport,
                 sensor_log_config: config.sensor_log_config,
@@ -1709,20 +1711,22 @@ impl SensorManager {
 
         // Preparation can consume the original lease. Renew the same live
         // assignment immediately before launch so bootstrap has a fresh lease.
-        let workload = SensorWorkloadRepository::renew(
-            &self.inner.db,
-            SensorWorkloadLeaseInput {
-                fence: workload.fence(),
-                lease_seconds: SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS,
-            },
-        )
-        .await?
-        .ok_or_else(|| {
-            anyhow!(
-                "Sensor {} workload lease expired or was lost during startup",
-                sensor.r#ref
+        let RenewEligibleSensorWorkloadOutcome::Renewed(workload) =
+            SensorWorkloadAdmissionRepository::renew(
+                &self.inner.db,
+                sensor.id,
+                SensorWorkloadLeaseInput {
+                    fence: workload.fence(),
+                    lease_seconds: SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS,
+                },
             )
-        })?;
+            .await?
+        else {
+            return Err(anyhow!(
+                "Sensor {} workload is ineligible, expired, or no longer owned at launch",
+                sensor.r#ref
+            ));
+        };
         if !SensorWorkloadRepository::is_current_fence_for_sensor_scope(
             &self.inner.db,
             workload.fence(),
@@ -2166,16 +2170,26 @@ impl SensorManager {
             }
         };
 
-        if versions.is_empty() {
-            return;
-        }
-
         let base_dir = self.inner.artifact_transport.base_dir();
         let artifacts_dir = std::path::Path::new(base_dir);
         let staging = VolumeTransport::new(base_dir);
         let mut synced_count = 0usize;
 
-        for version in versions {
+        let last_attempt = self
+            .inner
+            .staged_file_cursors
+            .lock()
+            .await
+            .get(&sensor.id)
+            .copied();
+        for version in staged_file_candidates_after(&versions, last_attempt) {
+            // Record the attempt before I/O so cancelling a slow file leaves
+            // the next pass positioned after it.
+            self.inner
+                .staged_file_cursors
+                .lock()
+                .await
+                .insert(sensor.id, version.id);
             let Some(file_path) = version.file_path.as_deref() else {
                 continue;
             };
@@ -2252,6 +2266,11 @@ impl SensorManager {
                 );
             }
         }
+        self.inner
+            .staged_file_cursors
+            .lock()
+            .await
+            .remove(&sensor.id);
 
         if synced_count > 0 {
             info!(
@@ -3037,15 +3056,7 @@ impl SensorManager {
             );
         }
 
-        {
-            let mut status = exited.status.write().await;
-            status.running = false;
-            status.failed = true;
-            status.failure_count = status.failure_count.saturating_add(1);
-            status.last_poll = Some(Utc::now());
-        }
-
-        if !manager_running {
+        if !*self.inner.running.read().await {
             debug!(
                 "Sensor {} exited while manager is stopping; treating as intentional stop",
                 exited.sensor.r#ref
@@ -3054,6 +3065,14 @@ impl SensorManager {
             self.forget_sensor_instance_if_current(exited.sensor.id, &exited.instance_identity)
                 .await;
             return;
+        }
+
+        {
+            let mut status = exited.status.write().await;
+            status.running = false;
+            status.failed = true;
+            status.failure_count = status.failure_count.saturating_add(1);
+            status.last_poll = Some(Utc::now());
         }
 
         let active_rule_count = match self.sensor_active_rule_count(exited.sensor.id).await {
@@ -4071,6 +4090,16 @@ impl SensorManager {
     }
 }
 
+fn staged_file_candidates_after(
+    versions: &[attune_common::models::ArtifactVersion],
+    last_attempt: Option<Id>,
+) -> impl Iterator<Item = &attune_common::models::ArtifactVersion> {
+    let start = last_attempt.map_or(0, |last| {
+        versions.partition_point(|version| version.id <= last)
+    });
+    versions[start..].iter().chain(&versions[..start])
+}
+
 /// Sensor instance managing a running sensor
 struct SensorInstance {
     prepared_target: Option<attune_common::runtime_lifecycle::PreparedTarget>,
@@ -4550,6 +4579,27 @@ mod tests {
         assert!(!status.failed);
         assert_eq!(status.failure_count, 0);
         assert!(status.last_poll.is_none());
+    }
+
+    #[test]
+    fn staged_file_pass_resumes_after_timed_out_candidate() {
+        let versions = [10, 20, 30].map(|id| {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "artifact": 1,
+                "version": 1,
+                "created": "2026-01-01T00:00:00Z",
+            }))
+            .unwrap()
+        });
+        let ids_after = |last| {
+            staged_file_candidates_after(&versions, Some(last))
+                .map(|version| version.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids_after(10), [20, 30, 10]);
+        assert_eq!(ids_after(30), [10, 20, 30]);
+        assert_eq!(ids_after(15), [20, 30, 10]);
     }
 
     #[test]

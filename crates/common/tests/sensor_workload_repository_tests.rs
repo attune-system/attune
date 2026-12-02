@@ -2407,6 +2407,20 @@ async fn eligibility_aware_renewal_stops_on_ineligibility_or_ownership_loss() {
         .execute(&*pool)
         .await
         .expect("enable active rule");
+    sqlx::query("UPDATE worker SET cordoned = TRUE WHERE id = $1")
+        .bind(worker.id)
+        .execute(&*pool)
+        .await
+        .expect("cordon assigned worker");
+    let cordoned = SensorWorkloadAdmissionRepository::renew(&pool, sensor.id, renewal_input)
+        .await
+        .expect("check launch eligibility after worker cordon");
+    assert_eq!(cordoned, RenewEligibleSensorWorkloadOutcome::Ineligible);
+    sqlx::query("UPDATE worker SET cordoned = FALSE WHERE id = $1")
+        .bind(worker.id)
+        .execute(&*pool)
+        .await
+        .expect("uncordon assigned worker");
     assert!(SensorWorkloadRepository::release(&pool, acquired.fence())
         .await
         .expect("release workload"));

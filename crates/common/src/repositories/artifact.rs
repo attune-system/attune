@@ -2836,7 +2836,8 @@ impl ArtifactVersionRepository {
                AND av.execution IS NULL \
                AND a.scope = 'sensor' \
                AND a.owner = $1 \
-               AND a.classification = 'general'",
+               AND a.classification = 'general'
+             ORDER BY av.id",
             Self::select_columns_with_alias("av")
         );
         sqlx::query_as::<_, ArtifactVersion>(&query)

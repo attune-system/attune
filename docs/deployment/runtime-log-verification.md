@@ -29,6 +29,10 @@ through the manager's file delivery and the published version's ready state.
 An eligible manager tries staging recovery for up to 30 seconds before
 starting the child and bounds each shutdown drain to 30 seconds. After
 disablement, publication also requires time remaining on the existing lease.
+Upgrade API replicas and database-connected sensor managers together for staged
+file delivery. A dedicated JWT audience confines the new credential to
+supporting API endpoints. Older replicas reject it and leave staged files
+eligible for retry.
 Ordinary Worker credentials can publish files allocated to an execution assigned
 to that worker. Artifact reads use identity, execution, or sensor authorization.
 

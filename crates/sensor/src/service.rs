@@ -345,19 +345,7 @@ impl SensorService {
         }
         info!("Rule lifecycle listener started");
 
-        // Start sensor manager
-        info!("Starting sensor manager...");
-        if let Err(e) = self.inner.sensor_manager.start().await {
-            error!("Failed to start sensor manager: {}", e);
-            return Err(e);
-        }
-        info!("Sensor manager started");
-
-        if let Err(e) = self.sync_worker_metrics().await {
-            warn!("Failed to sync initial sensor worker metrics: {}", e);
-        }
-
-        // Start heartbeat loop
+        // Keep the registration live while initial sensor launches prepare runtimes.
         let sensor_manager = self.inner.sensor_manager.clone();
         let registration = self.inner.sensor_worker_registration.clone();
         let heartbeat_interval = self.inner.heartbeat_interval;
@@ -415,6 +403,21 @@ impl SensorService {
             cancellation,
             handle,
         });
+
+        info!("Starting sensor manager...");
+        if let Err(error) = self.inner.sensor_manager.start().await {
+            let task = self.inner.heartbeat_task.lock().await.take();
+            if let Some(task) = task {
+                stop_heartbeat_task(task, HEARTBEAT_STOP_TIMEOUT).await;
+            }
+            error!("Failed to start sensor manager: {}", error);
+            return Err(error);
+        }
+        info!("Sensor manager started");
+
+        if let Err(e) = self.sync_worker_metrics().await {
+            warn!("Failed to sync initial sensor worker metrics: {}", e);
+        }
 
         info!("Sensor Service started successfully");
 

@@ -3451,8 +3451,11 @@ async fn reserve_sensor_file_by_ref(
             "Sensor runtime logs require dedicated delivery endpoints".into(),
         ));
     }
-    let scope = request.scope.unwrap_or(OwnerType::Action);
-    let owner = request.owner.as_deref().unwrap_or_default();
+    let scope = request.scope.unwrap_or(OwnerType::Sensor);
+    let sensor_ref = user.claims.sensor_ref().map_err(|_| {
+        ApiError::Forbidden("Sensor file allocation requires a sensor credential scope".into())
+    })?;
+    let owner = request.owner.as_deref().unwrap_or(sensor_ref);
     let kind = request.r#type.unwrap_or(ArtifactType::FileText);
     let (retention_policy, retention_limit) = resolve_artifact_retention(
         state,
