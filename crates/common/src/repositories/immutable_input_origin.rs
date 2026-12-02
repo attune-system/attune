@@ -1237,32 +1237,22 @@ impl ImmutableInputOriginRepository {
                             }
                         }
                     }
-                    SecretOrigin::QueueItem {
-                        queue_id,
-                        queue_ref,
-                        pack_ref,
-                        item_id,
-                        ..
-                    } => {
-                        let item = target(
+                    origin @ SecretOrigin::QueueItem { .. } => {
+                        let targets = RuntimeTargetRepository::resolve_recorded_queue_item(
                             conn,
-                            authorities,
-                            RuntimeTarget::QueueItem(item_id),
-                            &[Action::Read, Action::Decrypt],
+                            authorities.first().ok_or_else(denied)?.identity_id,
+                            &origin,
                         )
-                        .await?;
-                        let queue = target(
-                            conn,
-                            authorities,
-                            RuntimeTarget::Component(ComponentTarget::Queue, queue_id),
-                            &[Action::Read, Action::Decrypt],
-                        )
-                        .await?;
-                        if item.context().target_ref.as_deref() != Some(queue_ref.as_str())
-                            || queue.context().target_ref.as_deref() != Some(queue_ref.as_str())
-                            || queue.context().pack_ref != pack_ref
-                        {
-                            return Err(denied());
+                        .await?
+                        .ok_or_else(denied)?;
+                        for target in targets {
+                            if authorities.iter().any(|authority| {
+                                [Action::Read, Action::Decrypt].into_iter().any(|action| {
+                                    !authority.allows_input_origin_target(&target, action)
+                                })
+                            }) {
+                                return Err(denied());
+                            }
                         }
                     }
                     SecretOrigin::Local { source_kind, .. } => {
@@ -1380,26 +1370,15 @@ impl ImmutableInputOriginRepository {
                                     if RuntimeReadOwner::of(&scope) != owner {
                                         return Err(denied());
                                     }
-                                    let row = super::artifact::ArtifactVersionRepository::find_pinned_for_share(conn,version).await?.ok_or_else(denied)?;
-                                    if row.artifact != artifact || row.execution != source || matches!(row.body_state,
-                                        Some(crate::models::ArtifactBodyState::Pending | crate::models::ArtifactBodyState::Deleting | crate::models::ArtifactBodyState::CleanupClaimed)) { return Err(denied()); }
-                                    let actual_manifest = row
-                                        .meta
-                                        .as_ref()
-                                        .and_then(|meta| meta.get("encrypted_log_manifest"))
-                                        .and_then(serde_json::Value::as_str);
-                                    let encoded = row
-                                        .meta
-                                        .as_ref()
-                                        .and_then(|meta| meta.get("log_encoding"))
-                                        .and_then(serde_json::Value::as_str)
-                                        == Some(crate::runtime_read_log::ENCODING);
-                                    if encrypted_manifest.as_deref() != actual_manifest
-                                        || encoded && encrypted_manifest.is_none()
+                                    if !RuntimeReadRepository::artifact_version_available(
+                                        conn,
+                                        artifact,
+                                        version,
+                                        source,
+                                        encrypted_manifest.as_deref(),
+                                    )
+                                    .await?
                                     {
-                                        return Err(denied());
-                                    }
-                                    if encrypted_manifest.is_some() && (!encoded || !super::artifact::ArtifactVersionRepository::log_is_sealed(conn,version).await?) {
                                         return Err(denied());
                                     }
                                 }

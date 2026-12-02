@@ -730,6 +730,94 @@ impl Delete for ActionRepository {
 }
 
 impl ActionRepository {
+    /// Check current, editable references under graph admission and the target
+    /// pack's mutation lock. Retained release and policy snapshots keep their
+    /// admitted dependencies independently of the current visibility settings.
+    pub async fn ensure_reference_visibility_update(
+        connection: &mut sqlx::PgConnection,
+        action: &Action,
+        visibility: Option<ActionReferenceVisibility>,
+        allowed_pack_refs: Option<&[String]>,
+    ) -> Result<()> {
+        if visibility.is_none() && allowed_pack_refs.is_none() {
+            return Ok(());
+        }
+        let visibility = visibility.unwrap_or(action.reference_visibility);
+        let allowed_pack_refs = allowed_pack_refs.unwrap_or(&action.reference_allowed_pack_refs);
+        validate_action_reference_visibility_config(visibility, allowed_pack_refs)?;
+        if visibility == ActionReferenceVisibility::Public
+            || (visibility == action.reference_visibility
+                && allowed_pack_refs == action.reference_allowed_pack_refs)
+        {
+            return Ok(());
+        }
+        let mut referencing_packs = allowed_pack_refs.to_vec();
+        referencing_packs.push(action.pack_ref.clone());
+
+        let dispatch_conflict: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT kind, ref, pack_ref FROM (
+                SELECT 'rule' AS kind, r.ref, p.ref AS pack_ref FROM rule r
+                JOIN pack p ON p.id = r.pack
+                WHERE r.retired_at IS NULL
+                  AND (r.action = $1 OR (r.action IS NULL AND r.action_ref = $2))
+                  AND p.ref <> ALL($3)
+                UNION ALL
+                SELECT 'work queue', q.ref, p.ref FROM work_queue q
+                LEFT JOIN pack p ON p.id = q.pack
+                WHERE q.retired_at IS NULL
+                  AND (q.dispatch_action = $1 OR (q.dispatch_action IS NULL AND q.dispatch_action_ref = $2))
+                  AND (p.ref IS NULL OR p.ref <> ALL($3))
+            ) AS conflicts LIMIT 1",
+        )
+        .bind(action.id)
+        .bind(&action.r#ref)
+        .bind(&referencing_packs)
+        .fetch_optional(&mut *connection)
+        .await?;
+        let conflict = |kind: &str, reference: &str, pack_ref: Option<&str>| {
+            Error::validation(format!(
+                "Cannot change action '{}' visibility to {:?}: {} '{}' in pack '{}' currently references it",
+                action.r#ref,
+                visibility,
+                kind,
+                reference,
+                pack_ref.unwrap_or("<no pack>")
+            ))
+        };
+        if let Some((kind, reference, pack_ref)) = dispatch_conflict {
+            return Err(conflict(&kind, &reference, pack_ref.as_deref()));
+        }
+
+        // Parse graph definitions in keyset batches to bound memory without
+        // capping the number of workflows checked. Only excluded packs matter.
+        let mut after = 0;
+        loop {
+            let workflows: Vec<(Id, String, String, JsonValue)> = sqlx::query_as(
+                "SELECT w.id, w.ref, p.ref, w.definition FROM workflow_definition w
+                 JOIN pack p ON p.id = w.pack
+                 WHERE w.retired_at IS NULL AND p.ref <> ALL($1) AND w.id > $2
+                 ORDER BY w.id LIMIT 256",
+            )
+            .bind(&referencing_packs)
+            .bind(after)
+            .fetch_all(&mut *connection)
+            .await?;
+            if workflows.is_empty() {
+                return Ok(());
+            }
+            for (id, reference, pack_ref, definition) in workflows {
+                let workflow: crate::workflow::parser::WorkflowDefinition =
+                    serde_json::from_value(definition)?;
+                if crate::action_visibility::collect_workflow_action_refs(&workflow)
+                    .contains(&action.r#ref)
+                {
+                    return Err(conflict("workflow", &reference, Some(&pack_ref)));
+                }
+                after = id;
+            }
+        }
+    }
+
     pub async fn find_by_refs_for_share(
         conn: &mut sqlx::PgConnection,
         refs: &[String],

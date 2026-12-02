@@ -191,18 +191,24 @@ pub(crate) fn execution_attribution(
     user: &AuthenticatedUser,
     requested: Option<i64>,
 ) -> ApiResult<Option<i64>> {
-    if crate::recorded_consumers::is_recorded(user)? {
-        let own = user
-            .execution_id()
-            .ok_or_else(|| ApiError::Forbidden("Execution attribution unavailable".into()))?;
-        if requested.is_some_and(|id| id != own) {
-            return Err(ApiError::Forbidden(
-                "Recorded file versions cannot impersonate another execution".into(),
-            ));
+    use attune_common::auth::jwt::TokenType;
+    match user.claims.token_type {
+        TokenType::Execution => {
+            let own = user
+                .execution_id()
+                .ok_or_else(|| ApiError::Forbidden("Execution attribution unavailable".into()))?;
+            if requested.is_some_and(|id| id != own) {
+                return Err(ApiError::Forbidden(
+                    "Artifact versions must use the credential's execution".into(),
+                ));
+            }
+            Ok(Some(own))
         }
-        Ok(Some(own))
-    } else {
-        Ok(requested.or_else(|| user.execution_id()))
+        TokenType::Sensor if requested.is_none() => Ok(None),
+        TokenType::Access => Ok(requested),
+        _ => Err(ApiError::Forbidden(
+            "Artifact version attribution is outside the credential scope".into(),
+        )),
     }
 }
 

@@ -38,6 +38,12 @@ pub struct ManagedRule {
     pub enabled: bool,
 }
 
+#[derive(Debug, Default)]
+pub struct ActiveRuleSnapshot {
+    pub rules: Vec<ManagedRule>,
+    pub unavailable: std::collections::HashSet<i64>,
+}
+
 #[derive(Debug, Deserialize)]
 struct PaginatedRulesResponse {
     items: Vec<ManagedRule>,
@@ -396,20 +402,21 @@ impl ApiClient {
     pub async fn list_active_rules_by_trigger_refs(
         &self,
         trigger_refs: &[&str],
-    ) -> Result<Vec<ManagedRule>> {
-        let mut rules = Vec::new();
+    ) -> Result<ActiveRuleSnapshot> {
+        let mut snapshot = ActiveRuleSnapshot::default();
         for trigger_ref in trigger_refs {
-            rules.extend(self.list_active_rules_by_trigger_ref(trigger_ref).await?);
+            self.list_active_rules_by_trigger_ref(trigger_ref, &mut snapshot)
+                .await?;
         }
-        Ok(rules)
+        Ok(snapshot)
     }
 
     async fn list_active_rules_by_trigger_ref(
         &self,
         trigger_ref: &str,
-    ) -> Result<Vec<ManagedRule>> {
+        snapshot: &mut ActiveRuleSnapshot,
+    ) -> Result<()> {
         let mut page = 1_u32;
-        let mut rules = Vec::new();
 
         loop {
             let url = format!(
@@ -424,6 +431,7 @@ impl ApiClient {
                         .client
                         .get(&url)
                         .header("Authorization", format!("Bearer {}", token))
+                        .header("x-attune-accept-partial-sensor-rules", "true")
                         .send()
                 })
                 .await?;
@@ -438,6 +446,18 @@ impl ApiClient {
                 ));
             }
 
+            for (name, message) in [
+                ("x-attune-sensor-rule-delivery-exhausted", "Sensor rule delivery budget exhausted. Restart the sensor to refresh its unavailable rules"),
+                ("x-attune-sensor-rule-delivery-unavailable", "Some sensor rules could not be loaded. Keeping their existing timers"),
+            ] {
+                for header in response.headers().get_all(name) {
+                    warn!(trigger_ref, "{message}");
+                    for id in header.to_str()?.split(',') {
+                        snapshot.unavailable.insert(id.parse().context("Invalid unavailable rule ID")?);
+                    }
+                }
+            }
+
             let page_response: PaginatedRulesResponse = response.json().await.map_err(|error| {
                 anyhow::anyhow!(
                     "Failed to parse active rules response for trigger {} from {}: {}",
@@ -447,14 +467,16 @@ impl ApiClient {
                 )
             })?;
 
-            rules.extend(page_response.items.into_iter().filter(|rule| rule.enabled));
+            snapshot
+                .rules
+                .extend(page_response.items.into_iter().filter(|rule| rule.enabled));
             if !page_response.pagination.has_next {
                 break;
             }
             page += 1;
         }
 
-        Ok(rules)
+        Ok(())
     }
 }
 
@@ -692,6 +714,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_list_rules_preserves_omission_ids_after_an_earlier_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert!(request.contains("&page=1&page_size=100"));
+            write_json_response(
+                &mut socket,
+                StatusCode::OK,
+                r#"{"items":[{"id":7,"ref":"core.timer_rule","trigger_ref":"core.intervaltimer","trigger_params":{"interval":5,"unit":"seconds"},"enabled":true}],"pagination":{"has_next":true}}"#,
+            )
+            .await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert!(request.contains("&page=2&page_size=100"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("x-attune-accept-partial-sensor-rules: true"));
+            let body = r#"{"items":[],"pagination":{"has_next":false}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-attune-sensor-rule-delivery-exhausted: 8\r\nx-attune-sensor-rule-delivery-unavailable: 9,10\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let client = ApiClient::new(format!("http://{addr}"), non_expired_sensor_token());
+        let snapshot = client
+            .list_active_rules_by_trigger_refs(&["core.intervaltimer"])
+            .await
+            .unwrap();
+        assert_eq!(snapshot.rules[0].id, 7);
+        assert_eq!(
+            snapshot.unavailable,
+            std::collections::HashSet::from([8, 9, 10])
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_list_rules_refreshes_token_after_401_when_token_not_expired() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -756,8 +819,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].id, 7);
+        assert_eq!(rules.rules.len(), 1);
+        assert_eq!(rules.rules[0].id, 7);
+        assert!(rules.unavailable.is_empty());
         assert_eq!(client.get_token().await, "fresh-token");
 
         server.await.unwrap();

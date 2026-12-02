@@ -33,8 +33,7 @@ use attune_common::{
 };
 
 use crate::{
-    auth::{jwt::TokenType, middleware::AuthenticatedUser},
-    middleware::ApiResult,
+    auth::middleware::AuthenticatedUser, middleware::ApiResult,
     routes::executions::ExecutionVisibilityCache,
 };
 
@@ -144,7 +143,6 @@ pub(crate) struct DisclosureRecords {
     pub(crate) components: HashMap<i64, Option<ConfigurationDisclosureRow>>,
     pub(crate) events: HashMap<i64, Option<EventDisclosureRow>>,
     pub(crate) event_bindings: HashMap<i64, EventSchemaBinding>,
-    pub(crate) event_visibility: HashMap<(i64, bool), bool>,
     pub(crate) inquiries: HashMap<i64, Option<InquiryDisclosureRow>>,
     pub(crate) inquiry_bindings: HashSet<i64>,
     pub(crate) inquiry_caller: Option<attune_common::rbac::AuthorizationContext>,
@@ -821,9 +819,7 @@ impl DisclosureRecords {
                             }
                         }
                     }
-                    ENTITY_EVENT_PAYLOAD => {
-                        self.load_events_on(&mut *db, user, grants, batch).await?
-                    }
+                    ENTITY_EVENT_PAYLOAD => self.load_events_on(&mut *db, batch).await?,
                     ENTITY_INQUIRY_OPTIONS | ENTITY_INQUIRY_RESPONSE => {
                         let missing = batch
                             .iter()
@@ -989,13 +985,7 @@ impl DisclosureRecords {
             .await
     }
 
-    async fn load_events_on(
-        &mut self,
-        db: &mut sqlx::PgConnection,
-        user: &AuthenticatedUser,
-        grants: &[Grant],
-        ids: &[i64],
-    ) -> ApiResult<()> {
+    async fn load_events_on(&mut self, db: &mut sqlx::PgConnection, ids: &[i64]) -> ApiResult<()> {
         let missing = ids
             .iter()
             .copied()
@@ -1024,38 +1014,6 @@ impl DisclosureRecords {
             .collect::<Vec<_>>();
         for (id, binding) in EventSchemaRepository::find_many(&mut *db, &retained).await? {
             self.event_bindings.insert(id, binding);
-        }
-        let needs_read = matches!(
-            crate::routes::events::event_action_visibility_filter(
-                user,
-                grants,
-                attune_common::rbac::Action::Read
-            ),
-            Ok(Some(_))
-        );
-        let needs_decrypt = matches!(
-            crate::routes::events::event_action_visibility_filter(
-                user,
-                grants,
-                attune_common::rbac::Action::Decrypt
-            ),
-            Ok(Some(_))
-        );
-        if let Some(public) = (needs_read || needs_decrypt)
-            .then_some(needs_read && user.claims.token_type == TokenType::Access)
-        {
-            let visible = EventRepository::visible_ids(
-                &mut *db,
-                &retained,
-                &crate::routes::events::event_visibility_filter_from_grants(grants, public),
-            )
-            .await?
-            .into_iter()
-            .collect::<HashSet<_>>();
-            for id in &missing {
-                self.event_visibility
-                    .insert((*id, public), visible.contains(id));
-            }
         }
         Ok(())
     }

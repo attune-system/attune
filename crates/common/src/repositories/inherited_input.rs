@@ -2384,19 +2384,7 @@ impl InheritedInputRepository {
             return Err(denied());
         }
         if let Some((actual, secrets)) = stored_field(conn, site).await? {
-            let restored = restore_field(actual, &secrets, site, encryption_key)?;
-            if restored != source.value {
-                return Err(denied());
-            }
-            if !secrets.is_empty()
-                && !secrets.iter().any(|secret| {
-                    stored_provenance(secret)
-                        .is_ok_and(|provenance| provenance.origins.contains(proof))
-                })
-                && !accepted_receipt(conn, source.id).await?
-            {
-                return Err(denied());
-            }
+            verify_stored_value(conn, actual, &secrets, &source, encryption_key).await?;
         }
         session.fence = session.fence.intersect(&source.fence);
         insert(
@@ -2419,6 +2407,17 @@ impl InheritedInputRepository {
         proof: &SecretOrigin,
         encryption_key: &str,
     ) -> Result<PreparedInputSource> {
+        Self::prepare_source_with_liveness(conn, renderer, site, proof, encryption_key, false).await
+    }
+
+    async fn prepare_source_with_liveness(
+        conn: &mut PgConnection,
+        renderer: Id,
+        site: &InputSite,
+        proof: &SecretOrigin,
+        encryption_key: &str,
+        require_live: bool,
+    ) -> Result<PreparedInputSource> {
         let record = RuntimeAuthorityRepository::execution_admission(conn, renderer)
             .await?
             .ok_or_else(denied)?;
@@ -2438,17 +2437,9 @@ impl InheritedInputRepository {
         }
         if site.purpose == InputSitePurpose::Value {
             if let Some((actual, secrets)) = stored_field(conn, site).await? {
-                if restore_field(actual, &secrets, site, encryption_key)? != receipt.value {
-                    return Err(denied());
-                }
-                if !secrets.is_empty()
-                    && !secrets.iter().any(|secret| {
-                        stored_provenance(secret).is_ok_and(|value| value.origins.contains(proof))
-                    })
-                    && !accepted_receipt(conn, receipt.id).await?
-                {
-                    return Err(denied());
-                }
+                verify_stored_value(conn, actual, &secrets, &receipt, encryption_key).await?;
+            } else if require_live {
+                return Err(denied());
             }
         }
         Ok(PreparedInputSource {
@@ -2467,20 +2458,11 @@ impl InheritedInputRepository {
         origin: &SecretOrigin,
         master: &str,
     ) -> Result<ReceiptContext> {
-        let prepared = Self::prepare_source(conn, renderer, site, origin, master).await?;
-        let (actual, secrets) = stored_field(conn, site).await?.ok_or_else(denied)?;
-        if site.execution != renderer
-            || site.purpose != InputSitePurpose::Value
-            || restore_field(actual, &secrets, site, master)? != prepared.receipt.value
-            || (!secrets.is_empty()
-                && !secrets.iter().any(|field| {
-                    stored_provenance(field)
-                        .is_ok_and(|provenance| provenance.origins.contains(origin))
-                })
-                && !accepted_receipt(conn, prepared.receipt.id).await?)
-        {
+        if site.execution != renderer || site.purpose != InputSitePurpose::Value {
             return Err(denied());
         }
+        let prepared =
+            Self::prepare_source_with_liveness(conn, renderer, site, origin, master, true).await?;
         prepared.receipt.ensure_fresh_on(conn).await?;
         Ok(prepared.receipt)
     }
@@ -2541,23 +2523,38 @@ impl InheritedInputRepository {
             let (actual, secrets) = stored_field(conn, &receipt.site)
                 .await?
                 .ok_or_else(denied)?;
-            if restore_field(actual, &secrets, &receipt.site, encryption_key)? != receipt.value {
-                return Err(denied());
-            }
             let origin = receipt.origin();
-            let mut found = false;
+            let mut bound_receipt = false;
             for secret in &secrets {
                 let provenance = stored_provenance(secret)?;
-                found |= provenance.origins.contains(&origin);
                 if provenance
                     .origins
                     .iter()
                     .any(|source| !permitted.contains(source))
+                    || !field_matches_receipt(secret, receipt, encryption_key)?
                 {
                     return Err(denied());
                 }
+                if provenance.origins.contains(&origin) {
+                    bound_receipt = true;
+                    continue;
+                }
+                let source = additional
+                    .iter()
+                    .find(|source| {
+                        source.site.kind == receipt.site.kind
+                            && source.site.purpose == InputSitePurpose::Value
+                            && source.site.path == secret.json_path
+                            && provenance.origins.contains(&source.origin())
+                    })
+                    .ok_or_else(denied)?;
+                if !field_matches_receipt(secret, source, encryption_key)? {
+                    return Err(denied());
+                }
             }
-            if !found {
+            if !bound_receipt
+                || restore_field(actual, &secrets, &receipt.site, encryption_key)? != receipt.value
+            {
                 return Err(denied());
             }
         }
@@ -5846,6 +5843,62 @@ fn restore_field(
     let restored = crate::secret_values::restore_secret_values(raw, secrets, key)?;
     restored.pointer(&site.path).cloned().ok_or_else(denied)
 }
+
+async fn verify_stored_value(
+    conn: &mut PgConnection,
+    raw: Value,
+    secrets: &[crate::secret_values::StoredSecretValue],
+    receipt: &ReceiptContext,
+    key: &str,
+) -> Result<()> {
+    let origin = receipt.origin();
+    let directly_bound = secrets.iter().all(|secret| {
+        stored_provenance(secret).is_ok_and(|provenance| provenance.origins.contains(&origin))
+    });
+    if directly_bound {
+        for secret in secrets {
+            if !field_matches_receipt(secret, receipt, key)? {
+                return Err(denied());
+            }
+        }
+    } else if !super::accepted_input::AcceptedInputRepository::matches_receipt_buffers(
+        conn,
+        receipt.id,
+        &receipt.site,
+        &raw,
+        secrets,
+        key,
+    )
+    .await?
+    {
+        return Err(denied());
+    }
+    if restore_field(raw, secrets, &receipt.site, key)? != receipt.value {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+fn field_matches_receipt(
+    field: &crate::secret_values::StoredSecretValue,
+    receipt: &ReceiptContext,
+    key: &str,
+) -> Result<bool> {
+    let value = crate::crypto::decrypt_json(&field.encrypted_value, key)?;
+    let site_path = &receipt.site.path;
+    if let Some(relative) = field
+        .json_path
+        .strip_prefix(site_path.as_str())
+        .filter(|path| path.is_empty() || path.starts_with('/'))
+    {
+        return Ok(receipt.value.pointer(relative) == Some(&value));
+    }
+    let relative = site_path
+        .strip_prefix(field.json_path.as_str())
+        .filter(|path| path.starts_with('/'))
+        .ok_or_else(denied)?;
+    Ok(value.pointer(relative) == Some(&receipt.value))
+}
 fn stored_provenance(secret: &crate::secret_values::StoredSecretValue) -> Result<SecretProvenance> {
     if secret.source_kind != "provenance" {
         return Err(denied());
@@ -5979,14 +6032,6 @@ fn denied() -> Error {
     Error::PermissionDenied(
         "Purpose input receipt, selection, value shape or lineage does not match".into(),
     )
-}
-async fn accepted_receipt(conn: &mut PgConnection, receipt: Id) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM runtime_input_receipt_accepted WHERE receipt = $1)",
-    )
-    .bind(receipt)
-    .fetch_one(conn)
-    .await?)
 }
 fn protected_namespace(path: &str) -> bool {
     [

@@ -103,7 +103,7 @@ export class WorkflowsService {
       errors: {
         400: `Validation error`,
         404: `Pack not found`,
-        409: `Workflow with same ref already exists`,
+        409: `Workflow reference exists or a referenced pack is being modified`,
         500: `Failed to write workflow file`,
       },
     });
@@ -272,7 +272,7 @@ export class WorkflowsService {
       errors: {
         400: `Validation error`,
         404: `Pack not found`,
-        409: `Workflow with same ref already exists`,
+        409: `Workflow reference exists or a referenced pack is being modified`,
       },
     });
   }
@@ -452,6 +452,7 @@ export class WorkflowsService {
       errors: {
         400: `Validation error`,
         404: `Workflow not found`,
+        409: `Workflow changed during the request or a referenced pack is being modified`,
       },
     });
   }
@@ -568,6 +569,7 @@ export class WorkflowsService {
       errors: {
         400: `Validation error`,
         404: `Workflow not found`,
+        409: `Workflow changed during the request or a referenced pack is being modified`,
         500: `Failed to write workflow file`,
       },
     });

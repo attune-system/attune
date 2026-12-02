@@ -319,6 +319,85 @@ pub(crate) struct WindowsProcessTree {
 
 #[cfg(windows)]
 impl WindowsProcessTree {
+    fn resume_assigned_child(&self, pid: u32) -> io::Result<()> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SUSPEND_RESUME,
+        };
+
+        // std closes the primary thread handle returned by CreateProcess.
+        // A freshly suspended child must have exactly one thread.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let entry_size = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut entry = THREADENTRY32 {
+            dwSize: entry_size,
+            ..Default::default()
+        };
+        let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+        let mut thread_id = None;
+        while found != 0 {
+            if entry.dwSize == entry_size
+                && entry.th32OwnerProcessID == pid
+                && thread_id.replace(entry.th32ThreadID).is_some()
+            {
+                return Err(io::Error::other(
+                    "Suspended runtime child has multiple threads",
+                ));
+            }
+            entry.dwSize = entry_size;
+            found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+            return Err(error);
+        }
+        let thread_id =
+            thread_id.ok_or_else(|| io::Error::other("Suspended runtime thread is unavailable"))?;
+        let thread = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                thread_id,
+            )
+        };
+        if thread.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+        if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != pid {
+            return Err(io::Error::other("Suspended runtime thread changed"));
+        }
+        if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
+            return Err(io::Error::other(
+                "Could not resume suspended runtime thread",
+            ));
+        }
+        Ok(())
+    }
+
+    fn assign_and_resume(child: &mut tokio::process::Child) -> io::Result<Self> {
+        let result = Self::assign(child).and_then(|job| {
+            let pid = child
+                .id()
+                .ok_or_else(|| io::Error::other("Suspended runtime child is unavailable"))?;
+            job.resume_assigned_child(pid)?;
+            Ok(job)
+        });
+        if result.is_err() {
+            let _ = child.start_kill();
+        }
+        result
+    }
+
     pub(crate) fn assign(child: &tokio::process::Child) -> io::Result<Self> {
         use std::mem::size_of;
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -544,7 +623,7 @@ pub async fn execute_streaming_recipe(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_streaming_with_ownership(
+pub(super) async fn execute_streaming_with_ownership(
     mut cmd: Command,
     _secrets: &HashMap<String, serde_json::Value>,
     parameters_stdin: Option<&str>,
@@ -598,7 +677,35 @@ async fn execute_streaming_with_ownership(
         .stderr(std::process::Stdio::piped());
     let mut last_spawn_error = None;
     let mut child = None;
+    let interrupted = |reason: ExecutionInterrupt| {
+        let timed_out = matches!(reason, ExecutionInterrupt::TimedOut);
+        let message = if timed_out {
+            format!(
+                "Execution timed out after {} seconds",
+                timeout_secs.unwrap_or_default()
+            )
+        } else {
+            "Execution cancelled".into()
+        };
+        let mut result = ExecutionResult::failure(
+            -1,
+            String::new(),
+            message,
+            start.elapsed().as_millis() as u64,
+        );
+        result.timed_out = timed_out;
+        result
+    };
     for attempt in 0..ETXTBSY_RETRY_ATTEMPTS {
+        if cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Ok(interrupted(ExecutionInterrupt::Cancelled));
+        }
+        if execution_deadline.is_some_and(|deadline| deadline <= TokioInstant::now()) {
+            return Ok(interrupted(ExecutionInterrupt::TimedOut));
+        }
         match cmd.spawn() {
             Ok(process) => {
                 child = Some(process);
@@ -608,7 +715,15 @@ async fn execute_streaming_with_ownership(
                 if error.raw_os_error() == Some(26) && attempt + 1 < ETXTBSY_RETRY_ATTEMPTS =>
             {
                 last_spawn_error = Some(error);
-                tokio::time::sleep(Duration::from_millis(ETXTBSY_RETRY_DELAY_MS)).await;
+                if let Err(reason) = await_execution(
+                    tokio::time::sleep(Duration::from_millis(ETXTBSY_RETRY_DELAY_MS)),
+                    cancel_token.as_ref(),
+                    execution_deadline,
+                )
+                .await
+                {
+                    return Ok(interrupted(reason));
+                }
             }
             Err(error) => return Err(error.into()),
         }
@@ -623,7 +738,7 @@ async fn execute_streaming_with_ownership(
     // A Job Object makes Windows cancellation/timeout apply to the action's
     // entire process tree, not just its interpreter wrapper.
     #[cfg(windows)]
-    let process_tree = WindowsProcessTree::assign(&child)?;
+    let process_tree = WindowsProcessTree::assign_and_resume(&mut child)?;
 
     // Create bounded writers
     let stdout_writer = BoundedLogWriter::new_stdout(max_stdout_bytes);
@@ -1062,7 +1177,10 @@ pub(crate) fn configure_child_process(cmd: &mut Command) -> io::Result<()> {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+
+    #[cfg(not(any(unix, windows)))]
     let _ = cmd;
 
     Ok(())
@@ -1088,11 +1206,18 @@ pub(crate) async fn run_command_output_owned(
     configure_child_process(&mut command)?;
     command
         .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let child = command.spawn()?;
     #[cfg(unix)]
     let mut process_group_guard = KillProcessGroupOnDrop(child.id());
+    #[cfg(windows)]
+    let (child, _process_tree) = {
+        let mut child = child;
+        let tree = WindowsProcessTree::assign_and_resume(&mut child)?;
+        (child, tree)
+    };
 
     let output = child.wait_with_output().await;
     #[cfg(unix)]

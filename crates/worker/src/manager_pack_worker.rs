@@ -777,7 +777,6 @@ async fn run_job(
             crate::env_setup::prepare_python_for_pack_test(
                 &runtime,
                 &pack,
-                &local.runtimes,
                 attempt.path(),
                 &local.environment,
             )

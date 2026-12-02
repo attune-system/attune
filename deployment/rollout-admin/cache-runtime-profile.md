@@ -41,7 +41,9 @@ the same strict runtime and operator checks.
 
 The offline DBA driver requires Linux and psycopg 3. Give it two separate regular,
 single-link, owner-0600 files in an owner-0700 directory: DBA credentials containing
-only `database_url`, and this inventory (all values come from external custody):
+only `database_url` with `sslmode=verify-full`, and this inventory (all values
+come from external custody). See the [rollout provisioning guide](README.md)
+for the hostname and trust bundle requirements.
 
 ```json
 {
@@ -118,8 +120,19 @@ set `ATTUNE_TEST_CACHE_DBA_PYTHON` to its absolute interpreter path when running
 the `recorded_rollout_tests` target. Follow the normal owned PostgreSQL setup and
 unique run-ID instructions in [Running tests](../../docs/testing/running-tests.md),
 with `--nocapture --test-threads=4`. Without that explicit interpreter, the Rust
-fixture executes the same SQL asset directly. The host lane uses separate LOGIN
-identities and trust authentication. For password and TLS coverage, supply an
-isolated PostgreSQL instance with SCRAM and TLS required on TCP. The fixture
-passes through the test database URL's password and `sslmode` to the Python
-driver using its private credentials file.
+fixture executes the same SQL asset directly. Run the full target on a
+disposable PostgreSQL instance that accepts plaintext from the test relays.
+The offline client connections to their loopback TLS frontend still verify
+the server certificate and hostname.
+
+To exercise the Python driver against PostgreSQL's own TLS implementation,
+use an isolated instance with SCRAM and TLS required for the DBA login.
+Filter the test target to `cache_boundary::candidate_`. These cases also
+use a plaintext fault relay, so permit that transport for the synthetic
+fixture logins on this disposable instance. Include `sslmode=verify-full`
+and, for a private CA, `sslrootcert` in the test database URL. The fixture
+passes those settings and the password to the Python driver through its
+private credentials file. For this filter, `make db-test-create` is sufficient
+because the fixtures apply their own migrations. Retain shell quoting around
+Make URL values that contain `&` query separators. Run the offline CLI's
+acknowledgement-loss cases in the full-target lane.

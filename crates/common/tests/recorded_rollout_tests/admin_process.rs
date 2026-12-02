@@ -1,5 +1,5 @@
 //! Owned process controls; all DB connections remain in the parent fixture.
-use super::*;
+use super::{admin_tls::PostgresTls, *};
 use serde_json::{json, Value};
 use std::{
     os::unix::fs::{symlink, PermissionsExt},
@@ -127,7 +127,13 @@ async fn run(args: &[&str], ok: bool) -> Value {
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
-async fn credential(f: &Fixture, dir: &Path, index: usize) -> std::path::PathBuf {
+async fn credential(
+    f: &Fixture,
+    dir: &Path,
+    index: usize,
+    tls: &PostgresTls,
+    ca: &Path,
+) -> std::path::PathBuf {
     let identity: Value = sqlx::query_scalar("SELECT recorded_rollout_installation()")
         .fetch_one(&*f.db)
         .await
@@ -135,7 +141,7 @@ async fn credential(f: &Fixture, dir: &Path, index: usize) -> std::path::PathBuf
     let mut url = url::Url::parse(f.db.database_url()).unwrap();
     url.set_username(&f.roles[index + 1]).unwrap();
     url.set_password(Some(&f.passwords[index])).unwrap();
-    url.set_query(Some("sslmode=disable"));
+    tls.route(&mut url, ca);
     let path = dir.join(format!("credentials-{index}.json"));
     private(
         &path,
@@ -183,15 +189,21 @@ pub(super) async fn cases(f: &mut Fixture) {
     use futures::FutureExt;
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let result = std::panic::AssertUnwindSafe(cases_inner(f, root.path()))
+    let ca = root.path().join("ca.pem");
+    admin_tls::write_ca(&ca);
+    let tls = PostgresTls::start(admin_tls::database_target(f))
+        .await
+        .unwrap();
+    let result = std::panic::AssertUnwindSafe(cases_inner(f, root.path(), &tls, &ca))
         .catch_unwind()
         .await;
+    tls.shutdown().await.unwrap();
     root.close().unwrap();
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
 }
-async fn cases_inner(f: &mut Fixture, root: &Path) {
+async fn cases_inner(f: &mut Fixture, root: &Path, tls: &PostgresTls, ca: &Path) {
     let manifest = root.join("manifest.json");
     let expected = membership();
     private(&manifest, &serde_json::to_value(&expected).unwrap());
@@ -200,7 +212,7 @@ async fn cases_inner(f: &mut Fixture, root: &Path) {
         validated["manifest"]["snapshot"],
         serde_json::to_value(&expected.snapshot).unwrap()
     );
-    let creds = credential(f, root, 0).await;
+    let creds = credential(f, root, 0, tls, ca).await;
     run(&["status", "--credentials", text(&creds)], false).await;
     run(
         &["verify-provisioning", "--credentials", text(&creds)],
@@ -211,13 +223,14 @@ async fn cases_inner(f: &mut Fixture, root: &Path) {
     provisioning_assets(f).await;
     let status = run(&["status", "--credentials", text(&creds)], true).await;
     assert_eq!(status["prior"], json!({"row_id":null,"revision":0}));
+    tls_rejections(root, &creds).await;
     run(
         &["verify-provisioning", "--credentials", text(&creds)],
         true,
     )
     .await;
     for index in [1, 2] {
-        let denied = credential(f, root, index).await;
+        let denied = credential(f, root, index, tls, ca).await;
         run(
             &["verify-provisioning", "--credentials", text(&denied)],
             false,
@@ -368,7 +381,7 @@ async fn cases_inner(f: &mut Fixture, root: &Path) {
     let original: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
     assert_eq!(original["installation"], status["installation"]);
     let generation = expected.snapshot.rollout_generation.to_string();
-    cross_database(f, root, &manifest, &receipt, &generation).await;
+    cross_database(f, root, tls, ca, &manifest, &receipt, &generation).await;
     run(
         &[
             "stage",
@@ -583,8 +596,32 @@ async fn cases_inner(f: &mut Fixture, root: &Path) {
     private(&wrong_path, &wrong);
     run(&["status", "--credentials", text(&wrong_path)], false).await;
     expiry_and_file_failure(f, root, &creds, &manifest, &generation).await;
-    lost_ack(f, root, &creds, &manifest, false).await;
-    lost_ack(f, root, &creds, &manifest, true).await;
+    lost_ack(f, root, &creds, ca, &manifest, false).await;
+    lost_ack(f, root, &creds, ca, &manifest, true).await;
+}
+
+async fn tls_rejections(root: &Path, creds: &Path) {
+    let mut credentials: Value = serde_json::from_slice(&std::fs::read(creds).unwrap()).unwrap();
+    let original = url::Url::parse(credentials["database_url"].as_str().unwrap()).unwrap();
+    let path = root.join("tls-denied.json");
+    for mode in [None, Some("sslmode=disable"), Some("sslmode=verify-ca")] {
+        let mut url = original.clone();
+        url.set_query(mode);
+        credentials["database_url"] = json!(url.as_str());
+        private(&path, &credentials);
+        let result = run(&["status", "--credentials", text(&path)], false).await;
+        assert_eq!(result["error"], "invalid_credentials_file");
+    }
+    let mut wrong_host = original.clone();
+    wrong_host.set_host(Some("127.0.0.1")).unwrap();
+    let mut untrusted = original;
+    untrusted.set_query(Some("sslmode=verify-full"));
+    for url in [wrong_host, untrusted] {
+        credentials["database_url"] = json!(url.as_str());
+        private(&path, &credentials);
+        let result = run(&["status", "--credentials", text(&path)], false).await;
+        assert_eq!(result["error"], "database_connection_denied");
+    }
 }
 async fn run_unchecked(creds: &Path, receipt: &Path, generation: &str) -> bool {
     output(&[
@@ -624,7 +661,7 @@ async fn drain_redacted(child: &mut tokio::process::Child, nonce: &str) -> Optio
     serde_json::from_slice(&err).ok()
 }
 
-async fn lost_ack(f: &Fixture, root: &Path, creds: &Path, manifest: &Path, crash: bool) {
+async fn lost_ack(f: &Fixture, root: &Path, creds: &Path, ca: &Path, manifest: &Path, crash: bool) {
     use super::commit_relay::{Class, Decision, OwnedCommitRelay};
     use futures::FutureExt;
     let file = root.join(if crash {
@@ -649,11 +686,14 @@ async fn lost_ack(f: &Fixture, root: &Path, creds: &Path, manifest: &Path, crash
     let generation = doc["target"]["generation"].as_str().unwrap();
     let mut credentials: Value = serde_json::from_slice(&std::fs::read(creds).unwrap()).unwrap();
     let mut url = url::Url::parse(credentials["database_url"].as_str().unwrap()).unwrap();
-    let target = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap_or(5432));
-    let mut relay = OwnedCommitRelay::start(target, 0, vec![Class::Publication])
+    let mut relay =
+        OwnedCommitRelay::start(admin_tls::database_target(f), 0, vec![Class::Publication])
+            .await
+            .unwrap();
+    let tls = PostgresTls::start(format!("127.0.0.1:{}", relay.port))
         .await
         .unwrap();
-    url.set_port(Some(relay.port)).unwrap();
+    tls.route(&mut url, ca);
     credentials["database_url"] = json!(url.as_str());
     let routed = root.join("routed-credentials");
     private(&routed, &credentials);
@@ -708,17 +748,20 @@ async fn lost_ack(f: &Fixture, root: &Path, creds: &Path, manifest: &Path, crash
         child.wait().await.unwrap();
     }
     let diagnostic = drain_redacted(&mut child, doc["nonce"].as_str().unwrap()).await;
+    let tls_result = tls.shutdown().await;
+    let relay_result = relay.shutdown().await;
+    tls_result.unwrap();
+    let report = relay_result.unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
     if !crash {
         assert_eq!(
             diagnostic.unwrap()["error"],
             "activation_acknowledgement_unknown"
         );
     }
-    let report = relay.shutdown().await.unwrap();
     assert_eq!(report.publications, 1);
-    if let Err(panic) = result {
-        std::panic::resume_unwind(panic);
-    }
     let consumed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM recorded_rollout_receipt_terminal t JOIN recorded_rollout_offline_receipt r ON r.id=t.receipt WHERE r.nonce=$1 AND t.outcome='consumed')").bind(doc["nonce"].as_str().unwrap().parse::<Uuid>().unwrap()).fetch_one(&*f.db).await.unwrap();
     assert!(consumed);
     run(
@@ -904,6 +947,8 @@ async fn expiry_and_file_failure(
 async fn cross_database(
     f: &Fixture,
     root: &Path,
+    tls: &PostgresTls,
+    ca: &Path,
     manifest: &Path,
     receipt: &Path,
     generation: &str,
@@ -915,7 +960,7 @@ async fn cross_database(
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         provision(&mut second).await;
-        let creds = credential(&second, &dir, 0).await;
+        let creds = credential(&second, &dir, 0, tls, ca).await;
         run(
             &["verify-provisioning", "--credentials", text(&creds)],
             true,

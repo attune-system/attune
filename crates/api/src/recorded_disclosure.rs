@@ -525,24 +525,23 @@ pub(crate) async fn authorize_origins_bounded(
                         return Err(denied());
                     }
                 }
-                SecretOrigin::QueueItem {
-                    queue_id,
-                    queue_ref,
-                    pack_ref,
-                    ..
-                } => {
-                    let target = require_target(
+                origin @ SecretOrigin::QueueItem { .. } => {
+                    let targets = RuntimeTargetRepository::resolve_recorded_queue_item(
                         conn,
-                        authority,
-                        RuntimeTarget::Component(ComponentTarget::Queue, queue_id),
-                        &[Action::Read, Action::Decrypt],
+                        authority.credential_binding().sponsor_identity_id,
+                        &origin,
                     )
-                    .await?;
-                    if target.context().target_ref.as_deref() != Some(queue_ref.as_str())
-                        || target.context().pack_ref != pack_ref
-                    {
-                        return Err(denied());
+                    .await?
+                    .ok_or_else(|| denied_at(OriginDenialStage::TargetUnavailable))?;
+                    for target in targets {
+                        if [Action::Read, Action::Decrypt]
+                            .into_iter()
+                            .any(|action| !authority.allows_target(&target, action))
+                        {
+                            return Err(denied_at(OriginDenialStage::TargetPermission));
+                        }
                     }
+                    authority.ensure_fresh_on(conn).await?;
                 }
                 SecretOrigin::Local { source_kind, .. } => {
                     if !local_origin_allowed(&source_kind, &ancestry) {

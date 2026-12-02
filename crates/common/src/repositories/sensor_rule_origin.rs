@@ -175,8 +175,7 @@ impl SensorRuleOriginProof {
 impl SensorRuleOriginRepository {
     pub(super) async fn capture(
         connection: &mut PgConnection,
-        entity: &str,
-        id: Id,
+        inserted: &super::sensor_schema::InsertedSensorRuleSource,
         rule: &Rule,
         contract: Option<&Contract>,
         sensor_id: Id,
@@ -184,13 +183,17 @@ impl SensorRuleOriginRepository {
     ) -> Result<()> {
         // Only the producer's own new immutable source may acquire proof. Reading
         // today's same-name pack/rule cannot upgrade retained historical records.
+        // A savepoint assigns the inserted row a separate transaction ID.
+        let (entity, id, row_xid, transaction_xid) = inserted.identity();
         let query = match entity {
-            "sensor_generation_rule_config" => "SELECT EXISTS(SELECT 1 FROM sensor_generation_schema_binding WHERE id=$1 AND xmin::text::numeric=mod(pg_current_xact_id()::text::numeric,4294967296))",
-            "sensor_rule_delivery_config" => "SELECT EXISTS(SELECT 1 FROM sensor_rule_config_delivery WHERE id=$1 AND xmin::text::numeric=mod(pg_current_xact_id()::text::numeric,4294967296))",
+            "sensor_generation_rule_config" => "SELECT EXISTS(SELECT 1 FROM sensor_generation_schema_binding WHERE id=$1 AND xmin::text=$2 AND pg_current_xact_id()::text=$3)",
+            "sensor_rule_delivery_config" => "SELECT EXISTS(SELECT 1 FROM sensor_rule_config_delivery WHERE id=$1 AND xmin::text=$2 AND pg_current_xact_id()::text=$3)",
             _ => return Err(Error::validation("Unsupported sensor rule origin source")),
         };
         let fresh: bool = sqlx::query_scalar(query)
             .bind(id)
+            .bind(row_xid)
+            .bind(transaction_xid)
             .fetch_one(&mut *connection)
             .await?;
         if !fresh {

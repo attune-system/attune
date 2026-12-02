@@ -544,6 +544,15 @@ impl From<attune_common::models::artifact::Artifact> for ArtifactResponse {
 }
 
 impl ArtifactResponse {
+    pub(crate) fn mutation(artifact: attune_common::models::artifact::Artifact) -> Self {
+        let mut response = Self::from(artifact);
+        response.data = None;
+        response.description = None;
+        response.content_type = None;
+        response.size_bytes = None;
+        response
+    }
+
     /// Explicit human runtime-log header allowlist. No aggregate latest fields,
     /// descriptions, arbitrary data, or body/provenance records are disclosed.
     pub fn runtime_log_header(

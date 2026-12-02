@@ -279,12 +279,15 @@ pub async fn create_queue(
     request.validate()?;
 
     let (pack_id, pack_ref) = resolve_pack(&state, request.pack_ref.as_deref()).await?;
-    let mut tx = state.db.begin().await?;
     let recorded = recorded::active(&user)?;
+    if !recorded {
+        authorize_queue_create(&state, &user, &request.r#ref, pack_ref.as_deref()).await?;
+    }
+    let mut tx = state.db.begin().await?;
+    attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
+    let action = lock_dispatch_action(&mut tx, None, &request.dispatch_action_ref).await?;
     if recorded {
         recorded::creation(&mut tx, &user, pack_id, &request.r#ref).await?;
-    } else {
-        authorize_queue_create(&state, &user, &request.r#ref, pack_ref.as_deref()).await?;
     }
     attune_common::queue_definition::validate_work_queue_config_for_batch_mode(
         request.batch_mode,
@@ -295,7 +298,7 @@ pub async fn create_queue(
         &request.reference_allowed_pack_refs,
     )?;
 
-    if WorkQueueRepository::find_by_ref(&state.db, &request.r#ref)
+    if WorkQueueRepository::find_by_ref(&mut *tx, &request.r#ref)
         .await?
         .is_some()
     {
@@ -305,7 +308,12 @@ pub async fn create_queue(
         )));
     }
 
-    let action = resolve_dispatch_action(&state, &request.dispatch_action_ref).await?;
+    let action = action.ok_or_else(|| {
+        ApiError::NotFound(format!(
+            "Action '{}' not found",
+            request.dispatch_action_ref
+        ))
+    })?;
     if recorded {
         recorded::dispatch_target(&mut tx, &user, action.id).await?;
     }
@@ -323,7 +331,7 @@ pub async fn create_queue(
     if !effective_permission_set_refs.is_empty()
         && !state
             .authorization_service()
-            .can_delegate_permission_sets(&user, &effective_permission_set_refs)
+            .can_delegate_permission_sets_on(&mut tx, &user, &effective_permission_set_refs)
             .await?
     {
         return Err(ApiError::Forbidden(
@@ -417,6 +425,21 @@ pub async fn update_queue(
         &mut transaction,
     )
     .await?;
+    // Enter graph admission before locking the dispatch action's pack, and
+    // take that lock before recorded authorization can lock a queue row.
+    let reference_changed = request.dispatch_action_ref.is_some() || request.pack_ref.is_some();
+    let dispatch_target = if reference_changed || request.permission_set_refs == Some(None) {
+        let (id, reference) = match request.dispatch_action_ref.as_deref() {
+            Some(reference) => (None, reference),
+            None => (queue.dispatch_action, queue.dispatch_action_ref.as_str()),
+        };
+        Some((
+            reference,
+            lock_dispatch_action(&mut transaction, id, reference).await?,
+        ))
+    } else {
+        None
+    };
     let effect_fence = recorded::fence(
         &mut transaction,
         &user,
@@ -498,57 +521,39 @@ pub async fn update_queue(
         }
     }
 
-    let (dispatch_action_patch, dispatch_action_ref, loaded_dispatch_action) =
-        if let Some(dispatch_action_ref) = request.dispatch_action_ref {
-            let action = resolve_dispatch_action(&state, &dispatch_action_ref).await?;
+    let mut dispatch_action_patch = None;
+    let mut dispatch_action_ref = None;
+    let mut inherited_permission_refs = None;
+    if let Some((reference, action)) = dispatch_target {
+        let action = action
+            .ok_or_else(|| ApiError::NotFound(format!("Action '{}' not found", reference)))?;
+        if request.dispatch_action_ref.is_some() {
             if recorded::active(&user)? {
                 recorded::dispatch_target(&mut transaction, &user, action.id).await?;
             }
-            let r = action.r#ref.clone();
-            (Some(Patch::Set(action.id)), Some(r), Some(action))
-        } else {
-            (None, None, None)
-        };
-
-    if dispatch_action_ref.is_some() || request.pack_ref.is_some() {
-        let effective_action = match &loaded_dispatch_action {
-            Some(action) => action.clone(),
-            None => resolve_effective_dispatch_action(&state, &queue, None).await?,
-        };
-        ensure_action_reference_allowed(
-            &effective_action,
-            resolved_pack_ref.as_deref(),
-            "work queue",
-            &queue.r#ref,
-        )?;
+            dispatch_action_patch = Some(Patch::Set(action.id));
+            dispatch_action_ref = Some(action.r#ref.clone());
+        }
+        if reference_changed {
+            ensure_action_reference_allowed(
+                &action,
+                resolved_pack_ref.as_deref(),
+                "work queue",
+                &queue.r#ref,
+            )?;
+        }
+        inherited_permission_refs = Some(action.default_execution_permission_set_refs);
     }
 
     let permission_refs_to_validate = match &request.permission_set_refs {
         Some(Some(refs)) => Some(refs.clone()),
-        Some(None) | None
-            if request.permission_set_refs.is_some() || dispatch_action_ref.is_some() =>
-        {
-            // Need the effective action's defaults — reuse already-loaded action or fetch
-            let effective_action = match &loaded_dispatch_action {
-                Some(action) => action.clone(),
-                None => resolve_effective_dispatch_action(&state, &queue, None).await?,
-            };
-            if request.permission_set_refs == Some(None) {
-                // Explicit null = inherit from action
-                Some(effective_action.default_execution_permission_set_refs)
-            } else {
-                // Dispatch action is changing — re-validate the effective permissions (either
-                // the queue's explicit override or the new action's defaults) to prevent a user
-                // from redirecting privileged permissions to an action they control.
-                Some(
-                    queue
-                        .permission_set_refs
-                        .clone()
-                        .unwrap_or(effective_action.default_execution_permission_set_refs),
-                )
-            }
-        }
-        _ => None,
+        Some(None) => inherited_permission_refs,
+        // Revalidate the effective permissions before rebinding dispatch.
+        None if dispatch_action_ref.is_some() => queue
+            .permission_set_refs
+            .clone()
+            .or(inherited_permission_refs),
+        None => None,
     };
     if let Some(permission_refs_to_validate) = permission_refs_to_validate {
         if recorded::active(&user)? && !permission_refs_to_validate.is_empty() {
@@ -560,7 +565,11 @@ pub async fn update_queue(
             && !permission_refs_to_validate.is_empty()
             && !state
                 .authorization_service()
-                .can_delegate_permission_sets(&user, &permission_refs_to_validate)
+                .can_delegate_permission_sets_on(
+                    &mut transaction,
+                    &user,
+                    &permission_refs_to_validate,
+                )
                 .await?
         {
             return Err(ApiError::Forbidden(
@@ -2190,31 +2199,24 @@ async fn resolve_pack(
     Ok((Some(pack.id), Some(pack.r#ref)))
 }
 
-async fn resolve_dispatch_action(
-    state: &Arc<AppState>,
+async fn lock_dispatch_action(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    action_id: Option<i64>,
     action_ref: &str,
-) -> ApiResult<attune_common::models::action::Action> {
-    ActionRepository::find_by_ref(&state.db, action_ref)
+) -> ApiResult<Option<attune_common::models::action::Action>> {
+    // A stored dispatch ID is an explicit binding. Replacing it requires
+    // the caller to request a dispatch rebind and pass its authorization.
+    let action = match action_id {
+        Some(id) => ActionRepository::find_by_id(&mut **transaction, id).await?,
+        None => ActionRepository::find_by_ref(&mut **transaction, action_ref).await?,
+    };
+    let Some(action) = action else {
+        return Ok(None);
+    };
+    PackRepository::acquire_mutation_lock(transaction, &action.pack_ref).await?;
+    Ok(ActionRepository::find_by_id(&mut **transaction, action.id)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Action '{}' not found", action_ref)))
-}
-
-async fn resolve_effective_dispatch_action(
-    state: &Arc<AppState>,
-    queue: &attune_common::models::WorkQueue,
-    updated_action_ref: Option<&str>,
-) -> ApiResult<attune_common::models::action::Action> {
-    if let Some(updated_action_ref) = updated_action_ref {
-        return resolve_dispatch_action(state, updated_action_ref).await;
-    }
-
-    if let Some(action_id) = queue.dispatch_action {
-        if let Some(action) = ActionRepository::find_by_id(&state.db, action_id).await? {
-            return Ok(action);
-        }
-    }
-
-    resolve_dispatch_action(state, &queue.dispatch_action_ref).await
+        .filter(|current| current.pack == action.pack && current.pack_ref == action.pack_ref))
 }
 
 async fn resolve_queue_dispatch_tuning(

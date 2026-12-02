@@ -1026,18 +1026,34 @@ impl PackRepository {
         transaction: &mut sqlx::Transaction<'_, Postgres>,
         pack_ref: &str,
     ) -> Result<()> {
-        RefValidator::validate_pack_ref(pack_ref)?;
-
-        let mut digest = Sha256::new();
-        digest.update(b"attune:pack-mutation:v1\0");
-        digest.update(pack_ref.as_bytes());
-        let key = i64::from_be_bytes(digest.finalize()[..8].try_into().expect("eight-byte slice"));
-
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(key)
+            .bind(Self::namespace_lock_key(pack_ref)?)
             .execute(&mut **transaction)
             .await?;
         Ok(())
+    }
+
+    /// Protect a referenced pack against mutation without waiting for a writer.
+    pub async fn try_acquire_reference_lock(
+        transaction: &mut sqlx::Transaction<'_, Postgres>,
+        pack_ref: &str,
+    ) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+                .bind(Self::namespace_lock_key(pack_ref)?)
+                .fetch_one(&mut **transaction)
+                .await?,
+        )
+    }
+
+    fn namespace_lock_key(pack_ref: &str) -> Result<i64> {
+        RefValidator::validate_pack_ref(pack_ref)?;
+        let mut digest = Sha256::new();
+        digest.update(b"attune:pack-mutation:v1\0");
+        digest.update(pack_ref.as_bytes());
+        Ok(i64::from_be_bytes(
+            digest.finalize()[..8].try_into().expect("eight-byte slice"),
+        ))
     }
 
     /// Lists packs with pagination, optionally restricted by a SQL-side RBAC

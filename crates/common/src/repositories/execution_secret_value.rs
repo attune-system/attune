@@ -327,6 +327,41 @@ impl ExecutionSecretValueRepository {
             .collect())
     }
 
+    pub(super) async fn find_stored_below(
+        conn: &mut PgConnection,
+        entity_type: &str,
+        entity_id: Id,
+        prefix: &str,
+    ) -> Result<Vec<StoredSecretValue>> {
+        type StoredSecretRow = (String, String, Option<String>, JsonValue, Option<String>);
+        let rows = sqlx::query_as::<_, StoredSecretRow>(
+            "SELECT json_path, source_kind, source_ref, encrypted_value, encryption_key_hash
+                 FROM execution_secret_value
+                 WHERE entity_type = $1 AND entity_id = $2
+                   AND (json_path = $3 OR starts_with(json_path, $3 || '/'))
+                 ORDER BY json_path",
+        )
+        .bind(entity_type)
+        .bind(entity_id)
+        .bind(prefix)
+        .fetch_all(conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(path, source_kind, source_ref, encrypted_value, encryption_key_hash)| {
+                    StoredSecretValue {
+                        json_path: path[prefix.len()..].to_owned(),
+                        source_kind,
+                        source_ref,
+                        encrypted_value,
+                        encryption_key_hash,
+                    }
+                },
+            )
+            .collect())
+    }
+
     /// The queue completion consumer needs only the control projection. Keep
     /// unrelated structured outputs and output channels out of this query.
     pub(super) async fn find_queue_ack_projection(

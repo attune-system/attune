@@ -938,6 +938,7 @@ async fn test_pack_scoped_queue_permissions_cover_definitions_and_items() {
 mod artifact_authz_tests {
     use super::*;
     use attune_common::auth::jwt::{generate_execution_token, JwtConfig};
+    use attune_common::repositories::FindById;
 
     fn jwt_config() -> JwtConfig {
         JwtConfig {
@@ -973,6 +974,227 @@ mod artifact_authz_tests {
         )
         .await
         .expect("create artifact")
+    }
+
+    #[tokio::test]
+    async fn empty_constraints_do_not_authorize_private_artifact_operations() -> helpers::Result<()>
+    {
+        let ctx = TestContext::new().await?;
+        let token = register_scoped_user(
+            &ctx,
+            "artifact_unscoped",
+            json!([
+                {"resource":"artifacts","actions":["read","create","update","delete"],"constraints":{}},
+                {"resource":"artifacts","actions":["read","update"],"constraints":{"owner":"any","attributes":{}}}
+            ]),
+        )
+        .await?;
+        let artifact = create_artifact_row(
+            &ctx,
+            "private_fixture",
+            OwnerType::System,
+            "system",
+            ArtifactVisibility::Private,
+        )
+        .await;
+        let path = format!("/api/v1/artifacts/{}", artifact.id);
+        assert_eq!(
+            ctx.get(&path, Some(&token)).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ctx.put(
+                &path,
+                json!({"name":{"op":"set","value":"updated"}}),
+                Some(&token),
+            )
+            .await?
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            ctx.post(
+                "/api/v1/artifacts",
+                json!({"ref":"private_create","type":"progress","scope":"system","owner":"system","visibility":"private"}),
+                Some(&token),
+            ).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        let page: serde_json::Value = ctx
+            .get("/api/v1/artifacts", Some(&token))
+            .await?
+            .json()
+            .await?;
+        assert!(!page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == artifact.id));
+        ctx.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn artifact_update_only_responses_omit_payload_and_existing_description(
+    ) -> helpers::Result<()> {
+        let ctx = TestContext::new().await?;
+        let artifact = ArtifactRepository::create(
+            &ctx.pool,
+            CreateArtifactInput {
+                r#ref: "write_only_progress".into(),
+                scope: OwnerType::System,
+                owner: "system".into(),
+                r#type: ArtifactType::Progress,
+                visibility: ArtifactVisibility::Private,
+                classification: ArtifactClassification::General,
+                retention_policy: RetentionPolicyType::Versions,
+                retention_limit: 5,
+                name: None,
+                description: Some("private description".into()),
+                content_type: Some("application/json".into()),
+                data: Some(json!(["retained entry"])),
+            },
+        )
+        .await?;
+        let token = register_scoped_user(
+            &ctx,
+            "artifact_writer",
+            json!([{"resource":"artifacts","actions":["update"],"constraints":{"refs":[artifact.r#ref]}}]),
+        ).await?;
+        let path = format!("/api/v1/artifacts/{}", artifact.id);
+        assert_eq!(
+            ctx.get(&path, Some(&token)).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        let update = ctx
+            .put(
+                &path,
+                json!({"name":{"op":"set","value":"updated"}}),
+                Some(&token),
+            )
+            .await?;
+        let append = ctx
+            .post(
+                &format!("{path}/progress"),
+                json!({"entry":"new entry"}),
+                Some(&token),
+            )
+            .await?;
+        for response in [update, append] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await?;
+            assert_eq!(body["data"]["id"], artifact.id);
+            for field in ["data", "description", "content_type", "size_bytes"] {
+                assert!(body["data"].get(field).is_none(), "{field} was returned");
+            }
+        }
+        let stored = ArtifactRepository::find_by_id(&ctx.pool, artifact.id)
+            .await?
+            .unwrap();
+        assert_eq!(stored.data, Some(json!(["retained entry", "new entry"])));
+        let replace = ctx
+            .put(
+                &format!("{path}/data"),
+                json!({"data":["replacement"]}),
+                Some(&token),
+            )
+            .await?;
+        assert_eq!(replace.status(), StatusCode::OK);
+        let body: serde_json::Value = replace.json().await?;
+        assert_eq!(body["data"]["id"], artifact.id);
+        for field in ["data", "description", "content_type", "size_bytes"] {
+            assert!(body["data"].get(field).is_none(), "{field} was returned");
+        }
+        ctx.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_artifact_credentials_require_a_scoped_delivery_operation() -> helpers::Result<()>
+    {
+        use attune_common::repositories::artifact::ArtifactVersionRepository;
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let ctx = TestContext::new().await?;
+        let artifact = create_artifact_row(
+            &ctx,
+            "worker_scope_fixture",
+            OwnerType::System,
+            "system",
+            ArtifactVisibility::Private,
+        )
+        .await;
+        let version = ArtifactVersionRepository::create_file_backed(
+            &ctx.pool,
+            artifact.id,
+            &artifact.r#ref,
+            "text/plain".into(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let file_path = version.file_path.as_deref().unwrap();
+        let path = std::path::Path::new(&ctx.state.config.artifacts_dir).join(file_path);
+        tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+        tokio::fs::write(&path, b"owned fixture").await?;
+        let token = attune_common::auth::jwt::generate_worker_token(
+            1,
+            "42",
+            &ctx.state.jwt_config,
+            Some(120),
+        )?;
+        assert_eq!(
+            ctx.get(&format!("/api/v1/artifacts/{}", artifact.id), Some(&token))
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ctx.put(
+                &format!("/api/v1/artifacts/{}", artifact.id),
+                json!({"name":{"op":"set","value":"other"}}),
+                Some(&token)
+            )
+            .await?
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let app = attune_api::server::Server::new(ctx.state.clone()).router();
+        for (method, uri) in [
+            ("GET", format!("/api/v1/internal/files/{file_path}")),
+            ("HEAD", format!("/api/v1/internal/files/{file_path}")),
+            ("PUT", format!("/api/v1/internal/files/{file_path}")),
+            (
+                "PUT",
+                "/api/v1/internal/files/worker-fixture/unallocated.txt".into(),
+            ),
+            (
+                "POST",
+                format!("/api/v1/artifacts/{}/versions/upload", artifact.id),
+            ),
+            (
+                "POST",
+                format!("/api/v1/artifacts/ref/{}/versions/upload", artifact.r#ref),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "multipart/form-data; boundary=fixture")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+        }
+        assert_eq!(tokio::fs::read(path).await?, b"owned fixture");
+        ctx.cleanup().await?;
+        Ok(())
     }
 
     /// Public artifacts are readable by any authenticated user with `artifacts:read`.

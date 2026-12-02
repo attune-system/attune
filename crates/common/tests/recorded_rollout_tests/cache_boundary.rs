@@ -118,13 +118,26 @@ pub(super) async fn profile(f: &Fixture, maintenance: Option<&str>) {
         let credentials = root.path().join("dba.json");
         let input = root.path().join("inventory.json");
         let mut url = url::Url::parse(f.db.database_url()).unwrap();
-        let sslmode = url
+        let tls_options: Vec<_> = url
             .query_pairs()
-            .find(|(key, _)| key == "sslmode")
-            .map_or_else(|| "disable".to_owned(), |(_, value)| value.into_owned());
-        url.query_pairs_mut()
-            .clear()
-            .append_pair("sslmode", &sslmode);
+            .filter(|(key, _)| matches!(key.as_ref(), "sslmode" | "sslrootcert"))
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        let tls = if tls_options
+            .iter()
+            .any(|(key, value)| key == "sslmode" && value == "verify-full")
+        {
+            url.query_pairs_mut().clear().extend_pairs(tls_options);
+            None
+        } else {
+            let ca = root.path().join("ca.pem");
+            admin_tls::write_ca(&ca);
+            let tls = admin_tls::PostgresTls::start(admin_tls::database_target(f))
+                .await
+                .unwrap();
+            tls.route(&mut url, &ca);
+            Some(tls)
+        };
         if url.password().is_none() {
             // The owned local trust lane has no configured password. The
             // driver still requires an explicit password in the input file.
@@ -166,6 +179,11 @@ pub(super) async fn profile(f: &Fixture, maintenance: Option<&str>) {
         if status.is_err() {
             child.kill().await.unwrap();
             child.wait().await.unwrap();
+        }
+        if let Some(tls) = tls {
+            tls.shutdown().await.unwrap();
+        }
+        if status.is_err() {
             root.close().unwrap();
             panic!("owned cache provisioning child timed out and was joined");
         }

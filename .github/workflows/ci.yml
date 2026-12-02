@@ -156,7 +156,10 @@ jobs:
           sh docker/test-prune-removed-pack-rules.sh
           python3 scripts/test_load_core_pack.py
           python3 scripts/test_bootstrap_core_pack.py
+          python3 scripts/test_core_bootstrap_composition.py
           python3 scripts/test_core_bootstrap_failure.py
+          python3 scripts/test_init_packs_admission.py
+          python3 scripts/test_rollout_deployment_assets.py
           python3 scripts/test_check_core_component_versions.py
           python3 scripts/test_publish_image_provenance.py
           python3 scripts/test_ci_rust_resources.py
@@ -180,7 +183,7 @@ jobs:
           docker run --rm \
             --entrypoint /bin/sh \
             attune-init-packs-package-test \
-            -ec 'test -x /source/packs/core/sensors/timer-sensor-launcher && test -x /source/packs/core/sensors/bin/linux-amd64/attune-core-timer-sensor && test -x /source/packs/core/sensors/bin/linux-arm64/attune-core-timer-sensor'
+            -ec 'test "$(id -u):$(id -g)" = 1000:1000 && python3 -c "import yaml" && test -x /source/packs/core/sensors/timer-sensor-launcher && test -x /source/packs/core/sensors/bin/linux-amd64/attune-core-timer-sensor && test -x /source/packs/core/sensors/bin/linux-arm64/attune-core-timer-sensor'
 
       - name: Validate GitHub Actions workflows
         run: >-
@@ -781,6 +784,7 @@ jobs:
           }
           trap 'cleanup "$?"' EXIT
 
+          test "$(docker exec "$container" id -u):$(docker exec "$container" id -g)" = 101:101
           deadline=$((SECONDS + 30))
           until [[ "$(docker exec "$container" wget -T 2 -qO- http://127.0.0.1/health)" == OK ]]; do
             if (( SECONDS >= deadline )); then
@@ -789,6 +793,8 @@ jobs:
             fi
             sleep 1
           done
+          docker exec "$container" wget -T 2 -qO- http://127.0.0.1/config/runtime-config.js |
+            grep -Fq 'window.__ATTUNE_RUNTIME_CONFIG__'
           echo 'NGINX /health returned OK'
 
   security-blocking:

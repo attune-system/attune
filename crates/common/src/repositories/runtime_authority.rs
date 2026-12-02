@@ -402,7 +402,7 @@ impl ValidatedRuntimeAuthority {
             let private_artifact = target.resource() == Resource::Artifacts
                 && context.visibility == Some(crate::models::ArtifactVisibility::Private)
                 && matches!(grant, AdmittedGrant::External { .. })
-                && grant.grant().constraints.is_none()
+                && !grant.grant().has_artifact_scope()
                 && !(context.owner_type == Some(crate::models::OwnerType::Identity)
                     && context.owner_identity_id == Some(context.identity_id));
             if private_artifact {

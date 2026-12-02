@@ -178,11 +178,16 @@ pub async fn authorize_execution_parameter_key_origins_with_conn(
     )
     .await?;
     let mut visited = std::collections::BTreeSet::new();
+    let check = if recorded {
+        OriginCheck::Recorded(execution)
+    } else {
+        OriginCheck::Parameter
+    };
     for secret in secrets {
         check_parameter_origins(
             connection,
             &authorities,
-            recorded.then_some(execution),
+            check,
             &secret.json_path,
             secret,
             &mut visited,
@@ -207,7 +212,7 @@ pub(crate) async fn authorize_execution_control_origins(
         check_parameter_origins(
             connection,
             &authorities,
-            None,
+            OriginCheck::Parameter,
             &secret.json_path,
             secret,
             &mut std::collections::BTreeSet::new(),
@@ -233,7 +238,7 @@ pub async fn authorize_parameter_key_origins_with_conn(
         check_parameter_origins(
             connection,
             &authorities,
-            None,
+            OriginCheck::Parameter,
             &secret.json_path,
             secret,
             &mut std::collections::BTreeSet::new(),
@@ -244,16 +249,51 @@ pub async fn authorize_parameter_key_origins_with_conn(
     Ok(())
 }
 
+/// Workflow dataflow uses its validated delegated owner's current input
+/// rights. Retain each concrete Key and referenced execution while restoring.
+pub(crate) async fn authorize_delegated_workflow_origins(
+    conn: &mut sqlx::PgConnection,
+    consumer: Id,
+    owner: Id,
+    secrets: &[crate::secret_values::StoredSecretValue],
+) -> Result<()> {
+    let authority = DelegationAuthority::load_for_share(conn, owner).await?;
+    for secret in secrets {
+        check_parameter_origins(
+            conn,
+            std::slice::from_ref(&authority),
+            OriginCheck::Workflow(consumer),
+            &secret.json_path,
+            secret,
+            &mut std::collections::BTreeSet::new(),
+            0,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum OriginCheck {
+    Parameter,
+    Recorded(Id),
+    Workflow(Id),
+}
+
 fn check_parameter_origins<'a>(
     connection: &'a mut sqlx::PgConnection,
     authorities: &'a [DelegationAuthority],
-    recorded_execution: Option<Id>,
+    check: OriginCheck,
     destination_path: &'a str,
     secret: &'a crate::secret_values::StoredSecretValue,
     visited: &'a mut std::collections::BTreeSet<(String, Id, String)>,
     depth: usize,
 ) -> futures::future::BoxFuture<'a, Result<()>> {
     Box::pin(async move {
+        use crate::repositories::{
+            event_origin::{EVENT_SOURCE_CONFIG, EVENT_SOURCE_PAYLOAD},
+            immutable_input_origin::ImmutableInputOriginRepository,
+        };
         use crate::secret_provenance::{SecretOrigin, SecretProvenance};
         let denied =
             || Error::PermissionDenied("Execution secret origins are not authorized".into());
@@ -268,9 +308,11 @@ fn check_parameter_origins<'a>(
         if provenance.origins.is_empty() {
             return Err(denied());
         }
+        let workflow = matches!(check, OriginCheck::Workflow(_));
         let ownership = if authorities
             .iter()
             .any(DelegationAuthority::needs_key_ownership)
+            && !workflow
         {
             let ids = provenance
                 .origins
@@ -291,7 +333,19 @@ fn check_parameter_origins<'a>(
             VerifiedKeyOrigins::default()
         };
         for origin in provenance.origins {
-            if let Some(execution) = recorded_execution {
+            if workflow
+                && matches!(&origin, SecretOrigin::Entity { entity_type, .. }
+                if matches!(entity_type.as_str(), EVENT_SOURCE_PAYLOAD | EVENT_SOURCE_CONFIG))
+            {
+                ImmutableInputOriginRepository::require(
+                    connection,
+                    authorities,
+                    std::slice::from_ref(&origin),
+                )
+                .await?;
+                continue;
+            }
+            if let OriginCheck::Recorded(execution) = check {
                 if crate::repositories::declared_input::DeclaredInputRepository::delivery_allowed(
                     connection,
                     execution,
@@ -315,9 +369,13 @@ fn check_parameter_origins<'a>(
                         .into_iter()
                         .chain(origin.encrypted.then_some(Action::Decrypt))
                     {
-                        let allowed = if let Some(execution) = recorded_execution {
+                        let allowed = if let OriginCheck::Recorded(execution) = check {
                             crate::repositories::execution_admission::ExecutionAdmissionRepository::input_key_origin_allowed(
                                 connection, execution, &origin, action,
+                            ).await?
+                        } else if workflow {
+                            crate::repositories::recorded_input_authority::RecordedInputAuthorityRepository::key_origin_allowed(
+                                connection, authorities.first().ok_or_else(denied)?, &origin, action,
                             ).await?
                         } else {
                             !authorities.is_empty()
@@ -340,7 +398,7 @@ fn check_parameter_origins<'a>(
                     entity_id,
                     path,
                 } => {
-                    if !matches!(
+                    let supported = matches!(
                         entity_type.as_str(),
                         crate::secret_values::ENTITY_EXECUTION_CONFIG
                             | crate::secret_values::ENTITY_EXECUTION_RESULT
@@ -351,11 +409,21 @@ fn check_parameter_origins<'a>(
                             | crate::repositories::sensor_schema::ENTITY_SENSOR_GENERATION_RULE_CONFIG
                             | crate::repositories::sensor_schema::ENTITY_SENSOR_RULE_DELIVERY_CONFIG
                             | crate::repositories::component_configuration::ENTITY_COMPONENT_CONFIGURATION
-                    ) || !visited.insert((entity_type.clone(), entity_id, path.clone()))
+                    ) || workflow && entity_type == crate::secret_values::ENTITY_WORKFLOW_VARIABLES;
+                    if !supported || !visited.insert((entity_type.clone(), entity_id, path.clone()))
                     {
                         return Err(denied());
                     }
-                    let parents = crate::repositories::execution_secret_value::ExecutionSecretValueRepository::find_stored_by_entity(&mut *connection, &entity_type, entity_id).await?;
+                    if let OriginCheck::Workflow(consumer) = check {
+                        require_workflow_entity_source(
+                            connection,
+                            consumer,
+                            authorities.first().ok_or_else(denied)?,
+                            &entity_type,
+                            entity_id,
+                        )
+                        .await?;
+                    }
                     if entity_type == crate::repositories::component_configuration::ENTITY_COMPONENT_CONFIGURATION {
                         let revision = crate::repositories::component_configuration::ComponentConfigurationRepository::find(&mut *connection, entity_id)
                             .await?.ok_or_else(denied)?;
@@ -421,17 +489,45 @@ fn check_parameter_origins<'a>(
                         if !binding.matches_owner(&owner) {
                             return Err(denied());
                         }
+                        if workflow {
+                            use crate::repositories::runtime_target::{
+                                RuntimeTarget, RuntimeTargetRepository,
+                            };
+                            let authority = authorities.first().ok_or_else(denied)?;
+                            let event = RuntimeTargetRepository::resolve(
+                                connection,
+                                RuntimeTarget::Event {
+                                    id: owner.id,
+                                    created: owner.created,
+                                },
+                                authority.identity_id,
+                            )
+                            .await?
+                            .ok_or_else(denied)?;
+                            if [Action::Read, Action::Decrypt]
+                                .into_iter()
+                                .any(|action| !authority.allows_input_origin_target(&event, action))
+                            {
+                                return Err(denied());
+                            }
+                        }
                     }
-                    let parent = parents
-                        .iter()
-                        .find(|parent| parent.json_path == path)
-                        .ok_or_else(denied)?;
+                    use crate::repositories::execution_secret_value::ExecutionSecretValueRepository as Secrets;
+                    let parent = if workflow {
+                        Secrets::find_stored_at(connection, &entity_type, entity_id, &path).await?
+                    } else {
+                        Secrets::find_stored_by_entity(&mut *connection, &entity_type, entity_id)
+                            .await?
+                            .into_iter()
+                            .find(|parent| parent.json_path == path)
+                    }
+                    .ok_or_else(denied)?;
                     check_parameter_origins(
                         &mut *connection,
                         authorities,
-                        recorded_execution,
+                        check,
                         destination_path,
-                        parent,
+                        &parent,
                         visited,
                         depth + 1,
                     )
@@ -463,4 +559,66 @@ fn check_parameter_origins<'a>(
         }
         Ok(())
     })
+}
+
+async fn require_workflow_entity_source(
+    conn: &mut sqlx::PgConnection,
+    consumer: Id,
+    authority: &DelegationAuthority,
+    kind: &str,
+    entity: Id,
+) -> Result<()> {
+    use crate::repositories::{
+        delegated_execution::DelegatedExecutionRepository,
+        execution::ExecutionRepository,
+        inquiry::InquiryRepository,
+        runtime_target::{RuntimeTarget, RuntimeTargetRepository},
+        FindById,
+    };
+    use crate::secret_values::{
+        ENTITY_EXECUTION_CONFIG, ENTITY_EXECUTION_RESULT, ENTITY_INQUIRY_OPTIONS,
+        ENTITY_INQUIRY_RESPONSE, ENTITY_WORKFLOW_VARIABLES,
+    };
+
+    let denied = || Error::PermissionDenied("Workflow secret source is unavailable".into());
+    let (target, source) = match kind {
+        ENTITY_EXECUTION_CONFIG | ENTITY_EXECUTION_RESULT | ENTITY_WORKFLOW_VARIABLES => {
+            (RuntimeTarget::Execution(entity), entity)
+        }
+        ENTITY_INQUIRY_OPTIONS | ENTITY_INQUIRY_RESPONSE => {
+            let inquiry = InquiryRepository::find_by_id(&mut *conn, entity)
+                .await?
+                .ok_or_else(denied)?;
+            if crate::repositories::inquiry_schema::InquirySchemaRepository::find(
+                &mut *conn, entity,
+            )
+            .await?
+            .is_none()
+            {
+                return Err(denied());
+            }
+            (RuntimeTarget::Inquiry(entity), inquiry.created_by_execution)
+        }
+        _ => return Ok(()),
+    };
+    let resolved = RuntimeTargetRepository::resolve(conn, target, authority.identity_id)
+        .await?
+        .ok_or_else(denied)?;
+    let contained = source == consumer
+        || ExecutionRepository::is_in_execution_tree(&mut *conn, consumer, source, false).await?
+        || ExecutionRepository::is_in_execution_tree(&mut *conn, source, consumer, false).await?;
+    if contained {
+        let selection = DelegatedExecutionRepository::validate(conn, source).await?;
+        if selection.owner == Some(authority.identity_id) && selection.explicit {
+            return Ok(());
+        }
+    }
+    if [Action::Read, Action::Decrypt]
+        .into_iter()
+        .all(|action| authority.allows_input_origin_target(&resolved, action))
+    {
+        Ok(())
+    } else {
+        Err(denied())
+    }
 }

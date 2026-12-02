@@ -212,6 +212,7 @@ services:
     container_name: !reset null
     environment:
       ATTUNE_API_URL: http://api:8080
+      ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN: http://api:8080
       ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672/attune_${ATTUNE_E2E_RUN_ID}
 EOF
   COMPOSE_FILES+=("-f" "$STANDALONE_ISOLATION_OVERRIDE")

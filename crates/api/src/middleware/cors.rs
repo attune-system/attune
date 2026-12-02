@@ -45,13 +45,20 @@ pub fn create_cors_layer(allowed_origins: Vec<String>) -> CorsLayer {
             Method::OPTIONS,
         ])
         // Allow specific headers (required when using credentials)
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            crate::routes::rules::ACCEPT_PARTIAL_SENSOR_RULES,
+        ])
         // Expose headers to the frontend
         .expose_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::CONTENT_LENGTH,
             header::ACCEPT,
+            crate::routes::rules::SENSOR_RULE_DELIVERY_EXHAUSTED,
+            crate::routes::rules::SENSOR_RULE_DELIVERY_UNAVAILABLE,
         ])
         // Allow credentials (cookies, authorization headers)
         .allow_credentials(true)

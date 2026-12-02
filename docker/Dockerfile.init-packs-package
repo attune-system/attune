@@ -24,4 +24,6 @@ RUN pip install --no-cache-dir psycopg2-binary pyyaml \
         test -x /source/packs/core/actions/bin/$action/linux-arm64 || exit 1; \
     done
 
+USER 1000:1000
+
 CMD ["/bin/sh", "/init-packs.sh"]

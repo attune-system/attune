@@ -1137,11 +1137,38 @@ pub mod runtime {
 
         /// Check whether the pack directory has a dependency manifest file.
         pub fn has_dependencies(&self, pack_dir: &Path) -> bool {
-            if let Some(ref dep_cfg) = self.dependencies {
-                pack_dir.join(&dep_cfg.manifest_file).exists()
-            } else {
-                false
+            match self.dependency_manifest_path(pack_dir) {
+                Ok(path) => path.is_some(),
+                Err(error) => {
+                    tracing::warn!(%error, "Ignoring an invalid runtime dependency manifest");
+                    false
+                }
             }
+        }
+
+        pub fn dependency_manifest_path(&self, pack_dir: &Path) -> crate::Result<Option<PathBuf>> {
+            let Some(dependencies) = &self.dependencies else {
+                return Ok(None);
+            };
+            let path = crate::runtime_paths::validate_manifest_name(&dependencies.manifest_file)?;
+            crate::runtime_paths::pack_file(pack_dir, path)
+        }
+
+        pub async fn dependency_manifest_checksum(
+            &self,
+            pack_dir: &Path,
+        ) -> crate::Result<Option<String>> {
+            let Some(path) = self.dependency_manifest_path(pack_dir)? else {
+                return Ok(None);
+            };
+            use tokio::io::AsyncReadExt;
+            let file = crate::runtime_paths::open_pack_file(pack_dir, &path)?;
+            let mut bytes = Vec::new();
+            tokio::fs::File::from_std(file)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|error| crate::Error::io(error.to_string()))?;
+            Ok(Some(crate::runtime_cache::sha256_bytes(&bytes)))
         }
 
         /// Build template variables using a pack-relative env_dir
@@ -1178,8 +1205,7 @@ pub mod runtime {
             let interpreter = self.resolve_interpreter_with_env(pack_dir, env_dir);
             vars.insert("interpreter", interpreter.to_string_lossy().to_string());
 
-            if let Some(ref dep_cfg) = self.dependencies {
-                let manifest_path = pack_dir.join(&dep_cfg.manifest_file);
+            if let Ok(Some(manifest_path)) = self.dependency_manifest_path(pack_dir) {
                 vars.insert("manifest_path", manifest_path.to_string_lossy().to_string());
             }
 
