@@ -1822,6 +1822,34 @@ async fn trace_report_enforces_per_queue_dispatch_visibility() {
         .expect("manual trace body");
     assert_eq!(trace_origins(&manual_body), ["manual_execution"]);
 
+    // The test owns this database clone. Make the provenance query fail
+    // while leaving the execution available.
+    sqlx::query("ALTER TABLE audit_event RENAME TO fixture_unavailable_trace_audit")
+        .execute(&ctx.pool)
+        .await
+        .expect("make audit lookup unavailable");
+    let response_without_audit = ctx
+        .get(
+            &format!("/api/v1/traces/{manual_tag}"),
+            Some(&execution_only),
+        )
+        .await;
+    sqlx::query("ALTER TABLE fixture_unavailable_trace_audit RENAME TO audit_event")
+        .execute(&ctx.pool)
+        .await
+        .expect("restore audit table");
+    let body_without_audit: serde_json::Value = response_without_audit
+        .expect("trace without audit provenance")
+        .assert_status(StatusCode::OK)
+        .json()
+        .await
+        .expect("trace body without audit provenance");
+    assert_eq!(
+        body_without_audit["data"]["executions"],
+        manual_body["data"]["executions"]
+    );
+    assert!(trace_origins(&body_without_audit).is_empty());
+
     // A caller with queue management access on the private queue sees the dispatch.
     let manager_token = register_scoped_user(
         &ctx,

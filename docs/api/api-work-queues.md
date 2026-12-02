@@ -34,8 +34,8 @@ pack context.
 
 Trace reports include queue origins only when the corresponding items or
 dispatches are visible to the caller. The manual execution label requires a
-retained successful execution request audit record. An origin can remain
-unspecified while the audit record is pending or after it expires.
+retained successful execution request audit record. The trace still includes
+authorized records when that evidence is pending, expired, or unavailable.
 
 ## Batch requester grouping
 
