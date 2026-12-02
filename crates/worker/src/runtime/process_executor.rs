@@ -1428,7 +1428,9 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    #[cfg(unix)]
     use tempfile::NamedTempFile;
+    #[cfg(unix)]
     use tokio::fs;
     use tokio::sync::Notify;
     use tokio::time::{sleep, Duration};
