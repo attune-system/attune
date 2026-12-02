@@ -65,6 +65,8 @@ struct PendingEnvironment<'a> {
     cleanup_receipt: Option<process_executor::SetupProcessCompletion>,
 }
 
+const LEGACY_SETUP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
 fn setup_busy(path: &Path) -> RuntimeError {
     RuntimeError::SetupError(format!(
         "Runtime environment {} is busy or awaiting setup cleanup",
@@ -593,6 +595,33 @@ impl ProcessRuntime {
         };
         self.setup_pack_environment_reserved(pack_dir, env_dir, cache_key, pack_ref, reservation)
             .await
+    }
+
+    async fn setup_pack_environment_for_execution(
+        &self,
+        pack_dir: &Path,
+        env_dir: &Path,
+        cache_key: Option<&RuntimeCacheKey>,
+        pack_ref: &str,
+    ) -> RuntimeResult<()> {
+        let reservation = if self.uses_legacy_environment_lock(env_dir) {
+            loop {
+                if let Some(reservation) = self.try_reserve_environment_setup(env_dir)? {
+                    break Some(reservation);
+                }
+                tokio::time::sleep(LEGACY_SETUP_RETRY_INTERVAL).await;
+            }
+        } else {
+            None
+        };
+        self.setup_pack_environment_reserved(
+            pack_dir,
+            env_dir,
+            cache_key,
+            Some(pack_ref),
+            reservation,
+        )
+        .await
     }
 
     async fn setup_pack_environment_reserved(
@@ -1212,11 +1241,11 @@ impl ProcessRuntime {
                 return Ok(());
             }
             return setup_runtime
-                .setup_pack_environment_with_key(
+                .setup_pack_environment_for_execution(
                     pack_dir,
                     env_dir,
                     cache_key,
-                    Some(self.extract_pack_ref(action_ref)),
+                    self.extract_pack_ref(action_ref),
                 )
                 .await;
         }
@@ -1245,11 +1274,11 @@ impl ProcessRuntime {
 
         if !env_dir.exists() || (uses_legacy_lock && broken_interpreter) {
             if let Err(error) = setup_runtime
-                .setup_pack_environment_with_key(
+                .setup_pack_environment_for_execution(
                     pack_dir,
                     env_dir,
                     cache_key,
-                    Some(self.extract_pack_ref(action_ref)),
+                    self.extract_pack_ref(action_ref),
                 )
                 .await
             {
@@ -1341,11 +1370,14 @@ impl ProcessRuntime {
         validate_environment_path(&self.runtime_envs_dir, &env_dir)
             .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
         let read_lock = if cache_key.is_none() {
-            Some(
-                try_read_runtime_environment(&self.runtime_envs_dir, &env_dir)
+            loop {
+                if let Some(reader) = try_read_runtime_environment(&self.runtime_envs_dir, &env_dir)
                     .map_err(|error| RuntimeError::SetupError(error.to_string()))?
-                    .ok_or_else(|| setup_busy(&env_dir))?,
-            )
+                {
+                    break Some(reader);
+                }
+                tokio::time::sleep(LEGACY_SETUP_RETRY_INTERVAL).await;
+            }
         } else {
             None
         };
@@ -2749,10 +2781,18 @@ mod tests {
         .await;
         let context = ExecutionContext::test_context("pack.action".into(), Some("exit 0".into()));
         let retry = || runtime.prepare_legacy_execution(&context, &pack, &config, None, None);
-        assert!(retry().await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), retry())
+                .await
+                .is_err()
+        );
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("partial"), b"unconfirmed setup").unwrap();
-        assert!(retry().await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), retry())
+                .await
+                .is_err()
+        );
         let mut removal = attune_common::runtime_cache::stage_pack_runtime_environment_removal(
             &runtime_root,
             "pack",
@@ -2762,7 +2802,9 @@ mod tests {
         removal.finalize_after_commit().unwrap();
         assert!(!path.exists());
         assert!(
-            retry().await.is_err(),
+            tokio::time::timeout(std::time::Duration::from_millis(20), retry())
+                .await
+                .is_err(),
             "pack removal must not release the setup reservation"
         );
         stopped.send(true).unwrap();
@@ -2842,6 +2884,55 @@ mod tests {
             .setup_pack_environment(&pack, &destination)
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_action_waits_for_an_in_place_writer_within_its_budget() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("envs");
+        let destination = runtime_root.join("pack/shell");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::copy("/bin/sh", destination.join("bin/sh")).unwrap();
+        let config = make_atomic_test_config("exit 9");
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            config,
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        let write = || {
+            try_write_runtime_environment(&runtime_root, &destination)
+                .unwrap()
+                .unwrap()
+        };
+
+        let writer = write();
+        let context =
+            || ExecutionContext::test_context("pack.action".into(), Some("exit 0".into()));
+        let mut expires = context();
+        expires.timeout = Some(1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), runtime.execute(expires))
+                .await
+                .unwrap()
+                .unwrap()
+                .timed_out
+        );
+
+        let mut waits = context();
+        waits.timeout = Some(5);
+        let action = runtime.execute(waits);
+        tokio::pin!(action);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut action)
+                .await
+                .is_err()
+        );
+        drop(writer);
+        assert_eq!(action.await.unwrap().exit_code, 0);
     }
 
     #[cfg(unix)]

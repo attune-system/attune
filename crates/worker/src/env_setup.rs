@@ -83,6 +83,7 @@ const INSTALL_CLAIM_LEASE_SECONDS: i64 = 300;
 const INSTALL_CLAIM_RENEW_SECONDS: u64 = 60;
 const INSTALL_CLAIM_ATTEMPTS: usize = 3;
 const INSTALL_CLAIM_WAIT_MS: u64 = 250;
+const PYTHON_TEST_SETUP_WAIT: Duration = Duration::from_secs(30);
 const INSTALL_JITTER_MIN_MS: u64 = 100;
 const INSTALL_JITTER_SPAN_MS: u64 = 400;
 const PACK_METADATA_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -406,14 +407,17 @@ pub async fn setup_environments_for_registered_pack(
 /// Pack registration prewarms environments asynchronously, but installation tests
 /// must not race that best-effort work. This uses the same coordinated setup path
 /// and returns the interpreter from the ready environment.
-pub async fn prepare_python_test_runtime(
+pub(crate) async fn prepare_python_test_runtime(
     db_pool: &PgPool,
     worker_id: i64,
     pack_ref: &str,
     packs_base_dir: &Path,
     runtime_envs_dir: &Path,
     child_environment: &ChildProcessEnvironment,
-) -> attune_common::error::Result<PathBuf> {
+) -> attune_common::error::Result<(
+    PathBuf,
+    Option<attune_common::runtime_paths::RuntimeEnvironmentReader>,
+)> {
     let pack = load_pack_by_ref_cached(db_pool, pack_ref)
         .await?
         .ok_or_else(|| attune_common::error::Error::not_found("pack", "ref", pack_ref))?;
@@ -446,25 +450,59 @@ pub async fn prepare_python_test_runtime(
     let env_manager =
         PackEnvironmentManager::with_base_path(db_pool.clone(), runtime_envs_dir.to_path_buf());
 
-    coordinate_environment_setup(
-        &env_manager,
-        Some(&worker),
-        &process_runtime,
-        pack.id,
-        pack_ref,
-        runtime.id,
-        &runtime.r#ref,
-        None,
-        &runtime_name,
-        &env_dir,
-        manifest_checksum.as_deref(),
-        true,
-        &pack_dir,
-    )
-    .await
-    .map_err(attune_common::error::Error::Internal)?;
+    let deadline = tokio::time::Instant::now() + PYTHON_TEST_SETUP_WAIT;
+    let uses_lock = process_runtime.uses_legacy_environment_lock(&env_dir);
+    loop {
+        let reader = if uses_lock {
+            attune_common::runtime_paths::try_read_runtime_environment(runtime_envs_dir, &env_dir)?
+        } else {
+            None
+        };
+        if (!uses_lock || reader.is_some())
+            && !target_needs_reinstall(&process_runtime, &pack_dir, &env_dir)
+            && env_manager
+                .coordinated_environment_ready_for(
+                    pack.id,
+                    runtime.id,
+                    &env_dir,
+                    manifest_checksum.as_deref(),
+                )
+                .await?
+        {
+            return Ok((
+                exec_config.resolve_interpreter_with_env(&pack_dir, Some(&env_dir)),
+                reader,
+            ));
+        }
+        drop(reader);
 
-    Ok(exec_config.resolve_interpreter_with_env(&pack_dir, Some(&env_dir)))
+        coordinate_environment_setup(
+            &env_manager,
+            Some(&worker),
+            &process_runtime,
+            pack.id,
+            pack_ref,
+            runtime.id,
+            &runtime.r#ref,
+            None,
+            &runtime_name,
+            &env_dir,
+            manifest_checksum.as_deref(),
+            true,
+            &pack_dir,
+        )
+        .await
+        .map_err(attune_common::Error::Internal)?;
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(attune_common::Error::InvalidState(format!(
+                "Timed out waiting for the Python test environment for pack '{pack_ref}'"
+            )));
+        }
+        tokio::time::sleep_until(deadline.min(now + Duration::from_millis(INSTALL_CLAIM_WAIT_MS)))
+            .await;
+    }
 }
 
 /// Prepare an isolated Python environment for a staged pack-test candidate.
@@ -774,7 +812,7 @@ async fn process_runtime_for_pack(
         Ok(CoordinateSetupOutcome::Installed) => {
             pack_result.environments_created.push(rt_name.to_string());
         }
-        Ok(CoordinateSetupOutcome::Skipped) => {
+        Ok(CoordinateSetupOutcome::Ready | CoordinateSetupOutcome::Deferred) => {
             pack_result.environments_skipped.push(rt_name.to_string());
         }
         Err(e) => {
@@ -902,7 +940,7 @@ async fn setup_version_environments_from_list(
                 );
                 pack_result.environments_created.push(version_env_suffix);
             }
-            Ok(CoordinateSetupOutcome::Skipped) => {
+            Ok(CoordinateSetupOutcome::Ready | CoordinateSetupOutcome::Deferred) => {
                 pack_result
                     .environments_skipped
                     .push(version_env_suffix.to_string());
@@ -922,7 +960,8 @@ async fn setup_version_environments_from_list(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CoordinateSetupOutcome {
     Installed,
-    Skipped,
+    Ready,
+    Deferred,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -948,7 +987,7 @@ async fn coordinate_environment_setup(
             .try_reserve_environment_setup(env_dir)
             .map_err(|error| error.to_string())?
         else {
-            return Ok(CoordinateSetupOutcome::Skipped);
+            return Ok(CoordinateSetupOutcome::Deferred);
         };
         Some(reservation)
     } else {
@@ -976,7 +1015,7 @@ async fn coordinate_environment_setup(
         env_dir,
     ) {
         mark_coordinated_cache_owner(env_dir, pack_ref)?;
-        return Ok(CoordinateSetupOutcome::Skipped);
+        return Ok(CoordinateSetupOutcome::Ready);
     }
 
     if !worker_can_claim {
@@ -984,84 +1023,58 @@ async fn coordinate_environment_setup(
             "Worker cannot claim coordinated environment '{}' for pack '{}'",
             target_label, pack_ref
         );
-        return Ok(CoordinateSetupOutcome::Skipped);
+        return Ok(CoordinateSetupOutcome::Deferred);
     }
 
     let Some(worker) = worker else {
-        return Ok(CoordinateSetupOutcome::Skipped);
+        return Ok(CoordinateSetupOutcome::Deferred);
     };
 
     for attempt in 0..INSTALL_CLAIM_ATTEMPTS {
-        let claimed = loop {
-            wait_for_claim_jitter(&target_label, attempt).await;
+        wait_for_claim_jitter(&target_label, attempt).await;
 
-            if let Some(record) = env_manager
-                .get_coordinated_environment(&coordinated.env_key)
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                if target_is_ready(
-                    &record,
-                    manifest_checksum,
-                    process_runtime,
-                    pack_dir,
-                    env_dir,
-                ) {
-                    mark_coordinated_cache_owner(env_dir, pack_ref)?;
-                    return Ok(CoordinateSetupOutcome::Skipped);
-                }
-
-                if target_needs_reinstall(process_runtime, pack_dir, env_dir)
-                    && record.status == PackEnvironmentStatus::Ready
-                {
-                    env_manager
-                        .mark_coordinated_environment_outdated(&record.env_key)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
+        if let Some(record) = env_manager
+            .get_coordinated_environment(&coordinated.env_key)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if target_is_ready(
+                &record,
+                manifest_checksum,
+                process_runtime,
+                pack_dir,
+                env_dir,
+            ) {
+                mark_coordinated_cache_owner(env_dir, pack_ref)?;
+                return Ok(CoordinateSetupOutcome::Ready);
             }
-
-            if let Some(claimed) = env_manager
-                .claim_coordinated_environment(
-                    &coordinated.env_key,
-                    worker.id,
-                    INSTALL_CLAIM_LEASE_SECONDS,
-                )
-                .await
-                .map_err(|e| e.to_string())?
+            if record.status == PackEnvironmentStatus::Ready
+                && record.env_path == env_dir.to_string_lossy()
+                && record.manifest_checksum.as_deref() == manifest_checksum
             {
-                break Some(claimed);
+                env_manager
+                    .mark_coordinated_environment_outdated(&record)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
+        }
 
-            let Some(record) = env_manager
-                .get_coordinated_environment(&coordinated.env_key)
-                .await
-                .map_err(|e| e.to_string())?
-            else {
-                break None;
-            };
-
-            if record.status == PackEnvironmentStatus::Pending && record.claimed_by_worker.is_some()
-            {
-                // A concurrent installer owns the lease. Tests must wait for its
-                // terminal state instead of running against a partial environment.
-                sleep(Duration::from_millis(INSTALL_CLAIM_WAIT_MS)).await;
-                continue;
-            }
-
-            break None;
+        let Some(claimed) = env_manager
+            .claim_coordinated_environment(
+                &coordinated.env_key,
+                worker.id,
+                INSTALL_CLAIM_LEASE_SECONDS,
+                env_dir,
+                manifest_checksum,
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(CoordinateSetupOutcome::Deferred);
         };
 
-        let Some(claimed) = claimed else {
-            continue;
-        };
-
-        let renewer = spawn_claim_renewer(
-            env_manager.clone(),
-            claimed.env_key.clone(),
-            worker.id,
-            target_label.clone(),
-        );
+        let renewer =
+            spawn_claim_renewer(env_manager.clone(), claimed.clone(), target_label.clone());
 
         let install_result = process_runtime
             .setup_pack_environment_for_pack(pack_dir, env_dir, pack_ref, reservation.clone())
@@ -1072,25 +1085,28 @@ async fn coordinate_environment_setup(
 
         match install_result {
             Ok(()) => {
-                env_manager
-                    .mark_coordinated_environment_ready(
-                        &claimed.env_key,
-                        worker.id,
-                        manifest_checksum,
-                    )
+                let published = env_manager
+                    .mark_coordinated_environment_ready(&claimed)
                     .await
                     .map_err(|e| e.to_string())?;
-                return Ok(CoordinateSetupOutcome::Installed);
+                return Ok(if published {
+                    CoordinateSetupOutcome::Installed
+                } else {
+                    CoordinateSetupOutcome::Deferred
+                });
             }
             Err(error_message) => {
-                env_manager
-                    .mark_coordinated_environment_failed(
-                        &claimed.env_key,
-                        worker.id,
-                        &error_message,
-                    )
+                match env_manager
+                    .mark_coordinated_environment_failed(&claimed, &error_message)
                     .await
-                    .map_err(|mark_err| mark_err.to_string())?;
+                {
+                    Ok(true) => {}
+                    Ok(false) => return Err(error_message),
+                    Err(error) => {
+                        warn!(%error, "Could not record coordinated environment failure");
+                        return Err(error_message);
+                    }
+                }
 
                 if attempt + 1 == INSTALL_CLAIM_ATTEMPTS {
                     return Err(format!(
@@ -1102,7 +1118,7 @@ async fn coordinate_environment_setup(
         }
     }
 
-    Ok(CoordinateSetupOutcome::Skipped)
+    Ok(CoordinateSetupOutcome::Deferred)
 }
 
 fn mark_coordinated_cache_owner(env_dir: &Path, pack_ref: &str) -> Result<(), String> {
@@ -1125,6 +1141,7 @@ fn target_is_ready(
     env_dir: &Path,
 ) -> bool {
     record.status == PackEnvironmentStatus::Ready
+        && record.env_path == env_dir.to_string_lossy()
         && record.manifest_checksum.as_deref() == manifest_checksum
         && !target_needs_reinstall(process_runtime, pack_dir, env_dir)
 }
@@ -1135,7 +1152,11 @@ fn target_needs_reinstall(
     env_dir: &Path,
 ) -> bool {
     let config = process_runtime.config();
-    if config.environment.is_none() {
+    if config
+        .environment
+        .as_ref()
+        .is_none_or(|environment| environment.env_type == "none")
+    {
         return false;
     }
 
@@ -1152,7 +1173,7 @@ fn target_needs_reinstall(
                 interpreter_template,
                 &vars,
             );
-            if !std::path::Path::new(&resolved).exists() {
+            if !std::path::Path::new(&resolved).is_file() {
                 return true;
             }
         }
@@ -1207,8 +1228,7 @@ fn jitter_delay_ms() -> u64 {
 
 fn spawn_claim_renewer(
     env_manager: PackEnvironmentManager,
-    env_key: String,
-    worker_id: i64,
+    claim: attune_common::pack_environment::CoordinatedPackEnvironment,
     target_label: String,
 ) -> oneshot::Sender<()> {
     let (tx, mut rx) = oneshot::channel();
@@ -1221,7 +1241,7 @@ fn spawn_claim_renewer(
             tokio::select! {
                 _ = interval.tick() => {
                     match env_manager
-                        .renew_coordinated_environment_claim(&env_key, worker_id, INSTALL_CLAIM_LEASE_SECONDS)
+                        .renew_coordinated_environment_claim(&claim, INSTALL_CLAIM_LEASE_SECONDS)
                         .await
                     {
                         Ok(true) => {}
@@ -1548,7 +1568,7 @@ mod tests {
         };
         assert!(matches!(
             coordinate().await.unwrap(),
-            CoordinateSetupOutcome::Skipped
+            CoordinateSetupOutcome::Deferred
         ));
         drop(writer);
         assert!(coordinate().await.err().unwrap().contains("closed pool"));

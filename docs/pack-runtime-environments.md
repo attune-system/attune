@@ -148,7 +148,9 @@ Legacy installers and workers use the same exclusive filesystem reservation
 for each mutable destination under `runtime_envs_dir/.legacy-setup/`. An action
 using that destination acquires a shared reservation from final interpreter
 selection through launch and execution. A setup that still owns the destination
-causes other users to defer or report that the environment is busy.
+causes background setup to defer. A legacy action waits for an active writer
+within its execution deadline and cancellation token. Python pack tests wait
+for confirmed readiness before selecting an interpreter.
 
 Pack removal leaves this reservation in place until cleanup finishes. In-place
 setup also records a pending marker that survives a process crash. The owner

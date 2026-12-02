@@ -155,7 +155,13 @@ async fn coordinated_environment_claims_single_owner_and_retrys_after_failure() 
         .expect("Failed to create coordinated environment");
 
     let first_claim = manager
-        .claim_coordinated_environment(&target.env_key, worker_a.id, 300)
+        .claim_coordinated_environment(
+            &target.env_key,
+            worker_a.id,
+            300,
+            &env_path,
+            Some("checksum-a"),
+        )
         .await
         .expect("First claim query failed");
     assert_eq!(
@@ -164,7 +170,13 @@ async fn coordinated_environment_claims_single_owner_and_retrys_after_failure() 
     );
 
     let second_claim = manager
-        .claim_coordinated_environment(&target.env_key, worker_b.id, 300)
+        .claim_coordinated_environment(
+            &target.env_key,
+            worker_b.id,
+            300,
+            &env_path,
+            Some("checksum-a"),
+        )
         .await
         .expect("Second claim query failed");
     assert!(
@@ -173,12 +185,18 @@ async fn coordinated_environment_claims_single_owner_and_retrys_after_failure() 
     );
 
     assert!(manager
-        .mark_coordinated_environment_failed(&target.env_key, worker_a.id, "install failed")
+        .mark_coordinated_environment_failed(&first_claim.unwrap(), "install failed")
         .await
         .expect("Failed to mark coordinated environment as failed"));
 
     let retried_claim = manager
-        .claim_coordinated_environment(&target.env_key, worker_b.id, 300)
+        .claim_coordinated_environment(
+            &target.env_key,
+            worker_b.id,
+            300,
+            &env_path,
+            Some("checksum-a"),
+        )
         .await
         .expect("Retry claim query failed")
         .expect("second worker should be able to claim after failure");
@@ -206,14 +224,20 @@ async fn coordinated_environment_becomes_outdated_when_manifest_checksum_changes
         .await
         .expect("Failed to create coordinated environment");
 
-    manager
-        .claim_coordinated_environment(&target.env_key, worker_a.id, 300)
+    let claim = manager
+        .claim_coordinated_environment(
+            &target.env_key,
+            worker_a.id,
+            300,
+            &env_path,
+            Some("checksum-a"),
+        )
         .await
         .expect("Claim query failed")
         .expect("worker should claim target");
 
     assert!(manager
-        .mark_coordinated_environment_ready(&target.env_key, worker_a.id, Some("checksum-a"))
+        .mark_coordinated_environment_ready(&claim)
         .await
         .expect("Failed to mark coordinated environment ready"));
 
@@ -249,6 +273,91 @@ async fn coordinated_environment_becomes_outdated_when_manifest_checksum_changes
         .expect("Failed to load runtime version")
         .expect("runtime version should exist");
     assert_eq!(stored_version.version, "3.12.0");
+}
+
+#[tokio::test]
+async fn coordinated_finish_is_fenced_to_the_claimed_destination_and_attempt() {
+    let (pool, temp, pack, runtime, _, worker, _) = setup_runtime_fixture().await;
+    let original_root = temp.path().join("one");
+    let replacement_root = temp.path().join("two");
+    let original = PackEnvironmentManager::with_base_path(pool.clone(), original_root.clone());
+    let replacement =
+        PackEnvironmentManager::with_base_path(pool.clone(), replacement_root.clone());
+    let original_path = original_root.join(&pack.r#ref).join("python");
+    let replacement_path = replacement_root.join(&pack.r#ref).join("python");
+    let input = |path| UpsertCoordinatedEnvironmentInput {
+        pack_id: pack.id,
+        pack_ref: &pack.r#ref,
+        runtime_id: runtime.id,
+        runtime_ref: &runtime.r#ref,
+        runtime_version: None,
+        env_path: path,
+        manifest_checksum: None,
+    };
+    let record = original
+        .upsert_coordinated_environment(input(&original_path))
+        .await
+        .unwrap();
+    let old = original
+        .claim_coordinated_environment(&record.env_key, worker.id, 300, &original_path, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let live = replacement
+        .upsert_coordinated_environment(input(&replacement_path))
+        .await
+        .unwrap();
+    assert_eq!(live.env_path, original_path.to_string_lossy());
+    assert!(replacement
+        .claim_coordinated_environment(&live.env_key, worker.id, 300, &replacement_path, None)
+        .await
+        .unwrap()
+        .is_none());
+
+    sqlx::query(
+        "UPDATE pack_environment SET claim_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(old.id)
+    .execute(&*pool)
+    .await
+    .unwrap();
+    let record = replacement
+        .upsert_coordinated_environment(input(&replacement_path))
+        .await
+        .unwrap();
+    let new = replacement
+        .claim_coordinated_environment(&record.env_key, worker.id, 300, &replacement_path, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!original
+        .mark_coordinated_environment_ready(&old)
+        .await
+        .unwrap());
+    assert!(!original
+        .mark_coordinated_environment_failed(&old, "stale result")
+        .await
+        .unwrap());
+    assert!(replacement
+        .mark_coordinated_environment_ready(&new)
+        .await
+        .unwrap());
+    let record = replacement
+        .get_coordinated_environment(&new.env_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, PackEnvironmentStatus::Ready);
+    assert_eq!(record.env_path, replacement_path.to_string_lossy());
+    assert!(replacement
+        .coordinated_environment_ready_for(pack.id, runtime.id, &replacement_path, None)
+        .await
+        .unwrap());
+    assert!(!original
+        .coordinated_environment_ready_for(pack.id, runtime.id, &original_path, None)
+        .await
+        .unwrap());
 }
 
 #[cfg(unix)]
@@ -294,8 +403,8 @@ done
         })
         .await
         .unwrap();
-    previous
-        .claim_coordinated_environment(&old.env_key, worker.id, 300)
+    let old_claim = previous
+        .claim_coordinated_environment(&old.env_key, worker.id, 300, &old_path, None)
         .await
         .unwrap()
         .unwrap();
@@ -331,7 +440,7 @@ done
         .to_string()
         .contains("An installer still owns"));
     assert!(previous
-        .mark_coordinated_environment_ready(&old.env_key, worker.id, None)
+        .mark_coordinated_environment_ready(&old_claim)
         .await
         .unwrap());
     let new_path = new_root.join(&pack.r#ref).join("python");
@@ -434,7 +543,7 @@ async fn legacy_install_returns_the_original_error_if_status_storage_fails() {
             "installers": [{
                 "name": "fixture-failure",
                 "command": "sh",
-                "args": ["-c", "exit 17"]
+                "args": ["-c", r#"mkdir -p "$1/bin" && cp /bin/sh "$1/bin/python"; exit 17"#, "fixture", "{env_path}"]
             }]
         }))
         .execute(&*pool)
@@ -444,7 +553,9 @@ async fn legacy_install_returns_the_original_error_if_status_storage_fails() {
         .execute(&*pool)
         .await
         .unwrap();
-    let manager = PackEnvironmentManager::with_base_path(pool.clone(), temp.path().join("envs"));
+    let runtime_root = temp.path().join("envs");
+    let destination = runtime_root.join(&pack.r#ref).join("python");
+    let manager = PackEnvironmentManager::with_base_path(pool.clone(), runtime_root.clone());
     let error = manager
         .ensure_environment(
             pack.id,
@@ -456,6 +567,16 @@ async fn legacy_install_returns_the_original_error_if_status_storage_fails() {
         .await
         .unwrap_err()
         .to_string();
+    assert!(
+        !destination.exists(),
+        "incomplete interpreter must be removed"
+    );
+    assert!(attune_common::runtime_paths::try_read_runtime_environment(
+        &runtime_root,
+        &destination
+    )
+    .unwrap()
+    .is_some());
     assert!(
         error.contains("fixture-failure") && error.contains("17"),
         "{error}"

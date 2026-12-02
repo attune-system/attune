@@ -82,6 +82,14 @@ pub fn validate_environment_path(root: &Path, destination: &Path) -> Result<()> 
 }
 
 fn absolute_paths(root: &Path, destination: &Path) -> Result<(PathBuf, PathBuf)> {
+    if destination
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        return Err(Error::validation(
+            "Runtime environment path contains a parent component",
+        ));
+    }
     Ok((
         std::path::absolute(root).map_err(io_error)?,
         std::path::absolute(destination).map_err(io_error)?,
@@ -451,7 +459,9 @@ fn try_environment_lock(
         Ok(()) => {
             let lock = RuntimeEnvironmentLock(lock);
             if confined_environment_path_exists(root, &state.join("pending"))? {
-                return Ok(None);
+                return Err(Error::InvalidState(
+                    "Runtime environment requires confirmed setup cleanup".into(),
+                ));
             }
             Ok(Some(lock))
         }
@@ -540,12 +550,14 @@ mod tests {
             .is_none());
         writer.mark_pending().unwrap();
         drop(writer);
-        assert!(try_write_runtime_environment(root.path(), &path)
-            .unwrap()
-            .is_none());
-        assert!(try_read_runtime_environment(root.path(), &path)
-            .unwrap()
-            .is_none());
+        assert!(matches!(
+            try_write_runtime_environment(root.path(), &path),
+            Err(Error::InvalidState(_))
+        ));
+        assert!(matches!(
+            try_read_runtime_environment(root.path(), &path),
+            Err(Error::InvalidState(_))
+        ));
         assert!(
             try_write_runtime_environment(root.path(), &root.path().join("example/node"))
                 .unwrap()

@@ -2674,22 +2674,23 @@ async fn handle_pack_test(
         return Ok(());
     }
 
-    let python_interpreter = if test_config
+    let (python_interpreter, _python_runtime_reader) = if test_config
         .runners
         .values()
         .any(|runner| matches!(runner.r#type.as_str(), "unittest" | "pytest"))
     {
-        Some(if payload.candidate_path.is_some() {
-            env_setup::prepare_python_candidate_test_runtime(
+        if payload.candidate_path.is_some() {
+            let path = env_setup::prepare_python_candidate_test_runtime(
                 db_pool,
                 &pack_dir,
                 runtime_envs_dir,
                 payload.pack_install_id,
                 child_environment,
             )
-            .await?
+            .await?;
+            (Some(path), None)
         } else {
-            env_setup::prepare_python_test_runtime(
+            let (path, reader) = env_setup::prepare_python_test_runtime(
                 db_pool,
                 worker_id,
                 &payload.pack_ref,
@@ -2697,10 +2698,11 @@ async fn handle_pack_test(
                 runtime_envs_dir,
                 child_environment,
             )
-            .await?
-        })
+            .await?;
+            (Some(path), reader)
+        }
     } else {
-        None
+        (None, None)
     };
 
     let mut executor = TestExecutor::new(PathBuf::from(packs_base_dir))
