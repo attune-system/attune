@@ -123,9 +123,11 @@ fi
 [ -n "$AGENT_SHA256" ] || fail "Set ATTUNE_AGENT_SHA256 to a trusted digest or mount the agent binary at $AGENT_BIN."
 AGENT_BIN="$AGENT_DIR/attune-agent-sha256-$AGENT_SHA256"
 if [ -f "$AGENT_BIN" ] && [ -x "$AGENT_BIN" ]; then
-    matches_agent_digest "$AGENT_BIN" || fail "Cached agent binary does not match ATTUNE_AGENT_SHA256."
-    echo "[attune] Verified cached agent binary."
-    exec "$AGENT_BIN" "$@"
+    if matches_agent_digest "$AGENT_BIN"; then
+        echo "[attune] Verified cached agent binary."
+        exec "$AGENT_BIN" "$@"
+    fi
+    echo "[attune] Cached agent binary does not match ATTUNE_AGENT_SHA256. Downloading a verified replacement." >&2
 fi
 
 case "${ATTUNE_AGENT_ARCH:-$(uname -m)}" in

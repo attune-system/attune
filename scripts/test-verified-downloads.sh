@@ -107,9 +107,14 @@ reject_agent 'Set ATTUNE_AGENT_SHA256' '' "$tools_dir"
 [[ ! -e "$REQUEST_LOG" ]]
 
 printf '# changed\n' >> "$downloaded_agent"
-reject_agent 'Cached agent binary does not match' "$pin" "$tools_dir"
-[[ ! -e "$REQUEST_LOG" ]]
-rm -- "$downloaded_agent"
+FIXTURE="$downloaded_agent" reject_agent 'Downloaded agent binary does not match' "$pin" "$tools_dir"
+grep -Fxq '# changed' "$downloaded_agent"
+[[ -e "$REQUEST_LOG" ]]
+rm -- "$REQUEST_LOG"
+run_agent "$pin" "$tools_dir" '--repaired-cache'
+[[ $(< "$AGENT_EXEC_LOG") == --repaired-cache && -e "$REQUEST_LOG" ]]
+cmp "$FIXTURE" "$downloaded_agent"
+rm -- "$downloaded_agent" "$REQUEST_LOG" "$AGENT_EXEC_LOG"
 
 TEST_AGENT_URL=https://api.example/agent run_agent "$pin" "$wget_dir" '--wget'
 [[ $(< "$AGENT_EXEC_LOG") == --wget ]]
