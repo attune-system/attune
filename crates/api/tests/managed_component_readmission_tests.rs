@@ -22,6 +22,153 @@ use axum::http::StatusCode;
 use helpers::{Result, TestContext};
 use serde_json::json;
 
+#[tokio::test]
+async fn managed_queue_readmission_uses_human_editor_and_current_pack_approvals() -> Result<()> {
+    use attune_common::{
+        repositories::identity::IdentityRepository, runtime_authority::AdmittedGrant,
+    };
+
+    let ctx = TestContext::new().await?.with_auth().await?;
+    let editor = ctx.user.as_ref().ok_or("missing editor")?.id;
+    let pack = helpers::create_test_pack(&ctx.pool, "queue_admission").await?;
+    let source = ctx.test_packs_dir.join("queue-admission-release");
+    for directory in ["actions", "queues", "permission_sets", "runtimes"] {
+        std::fs::create_dir_all(source.join(directory))?;
+    }
+    for (file, body) in [
+        ("pack.yaml", "ref: queue_admission\nversion: '1.0.0'\nconf_schema: {}\nconfig: {}\n"),
+        ("runtimes/native.yaml", "ref: queue_admission.native\nname: Queue native fixture\nexecution_config: {}\n"),
+        ("actions/dispatch.yaml", "ref: queue_admission.dispatch\nrunner_type: queue_admission.native\nentry_point: dispatch.sh\n"),
+        ("actions/dispatch.sh", "#!/bin/sh\nexit 0\n"),
+        ("queues/inbox.yaml", "ref: queue_admission.inbox\nlabel: Inbox\ndispatch_action: queue_admission.dispatch\npermission_set_refs: []\n"),
+        ("permission_sets/local.yaml", "ref: queue_admission.local\nscope: pack\ngrants:\n  - resource: keys\n    actions: [read]\n"),
+        ("permission_sets/external.yaml", "ref: queue_admission.external\nscope: external\ngrants:\n  - resource: events\n    actions: [read]\n"),
+    ] {
+        std::fs::write(source.join(file), body)?;
+    }
+    managed_readmission_fixture::deploy(&ctx, &pack, &source, editor).await?;
+
+    let issuer_login = "queue_approval_issuer";
+    ctx.create_test_user(issuer_login).await?;
+    let issuer = IdentityRepository::find_by_login(&ctx.pool, issuer_login)
+        .await?
+        .ok_or("missing approval issuer")?;
+    let external_grants = json!([{"resource":"events", "actions":["read"]}]);
+    let queue_ref = "queue_admission.inbox";
+    let editor_rights = PermissionSetRepository::create(&ctx.pool, CreatePermissionSetInput {
+        r#ref: "test.queue_editor".into(), pack: None, pack_ref: None, label: None, description: None,
+        grants: json!([{"resource":"queues", "actions":["update"], "constraints":{"refs":[queue_ref]}}]),
+    }).await?;
+    let issuer_rights = PermissionSetRepository::create(
+        &ctx.pool,
+        CreatePermissionSetInput {
+            r#ref: "test.queue_approval_issuer".into(),
+            pack: None,
+            pack_ref: None,
+            label: None,
+            description: None,
+            grants: external_grants.clone(),
+        },
+    )
+    .await?;
+    for (identity, permset) in [
+        (editor, editor_rights.id),
+        (issuer.id, editor_rights.id),
+        (issuer.id, issuer_rights.id),
+    ] {
+        PermissionAssignmentRepository::create(
+            &ctx.pool,
+            CreatePermissionAssignmentInput { identity, permset },
+        )
+        .await?;
+        attune_api::authz::AuthorizationService::invalidate_identity_authz_cache(identity).await;
+    }
+    let delegated =
+        helpers::delegated_source::token(&ctx, issuer.id, &[editor_rights.r#ref]).await?;
+    let path = format!("/api/v1/queues/{queue_ref}");
+    ctx.put(&path, json!({"label":"Edited inbox"}), Some(&delegated))
+        .await?
+        .assert_status(StatusCode::OK);
+    ctx.put(
+        &path,
+        json!({"permission_set_refs":["queue_admission.local"]}),
+        ctx.token(),
+    )
+    .await?
+    .assert_status(StatusCode::OK);
+    let select_external =
+        json!({"permission_set_refs":["queue_admission.local", "queue_admission.external"]});
+    let denied = ctx
+        .put(&path, &select_external, Some(&delegated))
+        .await?
+        .assert_status(StatusCode::FORBIDDEN);
+    let body: serde_json::Value = denied.json().await?;
+    assert_eq!(
+        body["error"],
+        "Managed queue behavior edits require an access token"
+    );
+    ctx.put(&path, &select_external, ctx.token())
+        .await?
+        .assert_status(StatusCode::FORBIDDEN);
+    let mut tx = ctx.pool.begin().await?;
+    let (_, count) = RuntimeAuthorityRepository::list_approvals(&mut tx, pack.id, 10, 0).await?;
+    assert_eq!(count, 0);
+    let approval = RuntimeAuthorityRepository::issue_approval(
+        &mut tx,
+        pack.id,
+        issuer.id,
+        serde_json::from_value(external_grants)?,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+
+    ctx.put(&path, &select_external, ctx.token())
+        .await?
+        .assert_status(StatusCode::OK);
+    let mut tx = ctx.pool.begin().await?;
+    let current = RuntimeAuthorityRepository::current_policy(&mut tx, pack.id)
+        .await?
+        .ok_or("missing queue policy")?;
+    let invocation = current.policy.invocations.iter()
+        .find(|entry| matches!(&entry.binding, InvocationBinding::Queue { queue_ref: reference, .. } if reference == queue_ref))
+        .ok_or("missing queue invocation")?;
+    assert!(
+        matches!(invocation.permission_sets["queue_admission.local"].grants.as_slice(), [AdmittedGrant::PackOwned { pack_id, .. }] if *pack_id == pack.id)
+    );
+    assert!(
+        matches!(invocation.permission_sets["queue_admission.external"].grants.as_slice(), [AdmittedGrant::External { approval_id, .. }] if *approval_id == approval.id)
+    );
+    assert!(RuntimeAuthorityRepository::revoke_approval(&mut tx, approval.id).await?);
+    tx.commit().await?;
+
+    let before = WorkQueueRepository::find_by_ref(&ctx.pool, queue_ref)
+        .await?
+        .ok_or("missing queue")?;
+    ctx.put(
+        &path,
+        json!({"trace_tag_template":"queue-trace"}),
+        ctx.token(),
+    )
+    .await?
+    .assert_status(StatusCode::FORBIDDEN);
+    let mut tx = ctx.pool.begin().await?;
+    let queue = WorkQueueRepository::find_by_ref(&mut *tx, queue_ref)
+        .await?
+        .ok_or("missing queue after rejection")?;
+    assert_eq!(serde_json::to_value(queue)?, serde_json::to_value(before)?);
+    assert_eq!(
+        RuntimeAuthorityRepository::current_policy(&mut tx, pack.id)
+            .await?
+            .ok_or("missing retained queue policy")?
+            .id,
+        current.id
+    );
+    tx.rollback().await?;
+    ctx.cleanup().await?;
+    Ok(())
+}
+
 fn source_graph() -> serde_json::Value {
     json!({"version":"1.0", "tasks":[{"name":"run","action":"managed_api.leaf","permission_set_refs":[],"retry":{"count":2,"delay":0}}]})
 }

@@ -554,6 +554,9 @@ async fn probe_registered_runtime_command(
     version: &RuntimeVersion,
     child_environment: &ChildProcessEnvironment,
 ) -> Option<String> {
+    if !attune_common::runtime_detection::admit_legacy_version_probe(version, child_environment) {
+        return None;
+    }
     let commands = version
         .distributions
         .get("verification")

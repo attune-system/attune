@@ -2,11 +2,12 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
+use sqlx::Acquire;
 use std::sync::Arc;
 use tracing::{info, warn};
 use validator::Validate;
@@ -23,12 +24,15 @@ use attune_common::repositories::{
     action::ActionRepository,
     pack::PackRepository,
     rule::{
-        CreateRuleInput, RuleRepository, RuleSearchFilters, RuleSensorPlacementInput,
-        UpdateRuleInput,
+        CreateRuleInput, RuleRepository, RuleSearchFilters, RuleSearchResult,
+        RuleSensorPlacementInput, UpdateRuleInput,
     },
+    schema_type::SchemaTypeRepository,
     sensor_admission::{
         SensorAdmissionFailure, SensorAdmissionRepository, SensorAdmissionRequirement,
     },
+    sensor_schema::SensorSchemaRepository,
+    sensor_workload::SensorWorkloadRepository,
     trigger::{SensorRepository, TriggerRepository},
     Delete, FindByRef, Patch, Update,
 };
@@ -52,6 +56,26 @@ use crate::{
     },
 };
 use attune_common::repositories::event::VisibilityReadScope;
+use attune_common::sensor_schema::SensorGenerationBinding;
+
+pub(crate) const SENSOR_RULE_DELIVERY_EXHAUSTED: HeaderName =
+    HeaderName::from_static("x-attune-sensor-rule-delivery-exhausted");
+pub(crate) const SENSOR_RULE_DELIVERY_UNAVAILABLE: HeaderName =
+    HeaderName::from_static("x-attune-sensor-rule-delivery-unavailable");
+pub(crate) const ACCEPT_PARTIAL_SENSOR_RULES: HeaderName =
+    HeaderName::from_static("x-attune-accept-partial-sensor-rules");
+
+#[derive(Default)]
+struct SensorRuleOmissions {
+    exhausted: Vec<i64>,
+    unavailable: Vec<i64>,
+}
+
+fn accepts_partial_sensor_rules(headers: &HeaderMap) -> bool {
+    headers
+        .get(ACCEPT_PARTIAL_SENSOR_RULES)
+        .is_some_and(|value| value == "true")
+}
 
 fn format_sensor_trigger_scope(allowed_trigger_refs: &[String]) -> String {
     if allowed_trigger_refs.is_empty() {
@@ -167,14 +191,199 @@ async fn rule_read_visibility(
     )))
 }
 
+async fn list_sensor_rules(
+    state: &AppState,
+    user: &crate::auth::middleware::AuthenticatedUser,
+    mut filters: RuleSearchFilters,
+    accept_partial: bool,
+) -> ApiResult<(RuleSearchResult, SensorRuleOmissions)> {
+    let trigger_ref = filters.trigger_ref.as_deref().ok_or_else(|| {
+        ApiError::Forbidden("Sensor rule listing requires a trigger reference".into())
+    })?;
+    let fence = user
+        .sensor_workload_fence()
+        .map_err(|_| ApiError::Forbidden("Sensor workload fence is unavailable".into()))?;
+    let sensor_ref = user
+        .claims
+        .sensor_ref()
+        .map_err(|_| ApiError::Forbidden("Sensor scope is unavailable".into()))?;
+
+    let mut tx = state.db.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    SensorAdmissionRepository::lock_workload_checks(&mut tx).await?;
+    let sensor = SensorRepository::find_by_ref(&mut *tx, sensor_ref)
+        .await?
+        .filter(|sensor| sensor.enabled && sensor.retired_at.is_none())
+        .ok_or_else(|| ApiError::Forbidden("Sensor owner is unavailable".into()))?;
+    if !SensorWorkloadRepository::lock_current_fence(&mut tx, sensor.id, fence).await? {
+        return Err(ApiError::Forbidden(
+            "Sensor workload assignment is stale or expired".into(),
+        ));
+    }
+    let (generation_id, binding, _) =
+        SensorSchemaRepository::find(&mut *tx, fence.workload_id, fence.generation)
+            .await?
+            .filter(|(_, binding, _)| binding.executable.sensor.id == sensor.id)
+            .ok_or_else(|| {
+                ApiError::Forbidden("Sensor generation binding is unavailable".into())
+            })?;
+    let trigger_id = admitted_rule_trigger(&binding, trigger_ref)
+        .ok_or_else(|| ApiError::Forbidden("Trigger is outside the sensor generation".into()))?;
+    TriggerRepository::find_by_id_for_share(&mut tx, trigger_id)
+        .await?
+        .filter(|trigger| {
+            trigger.r#ref == trigger_ref
+                && trigger.sensor == Some(sensor.id)
+                && trigger.retired_at.is_none()
+        })
+        .ok_or_else(|| ApiError::Forbidden("Sensor generation trigger is unavailable".into()))?;
+
+    // Count and paginate only rules with both parts of the admitted trigger identity.
+    filters.trigger = Some(trigger_id);
+    let mut result = RuleRepository::list_search_on(&mut tx, &filters).await?;
+    let mut delivered = Vec::with_capacity(result.rows.len());
+    let mut omissions = SensorRuleOmissions::default();
+    for mut rule in result.rows {
+        let mut delivery = tx.begin().await?;
+        rule.trigger_params = match SensorSchemaRepository::capture_listed_rule_delivery(
+            &mut delivery,
+            generation_id,
+            &binding,
+            &rule,
+            state.config.security.encryption_key.as_deref(),
+        )
+        .await
+        .map_err(ApiError::from)
+        {
+            Ok(Some(params)) => {
+                delivery.commit().await?;
+                params
+            }
+            Ok(None) => {
+                delivery.rollback().await?;
+                omissions.exhausted.push(rule.id);
+                continue;
+            }
+            Err(ApiError::BadRequest(_) | ApiError::Forbidden(_)) => {
+                delivery.rollback().await?;
+                warn!(
+                    rule = rule.id,
+                    generation = generation_id,
+                    "Omitting an unavailable sensor rule delivery from its page"
+                );
+                omissions.unavailable.push(rule.id);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        rule.action_params = serde_json::json!({});
+        rule.sensor_worker_selector = serde_json::json!({});
+        rule.sensor_worker_tolerations = serde_json::json!([]);
+        rule.sensor_worker_affinity = serde_json::json!({});
+        rule.trace_tag_template = None;
+        rule.permission_set_refs = None;
+        delivered.push(rule);
+    }
+    // The original count and page bounds remain the scan cursor even if some
+    // candidates could not be delivered to this generation.
+    SensorWorkloadRepository::recheck_locked_fence(&mut tx, sensor.id, fence).await?;
+    result.rows =
+        if accept_partial || (omissions.exhausted.is_empty() && omissions.unavailable.is_empty()) {
+            tx.commit().await?;
+            delivered
+        } else {
+            // The caller will reject this page, so discard its delivery records and values.
+            tx.rollback().await?;
+            Vec::new()
+        };
+    Ok((result, omissions))
+}
+
+fn rule_list_response(
+    result: RuleSearchResult,
+    pagination: &PaginationParams,
+    omissions: SensorRuleOmissions,
+    accept_partial: bool,
+) -> (StatusCode, HeaderMap, Json<PaginatedResponse<RuleSummary>>) {
+    let mut headers = HeaderMap::new();
+    for (header, ids) in [
+        (SENSOR_RULE_DELIVERY_EXHAUSTED, omissions.exhausted),
+        (SENSOR_RULE_DELIVERY_UNAVAILABLE, omissions.unavailable),
+    ] {
+        if !ids.is_empty() {
+            let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>();
+            headers.insert(
+                header,
+                HeaderValue::from_str(&ids.join(","))
+                    .expect("decimal rule IDs form a valid header"),
+            );
+        }
+    }
+    let status = if headers.is_empty() || accept_partial {
+        StatusCode::OK
+    } else {
+        StatusCode::CONFLICT
+    };
+    if !headers.is_empty() {
+        headers.insert(
+            axum::http::header::VARY,
+            HeaderValue::from_static("x-attune-accept-partial-sensor-rules"),
+        );
+    }
+    let rules = result.rows.into_iter().map(RuleSummary::from).collect();
+    (
+        status,
+        headers,
+        Json(PaginatedResponse::new(rules, pagination, result.total)),
+    )
+}
+
+fn admitted_rule_trigger(binding: &SensorGenerationBinding, trigger_ref: &str) -> Option<i64> {
+    binding.triggers.get(trigger_ref)?.event.trigger_id
+}
+
+async fn sensor_rule_trigger_params(
+    state: &AppState,
+    connection: &mut sqlx::PgConnection,
+    generation_id: i64,
+    binding: &SensorGenerationBinding,
+    rule: &attune_common::models::Rule,
+) -> ApiResult<serde_json::Value> {
+    if rule.trigger.is_none() || admitted_rule_trigger(binding, &rule.trigger_ref) != rule.trigger {
+        return Err(ApiError::Forbidden(
+            "Sensor rule delivery owner mismatch".into(),
+        ));
+    }
+    if !rule.enabled {
+        return Ok(serde_json::json!({}));
+    }
+    Ok(SensorSchemaRepository::capture_rule_delivery(
+        connection,
+        generation_id,
+        binding,
+        rule,
+        state.config.security.encryption_key.as_deref(),
+    )
+    .await?)
+}
+
 /// List all rules with pagination
 #[utoipa::path(
     get,
     path = "/api/v1/rules",
     tag = "rules",
-    params(RuleListParams),
+    params(
+        RuleListParams,
+        ("X-Attune-Accept-Partial-Sensor-Rules" = Option<bool>, Header,
+            description = "Accept a sensor page with explicit unavailable rule IDs")
+    ),
     responses(
-        (status = 200, description = "List of rules", body = PaginatedResponse<RuleSummary>),
+        (status = 200, description = "List of rules", body = PaginatedResponse<RuleSummary>,
+            headers(("X-Attune-Sensor-Rule-Delivery-Exhausted" = String,
+                description = "Comma-separated rule IDs omitted because the sensor generation reached its delivery cap"),
+                ("X-Attune-Sensor-Rule-Delivery-Unavailable" = String,
+                    description = "Comma-separated rule IDs whose configuration was unavailable"))),
+        (status = 409, description = "Rule delivery is incomplete and the sensor did not accept a partial page"),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -182,6 +391,7 @@ pub async fn list_rules(
     State(state): State<Arc<AppState>>,
     RequireAuth(user): RequireAuth,
     Query(query): Query<RuleListParams>,
+    request_headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
     ensure_sensor_trigger_scope_for_rule_listing(&user, query.trigger_ref.as_deref())?;
     let visibility = rule_read_visibility(&state, &user).await?;
@@ -206,14 +416,21 @@ pub async fn list_rules(
         offset,
     };
 
-    let result = RuleRepository::list_search(&state.db, &filters).await?;
-
-    let paginated_rules: Vec<RuleSummary> =
-        result.rows.into_iter().map(RuleSummary::from).collect();
-
-    let response = PaginatedResponse::new(paginated_rules, &pagination, result.total);
-
-    Ok((StatusCode::OK, Json(response)))
+    let accept_partial = accepts_partial_sensor_rules(&request_headers);
+    let (result, omissions) = if user.claims.token_type == TokenType::Sensor {
+        list_sensor_rules(&state, &user, filters, accept_partial).await?
+    } else {
+        (
+            RuleRepository::list_search(&state.db, &filters).await?,
+            SensorRuleOmissions::default(),
+        )
+    };
+    Ok(rule_list_response(
+        result,
+        &pagination,
+        omissions,
+        accept_partial,
+    ))
 }
 
 /// List enabled rules
@@ -373,10 +590,17 @@ pub async fn list_rules_by_action(
     tag = "rules",
     params(
         ("trigger_ref" = String, Path, description = "Trigger reference"),
-        PaginationParams
+        PaginationParams,
+        ("X-Attune-Accept-Partial-Sensor-Rules" = Option<bool>, Header,
+            description = "Accept a sensor page with explicit unavailable rule IDs")
     ),
     responses(
-        (status = 200, description = "List of rules using this trigger", body = PaginatedResponse<RuleSummary>),
+        (status = 200, description = "List of rules using this trigger", body = PaginatedResponse<RuleSummary>,
+            headers(("X-Attune-Sensor-Rule-Delivery-Exhausted" = String,
+                description = "Comma-separated rule IDs omitted because the sensor generation reached its delivery cap"),
+                ("X-Attune-Sensor-Rule-Delivery-Unavailable" = String,
+                    description = "Comma-separated rule IDs whose configuration was unavailable"))),
+        (status = 409, description = "Rule delivery is incomplete and the sensor did not accept a partial page"),
         (status = 404, description = "Trigger not found"),
         (status = 500, description = "Internal server error")
     )
@@ -386,37 +610,37 @@ pub async fn list_rules_by_trigger(
     RequireAuth(user): RequireAuth,
     Path(trigger_ref): Path<String>,
     Query(pagination): Query<PaginationParams>,
+    request_headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
     ensure_sensor_trigger_scope_for_rule_listing(&user, Some(trigger_ref.as_str()))?;
     let visibility = rule_read_visibility(&state, &user).await?;
 
-    // Verify trigger exists
-    let trigger = TriggerRepository::find_by_ref(&state.db, &trigger_ref)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Trigger '{}' not found", trigger_ref)))?;
-
-    let filters = RuleSearchFilters {
-        pack: None,
-        pack_ref: None,
-        action: None,
-        action_ref: None,
-        trigger: Some(trigger.id),
-        trigger_ref: None,
-        enabled: None,
-        query: None,
+    let mut filters = RuleSearchFilters {
         visibility,
         limit: pagination.limit(),
         offset: pagination.offset(),
+        ..Default::default()
     };
-
-    let result = RuleRepository::list_search(&state.db, &filters).await?;
-
-    let paginated_rules: Vec<RuleSummary> =
-        result.rows.into_iter().map(RuleSummary::from).collect();
-
-    let response = PaginatedResponse::new(paginated_rules, &pagination, result.total);
-
-    Ok((StatusCode::OK, Json(response)))
+    let accept_partial = accepts_partial_sensor_rules(&request_headers);
+    let (result, omissions) = if user.claims.token_type == TokenType::Sensor {
+        filters.trigger_ref = Some(trigger_ref);
+        list_sensor_rules(&state, &user, filters, accept_partial).await?
+    } else {
+        let trigger = TriggerRepository::find_by_ref(&state.db, &trigger_ref)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Trigger '{}' not found", trigger_ref)))?;
+        filters.trigger = Some(trigger.id);
+        (
+            RuleRepository::list_search(&state.db, &filters).await?,
+            SensorRuleOmissions::default(),
+        )
+    };
+    Ok(rule_list_response(
+        result,
+        &pagination,
+        omissions,
+        accept_partial,
+    ))
 }
 
 /// Get a single rule by reference
@@ -475,22 +699,13 @@ pub async fn get_rule(
             .ok_or_else(|| {
                 ApiError::Forbidden("Sensor generation binding is unavailable".into())
             })?;
-        if binding.executable.sensor.id != sensor.id
-            || !binding
-                .triggers
-                .get(&rule.trigger_ref)
-                .is_some_and(|trigger| trigger.event.trigger_id == rule.trigger)
-        {
+        if binding.executable.sensor.id != sensor.id {
             return Err(ApiError::Forbidden(
                 "Sensor rule delivery owner mismatch".into(),
             ));
         }
-        if rule.enabled {
-            rule.trigger_params = attune_common::repositories::sensor_schema::SensorSchemaRepository::capture_rule_delivery(
-                &mut tx, generation_id, &binding, &rule, state.config.security.encryption_key.as_deref()).await?;
-        } else {
-            rule.trigger_params = serde_json::json!({});
-        }
+        rule.trigger_params =
+            sensor_rule_trigger_params(&state, &mut tx, generation_id, &binding, &rule).await?;
         // Managed sensors consume trigger-instance settings, not the rule's
         // action inputs or conditions, which may contain unrelated credentials.
         rule.action_params = serde_json::json!({});
@@ -617,9 +832,10 @@ pub async fn create_rule(
     // Attribute future executions to the already authorized active owner.
     let owner_identity = Some(identity_id);
     let trace_tag_template = request.trace_tag_template.clone();
-    let authorized_component_ids = (pack.id, action.id, trigger.id);
+    let authorized_component_ids = (pack.id, action.id, action.pack, trigger.id);
     let mut tx = state.db.begin().await?;
     attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
+    PackRepository::acquire_mutation_lock(&mut tx, &action.pack_ref).await?;
     SensorAdmissionRepository::lock_mutations(&mut tx).await?;
     if RuleRepository::find_by_ref(&mut *tx, &request.r#ref)
         .await?
@@ -641,7 +857,7 @@ pub async fn create_rule(
         .ok_or_else(|| {
             ApiError::NotFound(format!("Trigger '{}' not found", request.trigger_ref))
         })?;
-    if (pack.id, action.id, trigger.id) != authorized_component_ids {
+    if (pack.id, action.id, action.pack, trigger.id) != authorized_component_ids {
         return Err(ApiError::Conflict(
             "A rule component changed while creation was being authorized".to_string(),
         ));
@@ -910,6 +1126,7 @@ pub async fn update_rule(
     let mut tx = state.db.begin().await?;
     attune_common::repositories::schema_type::SchemaTypeRepository::lock_reclamation(&mut tx)
         .await?;
+    PackRepository::acquire_mutation_lock(&mut tx, &action.pack_ref).await?;
     SensorAdmissionRepository::lock_mutations(&mut tx).await?;
     let existing_rule = RuleRepository::find_by_id_for_share(&mut tx, authorized_rule_id)
         .await?
@@ -957,6 +1174,7 @@ pub async fn update_rule(
         .unwrap_or(&existing_rule.action_ref);
     let action = ActionRepository::find_by_ref(&mut *tx, action_ref)
         .await?
+        .filter(|current| current.id == action.id && current.pack == action.pack)
         .ok_or_else(|| ApiError::NotFound(format!("Action '{}' not found", action_ref)))?;
     let trigger_ref = request
         .trigger_ref
@@ -1816,6 +2034,62 @@ mod tests {
     use super::*;
     use crate::auth::middleware::AuthenticatedUser;
     use attune_common::auth::jwt::Claims;
+
+    #[test]
+    fn sensor_rule_list_identifies_exhausted_rules_without_losing_pagination() {
+        let params = PaginationParams {
+            page: 1,
+            page_size: 2,
+        };
+        let mut accept_partial = HeaderMap::new();
+        accept_partial.insert(
+            ACCEPT_PARTIAL_SENSOR_RULES,
+            HeaderValue::from_static("true"),
+        );
+        let (status, headers, Json(response)) = rule_list_response(
+            RuleSearchResult {
+                rows: Vec::new(),
+                total: 3,
+            },
+            &params,
+            SensorRuleOmissions {
+                exhausted: vec![21, 22],
+                unavailable: vec![23],
+            },
+            accepts_partial_sensor_rules(&accept_partial),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[SENSOR_RULE_DELIVERY_EXHAUSTED], "21,22");
+        assert_eq!(headers[SENSOR_RULE_DELIVERY_UNAVAILABLE], "23");
+        assert!(response.items.is_empty());
+        assert!(response.pagination.has_next);
+        assert_eq!(response.pagination.total_items, Some(3));
+        let (status, headers, _) = rule_list_response(
+            RuleSearchResult {
+                rows: Vec::new(),
+                total: 0,
+            },
+            &params,
+            SensorRuleOmissions::default(),
+            false,
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key(SENSOR_RULE_DELIVERY_EXHAUSTED));
+        let (status, headers, _) = rule_list_response(
+            RuleSearchResult {
+                rows: Vec::new(),
+                total: 1,
+            },
+            &params,
+            SensorRuleOmissions {
+                exhausted: vec![21],
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(headers[SENSOR_RULE_DELIVERY_EXHAUSTED], "21");
+    }
 
     #[test]
     fn test_rule_routes_structure() {

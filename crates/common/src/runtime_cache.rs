@@ -217,7 +217,9 @@ fn validated_pack_runtime_paths(
         ))
     })?;
     let mut candidates = Vec::with_capacity(recorded_paths.len() + 1);
-    candidates.push((root.join(pack_ref), true));
+    if !matches!(pack_ref, "sha256" | "lifecycle-generations") {
+        candidates.push((root.join(pack_ref), true));
+    }
     candidates.extend(recorded_paths.iter().cloned().map(|path| (path, false)));
     let cache_root = root.join("sha256");
     if let Ok(entries) = fs::read_dir(&cache_root) {
@@ -260,6 +262,11 @@ fn validated_pack_runtime_paths(
         let relative = canonical_candidate
             .strip_prefix(&canonical_root)
             .expect("runtime environment containment checked above");
+        if relative.starts_with("lifecycle-generations") {
+            return Err(Error::validation(
+                "Pack runtime cleanup cannot remove lifecycle generations",
+            ));
+        }
         if !allow_direct_child && relative.components().count() < 2 {
             return Err(Error::validation(format!(
                 "Recorded runtime environment path {} is too broad to purge",
@@ -394,6 +401,31 @@ fn target_libc() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_pack_cleanup_preserves_shared_runtime_namespaces() {
+        let root = tempfile::tempdir().unwrap();
+        let generation = root.path().join("lifecycle-generations/generation");
+        let cache = root.path().join("sha256/cache");
+        fs::create_dir_all(&generation).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        assert_eq!(
+            purge_pack_runtime_environments(root.path(), "sha256", &[]).unwrap(),
+            0
+        );
+        assert_eq!(
+            purge_pack_runtime_environments(root.path(), "lifecycle-generations", &[]).unwrap(),
+            0
+        );
+        assert!(purge_pack_runtime_environments(
+            root.path(),
+            "pack",
+            std::slice::from_ref(&generation)
+        )
+        .is_err());
+        assert!(generation.is_dir());
+        assert!(cache.is_dir());
+    }
     use tempfile::TempDir;
 
     #[cfg(unix)]

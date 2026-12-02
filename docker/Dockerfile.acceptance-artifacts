@@ -108,7 +108,12 @@ RUN chmod +x /init-user.sh && \
 CMD ["/bin/sh", "/init-user.sh"]
 
 FROM ${NGINX_IMAGE} AS web
-COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+RUN rm /etc/nginx/conf.d/default.conf
+COPY docker/nginx.conf /etc/nginx/conf.d/attune.conf
 COPY docker/inject-env.sh /docker-entrypoint.d/40-inject-env.sh
 COPY --from=frontend /dist/ /usr/share/nginx/html/
-RUN chmod +x /docker-entrypoint.d/40-inject-env.sh && mkdir -p /usr/share/nginx/html/config
+RUN chmod +x /docker-entrypoint.d/40-inject-env.sh \
+    && sed -i '/^user[[:space:]]/d; s@^pid[[:space:]].*;@pid /tmp/nginx.pid;@' /etc/nginx/nginx.conf \
+    && mkdir -p /usr/share/nginx/html/config \
+    && chown -R nginx:nginx /var/cache/nginx /usr/share/nginx/html/config
+USER 101:101

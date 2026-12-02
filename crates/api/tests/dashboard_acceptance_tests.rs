@@ -148,6 +148,231 @@ async fn dashboard_local_event_iam_is_positive_owner_filtered_and_never_reuses_r
     Ok(())
 }
 
+#[tokio::test]
+async fn inquiry_and_worker_sources_apply_reference_grants_before_aggregation() -> Result<()> {
+    use attune_common::{
+        models::enums::{SensorProcessStatus, WorkerStatus, WorkerType},
+        repositories::{
+            runtime::{CreateRuntimeInput, CreateWorkerInput, RuntimeRepository, WorkerRepository},
+            sensor_process::{SensorProcessRepository, UpsertSensorProcessStartInput},
+            trigger::{CreateSensorInput, SensorRepository},
+        },
+    };
+    let ctx = TestContext::new().await?;
+    let created = Utc.with_ymd_and_hms(2026, 3, 10, 10, 30, 0).unwrap();
+    let mut inquiry_refs = Vec::new();
+    for _ in 0..4 {
+        let id: i64 = sqlx::query_scalar(
+            "WITH creator AS (INSERT INTO execution (action_ref) \
+             VALUES ('fixture.dashboard_inquiry') RETURNING id) \
+             INSERT INTO inquiry (created_by_execution, prompt, response_options, status, created) \
+             SELECT id, 'Dashboard fixture', $1, 'pending', $2 FROM creator RETURNING id",
+        )
+        .bind(Json(json!([{
+            "ref": "approve", "label": "Approve", "style": "positive", "response": {"approved": true}
+        }])))
+        .bind(created)
+        .fetch_one(&ctx.pool)
+        .await?;
+        inquiry_refs.push(format!("inquiry:{id}"));
+    }
+    let pack = create_test_pack(&ctx.pool, "dashboard_sensor_fixture").await?;
+    let runtime = RuntimeRepository::create(
+        &ctx.pool,
+        CreateRuntimeInput {
+            r#ref: format!("{}.native", pack.r#ref),
+            pack: Some(pack.id),
+            pack_ref: Some(pack.r#ref.clone()),
+            name: "native".into(),
+            description: None,
+            aliases: vec![],
+            distributions: json!({}),
+            installation: None,
+            execution_config: json!({}),
+            auto_detected: false,
+            detection_config: json!({}),
+        },
+    )
+    .await?;
+    let sensor = SensorRepository::create(
+        &ctx.pool,
+        CreateSensorInput {
+            r#ref: format!("{}.worker_sensor", pack.r#ref),
+            pack: Some(pack.id),
+            pack_ref: Some(pack.r#ref.clone()),
+            label: "Worker sensor".into(),
+            description: None,
+            entrypoint: "worker_sensor".into(),
+            runtime: runtime.id,
+            runtime_ref: runtime.r#ref,
+            runtime_version_constraint: None,
+            enabled: true,
+            param_schema: None,
+            config: None,
+            worker_selector: json!({}),
+            worker_tolerations: json!([]),
+            worker_affinity: json!({}),
+            log_retention_policy: None,
+            log_retention_limit: None,
+            artifact_retention_policy: None,
+            artifact_retention_limit: None,
+        },
+    )
+    .await?;
+    for name in ["visible-worker", "other-worker"] {
+        let worker = WorkerRepository::create(
+            &ctx.pool,
+            CreateWorkerInput {
+                name: name.to_string(),
+                worker_type: WorkerType::Local,
+                runtime: None,
+                host: None,
+                port: None,
+                status: Some(WorkerStatus::Active),
+                capabilities: None,
+                meta: None,
+            },
+        )
+        .await?;
+        SensorProcessRepository::upsert_starting_or_running(
+            &ctx.pool,
+            UpsertSensorProcessStartInput {
+                sensor: sensor.id,
+                sensor_ref: sensor.r#ref.clone(),
+                worker: worker.id,
+                worker_name: worker.name,
+                status: SensorProcessStatus::Running,
+                pid: None,
+                started_at: Some(created),
+                active_rule_count: 1,
+                log_artifact_ref: Some(format!("fixture.{name}_log")),
+                meta: None,
+                reset_failure_count: true,
+            },
+        )
+        .await?;
+    }
+    let token = register_user_with_grants(&ctx, "dashboard_scoped_sources", json!([
+        {"resource": "dashboards", "actions": ["read"]},
+        {"resource": "inquiries", "actions": ["read"], "constraints": {
+            "refs": [&inquiry_refs[0], &inquiry_refs[1]], "pack_refs": ["fixture"]
+        }},
+        {"resource": "inquiries", "actions": ["read"], "constraints": {
+            "refs": [&inquiry_refs[2], &inquiry_refs[3]], "pack_refs": ["elsewhere"]
+        }},
+        {"resource": "workers", "actions": ["read"], "constraints": {"refs": ["visible-worker"]}}
+    ])).await?;
+    let empty_token = register_user_with_grants(
+        &ctx,
+        "dashboard_empty_source_refs",
+        json!([
+            {"resource": "dashboards", "actions": ["read"]},
+            {"resource": "inquiries", "actions": ["read"], "constraints": {"refs": []}},
+            {"resource": "workers", "actions": ["read"], "constraints": {"refs": []}}
+        ]),
+    )
+    .await?;
+    let sources = [
+        ("backlog", "inquiry_backlog"),
+        ("sla", "inquiry_sla"),
+        ("health", "worker_health"),
+        ("status", "worker_status"),
+        ("sensor", "sensor_health"),
+    ];
+    let dashboard_ref = "fixture.scoped_sources";
+    create_dashboard(
+        &ctx,
+        dashboard_ref,
+        "Scoped Sources",
+        dashboard_acceptance_fixtures::dashboard_spec(
+            &sources,
+            &[
+                ("a", "backlog"),
+                ("b", "sla"),
+                ("c", "health"),
+                ("d", "status"),
+                ("e", "sensor"),
+            ],
+            Some(json!([{"id": "pack_ref", "type": "pack_ref"}])),
+        ),
+    )
+    .await?;
+    let path = format!("/api/v1/dashboards/{dashboard_ref}/data");
+    let request = json!({"include_meta": true, "time_range": {
+        "start": (created - Duration::minutes(30)).to_rfc3339(),
+        "end": (created + Duration::minutes(30)).to_rfc3339()
+    }});
+    let response = ctx.post(&path, request.clone(), Some(&token)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await?;
+    for (source_id, metric) in [("backlog", "pending_count"), ("sla", "total_inquiries")] {
+        let source = dashboard_acceptance_fixtures::source_by_id(&body, source_id);
+        assert_eq!(source["status"], "ok", "{source}");
+        assert_eq!(source["data"].as_array().unwrap().len(), 1);
+        assert_eq!(source["data"][0][metric], 2);
+    }
+    for source_id in ["health", "status", "sensor"] {
+        let source = dashboard_acceptance_fixtures::source_by_id(&body, source_id);
+        assert_eq!(source["status"], "ok", "{source}");
+        assert_eq!(source["data"].as_array().unwrap().len(), 1);
+        assert_eq!(source["data"][0]["worker_name"], "visible-worker");
+    }
+    let source = dashboard_acceptance_fixtures::source_by_id(&body, "sensor");
+    assert_eq!(
+        source["data"][0]["log_artifact_ref"],
+        "fixture.visible-worker_log"
+    );
+    assert_eq!(source["meta"]["cache_hit"], false);
+
+    let other = WorkerRepository::find_by_name(&ctx.pool, "other-worker")
+        .await?
+        .unwrap();
+    let other_token = register_user_with_grants(
+        &ctx,
+        "dashboard_worker_id",
+        json!([
+            {"resource": "dashboards", "actions": ["read"]},
+            {"resource": "workers", "actions": ["read"], "constraints": {"ids": [other.id]}}
+        ]),
+    )
+    .await?;
+    let other_body: Value = ctx
+        .post(&path, request.clone(), Some(&other_token))
+        .await?
+        .json()
+        .await?;
+    let source = dashboard_acceptance_fixtures::source_by_id(&other_body, "sensor");
+    assert_eq!(source["status"], "ok", "{source}");
+    assert_eq!(source["data"].as_array().unwrap().len(), 1);
+    assert_eq!(source["data"][0]["worker_id"], other.id);
+    assert_eq!(source["meta"]["cache_hit"], false);
+
+    let mut disjoint = request.clone();
+    disjoint["filters"] = json!({"pack_ref": "outside"});
+    let body: Value = ctx
+        .post(&path, disjoint, Some(&token))
+        .await?
+        .json()
+        .await?;
+    for source_id in ["backlog", "sla"] {
+        let source = dashboard_acceptance_fixtures::source_by_id(&body, source_id);
+        assert_eq!(source["status"], "empty", "{source}");
+        assert_eq!(source["data"], json!([]));
+    }
+    let body: Value = ctx
+        .post(&path, request, Some(&empty_token))
+        .await?
+        .json()
+        .await?;
+    for (source_id, _) in sources {
+        let source = dashboard_acceptance_fixtures::source_by_id(&body, source_id);
+        assert_eq!(source["status"], "empty", "{source}");
+        assert_eq!(source["data"], json!([]));
+    }
+    ctx.cleanup().await?;
+    Ok(())
+}
+
 fn assert_time_series_sorted(data: &Value, field: &str) {
     let rows = data[field]
         .as_array()

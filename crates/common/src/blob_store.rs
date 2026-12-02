@@ -109,6 +109,12 @@ pub struct DirectUploadAuthorization {
     pub required_headers: BTreeMap<String, String>,
 }
 
+impl DirectUploadAuthorization {
+    pub fn uses_https(&self) -> bool {
+        reqwest::Url::parse(&self.url).is_ok_and(|url| url.scheme() == "https")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
     pub start: u64,

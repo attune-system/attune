@@ -97,3 +97,38 @@ pub(super) async fn create(
         .await?;
     Ok(())
 }
+
+pub(super) async fn preflight_create(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    resource: Resource,
+    reference: &str,
+    pack_ref: &str,
+) -> ApiResult<()> {
+    if user.claims.token_type != attune_common::auth::jwt::TokenType::Access {
+        return Err(ApiError::Forbidden(
+            "Definition creation requires an access token".into(),
+        ));
+    }
+    let identity = user
+        .identity_id()
+        .map_err(|_| ApiError::Unauthorized("Invalid identity".into()))?;
+    let mut context = AuthorizationContext::new(identity);
+    context.target_ref = Some(reference.to_owned());
+    context.pack_ref = Some(pack_ref.to_owned());
+    let mut transaction = state.db.begin().await?;
+    state
+        .authorization_service()
+        .authorize_access_fresh(
+            &mut transaction,
+            user,
+            AuthorizationCheck {
+                resource,
+                action: Action::Create,
+                context,
+            },
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}

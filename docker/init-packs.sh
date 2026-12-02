@@ -20,7 +20,9 @@ case "${ATTUNE_BOOTSTRAP_MODE:-volume}" in
     api|volume) ;;
     *) echo 'ATTUNE_BOOTSTRAP_MODE must be api or volume' >&2; exit 2 ;;
 esac
-pip install --quiet --no-cache-dir pyyaml
+if [ "$ATTUNE_BOOTSTRAP_MODE" = volume ]; then
+    pip install --quiet --no-cache-dir pyyaml
+fi
 stage="volume-ownership"
 if [ "${ATTUNE_BOOTSTRAP_MODE:-volume}" = volume ]; then
     for directory in "${TARGET_PACKS_DIR:-/opt/attune/packs}" "${RUNTIME_ENVS_DIR:-/opt/attune/runtime_envs}" "${ARTIFACTS_DIR:-/opt/attune/artifacts}"; do

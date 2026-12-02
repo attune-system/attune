@@ -8,7 +8,7 @@ mod helpers;
 
 use attune_common::{
     repositories::{
-        event::{CreateEventInput, EventRepository},
+        event::{CreateEventInput, EventRepository, EventSearchFilters},
         Create, Delete, FindById, List,
     },
     Error,
@@ -19,6 +19,59 @@ use serde_json::json;
 // ============================================================================
 // CREATE Tests
 // ============================================================================
+
+#[tokio::test]
+async fn execution_trace_filter_follows_the_enforced_event_timestamp() {
+    let pool = create_test_pool().await.unwrap();
+    let trigger_ref = "fixture.trace_event";
+    let event = EventFixture::new_unique(None, trigger_ref)
+        .create(&pool)
+        .await
+        .unwrap();
+    let enforcement = EnforcementFixture::new_unique(None, "fixture.trace_rule", trigger_ref)
+        .with_event(event.id)
+        .create(&pool)
+        .await
+        .unwrap();
+    let tag = "fixture-execution-trace";
+    sqlx::query("INSERT INTO execution (action_ref, enforcement, trace_tag) VALUES ($1, $2, $3)")
+        .bind("fixture.trace_action")
+        .bind(enforcement.id)
+        .bind(tag)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let filters = EventSearchFilters {
+        trace_tag: Some(tag.into()),
+        limit: 10,
+        ..Default::default()
+    };
+    let unique = EventRepository::search(&pool, &filters).await.unwrap();
+    assert_eq!(unique.total, Some(1));
+    assert_eq!(unique.rows[0].created, event.created);
+
+    sqlx::query("INSERT INTO event (id, trigger_ref, created) VALUES ($1, $2, $3)")
+        .bind(event.id)
+        .bind(trigger_ref)
+        .bind(event.created + chrono::Duration::days(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ambiguous = EventRepository::search(&pool, &filters).await.unwrap();
+    assert_eq!(ambiguous.total, Some(0));
+    assert!(ambiguous.rows.is_empty());
+
+    sqlx::query("UPDATE enforcement SET event_created = $2 WHERE id = $1")
+        .bind(enforcement.id)
+        .bind(event.created)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let qualified = EventRepository::search(&pool, &filters).await.unwrap();
+    assert_eq!(qualified.total, Some(1));
+    assert_eq!(qualified.rows.len(), 1);
+    assert_eq!(qualified.rows[0].created, event.created);
+}
 
 #[tokio::test]
 async fn test_create_event_minimal() {

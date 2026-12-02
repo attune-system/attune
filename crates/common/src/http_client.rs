@@ -12,6 +12,43 @@ pub fn api_url_is_loopback(url: &reqwest::Url) -> bool {
     }
 }
 
+pub fn validate_sensor_api_url(
+    value: &str,
+    insecure_http_origin: Option<&str>,
+) -> crate::Result<()> {
+    let error = crate::Error::configuration;
+    let url = reqwest::Url::parse(value).map_err(|_| error("Invalid sensor API URL"))?;
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(error(
+            "Sensor API URL requires a host and must omit credentials, query, and fragment",
+        ));
+    }
+    if url.scheme() == "https" {
+        return Ok(());
+    }
+    let approved = insecure_http_origin.and_then(|origin| reqwest::Url::parse(origin).ok());
+    if url.scheme() == "http"
+        && approved.is_some_and(|origin| {
+            origin.path() == "/"
+                && origin.query().is_none()
+                && origin.fragment().is_none()
+                && origin.username().is_empty()
+                && origin.password().is_none()
+                && origin.origin() == url.origin()
+        })
+    {
+        return Ok(());
+    }
+    Err(error(
+        "Sensor API requires HTTPS or an exact match for sensor.insecure_artifact_http_origin",
+    ))
+}
+
 pub fn build_api_http_client(
     api_url: &str,
     builder: impl Fn() -> reqwest::ClientBuilder,

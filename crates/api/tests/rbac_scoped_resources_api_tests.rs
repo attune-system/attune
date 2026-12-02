@@ -1003,9 +1003,13 @@ mod artifact_authz_tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            ctx.put(&path, json!({"retention_limit":6}), Some(&token))
-                .await?
-                .status(),
+            ctx.put(
+                &path,
+                json!({"name":{"op":"set","value":"updated"}}),
+                Some(&token),
+            )
+            .await?
+            .status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
@@ -1064,7 +1068,11 @@ mod artifact_authz_tests {
             StatusCode::NOT_FOUND
         );
         let update = ctx
-            .put(&path, json!({"retention_limit":6}), Some(&token))
+            .put(
+                &path,
+                json!({"name":{"op":"set","value":"updated"}}),
+                Some(&token),
+            )
             .await?;
         let append = ctx
             .post(
@@ -1144,7 +1152,7 @@ mod artifact_authz_tests {
         assert_eq!(
             ctx.put(
                 &format!("/api/v1/artifacts/{}", artifact.id),
-                json!({"retention_limit":6}),
+                json!({"name":{"op":"set","value":"other"}}),
                 Some(&token)
             )
             .await?

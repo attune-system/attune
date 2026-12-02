@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use attune_common::auth::WorkerTokenProvider;
+use attune_common::http_client::validate_sensor_api_url;
 use attune_common::models::SensorWorkloadFence;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -18,28 +19,7 @@ pub struct ApiClient {
     /// Optional admin token for authentication (if available)
     admin_token: Option<String>,
     worker_token_provider: Option<Arc<WorkerTokenProvider>>,
-    allow_insecure_api_http: bool,
-}
-
-pub(crate) fn validate_sensor_api_url(value: &str, allow_insecure: bool) -> Result<()> {
-    let url = reqwest::Url::parse(value).context("Invalid sensor API URL")?;
-    url.host_str().context("Sensor API URL requires a host")?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        anyhow::bail!("Sensor API URL must omit credentials, query, and fragment");
-    }
-    let loopback = attune_common::http_client::api_url_is_loopback(&url);
-    match url.scheme() {
-        "https" => Ok(()),
-        "http" if allow_insecure || loopback => Ok(()),
-        "http" => anyhow::bail!(
-            "Non-loopback sensor API URLs require HTTPS or sensor.allow_insecure_api_http=true"
-        ),
-        _ => anyhow::bail!("Sensor API URLs require HTTPS or HTTP"),
-    }
+    insecure_artifact_http_origin: Option<String>,
 }
 
 /// Request to create a sensor token
@@ -190,12 +170,12 @@ impl ApiClient {
             client,
             admin_token,
             worker_token_provider,
-            allow_insecure_api_http: false,
+            insecure_artifact_http_origin: None,
         }
     }
 
-    pub(crate) fn with_insecure_api_http(mut self, allowed: bool) -> Self {
-        self.allow_insecure_api_http = allowed;
+    pub(crate) fn with_insecure_artifact_http_origin(mut self, origin: Option<String>) -> Self {
+        self.insecure_artifact_http_origin = origin;
         self
     }
 
@@ -223,12 +203,12 @@ impl ApiClient {
         token: &str,
         local_dir: &str,
     ) -> Result<attune_common::artifact_transport::ApiTransport> {
-        validate_sensor_api_url(&self.base_url, self.allow_insecure_api_http)?;
         Ok(
-            attune_common::artifact_transport::ApiTransport::new_without_redirects(
+            attune_common::artifact_transport::ApiTransport::new_for_sensor(
                 &self.base_url,
                 token,
                 local_dir,
+                self.insecure_artifact_http_origin.as_deref(),
             )?,
         )
     }
@@ -239,7 +219,6 @@ impl ApiClient {
         local_dir: &str,
         upload_idle_timeout: std::time::Duration,
     ) -> Result<attune_common::artifact_transport::ApiTransport> {
-        validate_sensor_api_url(&self.base_url, self.allow_insecure_api_http)?;
         let provider = self
             .worker_token_provider
             .as_ref()
@@ -251,6 +230,7 @@ impl ApiClient {
                 delivery.clone(),
                 local_dir,
                 upload_idle_timeout,
+                self.insecure_artifact_http_origin.as_deref(),
             )?,
         )
     }
@@ -264,7 +244,10 @@ impl ApiClient {
         scope: &SensorTokenScope,
         ttl_seconds: Option<i64>,
     ) -> Result<SensorTokenResponse> {
-        validate_sensor_api_url(&self.base_url, self.allow_insecure_api_http)?;
+        validate_sensor_api_url(
+            &self.base_url,
+            self.insecure_artifact_http_origin.as_deref(),
+        )?;
         scope.validate()?;
         let url = format!("{}/auth/internal/sensor-token", self.base_url);
 
@@ -363,13 +346,13 @@ mod tests {
     }
 
     #[test]
-    fn artifact_bearers_require_https_loopback_or_explicit_http() {
+    fn artifact_bearers_require_https_or_the_exact_http_origin() {
         let remote = ApiClient::new("http://sensor-api.example.test".into(), None, None);
         assert!(remote
             .artifact_transport("test-credential", "/tmp")
             .is_err());
         assert!(remote
-            .with_insecure_api_http(true)
+            .with_insecure_artifact_http_origin(Some("http://sensor-api.example.test".into()))
             .artifact_transport("test-credential", "/tmp")
             .is_ok());
         for url in [
@@ -378,14 +361,14 @@ mod tests {
             "http://127.0.0.1",
             "http://[::1]:8080",
         ] {
-            assert!(validate_sensor_api_url(url, false).is_ok());
+            assert!(validate_sensor_api_url(url, Some(url)).is_ok());
         }
         for url in [
             "ftp://sensor-api.example.test",
             "https://identity@sensor-api.example.test",
             "https://sensor-api.example.test?query=true",
         ] {
-            assert!(validate_sensor_api_url(url, true).is_err());
+            assert!(validate_sensor_api_url(url, Some(url)).is_err());
         }
     }
 

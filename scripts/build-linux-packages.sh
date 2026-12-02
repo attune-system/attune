@@ -42,25 +42,19 @@ echo "  Version: $VERSION"
 echo "  Output:  $OUTPUT_DIR"
 echo ""
 
-# Check nfpm is installed
+# Clean up the completion scripts, any downloaded tool and rendered config.
+WORK_DIR="$(mktemp -d)"
+rendered_config=""
+cleanup() {
+    [ -z "$rendered_config" ] || rm -f -- "$rendered_config"
+    rm -rf -- "$WORK_DIR"
+}
+trap cleanup EXIT
+
 if ! command -v nfpm >/dev/null 2>&1; then
-    echo "nfpm not found. Installing..."
-    if command -v go >/dev/null 2>&1; then
-        go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
-    else
-        # Download pre-built binary
-        NFPM_VERSION="2.41.1"
-        case "$(uname -m)" in
-            x86_64) NFPM_ARCH="x86_64" ;;
-            aarch64) NFPM_ARCH="arm64" ;;
-            *) echo "Unsupported host architecture: $(uname -m)"; exit 1 ;;
-        esac
-        curl -sLo /tmp/nfpm.tar.gz \
-            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${NFPM_ARCH}.tar.gz"
-        tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
-        sudo mv /tmp/nfpm /usr/local/bin/nfpm
-        rm -f /tmp/nfpm.tar.gz
-    fi
+    echo "nfpm not found. Installing the pinned version for this build..."
+    bash "$SCRIPT_DIR/install-nfpm.sh" "$WORK_DIR/tools"
+    export PATH="$WORK_DIR/tools:$PATH"
 fi
 
 echo "Using nfpm: $(nfpm --version 2>&1 || echo 'unknown')"
@@ -81,13 +75,8 @@ mkdir -p "$OUTPUT_DIR"
 # Generate shell completion scripts from the packaged binary. This keeps the
 # shipped completions identical to what the binary's own `completion` command
 # emits, and they ride along as static package contents (no postinst hooks).
-COMPLETIONS_DIR="$(mktemp -d)"
-rendered_config=""
-cleanup() {
-    [ -z "$rendered_config" ] || rm -f "$rendered_config"
-    rm -rf "$COMPLETIONS_DIR"
-}
-trap cleanup EXIT
+COMPLETIONS_DIR="$WORK_DIR/completions"
+mkdir "$COMPLETIONS_DIR"
 COMPLETION_BINARY="${ATTUNE_COMPLETION_BINARY:-$BUNDLE_DIR/agent/attune}"
 "$COMPLETION_BINARY" completion bash > "$COMPLETIONS_DIR/attune.bash"
 "$COMPLETION_BINARY" completion fish > "$COMPLETIONS_DIR/attune.fish"

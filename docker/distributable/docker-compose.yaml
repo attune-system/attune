@@ -38,6 +38,7 @@ services:
 
   migrations:
     image: postgres:18-alpine
+    user: postgres
     container_name: attune-migrations
     volumes:
       - ./migrations:/migrations:ro
@@ -62,6 +63,7 @@ services:
 
   init-user:
     image: postgres:18-alpine
+    user: postgres
     container_name: attune-init-user
     volumes:
       - ./docker/init-user.sh:/init-user.sh:ro
@@ -94,7 +96,7 @@ services:
     environment:
       RUST_LOG: info
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__DATABASE__SCHEMA: attune
@@ -138,6 +140,8 @@ services:
   init-agent:
     image: ${ATTUNE_IMAGE_REGISTRY:-ghcr.io/attune-system}/attune/agent:${ATTUNE_IMAGE_TAG:-latest}
     container_name: attune-init-agent
+    # The copy-only job must be able to refresh existing root-owned agent volumes.
+    user: "0:0"
     volumes:
       - agent_bin:/opt/attune/agent
     entrypoint:
@@ -179,7 +183,7 @@ services:
     environment:
       RUST_LOG: info
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__AGENT__BOOTSTRAP_TOKEN: ${AGENT_BOOTSTRAP_TOKEN:-docker-dev-agent-token-change-in-production}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
@@ -228,7 +232,7 @@ services:
     environment:
       RUST_LOG: info
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__DATABASE__SCHEMA: attune
@@ -273,7 +277,7 @@ services:
     environment:
       RUST_LOG: info
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__DATABASE__SCHEMA: attune
@@ -315,7 +319,7 @@ services:
       ATTUNE_WORKER_TYPE: container
       ATTUNE_WORKER_NAME: worker-shell-01
       HOME: /opt/attune/runtime_envs/.home/worker-shell
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__DATABASE__SCHEMA: attune
@@ -369,7 +373,7 @@ services:
       ATTUNE_WORKER_TYPE: container
       ATTUNE_WORKER_NAME: worker-python-01
       HOME: /opt/attune/runtime_envs/.home/worker-python
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__DATABASE__SCHEMA: attune
@@ -423,7 +427,7 @@ services:
       ATTUNE_WORKER_TYPE: container
       ATTUNE_WORKER_NAME: worker-node-01
       HOME: /opt/attune/runtime_envs/.home/worker-node
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__DATABASE__SCHEMA: attune
@@ -478,7 +482,7 @@ services:
       ATTUNE_WORKER_TYPE: container
       ATTUNE_WORKER_NAME: worker-full-01
       HOME: /opt/attune/runtime_envs/.home/worker-full
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__DATABASE__SCHEMA: attune
@@ -531,7 +535,7 @@ services:
       RUST_LOG: debug
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
       ATTUNE_SENSOR_RUNTIMES: shell,python,node
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__DATABASE__SCHEMA: attune
@@ -540,7 +544,8 @@ services:
       ATTUNE_API_URL: http://attune-api:8080
       ATTUNE_NOTIFIER_WS_URL: ws://notifier:8081/ws # nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- Explicit plaintext endpoint on the internal Docker network.
       ATTUNE__SENSOR__ALLOW_INSECURE_NOTIFIER_WS: "true"
-      ATTUNE__SENSOR__ALLOW_INSECURE_API_HTTP: "true"
+      # Both log backends commit sensor log segments through this private API.
+      ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN: http://attune-api:8080
       ATTUNE_MQ_URL: amqp://attune:attune@rabbitmq:5672
       ATTUNE_PACKS_BASE_DIR: /opt/attune/packs
     volumes:
@@ -585,7 +590,7 @@ services:
     environment:
       RUST_LOG: info
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
-      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:-docker-dev-secret-change-in-production}
+      ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__DATABASE__SCHEMA: attune

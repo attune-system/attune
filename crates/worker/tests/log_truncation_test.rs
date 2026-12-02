@@ -9,10 +9,10 @@ use attune_common::models::runtime::{
 use attune_worker::runtime::process::ProcessRuntime;
 use attune_worker::runtime::{ExecutionContext, Runtime};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use tempfile::TempDir;
 
-fn make_python_process_runtime(packs_base_dir: PathBuf) -> ProcessRuntime {
+fn make_python_process_runtime(root: &Path) -> ProcessRuntime {
     let config = RuntimeExecutionConfig {
         lifecycle: None,
         interpreter: InterpreterConfig {
@@ -28,12 +28,12 @@ fn make_python_process_runtime(packs_base_dir: PathBuf) -> ProcessRuntime {
     ProcessRuntime::new(
         "python".to_string(),
         config,
-        packs_base_dir.clone(),
-        packs_base_dir.join("../runtime_envs"),
+        root.join("packs"),
+        root.join("runtime_envs"),
     )
 }
 
-fn make_shell_process_runtime(packs_base_dir: PathBuf) -> ProcessRuntime {
+fn make_shell_process_runtime(root: &Path) -> ProcessRuntime {
     let config = RuntimeExecutionConfig {
         lifecycle: None,
         interpreter: InterpreterConfig {
@@ -53,8 +53,8 @@ fn make_shell_process_runtime(packs_base_dir: PathBuf) -> ProcessRuntime {
     ProcessRuntime::new(
         "shell".to_string(),
         config,
-        packs_base_dir.clone(),
-        packs_base_dir.join("../runtime_envs"),
+        root.join("packs"),
+        root.join("runtime_envs"),
     )
 }
 
@@ -101,7 +101,7 @@ fn make_python_context(
 #[tokio::test]
 async fn test_python_stdout_truncation() {
     let tmp = TempDir::new().unwrap();
-    let runtime = make_python_process_runtime(tmp.path().to_path_buf());
+    let runtime = make_python_process_runtime(tmp.path());
 
     // Create a Python one-liner that outputs more than the limit
     let code = "import sys\nfor i in range(100):\n    print('x' * 10)";
@@ -125,7 +125,7 @@ async fn test_python_stdout_truncation() {
 #[tokio::test]
 async fn test_python_stderr_truncation() {
     let tmp = TempDir::new().unwrap();
-    let runtime = make_python_process_runtime(tmp.path().to_path_buf());
+    let runtime = make_python_process_runtime(tmp.path());
 
     // Python one-liner that outputs to stderr
     let code = "import sys\nfor i in range(100):\n    sys.stderr.write('error message line\\n')";
@@ -149,7 +149,7 @@ async fn test_python_stderr_truncation() {
 #[tokio::test]
 async fn test_shell_stdout_truncation() {
     let tmp = TempDir::new().unwrap();
-    let runtime = make_shell_process_runtime(tmp.path().to_path_buf());
+    let runtime = make_shell_process_runtime(tmp.path());
 
     // Shell script that outputs more than the limit
     let code = r#"
@@ -206,7 +206,7 @@ done
 #[tokio::test]
 async fn test_no_truncation_under_limit() {
     let tmp = TempDir::new().unwrap();
-    let runtime = make_python_process_runtime(tmp.path().to_path_buf());
+    let runtime = make_python_process_runtime(tmp.path());
 
     // Small output that won't trigger truncation
     let code = "print('Hello, World!')";
@@ -237,7 +237,7 @@ async fn test_no_truncation_under_limit() {
 #[tokio::test]
 async fn test_both_streams_truncated() {
     let tmp = TempDir::new().unwrap();
-    let runtime = make_python_process_runtime(tmp.path().to_path_buf());
+    let runtime = make_python_process_runtime(tmp.path());
 
     // Script that outputs to both stdout and stderr
     let code = "import sys\nfor i in range(50):\n    print('stdout line ' + str(i))\n    sys.stderr.write('stderr line ' + str(i) + '\\n')";
@@ -259,7 +259,7 @@ async fn test_both_streams_truncated() {
 #[tokio::test]
 async fn test_truncation_with_timeout() {
     let tmp = TempDir::new().unwrap();
-    let runtime = make_python_process_runtime(tmp.path().to_path_buf());
+    let runtime = make_python_process_runtime(tmp.path());
 
     // Script that produces output then times out
     let code = "import time\nfor i in range(1000):\n    print(f'Line {i}')\ntime.sleep(30)";
@@ -282,7 +282,7 @@ async fn test_truncation_with_timeout() {
 #[tokio::test]
 async fn test_small_output_no_truncation() {
     let tmp = TempDir::new().unwrap();
-    let runtime = make_python_process_runtime(tmp.path().to_path_buf());
+    let runtime = make_python_process_runtime(tmp.path());
 
     // Output a small amount that won't trigger truncation
     let code = "import sys; sys.stdout.write('Small output')";
@@ -327,7 +327,7 @@ async fn test_shell_process_runtime_truncation() {
     let runtime = ProcessRuntime::new(
         "shell".to_string(),
         config,
-        tmp.path().to_path_buf(),
+        tmp.path().join("packs"),
         tmp.path().join("runtime_envs"),
     );
 

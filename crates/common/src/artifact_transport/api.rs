@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::sync::CancellationToken;
@@ -68,7 +68,7 @@ pub struct ApiTransport {
     auth_token_source: AuthTokenSource,
     artifacts_dir: String,
     client: Client,
-    provider_client: Option<Client>,
+    direct_client: Arc<OnceLock<std::result::Result<Client, String>>>,
     proxy_only_logs: bool,
     file_recovery: Option<(Client, Duration)>,
 }
@@ -121,11 +121,13 @@ impl ApiTransport {
         )
     }
 
-    pub fn new_without_redirects(
+    pub fn new_for_sensor(
         api_url: &str,
         auth_token: &str,
         artifacts_dir: &str,
+        insecure_http_origin: Option<&str>,
     ) -> Result<Self> {
+        crate::http_client::validate_sensor_api_url(api_url, insecure_http_origin)?;
         Self::new_static(
             api_url,
             AuthTokenSource::Static(auth_token.to_owned()),
@@ -143,7 +145,9 @@ impl ApiTransport {
         delivery: SensorFileDelivery,
         artifacts_dir: &str,
         upload_idle_timeout: Duration,
+        insecure_http_origin: Option<&str>,
     ) -> Result<Self> {
+        crate::http_client::validate_sensor_api_url(api_url, insecure_http_origin)?;
         let mut transport = Self::new_static(
             api_url,
             AuthTokenSource::SensorFileDelivery(provider, delivery),
@@ -177,22 +181,12 @@ impl ApiTransport {
             |error| Error::configuration(format!("Failed to build artifact HTTP client: {error}"));
         let client =
             crate::http_client::build_api_http_client(api_url, builder).map_err(build_error)?;
-        let provider_client =
-            if !matches!(auth_token_source, AuthTokenSource::SensorFileDelivery(..))
-                && reqwest::Url::parse(api_url)
-                    .is_ok_and(|url| crate::http_client::api_url_is_loopback(&url))
-            {
-                Some(crate::http_client::build_http_client(builder).map_err(build_error)?)
-            } else {
-                None
-            };
-
         Ok(Self {
             base_url: api_url.trim_end_matches('/').to_string(),
             auth_token_source,
             artifacts_dir: artifacts_dir.to_string(),
             client,
-            provider_client,
+            direct_client: Arc::default(),
             proxy_only_logs: false,
             file_recovery: None,
         })
@@ -204,7 +198,7 @@ impl ApiTransport {
             auth_token_source: AuthTokenSource::Static(token.to_owned()),
             artifacts_dir: local_dir.to_owned(),
             client,
-            provider_client: None,
+            direct_client: Arc::default(),
             proxy_only_logs: true,
             file_recovery: None,
         }
@@ -223,8 +217,34 @@ impl ApiTransport {
         )
     }
 
-    fn provider_upload_client(&self) -> &Client {
-        self.provider_client.as_ref().unwrap_or(&self.client)
+    fn direct_upload_request(
+        &self,
+        url: &str,
+        headers: &std::collections::BTreeMap<String, String>,
+    ) -> Result<reqwest::RequestBuilder> {
+        let url = reqwest::Url::parse(url)
+            .map_err(|_| Error::configuration("Invalid direct upload URL"))?;
+        if url.scheme() != "https" {
+            return Err(Error::configuration("Direct uploads require HTTPS"));
+        }
+        let client = self
+            .direct_client
+            .get_or_init(|| {
+                crate::http_client::build_http_client(|| {
+                    Client::builder()
+                        .timeout(DEFAULT_REQUEST_TIMEOUT)
+                        .https_only(true)
+                        .redirect(reqwest::redirect::Policy::none())
+                })
+                .map_err(|error| format!("Failed to build direct upload client: {error}"))
+            })
+            .as_ref()
+            .map_err(|error| Error::configuration(error.clone()))?;
+        let mut request = client.put(url);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        Ok(request)
     }
 
     /// Update the auth token (e.g., after token refresh).
@@ -376,11 +396,7 @@ impl ApiTransport {
                 source_path.display()
             ))
         })?;
-        let mut request = self.provider_upload_client().put(url);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        request
+        self.direct_upload_request(url, headers)?
             .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
                 file,
                 64 * 1024,
@@ -599,6 +615,7 @@ impl ArtifactFileTransport for ApiTransport {
     ) -> Result<()> {
         let url = self.file_url(file_path)?;
         let ct = content_type.unwrap_or("application/octet-stream");
+        let digest = crate::runtime_cache::sha256_bytes(content);
         let request_error = format!("API write_file request failed for {file_path}");
         let resp = send_with_auth_retry(
             &self.client,
@@ -608,6 +625,8 @@ impl ArtifactFileTransport for ApiTransport {
                     .put(&url)
                     .bearer_auth(token)
                     .header("Content-Type", ct)
+                    .header("Content-Length", content.len())
+                    .header("x-attune-sha256", &digest)
                     .body(content.to_vec())
             },
             &request_error,
@@ -809,10 +828,7 @@ impl ArtifactFileTransport for ApiTransport {
                         "Unsupported direct log upload method: {method}"
                     )));
                 }
-                let mut upload = self.provider_upload_client().put(url);
-                for (name, value) in headers {
-                    upload = upload.header(name, value);
-                }
+                let upload = self.direct_upload_request(&url, &headers)?;
                 let response = upload.body(content.to_vec()).send().await.map_err(|_| {
                     Error::retryable_transport(
                         "Direct log segment upload request failed".to_string(),
@@ -1399,152 +1415,163 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn sensor_artifact_transport_requires_tls_or_the_approved_http_origin() {
+        let make = |url, origin| ApiTransport::new_for_sensor(url, "fixture", "/tmp", origin);
+        let approved = Some("http://localhost:8181");
+        assert!(make("http://localhost:8181", None).is_err());
+        assert!(make("http://localhost:8181/api", approved).is_ok());
+        assert!(make("http://localhost:8182", approved).is_err());
+        assert!(make("http://api.example:8181", approved).is_err());
+        assert!(make("http://localhost:8181", Some("http://localhost:8181/api")).is_err());
+        assert!(make("https://api.example", approved).is_ok());
+        assert!(make("file:///tmp/fixture", approved).is_err());
+    }
+
+    #[test]
+    fn presigned_uploads_use_https_even_when_the_sensor_api_allows_http() {
+        let strict =
+            ApiTransport::new_for_sensor("https://api.example", "fixture", "/tmp", None).unwrap();
+        let allow_http = ApiTransport::new_for_sensor(
+            "http://localhost:8181",
+            "fixture",
+            "/tmp",
+            Some("http://localhost:8181"),
+        )
+        .unwrap();
+        let headers = std::collections::BTreeMap::from([("x-test-grant".into(), "bound".into())]);
+        assert!(strict
+            .direct_upload_request("http://127.0.0.1/object", &headers)
+            .is_err());
+        assert!(allow_http
+            .direct_upload_request("file:///tmp/object", &headers)
+            .is_err());
+        let request = strict
+            .direct_upload_request("https://blob.example/object", &headers)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.headers()["x-test-grant"], "bound");
+        assert!(!request.headers().contains_key("authorization"));
+        assert!(allow_http
+            .direct_upload_request("http://127.0.0.1/object", &headers)
+            .is_err());
+    }
+
     #[tokio::test]
-    async fn streamed_file_upload_uses_proxy_for_the_provider_and_settles_version() {
+    async fn artifact_and_log_upload_reject_non_https_grants_from_the_api() {
+        let grant = r#"{"status":"upload","grant_token":"00000000-0000-0000-0000-000000000000","method":"PUT","url":"http://127.0.0.1:1/provider/object","headers":{"x-test-grant":"fixture"},"expires_at":"2035-01-01T00:00:00Z"}"#;
+        let (base_url, headers, server) = spawn_mock_server(vec![
+            MockResponse::new(200, grant),
+            MockResponse::new(200, grant),
+        ])
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("artifact.bin");
+        tokio::fs::write(&source, b"fixture artifact")
+            .await
+            .unwrap();
+        let transport = ApiTransport::new_for_sensor(
+            &base_url,
+            "fixture-token",
+            directory.path().to_str().unwrap(),
+            Some(&base_url),
+        )
+        .unwrap();
+
+        let artifact = transport
+            .write_file_from_path("pack/output/v1.bin", &source, None)
+            .await
+            .unwrap_err();
+        let log = transport
+            .commit_log_segment(1, 0, b"fixture log")
+            .await
+            .unwrap_err();
+        for error in [artifact, log] {
+            assert!(
+                matches!(error, Error::Configuration(message) if message == "Direct uploads require HTTPS")
+            );
+        }
+        server.await.unwrap();
+        assert_eq!(headers.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn loopback_api_uses_configured_proxy_for_https_provider() {
         const API_URL: &str = "ATTUNE_ARTIFACT_PROXY_TEST_API";
         if let Ok(api_url) = std::env::var(API_URL) {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("artifact.bin");
             tokio::fs::write(&path, b"direct artifact").await.unwrap();
             let transport = ApiTransport::new(&api_url, "worker-token", "/tmp").unwrap();
-            assert_eq!(
-                transport
-                    .write_file_from_path("pack/output/v1.bin", &path, None)
-                    .await
-                    .unwrap(),
-                15
+            let error = transport
+                .write_file_from_path("pack/output/v1.bin", &path, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Io(message) if message == "Direct artifact upload request failed")
             );
             return;
         }
 
-        async fn read_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 1024];
-            let header_end = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
-                assert!(read > 0);
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(position) = request.windows(4).position(|value| value == b"\r\n\r\n") {
-                    break position + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
-            let content_length = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or_default();
-            while request.len() - header_end < content_length {
-                let read = stream.read(&mut buffer).await.unwrap();
-                assert!(read > 0);
-                request.extend_from_slice(&buffer[..read]);
-            }
-            request
-        }
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind server");
-        let address = listener.local_addr().unwrap();
+        let response = r#"{"status":"upload","grant_token":"00000000-0000-0000-0000-000000000000","method":"PUT","url":"https://storage.fixture.invalid/object","headers":{},"expires_at":"2035-01-01T00:00:00Z"}"#;
+        let (api_url, api_headers, api) =
+            spawn_mock_server(vec![MockResponse::new(200, response)]).await;
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
-        let grant_token = uuid::Uuid::new_v4();
-        let direct_url = format!("http://{address}/provider/object");
-        let grant_body = serde_json::to_string(&DirectUploadResponse::Upload {
-            grant_token,
-            method: "PUT".to_string(),
-            url: direct_url,
-            headers: std::collections::BTreeMap::from([
-                ("content-length".to_string(), "15".to_string()),
-                ("if-none-match".to_string(), "*".to_string()),
-                ("x-test-grant".to_string(), "bound".to_string()),
-            ]),
-            expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
-        })
-        .unwrap();
-        let server = tokio::spawn(async move {
-            let (mut grant_stream, _) = tokio::select! {
-                accepted = listener.accept() => accepted.unwrap(),
-                _ = proxy.accept() => panic!("loopback API grant request reached the proxy"),
-            };
-            let grant_request = read_request(&mut grant_stream).await;
-            grant_stream
+        let proxy_request = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let (socket, _) = proxy.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut headers = String::new();
+            loop {
+                assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+                if headers.ends_with("\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .get_mut()
                 .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{grant_body}",
-                        grant_body.len()
-                    )
-                    .as_bytes(),
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await
                 .unwrap();
-
-            let (mut upload_stream, _) = tokio::select! {
-                accepted = proxy.accept() => accepted.unwrap(),
-                _ = listener.accept() => panic!("provider upload bypassed the configured proxy"),
-            };
-            let upload_request = read_request(&mut upload_stream).await;
-            upload_stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nx-amz-version-id: version-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
-
-            let (mut completion_stream, _) = tokio::select! {
-                accepted = listener.accept() => accepted.unwrap(),
-                _ = proxy.accept() => panic!("loopback API completion request reached the proxy"),
-            };
-            let completion_request = read_request(&mut completion_stream).await;
-            completion_stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nx-attune-size: 15\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
-            (grant_request, upload_request, completion_request)
+            headers
         });
 
-        // Reqwest reads these process-wide settings. Keep other tests isolated.
+        // Reqwest reads proxy configuration from the environment. Isolate it
+        // in a child test process to avoid changing it for the rest of the suite.
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
         child
-            .env_clear()
-            .env(API_URL, format!("http://{address}"))
-            .env("HTTP_PROXY", proxy_url)
-            .kill_on_drop(true)
             .args([
                 "--exact",
-                "artifact_transport::api::tests::streamed_file_upload_uses_proxy_for_the_provider_and_settles_version",
-            ]);
-        let (output, requests) = timeout(Duration::from_secs(10), async {
-            tokio::join!(child.output(), server)
-        })
-        .await
-        .unwrap();
-        let output = output.unwrap();
+                "artifact_transport::api::tests::loopback_api_uses_configured_proxy_for_https_provider",
+                "--nocapture",
+            ])
+            .env(API_URL, api_url)
+            .env("HTTPS_PROXY", proxy_url)
+            .env_remove("https_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(10), child.output())
+            .await
+            .expect("proxy fixture timed out")
+            .unwrap();
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
-
-        let (grant, upload, completion) = requests.unwrap();
-        let grant = String::from_utf8_lossy(&grant).to_ascii_lowercase();
-        assert!(
-            grant.starts_with("post /api/v1/internal/artifacts/direct-upload/pack/output/v1.bin ")
-        );
-        assert!(grant.contains("authorization: bearer worker-token"));
-        let upload_headers = String::from_utf8_lossy(&upload).to_ascii_lowercase();
-        assert!(upload_headers.starts_with(&format!("put http://{address}/provider/object ")));
-        assert!(upload_headers.contains("x-test-grant: bound"));
-        assert!(!upload_headers.contains("authorization:"));
-        assert!(upload.ends_with(b"direct artifact"));
-        let completion = String::from_utf8_lossy(&completion).to_ascii_lowercase();
-        assert!(completion.starts_with(&format!(
-            "post /api/v1/internal/artifact-upload-grants/{grant_token}/complete "
-        )));
-        assert!(completion.contains("authorization: bearer worker-token"));
-        assert!(completion.contains(r#"{"provider_version":"v:version-1"}"#));
+        api.await.unwrap();
+        assert_eq!(api_headers.lock().await.len(), 1);
+        let headers = tokio::time::timeout(Duration::from_secs(2), proxy_request)
+            .await
+            .expect("HTTPS upload did not reach the proxy")
+            .unwrap();
+        assert!(headers.starts_with("CONNECT storage.fixture.invalid:443 "));
+        assert!(!headers.to_ascii_lowercase().contains("authorization:"));
     }
 
     #[tokio::test]
@@ -1595,6 +1622,7 @@ mod tests {
             },
             staging.path().to_str().unwrap(),
             Duration::from_secs(20 * 60),
+            Some(&base_url),
         )
         .unwrap();
         assert_eq!(
@@ -1676,6 +1704,7 @@ mod tests {
             },
             directory.path().to_str().unwrap(),
             idle,
+            Some(&base_url),
         )
         .unwrap();
         let mut upload = tokio::spawn(async move {

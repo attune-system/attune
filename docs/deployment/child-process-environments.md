@@ -135,6 +135,32 @@ and encryption key through individual Secret references. Sensor-worker container
 import the first three. Schema and broker readiness containers import their own
 required keys. Worker pools do not import the entire runtime Secret.
 
+## Legacy runtime discovery and sensor launch
+
+Automatic legacy runtime discovery can execute the exact verification commands
+from the bundled platform catalog. To enable a custom probe or a custom
+version's interpreter fallback, set `ATTUNE_LEGACY_RUNTIME_DIGESTS` on
+each relevant manager to a comma-separated list of reviewed lowercase SHA-256
+digests. The manager logs the required digest at debug level when it declines a
+probe. Review the executable and all arguments before admitting the digest.
+
+The digest covers the RFC 8785 canonical JSON object with four fields.
+`runtime_ref` identifies the runtime. `version` is the version string or
+`null` for a default runtime. `commands` is the full verification command
+array or `null`. `interpreter` is the configured binary for a version's
+implicit `--version` check or `null` when commands are specified.
+
+Legacy sensors may launch release-local native entrypoints and use the exact
+execution configuration from the platform catalog. For catalog Node.js versions,
+the manager may use the catalog's `node` fallback when it verifies the selected
+version, while retaining the catalog's launch arguments and setup. Custom legacy
+sensor interpreters and setup commands require separate admission in the same setting.
+That digest covers the RFC 8785 canonical JSON object with `runtime_ref`,
+`version`, and `sensor_execution_config`. The last field is the parsed
+execution configuration serialized with its default fields. A rejected launch
+logs the digest at debug level so operators can review the definition and
+admit it. Manager environment clearing keeps this setting out of workloads.
+
 ## Isolation boundary
 
 This policy controls environment inheritance. Linux production entrypoints for

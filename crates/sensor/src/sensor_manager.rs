@@ -138,6 +138,16 @@ pub(crate) fn build_recipe_sensor_command(
     command
 }
 
+pub(crate) fn resolve_sensor_script(
+    pack_dir: &std::path::Path,
+    entrypoint: &str,
+) -> Result<std::path::PathBuf> {
+    let entrypoint = attune_common::artifact_transport::ValidatedRelativePath::new(entrypoint)?;
+    let relative = std::path::Path::new("sensors").join(entrypoint.as_path());
+    attune_common::runtime_paths::pack_file(pack_dir, &relative)?
+        .ok_or_else(|| anyhow!("Sensor entrypoint is missing from the pack"))
+}
+
 pub(crate) fn build_sensor_command(
     sensor_script: &str,
     is_native: bool,
@@ -670,13 +680,20 @@ struct SensorProcessGroup {
     confirmed: tokio::sync::OnceCell<()>,
 }
 
-struct RuntimeCandidate(Option<tempfile::TempDir>);
+struct RuntimeCandidate {
+    directory: Option<tempfile::TempDir>,
+    runtime_root: std::path::PathBuf,
+}
 
 impl RuntimeCandidate {
     fn cleanup(&mut self) -> Option<JoinHandle<()>> {
-        self.0.take().map(|directory| {
+        self.directory.take().map(|directory| {
+            let runtime_root = self.runtime_root.clone();
             tokio::task::spawn_blocking(move || {
-                if let Err(error) = directory.close() {
+                let path = directory.keep();
+                if let Err(error) =
+                    attune_common::runtime_paths::remove_environment_directory(&runtime_root, &path)
+                {
                     warn!(%error, "Could not remove temporary sensor runtime directory");
                 }
             })
@@ -716,10 +733,10 @@ pub struct SensorManagerConfig {
     pub encryption_key: Option<String>,
     pub child_environment: ChildProcessEnvironment,
     pub api_url: String,
-    pub allow_insecure_api_http: bool,
     pub worker_token_provider: Option<Arc<WorkerTokenProvider>>,
     pub notifier_ws_url: String,
     pub allow_insecure_notifier_ws: bool,
+    pub insecure_artifact_http_origin: Option<String>,
     pub mq_url: String,
     pub log_level: String,
     pub log_format: String,
@@ -913,7 +930,7 @@ impl SensorManager {
             .unwrap_or_else(uuid::Uuid::new_v4);
         // Create API client for token provisioning via authenticated internal endpoint.
         let api_client = ApiClient::new(config.api_url.clone(), None, config.worker_token_provider)
-            .with_insecure_api_http(config.allow_insecure_api_http);
+            .with_insecure_artifact_http_origin(config.insecure_artifact_http_origin);
 
         Self {
             inner: Arc::new(SensorManagerInner {
@@ -1313,6 +1330,7 @@ impl SensorManager {
         child_environment: &ChildProcessEnvironment,
         exec_config: &RuntimeExecutionConfig,
         pack_dir: &std::path::Path,
+        runtime_root: &std::path::Path,
         env_dir: &std::path::Path,
         cache_key: &RuntimeCacheKey,
     ) -> Result<()> {
@@ -1323,6 +1341,7 @@ impl SensorManager {
         {
             return Ok(());
         }
+        attune_common::runtime_paths::validate_environment_path(runtime_root, env_dir)?;
         if cache_key.is_ready(env_dir) {
             return Ok(());
         }
@@ -1340,7 +1359,10 @@ impl SensorManager {
             .prefix(".sensor-runtime-")
             .tempdir_in(parent)?;
         let temporary = temporary_owner.path().join("candidate");
-        let mut temporary_owner = RuntimeCandidate(Some(temporary_owner));
+        let mut temporary_owner = RuntimeCandidate {
+            directory: Some(temporary_owner),
+            runtime_root: runtime_root.to_path_buf(),
+        };
         let result = async {
             Self::ensure_runtime_environment_in_place(
                 exec_config,
@@ -1349,6 +1371,8 @@ impl SensorManager {
                 child_environment,
             )
             .await?;
+            attune_common::runtime_paths::validate_environment_path(runtime_root, &temporary)?;
+            attune_common::runtime_paths::validate_environment_path(runtime_root, env_dir)?;
             if let Some(interpreter_template) = exec_config
                 .environment
                 .as_ref()
@@ -1388,6 +1412,7 @@ impl SensorManager {
             _ => return Ok(()),
         };
 
+        let manifest_path = exec_config.dependency_manifest_path(pack_dir)?;
         let vars = exec_config.build_template_vars_with_env(pack_dir, Some(env_dir));
 
         if !env_dir.exists() {
@@ -1451,8 +1476,7 @@ impl SensorManager {
             None => return Ok(()),
         };
 
-        let manifest_path = pack_dir.join(&dep_cfg.manifest_file);
-        if !manifest_path.exists() || dep_cfg.install_command.is_empty() {
+        if manifest_path.is_none() || dep_cfg.install_command.is_empty() {
             return Ok(());
         }
 
@@ -1524,10 +1548,6 @@ impl SensorManager {
             return Ok(());
         }
 
-        if self.sensor_instance_running(sensor.id).await {
-            info!("Sensor {} is already running, skipping start", sensor.r#ref);
-            return Ok(());
-        }
         // The monitor may have reaped the leader before its exit handler runs.
         // Resolve that instance under the lifecycle lock before admitting another.
         let previous = self.inner.sensors.write().await.remove(&sensor.id);
@@ -1818,11 +1838,6 @@ impl SensorManager {
         }
 
         let pack_dir = pack_revision.path.clone();
-        let sensor_script = pack_dir
-            .join("sensors")
-            .join(&sensor.entrypoint)
-            .to_string_lossy()
-            .into_owned();
 
         // Load the runtime to determine how to execute the sensor
         let runtime = match executable_snapshot.as_ref() {
@@ -1857,6 +1872,17 @@ impl SensorManager {
         let exec_config = version_config_override
             .clone()
             .unwrap_or_else(|| runtime.parsed_execution_config());
+        let sensor_script = if exec_config.lifecycle.is_some() {
+            pack_dir.join("sensors").join(&sensor.entrypoint)
+        } else {
+            attune_common::runtime_detection::require_legacy_sensor_runtime(
+                &runtime.r#ref,
+                selected_version.as_deref(),
+                &exec_config,
+                &self.inner.child_environment,
+            )?;
+            resolve_sensor_script(&pack_dir, &sensor.entrypoint)?
+        };
         let rt_name = runtime.name.to_lowercase();
         let base_runtime_suffix = runtime
             .r#ref
@@ -1901,7 +1927,7 @@ impl SensorManager {
                 recipe
                     .prepare(
                         &pack_dir,
-                        RuntimeSource::File(std::path::Path::new(&sensor_script)),
+                        RuntimeSource::File(&sensor_script),
                         &runtime_root.join("lifecycle-generations"),
                         environment,
                     )
@@ -1929,14 +1955,10 @@ impl SensorManager {
 
         // Resolve the interpreter: check for a virtualenv/node_modules first,
         // then fall back to the system interpreter.
-        let dependency_digest = if let Some(dependencies) = exec_config.dependencies.as_ref() {
-            match tokio::fs::read(pack_dir.join(&dependencies.manifest_file)).await {
-                Ok(bytes) => sha256_bytes(&bytes),
-                Err(_) => sha256_bytes(&[]),
-            }
-        } else {
-            sha256_bytes(&[])
-        };
+        let dependency_digest = exec_config
+            .dependency_manifest_checksum(&pack_dir)
+            .await?
+            .unwrap_or_else(|| sha256_bytes(&[]));
         let cache_key = RuntimeCacheKey::new(
             &pack_revision.digest,
             &dependency_digest,
@@ -1950,10 +1972,13 @@ impl SensorManager {
             .map(|target| target.generation.clone())
             .unwrap_or_else(|| cache_key.path(std::path::Path::new(&self.inner.runtime_envs_dir)));
         if prepared_target.is_none() {
+            let runtime_root = std::path::Path::new(&self.inner.runtime_envs_dir);
+            attune_common::runtime_paths::validate_environment_path(runtime_root, &env_dir)?;
             if let Err(e) = Self::ensure_runtime_environment(
                 &self.inner.child_environment,
                 &exec_config,
                 &pack_dir,
+                runtime_root,
                 &env_dir,
                 &cache_key,
             )
@@ -1969,6 +1994,7 @@ impl SensorManager {
                     e
                 );
             }
+            attune_common::runtime_paths::validate_environment_path(runtime_root, &env_dir)?;
         }
         if cache_key.is_ready(&env_dir) {
             cache_key.write_pack_ref_marker(&env_dir, pack_ref)?;
@@ -2055,7 +2081,7 @@ impl SensorManager {
             )
         } else {
             build_sensor_command(
-                &sensor_script,
+                &sensor_script.to_string_lossy(),
                 is_native,
                 &exec_config,
                 &pack_dir,
@@ -4921,6 +4947,33 @@ mod tests {
     use tokio::fs;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    #[cfg(unix)]
+    #[test]
+    fn legacy_sensor_entrypoint_is_confined_to_release_sensors() {
+        use std::os::unix::fs::symlink;
+
+        let release = tempfile::TempDir::new().unwrap();
+        let sensors = release.path().join("sensors");
+        std::fs::create_dir_all(sensors.join("nested")).unwrap();
+        let inside = sensors.join("nested/sensor.sh");
+        let sibling = release.path().join("outside.sh");
+        std::fs::write(&inside, "fixture").unwrap();
+        std::fs::write(&sibling, "fixture").unwrap();
+        symlink(&sibling, sensors.join("linked.sh")).unwrap();
+        assert_eq!(
+            resolve_sensor_script(release.path(), "nested/sensor.sh").unwrap(),
+            inside
+        );
+        for path in [
+            sibling.to_str().unwrap(),
+            "../outside.sh",
+            "linked.sh",
+            "missing.sh",
+        ] {
+            assert!(resolve_sensor_script(release.path(), path).is_err());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires Linux bubblewrap and unprivileged namespaces"]
@@ -5300,8 +5353,10 @@ mod tests {
                 artifact_transport: Arc::new(
                     ApiTransport::new(&api_url, "fixture", base_dir).unwrap(),
                 ),
+                insecure_artifact_http_origin: api_url
+                    .starts_with("http://")
+                    .then(|| api_url.clone()),
                 api_url,
-                allow_insecure_api_http: false,
                 worker_token_provider: provider,
                 notifier_ws_url: String::new(),
                 allow_insecure_notifier_ws: false,

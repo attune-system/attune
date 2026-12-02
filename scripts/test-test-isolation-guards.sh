@@ -83,6 +83,25 @@ for service in api executor executor-2 supervisor worker-shell worker-python wor
     exit 1
   fi
 done
+
+check_sensor_artifact_origin() {
+  local source="$1" service="$2"
+  if ! awk -v service="$service" '
+      $0 == "  " service ":" { active = 1; next }
+      active && (/^  [a-zA-Z0-9_-]+:/ || $0 == "EOF") { exit }
+      active && $1 == "ATTUNE_API_URL:" { url = $2 }
+      active && $1 == "ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN:" { origin = $2 }
+      END { exit !(url != "" && url == origin) }
+    ' "$source"; then
+    echo "Sensor artifact origin must match the API URL in $source ($service)" >&2
+    exit 1
+  fi
+}
+check_sensor_artifact_origin "$ROOT/docker-compose.e2e.yaml" sensor
+check_sensor_artifact_origin "$ROOT/docker-compose.e2e.yaml" sensor-secondary
+check_sensor_artifact_origin "$ROOT/docker-compose.standalone.yaml" sensor-standalone
+check_sensor_artifact_origin "$ROOT/scripts/run-integration-tests.sh" sensor-standalone
+
 grep -Fq 'cargo test --workspace --all-features --no-run' "$ROOT/docker/Dockerfile.rust-tests"
 
 # The E2E runner passes a compile budget to every image. Agent cross-compilation

@@ -109,6 +109,7 @@ export class RulesService {
     actionRef,
     triggerRef,
     enabled,
+    xAttuneAcceptPartialSensorRules,
   }: {
     /**
      * Page number (1-based)
@@ -139,10 +140,17 @@ export class RulesService {
      * Optional enabled-state filter
      */
     enabled?: boolean | null;
+    /**
+     * Accept a sensor page with explicit unavailable rule IDs
+     */
+    xAttuneAcceptPartialSensorRules?: boolean | null;
   }): CancelablePromise<PaginatedResponse_RuleSummary> {
     return __request(OpenAPI, {
       method: "GET",
       url: "/api/v1/rules",
+      headers: {
+        "X-Attune-Accept-Partial-Sensor-Rules": xAttuneAcceptPartialSensorRules,
+      },
       query: {
         page: page,
         page_size: pageSize,
@@ -153,6 +161,7 @@ export class RulesService {
         enabled: enabled,
       },
       errors: {
+        409: `Rule delivery is incomplete and the sensor did not accept a partial page`,
         500: `Internal server error`,
       },
     });
@@ -349,6 +358,7 @@ export class RulesService {
     triggerRef,
     page,
     pageSize,
+    xAttuneAcceptPartialSensorRules,
   }: {
     /**
      * Trigger reference
@@ -362,6 +372,10 @@ export class RulesService {
      * Number of items per page
      */
     pageSize?: number;
+    /**
+     * Accept a sensor page with explicit unavailable rule IDs
+     */
+    xAttuneAcceptPartialSensorRules?: boolean | null;
   }): CancelablePromise<PaginatedResponse_RuleSummary> {
     return __request(OpenAPI, {
       method: "GET",
@@ -369,12 +383,16 @@ export class RulesService {
       path: {
         trigger_ref: triggerRef,
       },
+      headers: {
+        "X-Attune-Accept-Partial-Sensor-Rules": xAttuneAcceptPartialSensorRules,
+      },
       query: {
         page: page,
         page_size: pageSize,
       },
       errors: {
         404: `Trigger not found`,
+        409: `Rule delivery is incomplete and the sensor did not accept a partial page`,
         500: `Internal server error`,
       },
     });

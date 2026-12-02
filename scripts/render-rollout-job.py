@@ -29,7 +29,7 @@ def render(a):
             'restartPolicy':'Never','automountServiceAccountToken':False,'enableServiceLinks':False,
             'securityContext':{'runAsNonRoot':True,'runAsUser':1000,'runAsGroup':1000,'fsGroup':1000,'fsGroupChangePolicy':'OnRootMismatch','seccompProfile':{'type':'RuntimeDefault'}},
             'initContainers':[{'name':'private-inputs','image':a.image,'securityContext':security,'resources':{'requests':{'cpu':'25m','memory':'16Mi'},'limits':{'cpu':'100m','memory':'64Mi'}},
-                'command':['/bin/sh','-ec','umask 077; mkdir /private/input; chmod 700 /private/input; install -m 600 /projected/database.json /private/input/database.json; install -m 600 /projected/manifest.json /private/input/manifest.json'],
+                'command':['/bin/sh','-ec','umask 077; mkdir /private/input; chmod 700 /private/input; install -m 600 /projected/database.json /private/input/database.json; install -m 600 /projected/manifest.json /private/input/manifest.json; if [ -f /projected/ca.pem ]; then install -m 600 /projected/ca.pem /private/input/ca.pem; fi'],
                 'volumeMounts':[{'name':'projected','mountPath':'/projected','readOnly':True},{'name':'private','mountPath':'/private'}]}],
             'containers':[{'name':'rollout-admin','image':a.image,'command':['/usr/local/bin/attune-rollout-admin'],'args':args,
                 'securityContext':security,'resources':{'requests':{'cpu':'50m','memory':'64Mi'},'limits':{'cpu':'500m','memory':'256Mi'}},

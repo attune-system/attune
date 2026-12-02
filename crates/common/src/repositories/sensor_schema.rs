@@ -32,6 +32,22 @@ pub struct SensorGenerationRead {
     pub read_at: DateTime<Utc>,
 }
 
+const RULE_DELIVERY_LIMIT: i64 = 1024;
+
+#[derive(sqlx::FromRow)]
+pub(super) struct InsertedSensorRuleSource {
+    entity: String,
+    id: i64,
+    row_xid: String,
+    transaction_xid: String,
+}
+
+impl InsertedSensorRuleSource {
+    pub(super) fn identity(&self) -> (&str, i64, &str, &str) {
+        (&self.entity, self.id, &self.row_xid, &self.transaction_xid)
+    }
+}
+
 #[derive(Clone)]
 pub struct SensorDisclosureRow {
     pub managing_pack_id: Option<i64>,
@@ -407,6 +423,49 @@ impl SensorSchemaRepository {
         rule: &crate::models::Rule,
         encryption_key: Option<&str>,
     ) -> Result<Value> {
+        Self::prepare_rule_delivery(
+            connection,
+            generation_id,
+            binding,
+            rule,
+            encryption_key,
+            false,
+        )
+        .await?
+        .ok_or_else(|| {
+            Error::validation(
+                "Sensor rule delivery limit reached; restart the sensor to admit a new generation",
+            )
+        })
+    }
+
+    /// An exhausted generation returns `None` for a rule that needs a new delivery.
+    pub async fn capture_listed_rule_delivery(
+        connection: &mut PgConnection,
+        generation_id: i64,
+        binding: &SensorGenerationBinding,
+        rule: &crate::models::Rule,
+        encryption_key: Option<&str>,
+    ) -> Result<Option<Value>> {
+        Self::prepare_rule_delivery(
+            connection,
+            generation_id,
+            binding,
+            rule,
+            encryption_key,
+            true,
+        )
+        .await
+    }
+
+    async fn prepare_rule_delivery(
+        connection: &mut PgConnection,
+        generation_id: i64,
+        binding: &SensorGenerationBinding,
+        rule: &crate::models::Rule,
+        encryption_key: Option<&str>,
+        reuse_bootstrap: bool,
+    ) -> Result<Option<Value>> {
         super::schema_type::SchemaTypeRepository::lock_selection(&mut *connection).await?;
         binding.validate()?;
         let selected_rule = RuleRepository::find_by_id_for_share(connection, rule.id)
@@ -442,13 +501,23 @@ impl SensorSchemaRepository {
             .ok_or_else(|| {
                 Error::validation("Rule trigger was not admitted for this sensor generation")
             })?;
+        if reuse_bootstrap && !rule.enabled {
+            return Ok(Some(json!({})));
+        }
         let contract = trigger
             .parameters
             .as_ref()
             .map(CompiledContract::new)
             .transpose()
             .map_err(|_| Error::validation("Invalid admitted sensor rule contract"))?;
-        let rendered = Self::prepare_rule_inputs(connection, binding, rule, encryption_key).await?;
+        let rendered = Self::prepare_rule_inputs(connection, binding, rule, encryption_key)
+            .await
+            .map_err(|error| match error {
+                Error::Encryption(_) => {
+                    Error::validation("Sensor rule inputs could not be decrypted")
+                }
+                other => other,
+            })?;
         let value = rendered.value;
         if !value.is_object() {
             return Err(Error::validation(
@@ -464,6 +533,66 @@ impl SensorSchemaRepository {
         } else {
             (value.clone(), Vec::new())
         };
+        // Only protected deliveries need log provenance and consume the
+        // per-generation budget. An exact bootstrap match already has it.
+        if reuse_bootstrap {
+            if secrets.is_empty() {
+                return Ok(Some(value));
+            }
+            let key = encryption_key.ok_or_else(|| {
+                Error::validation("Secret sensor rule delivery requires encryption")
+            })?;
+            let initial: Option<Value> = sqlx::query_scalar(
+                "SELECT initial_rules->$2::text FROM sensor_generation_schema_binding WHERE id = $1",
+            )
+            .bind(generation_id)
+            .bind(rule.id.to_string())
+            .fetch_one(&mut *connection)
+            .await?;
+            let expected = json!({
+                "id": rule.id,
+                "ref": rule.r#ref,
+                "pack_id": rule.pack,
+                "pack_ref": rule.pack_ref,
+                "trigger_ref": rule.trigger_ref,
+                "config": public,
+            });
+            if initial.as_ref() == Some(&expected) {
+                let prefix = format!("/{}/config", rule.id);
+                let retained = ExecutionSecretValueRepository::find_stored_below(
+                    connection,
+                    ENTITY_SENSOR_GENERATION_RULE_CONFIG,
+                    generation_id,
+                    &prefix,
+                )
+                .await?;
+                let origins = retained
+                    .iter()
+                    .map(|field| {
+                        (
+                            field.json_path.as_str(),
+                            (&field.source_kind, &field.source_ref),
+                        )
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                if origins.len() == secrets.len()
+                    && secrets.iter().all(|field| {
+                        origins.get(field.json_path.as_str())
+                            == Some(&(&field.source_kind, &field.source_ref))
+                    })
+                {
+                    match restore_secret_values(public.clone(), &retained, key) {
+                        Ok(restored) if restored == value => return Ok(Some(value)),
+                        Ok(_) => {}
+                        Err(_) => tracing::warn!(
+                            rule = rule.id,
+                            generation = generation_id,
+                            "An unreadable sensor bootstrap rule requires a new delivery"
+                        ),
+                    }
+                }
+            }
+        }
         let material = json!({"rule":rule.id,"ref":rule.r#ref,"pack_ref":rule.pack_ref,
             "trigger_ref":rule.trigger_ref,"enabled":rule.enabled,"config":value,
             "templates":rule.trigger_params,"origins":secrets.iter().map(|secret| json!({
@@ -495,7 +624,7 @@ impl SensorSchemaRepository {
         let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM sensor_rule_config_delivery WHERE generation_binding = $1 AND rule = $2 AND fingerprint = $3")
             .bind(generation_id).bind(rule.id).bind(&fingerprint).fetch_optional(&mut *connection).await?;
         if existing.is_some() {
-            return Ok(value);
+            return Ok(Some(value));
         }
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
@@ -503,10 +632,8 @@ impl SensorSchemaRepository {
         .bind(generation_id)
         .fetch_one(&mut *connection)
         .await?;
-        if count >= 1024 {
-            return Err(Error::validation(
-                "Sensor rule delivery limit reached; restart the sensor to admit a new generation",
-            ));
+        if count >= RULE_DELIVERY_LIMIT {
+            return Ok(None);
         }
         let prepared = if secrets.is_empty() {
             Vec::new()
@@ -518,16 +645,16 @@ impl SensorSchemaRepository {
                 })?,
             )?
         };
-        let id: Option<i64> = sqlx::query_scalar("INSERT INTO sensor_rule_config_delivery \
+        let inserted: Option<InsertedSensorRuleSource> = sqlx::query_as("INSERT INTO sensor_rule_config_delivery \
             (generation_binding, rule, rule_ref, pack_ref, trigger_ref, fingerprint, config) \
-            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (generation_binding, rule, fingerprint) DO NOTHING RETURNING id")
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (generation_binding, rule, fingerprint) DO NOTHING \
+            RETURNING id, $8::text AS entity, xmin::text AS row_xid, pg_current_xact_id()::text AS transaction_xid")
             .bind(generation_id).bind(rule.id).bind(&rule.r#ref).bind(&rule.pack_ref).bind(&rule.trigger_ref)
-            .bind(fingerprint).bind(public).fetch_optional(&mut *connection).await?;
-        if let Some(id) = id {
+            .bind(fingerprint).bind(public).bind(ENTITY_SENSOR_RULE_DELIVERY_CONFIG).fetch_optional(&mut *connection).await?;
+        if let Some(inserted) = inserted {
             super::sensor_rule_origin::SensorRuleOriginRepository::capture(
                 connection,
-                ENTITY_SENSOR_RULE_DELIVERY_CONFIG,
-                id,
+                &inserted,
                 rule,
                 trigger.parameters.as_ref(),
                 binding.executable.sensor.id,
@@ -541,12 +668,12 @@ impl SensorSchemaRepository {
             ExecutionSecretValueRepository::upsert_many_with_conn(
                 connection,
                 ENTITY_SENSOR_RULE_DELIVERY_CONFIG,
-                id,
+                inserted.id,
                 &prepared,
             )
             .await?;
         }
-        Ok(value)
+        Ok(Some(value))
     }
     pub async fn attach_log_version(
         connection: &mut PgConnection,
@@ -962,8 +1089,11 @@ impl SensorSchemaRepository {
         }
         let hash =
             digest(&body).map_err(|_| Error::validation("Invalid sensor generation digest"))?;
-        let id: i64 = sqlx::query_scalar("INSERT INTO sensor_generation_schema_binding (workload, generation, binding, binding_digest, config, initial_rules) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id")
-            .bind(workload.workload_id).bind(workload.generation).bind(body).bind(hash).bind(public).bind(&initial_rules).fetch_one(&mut *connection).await?;
+        let inserted: InsertedSensorRuleSource = sqlx::query_as("INSERT INTO sensor_generation_schema_binding \
+            (workload, generation, binding, binding_digest, config, initial_rules) VALUES ($1,$2,$3,$4,$5,$6) \
+            RETURNING id, $7::text AS entity, xmin::text AS row_xid, pg_current_xact_id()::text AS transaction_xid")
+            .bind(workload.workload_id).bind(workload.generation).bind(body).bind(hash).bind(public).bind(&initial_rules)
+            .bind(ENTITY_SENSOR_GENERATION_RULE_CONFIG).fetch_one(&mut *connection).await?;
         for entry in initial_rules
             .as_object()
             .into_iter()
@@ -989,8 +1119,7 @@ impl SensorSchemaRepository {
                 .and_then(|trigger| trigger.parameters.as_ref());
             super::sensor_rule_origin::SensorRuleOriginRepository::capture(
                 connection,
-                ENTITY_SENSOR_GENERATION_RULE_CONFIG,
-                id,
+                &inserted,
                 &rule,
                 parameters,
                 binding.executable.sensor.id,
@@ -1005,14 +1134,14 @@ impl SensorSchemaRepository {
         ExecutionSecretValueRepository::upsert_many_with_conn(
             connection,
             ENTITY_SENSOR_GENERATION_CONFIG,
-            id,
+            inserted.id,
             &prepared,
         )
         .await?;
         ExecutionSecretValueRepository::upsert_many_with_conn(
             connection,
             ENTITY_SENSOR_GENERATION_RULE_CONFIG,
-            id,
+            inserted.id,
             &prepared_rules,
         )
         .await?;

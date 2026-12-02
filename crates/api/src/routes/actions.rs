@@ -13,7 +13,6 @@ use tracing::warn;
 use validator::Validate;
 
 use attune_common::action_visibility::action_reference_allowed;
-use attune_common::action_visibility::collect_workflow_action_refs;
 use attune_common::delegation::DelegationAuthority;
 use attune_common::models::action::Action as ActionModel;
 use attune_common::models::enums::ActionReferenceVisibility;
@@ -29,12 +28,9 @@ use attune_common::repositories::{
     managed_executable::ManagedExecutableRepository,
     pack::PackRepository,
     queue_stats::QueueStatsRepository,
-    rule::{RuleRepository, RuleSearchFilters},
     runtime::RuntimeRepository,
     runtime_target::ComponentTarget,
     schema_type::SchemaTypeRepository,
-    work_queue::{WorkQueueRepository, WorkQueueSearchFilters},
-    workflow::{WorkflowDefinitionRepository, WorkflowSearchFilters},
     Delete, FindByRef, Patch,
 };
 
@@ -417,26 +413,6 @@ pub async fn update_action(
 
     let runtime =
         resolve_runtime_id(&state, request.runtime, request.runtime_ref.as_deref()).await?;
-    let effective_reference_visibility = request
-        .reference_visibility
-        .unwrap_or(existing_action.reference_visibility);
-    let effective_allowed_pack_refs = request
-        .reference_allowed_pack_refs
-        .clone()
-        .unwrap_or_else(|| existing_action.reference_allowed_pack_refs.clone());
-    validate_action_reference_visibility_config(
-        effective_reference_visibility,
-        &effective_allowed_pack_refs,
-    )?;
-    if request.reference_visibility.is_some() || request.reference_allowed_pack_refs.is_some() {
-        ensure_visibility_update_preserves_existing_references(
-            &state,
-            &existing_action,
-            effective_reference_visibility,
-            &effective_allowed_pack_refs,
-        )
-        .await?;
-    }
     if let Some(permission_set_refs) = &request.default_execution_permission_set_refs {
         if !permission_set_refs.is_empty()
             && !state
@@ -566,6 +542,13 @@ pub async fn update_action(
             ));
         }
     }
+    ActionRepository::ensure_reference_visibility_update(
+        &mut tx,
+        &target,
+        update_input.reference_visibility,
+        update_input.reference_allowed_pack_refs.as_deref(),
+    )
+    .await?;
     let readmit = ManagedExecutableRepository::changes_admitted_metadata(&update_input);
     let action = ActionRepository::update(&mut *tx, target.id, update_input).await?;
     if readmit {
@@ -935,89 +918,6 @@ async fn can_access_action_api(
             .next()
             .is_some(),
     )
-}
-
-async fn ensure_visibility_update_preserves_existing_references(
-    state: &Arc<AppState>,
-    existing_action: &ActionModel,
-    new_visibility: ActionReferenceVisibility,
-    new_allowed_pack_refs: &[String],
-) -> ApiResult<()> {
-    let mut candidate = existing_action.clone();
-    candidate.reference_visibility = new_visibility;
-    candidate.reference_allowed_pack_refs = new_allowed_pack_refs.to_vec();
-
-    let rules = RuleRepository::list_search(
-        &state.db,
-        &RuleSearchFilters {
-            action_ref: Some(existing_action.r#ref.clone()),
-            limit: 10_000,
-            offset: 0,
-            ..Default::default()
-        },
-    )
-    .await?;
-    for rule in rules.rows {
-        if !action_reference_allowed(&candidate, Some(&rule.pack_ref)) {
-            return Err(ApiError::BadRequest(format!(
-                "Cannot change action '{}' visibility to {:?}: rule '{}' in pack '{}' currently references it",
-                existing_action.r#ref, new_visibility, rule.r#ref, rule.pack_ref
-            )));
-        }
-    }
-
-    let queues = WorkQueueRepository::search(
-        &state.db,
-        &WorkQueueSearchFilters {
-            dispatch_action: Some(existing_action.id),
-            limit: 10_000,
-            offset: 0,
-            ..Default::default()
-        },
-    )
-    .await?;
-    for queue in queues.rows {
-        if !action_reference_allowed(&candidate, queue.pack_ref.as_deref()) {
-            return Err(ApiError::BadRequest(format!(
-                "Cannot change action '{}' visibility to {:?}: work queue '{}' in pack '{}' currently references it",
-                existing_action.r#ref,
-                new_visibility,
-                queue.r#ref,
-                queue.pack_ref.unwrap_or_else(|| "<no pack>".to_string())
-            )));
-        }
-    }
-
-    let workflows = WorkflowDefinitionRepository::list_search(
-        &state.db,
-        &WorkflowSearchFilters {
-            limit: 10_000,
-            offset: 0,
-            ..Default::default()
-        },
-    )
-    .await?;
-    for workflow in workflows.rows {
-        let parsed: attune_common::workflow::parser::WorkflowDefinition =
-            serde_json::from_value(workflow.definition.clone()).map_err(|e| {
-                ApiError::InternalServerError(format!(
-                    "Failed to parse stored workflow '{}': {}",
-                    workflow.r#ref, e
-                ))
-            })?;
-        if collect_workflow_action_refs(&parsed)
-            .iter()
-            .any(|action_ref| action_ref == &existing_action.r#ref)
-            && !action_reference_allowed(&candidate, Some(&workflow.pack_ref))
-        {
-            return Err(ApiError::BadRequest(format!(
-                "Cannot change action '{}' visibility to {:?}: workflow '{}' in pack '{}' currently references it",
-                existing_action.r#ref, new_visibility, workflow.r#ref, workflow.pack_ref
-            )));
-        }
-    }
-
-    Ok(())
 }
 
 async fn filter_executable_actions(

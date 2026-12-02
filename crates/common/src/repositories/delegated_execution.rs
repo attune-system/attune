@@ -305,6 +305,114 @@ impl DelegatedExecutionRepository {
         Ok(())
     }
 
+    /// Restore the exact protected buffers consumed by the workflow on the
+    /// transaction that retains the active delegated selection and source rows.
+    pub async fn restore_workflow_value(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        consumer: Id,
+        entity_type: &str,
+        entity_id: Id,
+        redacted: serde_json::Value,
+        key: Option<&str>,
+    ) -> Result<(
+        serde_json::Value,
+        Vec<crate::secret_values::StoredSecretValue>,
+    )> {
+        use super::execution_secret_value::ExecutionSecretValueRepository as Secrets;
+        use crate::secret_values::{
+            ENTITY_EXECUTION_CONFIG, ENTITY_EXECUTION_RESULT, ENTITY_WORKFLOW_VARIABLES,
+        };
+
+        let reject_unavailable_source = |error| match error {
+            Error::AuthenticationFailed(_) | Error::Serialization(_) => denied(),
+            other => other,
+        };
+
+        let conn = &mut **transaction;
+        let mut secrets =
+            Secrets::find_stored_by_entity(&mut *conn, entity_type, entity_id).await?;
+        if entity_type == ENTITY_WORKFLOW_VARIABLES {
+            secrets.retain(|field| {
+                redacted
+                    .pointer(&field.json_path)
+                    .is_some_and(crate::secret_values::is_redaction_marker)
+            });
+        }
+        if secrets.is_empty() {
+            return Ok((redacted, secrets));
+        }
+        let query = match entity_type {
+            ENTITY_EXECUTION_CONFIG if entity_id == consumer => {
+                "SELECT config FROM execution WHERE id=$1 FOR SHARE"
+            }
+            ENTITY_EXECUTION_RESULT if entity_id != consumer => {
+                "SELECT result FROM execution WHERE id=$1 FOR SHARE"
+            }
+            ENTITY_WORKFLOW_VARIABLES if entity_id == consumer => {
+                "SELECT variables FROM workflow_execution WHERE execution=$1 FOR SHARE"
+            }
+            _ => return Err(denied()),
+        };
+        super::schema_type::SchemaTypeRepository::lock_selection(conn).await?;
+        let selection = Box::pin(Self::validate(conn, consumer))
+            .await
+            .map_err(reject_unavailable_source)?;
+        let owner = selection
+            .owner
+            .filter(|_| selection.explicit)
+            .ok_or_else(denied)?;
+        if entity_id != consumer {
+            Self::validate_child(conn, consumer, entity_id)
+                .await
+                .map_err(reject_unavailable_source)?;
+            Self::require_closed_output(conn, entity_id)
+                .await
+                .map_err(reject_unavailable_source)?;
+        }
+        let actual: Option<serde_json::Value> = sqlx::query_scalar(query)
+            .bind(entity_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+        if actual.as_ref() != Some(&redacted)
+            || secrets.iter().any(|field| {
+                !redacted
+                    .pointer(&field.json_path)
+                    .is_some_and(crate::secret_values::is_redaction_marker)
+            })
+        {
+            return Err(denied());
+        }
+        let key =
+            key.ok_or_else(|| Error::invalid_state("Workflow input decryption is unavailable"))?;
+        let (ordinary, receipts) = super::immutable_input_origin::prepare_input_receipts(
+            conn,
+            entity_type,
+            entity_id,
+            &secrets,
+            key,
+        )
+        .await
+        .map_err(reject_unavailable_source)?;
+        crate::key_access::authorize_delegated_workflow_origins(conn, consumer, owner, &ordinary)
+            .await
+            .map_err(reject_unavailable_source)?;
+        for field in &secrets {
+            if Secrets::find_stored_at(conn, entity_type, entity_id, &field.json_path)
+                .await?
+                .as_ref()
+                != Some(field)
+            {
+                return Err(denied());
+            }
+        }
+        let restored = crate::secret_values::restore_secret_values(redacted, &secrets, key)?;
+        for receipt in receipts {
+            receipt.ensure_fresh_on(conn).await?;
+        }
+        Ok((restored, secrets))
+    }
+
     /// Native consumers may read protected terminal output only from the closed
     /// worker or native workflow producer. This never authorizes a token.
     pub async fn require_closed_output(

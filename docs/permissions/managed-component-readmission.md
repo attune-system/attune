@@ -42,6 +42,23 @@ owner. A matching ref prefix is not proof. Foreign permission selections use the
 same fixed external-approval checks as deployment. Neither an administrator nor
 an approval can bypass a foreign private component's reference gate.
 
+Action metadata readmission retains permission sets admitted to the exact direct
+action invocation. Adding a default that was admitted only to a different
+invocation requires fresh admission. An action metadata edit can compile new
+pack-local grants. New foreign or external grants require deployment admission.
+
+Action visibility edits check all active rule, queue, and workflow references
+in the mutation transaction. Reference writers take graph admission before the
+target pack mutation lock and check the current target before committing. The
+visibility edit preserves immutable dependencies held by retained admissions.
+
+Managed queue dispatch edits require an access credential with `queues:update`
+for the queue. Readmission evaluates pack-local grants under the managing pack's
+runtime sponsor. An editor can select external grants covered by the pack's
+current approvals, including their concrete target bindings. Issuing a new
+approval during the edit requires the editor's current personal grant coverage.
+Execution credentials can update ordinary metadata within their queue scope.
+
 ## Dynamic workflow actions
 
 Canonical v1 tasks can declare a finite target ceiling:

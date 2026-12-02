@@ -3,6 +3,21 @@
 Runtime logs use one of two byte backends. PostgreSQL stores artifact, stream,
 segment, cursor, and retention metadata for both backends.
 
+Sensor artifact clients require HTTPS for explicitly configured API URLs unless
+the URL matches `sensor.insecure_artifact_http_origin`
+(`ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN`). Clients do not follow
+redirects. Set the exception to a trusted private origin, including the port when
+it is nondefault. The included Compose sensor services approve only
+`http://attune-api:8080`. This hop relies on the private network to protect the
+sensor bearer and log traffic. Both sensor log backends use the API to publish
+and seal immutable segments. Use HTTPS when the API connection crosses that
+network boundary.
+
+Client-facing presigned uploads require HTTPS. When object storage uses an HTTP
+endpoint, the API proxies the upload through its configured storage connection.
+Deploy the API and upload clients from the same release when using HTTP
+storage. An updated client rejects an HTTP grant from an older API.
+
 ## Select the backend
 
 The worker selects the backend from `artifacts.transport` when it allocates the
@@ -56,17 +71,10 @@ succeeds. Hashing and request-body streaming stop after five minutes without
 progress. Once the body is sent, the manager waits at most one hour for the
 storage acknowledgement while the reservation remains valid. A retry can reuse
 an already verified object.
-The database-connected sensor API client requires HTTPS for non-loopback URLs.
-Private networks that deliberately use HTTP can set
-`sensor.allow_insecure_api_http: true` or `ATTUNE__SENSOR__ALLOW_INSECURE_API_HTTP=true`.
-The included Compose sensor services opt in for their internal HTTP endpoints.
-This opt-in permits plaintext traffic to the configured URL, including bearer
-credentials. Use it only when you control both the endpoint and the network
-path. Use HTTPS when the network path cannot be trusted.
 The sensor's default API URL connects directly to the loopback interface.
 Set `ATTUNE_API_URL` when the API binds only to a non-loopback address.
-Direct uploads to object storage honor the configured HTTP proxy independently
-of loopback API requests.
+Direct HTTPS uploads to object storage honor the configured HTTP proxy
+independently of loopback API requests.
 Upgrade all API replicas before upgrading database-connected sensor managers for
 staged file delivery. For a rollback to an API version without staged delivery,
 roll back the managers before the API fleet and preserve their staging data

@@ -117,11 +117,15 @@ impl SensorService {
             )?;
         }
         let api_url = select_sensor_api_url(configured_api_url.as_deref(), &config.server)?;
-        let allow_insecure_api_http = config
+        let insecure_artifact_http_origin = config
             .sensor
             .as_ref()
-            .is_some_and(|sensor| sensor.allow_insecure_api_http);
-        crate::api_client::validate_sensor_api_url(&api_url, allow_insecure_api_http)?;
+            .and_then(|sensor| sensor.insecure_artifact_http_origin.clone())
+            .or_else(|| configured_api_url.is_none().then(|| api_url.clone()));
+        attune_common::http_client::validate_sensor_api_url(
+            &api_url,
+            insecure_artifact_http_origin.as_deref(),
+        )?;
 
         // Connect to database
         info!("Connecting to database...");
@@ -258,10 +262,10 @@ impl SensorService {
                 encryption_key: config.security.encryption_key.clone(),
                 child_environment,
                 api_url,
-                allow_insecure_api_http,
                 worker_token_provider: Some(worker_token_provider),
                 notifier_ws_url,
                 allow_insecure_notifier_ws,
+                insecure_artifact_http_origin,
                 mq_url,
                 log_level: config.log.level.clone(),
                 log_format: config.log.format.clone(),

@@ -39,6 +39,7 @@ use attune_common::repositories::artifact_upload_grant::{
 };
 use attune_common::repositories::log_stream::LogStreamRepository;
 use attune_common::repositories::pack_install::PackInstallRepository;
+use attune_common::repositories::sensor_schema::SensorSchemaRepository;
 use attune_common::repositories::worker_delivery::DeliveryOperation;
 use attune_common::repositories::{
     ExecutionRepository, FindById, FindByRef, ObjectMaintenanceRepository, PackReleaseRepository,
@@ -543,9 +544,7 @@ async fn authorize_internal_log_read(
     version: &attune_common::models::ArtifactVersion,
 ) -> Result<Option<attune_common::models::Artifact>, (StatusCode, String)> {
     use attune_common::models::ArtifactClassification;
-    use attune_common::repositories::{
-        artifact::ArtifactRepository, sensor_schema::SensorSchemaRepository,
-    };
+    use attune_common::repositories::artifact::ArtifactRepository;
     let artifact = ArtifactRepository::find_by_id(&state.db, version.artifact)
         .await
         .map_err(map_repository_error)?
@@ -1045,7 +1044,7 @@ async fn authorize_direct_artifact_upload(
         )
         .await
         .map_err(map_blob_error)?;
-    let Some(authorization) = authorization else {
+    let Some(authorization) = authorization.filter(|grant| grant.uses_https()) else {
         return Ok(Json(DirectUploadResponse::ProxyRequired));
     };
 
@@ -1542,7 +1541,7 @@ async fn authorize_direct_log_segment_upload(
         )
         .await
         .map_err(map_blob_error)?;
-    let Some(authorization) = authorization else {
+    let Some(authorization) = authorization.filter(|grant| grant.uses_https()) else {
         return Ok(Json(DirectUploadResponse::ProxyRequired));
     };
 
@@ -4122,6 +4121,8 @@ pub(crate) async fn check_file(
     let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut selected_log = None;
+    let mut metadata = None;
     if let Some(version) = version {
         let log = authorize_internal_log_read(&state, &user, &version)
             .await
@@ -4147,45 +4148,43 @@ pub(crate) async fn check_file(
             if log.is_some() && !stream.sealed {
                 return Err(StatusCode::CONFLICT);
             }
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_LENGTH,
-                stream.total_bytes.to_string().parse().unwrap(),
-            );
-            headers.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
-            return Ok((StatusCode::OK, headers).into_response());
-        }
-        if version.body_state == Some(ArtifactBodyState::Ready) {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_LENGTH,
-                version.size_bytes.unwrap_or(0).to_string().parse().unwrap(),
-            );
-            headers.insert(
-                header::CONTENT_TYPE,
-                mime_from_extension(&file_path).parse().unwrap(),
-            );
-            return Ok((StatusCode::OK, headers).into_response());
-        }
-        if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
+            metadata = Some((stream.total_bytes, "text/plain"));
+        } else if version.body_state == Some(ArtifactBodyState::Ready) {
+            metadata = Some((
+                version.size_bytes.unwrap_or(0),
+                mime_from_extension(&file_path),
+            ));
+        } else if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
             return Err(StatusCode::CONFLICT);
+        }
+        if metadata.is_none() {
+            // The shared file still needs a stat below. Recheck after that I/O.
+            selected_log = log.map(|artifact| (artifact, version));
         }
     }
 
-    match VolumeTransport::new(&state.config.artifacts_dir)
-        .file_size(&file_path)
-        .await
-    {
-        Ok(Some(size)) => {
-            let mut headers = HeaderMap::new();
-            headers.insert("Content-Length", size.to_string().parse().unwrap());
-            let content_type = mime_from_extension(&file_path);
-            headers.insert("Content-Type", content_type.parse().unwrap());
-            Ok((StatusCode::OK, headers).into_response())
+    let (size, content_type) = match metadata {
+        Some((size, content_type)) => (size.to_string(), content_type),
+        None => {
+            let size = VolumeTransport::new(&state.config.artifacts_dir)
+                .file_size(&file_path)
+                .await
+                .map_err(|error| map_transport_error(error).0)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            (size.to_string(), mime_from_extension(&file_path))
         }
-        Ok(None) => Err(StatusCode::NOT_FOUND),
-        Err(error) => Err(map_transport_error(error).0),
+    };
+    if let Some((artifact, version)) = selected_log {
+        crate::routes::artifacts::authorize_selected_artifact_version(
+            &state, &user, &artifact, &version,
+        )
+        .await
+        .map_err(|error| map_api_error(error).0)?;
     }
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_LENGTH, size.parse().unwrap());
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    Ok((StatusCode::OK, headers).into_response())
 }
 
 /// Delete a file. Returns 204 on success, 404 if not found.
@@ -5268,6 +5267,10 @@ async fn authorize_file_transfer(
                 .await
                 .map_err(map_repository_error)?
                 .is_some()
+                || SensorSchemaRepository::find_log_generation(&state.db, version.id)
+                    .await
+                    .map_err(map_repository_error)?
+                    .is_some()
             {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -5613,7 +5616,6 @@ async fn authorize_version_mutation_source(
         }
     }
     if user.claims.token_type == TokenType::Sensor {
-        use attune_common::repositories::sensor_schema::SensorSchemaRepository;
         let deny = || {
             (
                 StatusCode::FORBIDDEN,
@@ -5835,6 +5837,7 @@ mod tests {
     struct DirectUploadTestStore {
         inner: FilesystemBlobStore,
         pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        https: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Debug for DirectUploadTestStore {
@@ -5874,7 +5877,12 @@ mod tests {
             _spec: &DirectUploadSpec,
         ) -> Result<Option<DirectUploadAuthorization>, BlobStoreError> {
             Ok(Some(DirectUploadAuthorization {
-                url: "http://storage.test/upload".to_string(),
+                url: if self.https.load(std::sync::atomic::Ordering::Relaxed) {
+                    "https://storage.test/upload"
+                } else {
+                    "http://127.0.0.1/upload"
+                }
+                .to_string(),
                 required_headers: std::collections::BTreeMap::from([(
                     "if-none-match".to_string(),
                     "*".to_string(),
@@ -6479,6 +6487,7 @@ mod tests {
         };
         let store = Arc::new(DirectUploadTestStore {
             pause: None,
+            https: std::sync::atomic::AtomicBool::new(false),
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
         });
         let state = Arc::new(AppState::new_with_audit_and_blob_store(
@@ -6548,6 +6557,29 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(denied.0, StatusCode::FORBIDDEN);
+
+        let Json(proxy) = authorize_direct_artifact_upload(
+            State(state.clone()),
+            RequireAuth(worker.clone()),
+            Path(file_path.clone()),
+            Json(DirectUploadRequest {
+                size_bytes: content.len() as u64,
+                sha256: digest_hex.clone(),
+                content_type: "application/octet-stream".to_string(),
+            }),
+        )
+        .await
+        .expect("proxy response for HTTP provider");
+        assert!(matches!(proxy, DirectUploadResponse::ProxyRequired));
+        assert!(
+            ArtifactUploadGrantRepository::find_by_artifact_version(&state.db, version.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .https
+            .store(true, std::sync::atomic::Ordering::Relaxed);
 
         let Json(grant_response) = authorize_direct_artifact_upload(
             State(state.clone()),
@@ -6661,10 +6693,6 @@ mod tests {
 
     #[tokio::test]
     async fn empty_staged_file_completes_downloads_and_is_not_abandoned() {
-        use attune_common::repositories::identity::{
-            CreatePermissionAssignmentInput, CreatePermissionSetInput,
-            PermissionAssignmentRepository, PermissionSetRepository,
-        };
         let config_path = format!("{}/../../config.test.yaml", env!("CARGO_MANIFEST_DIR"));
         let mut config = Config::load_from_file(&config_path).expect("test config");
         let database = TestDatabase::create(&config.database)
@@ -6754,7 +6782,11 @@ mod tests {
         assert!(ready.object_key.is_some());
         assert!(ready.provider_version.is_some());
 
-        let permission = PermissionSetRepository::create(
+        use attune_common::repositories::identity::{
+            CreatePermissionAssignmentInput, CreatePermissionSetInput,
+            PermissionAssignmentRepository, PermissionSetRepository,
+        };
+        let permission_set = PermissionSetRepository::create(
             &state.db,
             CreatePermissionSetInput {
                 r#ref: "test.empty_file_reader".into(),
@@ -6762,22 +6794,24 @@ mod tests {
                 pack_ref: None,
                 label: None,
                 description: None,
-                grants: serde_json::json!([
-                    {"resource":"artifacts","actions":["read"],"constraints":{"ids":[artifact.id]}}
-                ]),
+                grants: serde_json::json!([{
+                    "resource": "artifacts",
+                    "actions": ["read"],
+                    "constraints": {"refs": [artifact.r#ref]},
+                }]),
             },
         )
         .await
-        .expect("file read permission");
+        .expect("scoped artifact read grant");
         PermissionAssignmentRepository::create(
             &state.db,
             CreatePermissionAssignmentInput {
                 identity,
-                permset: permission.id,
+                permset: permission_set.id,
             },
         )
         .await
-        .expect("assign file read permission");
+        .expect("assign artifact read grant");
         let mut reader = user(TokenType::Access, None);
         reader.claims.sub = identity.to_string();
         let response = crate::routes::artifacts::download_version(
@@ -7141,6 +7175,7 @@ mod tests {
         let store = Arc::new(DirectUploadTestStore {
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
             pause: Some((entered.clone(), release.clone())),
+            https: std::sync::atomic::AtomicBool::new(true),
         });
         let mut state = AppState::new(database.pool().clone(), config);
         state.blob_store = store;
