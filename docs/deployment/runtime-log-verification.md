@@ -30,6 +30,8 @@ The manager snapshots existing staging before starting the child and retries
 those versions in the background under its current lease. Shutdown drain has
 a 30-second limit. After disablement, publication also requires time remaining
 on the existing lease.
+Each background file attempt has a 20-minute total budget. Its HTTP requests
+use the same timeout and stay within that total budget.
 The database-connected sensor API client requires HTTPS for non-loopback URLs.
 Private networks that deliberately use HTTP can set
 `sensor.allow_insecure_api_http: true` or `ATTUNE__SENSOR__ALLOW_INSECURE_API_HTTP=true`.

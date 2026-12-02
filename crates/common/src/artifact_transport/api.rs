@@ -10,6 +10,7 @@ use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{
@@ -19,6 +20,8 @@ use super::{
 use crate::auth::WorkerTokenProvider;
 use crate::blob_store::hash_file;
 use crate::error::{Error, Result};
+
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 enum AuthTokenSource {
@@ -105,6 +108,7 @@ impl ApiTransport {
             auth_token,
             artifacts_dir,
             reqwest::redirect::Policy::default,
+            DEFAULT_REQUEST_TIMEOUT,
         )
     }
 
@@ -112,12 +116,14 @@ impl ApiTransport {
         api_url: &str,
         auth_token: &str,
         artifacts_dir: &str,
+        request_timeout: Option<Duration>,
     ) -> Result<Self> {
         Self::new_static(
             api_url,
             auth_token,
             artifacts_dir,
             reqwest::redirect::Policy::none,
+            request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
         )
     }
 
@@ -126,10 +132,11 @@ impl ApiTransport {
         auth_token: &str,
         artifacts_dir: &str,
         redirect: fn() -> reqwest::redirect::Policy,
+        request_timeout: Duration,
     ) -> Result<Self> {
         let client = crate::http_client::build_http_client(|| {
             Client::builder()
-                .timeout(std::time::Duration::from_secs(300))
+                .timeout(request_timeout)
                 .redirect(redirect())
         })
         .map_err(|error| {
@@ -161,7 +168,7 @@ impl ApiTransport {
         artifacts_dir: &str,
     ) -> Result<Self> {
         let client = crate::http_client::build_http_client(|| {
-            Client::builder().timeout(std::time::Duration::from_secs(300))
+            Client::builder().timeout(DEFAULT_REQUEST_TIMEOUT)
         })
         .map_err(|error| {
             Error::configuration(format!("Failed to build artifact HTTP client: {error}"))
@@ -856,7 +863,7 @@ mod tests {
     use crate::auth::{crypto_provider, JwtConfig};
     use std::collections::VecDeque;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::Mutex;
+    use tokio::sync::{oneshot, Mutex};
     use tokio::time::{sleep, timeout, Duration};
 
     #[test]
@@ -886,6 +893,7 @@ mod tests {
         body: &'static str,
         extra_headers: &'static str,
         delay: Duration,
+        gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     }
 
     impl MockResponse {
@@ -895,6 +903,7 @@ mod tests {
                 body,
                 extra_headers: "",
                 delay: Duration::from_millis(0),
+                gate: None,
             }
         }
 
@@ -904,11 +913,21 @@ mod tests {
                 body,
                 extra_headers: "",
                 delay,
+                gate: None,
             }
         }
 
         fn with_headers(mut self, headers: &'static str) -> Self {
             self.extra_headers = headers;
+            self
+        }
+
+        fn with_gate(
+            mut self,
+            arrived: oneshot::Sender<()>,
+            release: oneshot::Receiver<()>,
+        ) -> Self {
+            self.gate = Some((arrived, release));
             self
         }
     }
@@ -971,6 +990,10 @@ mod tests {
                 }
 
                 let response = planned.pop_front().expect("planned response");
+                if let Some((arrived, release)) = response.gate {
+                    arrived.send(()).expect("request observer");
+                    release.await.expect("response released");
+                }
                 if !response.delay.is_zero() {
                     sleep(response.delay).await;
                 }
@@ -1303,6 +1326,47 @@ mod tests {
         assert!(transport.file_exists("logs/test.log").await.is_err());
         assert!(transport.file_size("logs/test.log").await.is_err());
         server_task.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn staged_upload_can_complete_after_the_default_http_timeout() {
+        let (arrived, uploading) = oneshot::channel();
+        let (release, gated_response) = oneshot::channel();
+        let (base_url, _, server) = spawn_mock_server(vec![
+            MockResponse::new(200, r#"{"status":"proxy_required"}"#),
+            MockResponse::new(200, "").with_gate(arrived, gated_response),
+            MockResponse::new(200, "").with_headers("x-attune-size: 4\r\n"),
+        ])
+        .await;
+        let staging = tempfile::tempdir().unwrap();
+        let source = staging.path().join("staged.txt");
+        tokio::fs::write(&source, b"file").await.unwrap();
+        let transport = ApiTransport::new_without_redirects(
+            &base_url,
+            "test-token",
+            staging.path().to_str().unwrap(),
+            Some(Duration::from_secs(20 * 60)),
+        )
+        .unwrap();
+        let upload = tokio::spawn(async move {
+            let size = transport
+                .write_file_from_path("staged.txt", &source, Some("text/plain"))
+                .await?;
+            let verified_size = transport.complete_file("staged.txt").await?;
+            Ok::<_, Error>((size, verified_size))
+        });
+        timeout(Duration::from_secs(5), uploading)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert!(!upload.is_finished());
+        release.send(()).unwrap();
+        assert_eq!(upload.await.unwrap().unwrap(), (4, Some(4)));
+        server.await.unwrap();
     }
 
     #[tokio::test]

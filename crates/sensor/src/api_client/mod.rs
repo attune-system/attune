@@ -226,12 +226,22 @@ impl ApiClient {
         token: &str,
         local_dir: &str,
     ) -> Result<attune_common::artifact_transport::ApiTransport> {
+        self.artifact_transport_with_timeout(token, local_dir, None)
+    }
+
+    fn artifact_transport_with_timeout(
+        &self,
+        token: &str,
+        local_dir: &str,
+        request_timeout: Option<std::time::Duration>,
+    ) -> Result<attune_common::artifact_transport::ApiTransport> {
         validate_sensor_api_url(&self.base_url, self.allow_insecure_api_http)?;
         Ok(
             attune_common::artifact_transport::ApiTransport::new_without_redirects(
                 &self.base_url,
                 token,
                 local_dir,
+                request_timeout,
             )?,
         )
     }
@@ -240,13 +250,14 @@ impl ApiClient {
         &self,
         delivery: &attune_common::sensor_file_delivery::SensorFileDelivery,
         local_dir: &str,
+        attempt_timeout: std::time::Duration,
     ) -> Result<attune_common::artifact_transport::ApiTransport> {
         let provider = self
             .worker_token_provider
             .as_ref()
             .context("Sensor file delivery requires a registered worker")?;
         let token = provider.sensor_file_delivery(delivery)?;
-        self.artifact_transport(&token, local_dir)
+        self.artifact_transport_with_timeout(&token, local_dir, Some(attempt_timeout))
     }
 
     /// Create a sensor token via the API

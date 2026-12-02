@@ -2261,11 +2261,11 @@ impl SensorManager {
                     fence: workload.fence(),
                     version: version.id,
                 };
-                let transport = match self
-                    .inner
-                    .api_client
-                    .staged_file_transport(&delivery, base_dir)
-                {
+                let transport = match self.inner.api_client.staged_file_transport(
+                    &delivery,
+                    base_dir,
+                    SENSOR_FILE_RECOVERY_ATTEMPT_TIMEOUT,
+                ) {
                     Ok(transport) => transport,
                     Err(error) => {
                         warn!(
