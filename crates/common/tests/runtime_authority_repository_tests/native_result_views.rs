@@ -100,6 +100,16 @@ async fn retained_result_view_requires_its_live_queue_item_origin() {
 }
 
 #[tokio::test]
+async fn public_exit_code_survives_when_replay_withholds_all_result_data() {
+    result_view_case(ResultViewCase {
+        live_origin: Some(LiveResultOrigin::QueueItem),
+        whole_data: true,
+        ..Default::default()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn retained_result_view_requires_its_live_runtime_read_version() {
     result_view_case(ResultViewCase {
         live_origin: Some(LiveResultOrigin::ArtifactVersion),
@@ -123,6 +133,7 @@ struct ResultViewCase {
     revoked_origin: bool,
     removed_key: bool,
     live_origin: Option<LiveResultOrigin>,
+    whole_data: bool,
 }
 
 async fn result_view_case(case: ResultViewCase) {
@@ -134,6 +145,7 @@ async fn result_view_case(case: ResultViewCase) {
         revoked_origin,
         removed_key,
         live_origin,
+        whole_data,
     } = case;
     let (db, fixture) = if expires {
         fixture_with_approval_lifetime(None, None, Some(Duration::seconds(30))).await
@@ -194,6 +206,12 @@ async fn result_view_case(case: ResultViewCase) {
         .create(&db)
         .await
         .unwrap();
+    use attune_common::models::OutputFormat;
+    let output_format = if whole_data {
+        OutputFormat::Jsonl
+    } else {
+        OutputFormat::Json
+    };
     ActionRepository::update(
         &db,
         leaf.id,
@@ -201,7 +219,7 @@ async fn result_view_case(case: ResultViewCase) {
             param_schema: (revoked_origin || removed_key)
                 .then(|| json!({"secret":{"type":"string","secret":true}})),
             out_schema: Some(json!({"token":{"type":"string","secret":true}})),
-            output_format: Some(attune_common::models::OutputFormat::Json.to_string()),
+            output_format: Some(output_format.to_string()),
             ..Default::default()
         },
     )
@@ -217,6 +235,13 @@ async fn result_view_case(case: ResultViewCase) {
             {"when":"{{ result().status == 'public-ok' }}"}
         ]);
     }
+    let (public_field, public_value) = if whole_data {
+        definition["output_map"]["public_answer"] = json!("{{ result().exit_code }}");
+        definition["output_map"]["blocked_data"] = json!("{{ result().data }}");
+        ("exit_code", json!(0))
+    } else {
+        ("status", json!("public-ok"))
+    };
     if failure {
         definition["tasks"][0]["next"] = json!([{"when":"{{ result().token == 'never' }}"}]);
     }
@@ -609,14 +634,31 @@ async fn result_view_case(case: ResultViewCase) {
     } else {
         None
     };
+    let output = if whole_data {
+        // An object is invalid JSONL output and protects the entire data field.
+        json!({"data":{"token":literal}, "exit_code":0})
+    } else {
+        let data = json!({"token":literal,"status":"public-ok"});
+        let stdout = serde_json::to_string(&data).unwrap();
+        json!({"data":data, "stdout":stdout})
+    };
     let classified = attune_common::output_classification::classify_action_output(
-        json!({"data":{"token":literal,"status":"public-ok"},"stdout":serde_json::to_string(&json!({"token":literal,"status":"public-ok"})).unwrap()}),
-        binding.output.as_ref(),binding.output_format,binding.output_policy,child.id,&source_origins,
-    ).unwrap();
-    assert!(classified.public_result["stdout"]
-        .as_str()
-        .unwrap()
-        .contains("redacted"));
+        output,
+        binding.output.as_ref(),
+        binding.output_format,
+        binding.output_policy,
+        child.id,
+        &source_origins,
+    )
+    .unwrap();
+    if whole_data {
+        assert_eq!(classified.structured_secrets[0].json_path, "/data");
+    } else {
+        assert!(classified.public_result["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("redacted"));
+    }
     assert!(!classified.public_result.to_string().contains(literal));
     let fields =
         attune_common::secret_values::prepare_secret_values(classified.structured_secrets, key)
@@ -937,18 +979,30 @@ async fn result_view_case(case: ResultViewCase) {
         let replay = Inputs::replay_native_result_view(&mut tx, root.id, view.snapshot(), key)
             .await
             .unwrap();
-        assert_eq!(replay.value()["status"], "public-ok");
+        let withheld = if whole_data {
+            for alias in ["token", "$attune_secret", "redacted"] {
+                assert!(replay.value().get(alias).is_none());
+            }
+            "data"
+        } else {
+            "token"
+        };
+        assert_eq!(replay.value()[public_field], public_value);
         assert!(attune_common::secret_values::is_redaction_marker(
-            &replay.value()["token"]
+            &replay.value()[withheld]
         ));
         let declarations = DeclaredInputRepository::bindings(&mut tx, root.id)
             .await
             .unwrap();
-        for (name, available) in [
+        let mut selections = vec![
             ("public_answer", true),
             ("answer", false),
             ("blocked_whole", false),
-        ] {
+        ];
+        if whole_data {
+            selections.push(("blocked_data", false));
+        }
+        for (name, available) in selections {
             let path = format!("/workflow/output_map/{name}");
             let declaration = declarations
                 .iter()
@@ -972,7 +1026,7 @@ async fn result_view_case(case: ResultViewCase) {
             .unwrap();
             let selected = Inputs::evaluate(&mut tx, session).await;
             if available {
-                assert_eq!(selected.unwrap().value(), &json!("public-ok"));
+                assert_eq!(selected.unwrap().value(), &public_value);
             } else {
                 assert!(matches!(
                     selected,

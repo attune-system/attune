@@ -528,7 +528,8 @@ impl NativeInputSnapshotRepository {
             if unavailable_fields.contains("") {
                 restored
             } else {
-                let (value, mappings) = project(&restored)?;
+                let (value, mappings) =
+                    project_with_data_aliases(&restored, !unavailable_fields.contains("/data"))?;
                 if mappings
                     .iter()
                     .any(|mapping| !source.mappings.contains(mapping))
@@ -1789,6 +1790,13 @@ pub(super) async fn compare_current(
 }
 
 fn project(raw: &Value) -> Result<(Value, Vec<NativeResultPointerMapping>)> {
+    project_with_data_aliases(raw, true)
+}
+
+fn project_with_data_aliases(
+    raw: &Value,
+    include_data_aliases: bool,
+) -> Result<(Value, Vec<NativeResultPointerMapping>)> {
     bounded(raw)?;
     let mut mappings = vec![NativeResultPointerMapping {
         view: String::new(),
@@ -1807,7 +1815,7 @@ fn project(raw: &Value) -> Result<(Value, Vec<NativeResultPointerMapping>)> {
             decoded: None,
         });
     }
-    if let Some(Value::Object(data)) = object.get("data") {
+    if let Some(Value::Object(data)) = object.get("data").filter(|_| include_data_aliases) {
         for (name, value) in data {
             if !merged.contains_key(name) {
                 let path = format!("/{}", name.replace('~', "~0").replace('/', "~1"));
