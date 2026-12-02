@@ -1203,7 +1203,7 @@ async fn sensor_log_metadata_lookup_case(fixture: &SensorLogFixture) -> helpers:
         )
         .await?;
         let token = helpers::delegated_source::token(
-            &ctx,
+            ctx,
             assignment.identity,
             std::slice::from_ref(&permission.r#ref),
         )
