@@ -155,6 +155,13 @@ STOPPED <──(token revoked)──< STOPPING <──(rule disabled/deleted)─
 5. Remove from running sensors registry
 6. Log shutdown event
 
+For API-backed standalone sensor artifacts, the manager attempts final file
+synchronization while the departing generation still owns its workload. The
+same manager waits for exit cleanup before admitting a replacement. If a lease
+expires or the workload is reclaimed first, the API rejects the old credential
+and the manager has no durable retry for unsynchronized files. Runtime log
+segments use their own append and seal protocol.
+
 #### `handle_rule_change(trigger_id)`
 
 1. Find all sensors for the given trigger

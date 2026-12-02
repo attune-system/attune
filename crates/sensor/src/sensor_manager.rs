@@ -1166,9 +1166,24 @@ impl SensorManager {
             return Ok(());
         }
 
-        if self.sensor_instance_running(sensor.id).await {
-            info!("Sensor {} is already running, skipping start", sensor.r#ref);
-            return Ok(());
+        let previous_status = self
+            .inner
+            .sensors
+            .read()
+            .await
+            .get(&sensor.id)
+            .map(|instance| instance.status.clone());
+        if let Some(status) = previous_status {
+            // The monitor removes the reaped child before its exit handler
+            // attempts the final artifact sync and releases the generation.
+            // Keep the current fence in place until that handler finishes.
+            if status.read().await.running {
+                debug!(
+                    "Sensor {} is running or finishing exit cleanup, skipping start",
+                    sensor.r#ref
+                );
+                return Ok(());
+            }
         }
 
         let pack_ref = sensor
@@ -1311,8 +1326,6 @@ impl SensorManager {
         if let Some(mut replaced) = replaced {
             replaced.cancel_token_rotation();
             replaced.stop().await;
-            self.sync_sensor_file_artifacts(&replaced.sensor, &replaced.artifact_transport)
-                .await;
         }
         self.schedule_sensor_token_rotation(
             sensor.id,
@@ -4463,6 +4476,81 @@ mod tests {
             pack_release_digest: None,
             executable_snapshot: None,
         }
+    }
+
+    #[tokio::test]
+    async fn sensor_start_defers_replacement_until_exit_cleanup_finishes() {
+        use attune_common::{
+            artifact_transport::VolumeTransport, pack_transport::VolumePackTransport,
+        };
+
+        let db = PgPool::connect_lazy("postgresql://localhost/fixture").unwrap();
+        db.close().await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        let api_url = "https://api.example";
+        let manager = SensorManager::new(
+            db,
+            SensorManagerConfig {
+                encryption_key: None,
+                child_environment: ChildProcessEnvironment::from_parent([], &[]).unwrap(),
+                api_url: api_url.into(),
+                worker_token_provider: None,
+                notifier_ws_url: String::new(),
+                allow_insecure_notifier_ws: false,
+                insecure_artifact_http_origin: None,
+                mq_url: String::new(),
+                log_level: String::new(),
+                log_format: String::new(),
+                packs_base_dir: path.into(),
+                runtime_envs_dir: path.into(),
+                pack_transport: Arc::new(VolumePackTransport::new(path)),
+                artifact_transport: Arc::new(VolumeTransport::new(path)),
+                sensor_log_config: Default::default(),
+                mirror_runtime_stdout_to_stdio: false,
+                mirror_runtime_stderr_to_stdio: false,
+                worker_name: "fixture".into(),
+            },
+        );
+        *manager.inner.running.write().await = true;
+        let workload = test_owned_workload();
+        let mut sensor = test_stoppable_sensor(Utc::now());
+        sensor.id = workload.sensor_id;
+        let status = Arc::new(RwLock::new(SensorStatus {
+            running: true,
+            ..Default::default()
+        }));
+        manager.inner.sensors.write().await.insert(
+            sensor.id,
+            SensorInstance {
+                prepared_target: None,
+                sensor: sensor.clone(),
+                sensor_ref: sensor.r#ref.clone(),
+                status: status.clone(),
+                child_process: None,
+                stderr_handle: None,
+                stdout_handle: None,
+                token_expires_at: workload.lease_expires_at,
+                artifact_transport: Arc::new(ApiTransport::new(api_url, "fixture", path).unwrap()),
+                token_rotation: Arc::new(SensorTokenRotation::default()),
+                workload,
+                pack_revision: PackRevision {
+                    release_id: 1,
+                    digest: "a".repeat(64),
+                    path: root.path().into(),
+                },
+                definition_updated: sensor.updated,
+            },
+        );
+
+        // The monitor has removed the child. The exit handler has yet to
+        // release the fence and mark the instance stopped.
+        assert!(!manager.sensor_instance_running(sensor.id).await);
+        manager.start_sensor(sensor.clone(), false).await.unwrap();
+
+        status.write().await.running = false;
+        let error = manager.start_sensor(sensor, false).await.unwrap_err();
+        assert!(error.to_string().contains("has no pack_ref"));
     }
 
     fn test_trigger(trigger_ref: &str, enabled: bool) -> Trigger {
