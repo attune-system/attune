@@ -2826,10 +2826,17 @@ pub(crate) fn guard_selected_log_download<'a>(
         authorize()
             .await
             .map_err(|_| ApiError::NotFound("Log disclosure authority is unavailable".into()))?;
-        let stream = crate::recorded_reads::guarded_chunks(body.into_data_stream(), authorize);
+        // A 416 carries only a fixed range diagnostic. Its size header has
+        // already passed the authorization check above.
+        let body = if parts.status == StatusCode::RANGE_NOT_SATISFIABLE {
+            body
+        } else {
+            let stream = crate::recorded_reads::guarded_chunks(body.into_data_stream(), authorize);
+            Body::from_stream(stream)
+        };
         Ok(audit_log_download_eof(
             audit,
-            axum::response::Response::from_parts(parts, Body::from_stream(stream)),
+            axum::response::Response::from_parts(parts, body),
         ))
     })
 }

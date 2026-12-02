@@ -539,6 +539,13 @@ async fn sensor_log_metadata_checks_authority_after_lookup() -> helpers::Result<
         ),
         (
             sealed.file_path.as_deref().unwrap(),
+            Method::HEAD,
+            StatusCode::OK,
+            header::CONTENT_LENGTH,
+            segment.len().to_string(),
+        ),
+        (
+            sealed.file_path.as_deref().unwrap(),
             Method::GET,
             StatusCode::RANGE_NOT_SATISFIABLE,
             header::CONTENT_RANGE,
@@ -603,6 +610,13 @@ async fn sensor_log_metadata_checks_authority_after_lookup() -> helpers::Result<
             StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
         ));
         assert!(!denied.headers().contains_key(header::CONTENT_RANGE));
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            // The already-authorized response contains only a fixed diagnostic.
+            assert_eq!(
+                axum::body::to_bytes(allowed.into_body(), 1024).await?,
+                "Range starts beyond the end of the object"
+            );
+        }
     }
     ctx.cleanup().await?;
     Ok(())
