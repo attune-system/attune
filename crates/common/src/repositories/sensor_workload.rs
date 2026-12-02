@@ -321,6 +321,29 @@ impl SensorWorkloadRepository {
         Ok(released)
     }
 
+    pub async fn release_with_lock_timeout(
+        pool: &PgPool,
+        fence: SensorWorkloadFence,
+        lock_timeout: std::time::Duration,
+    ) -> Result<bool> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(format!("{}ms", lock_timeout.as_millis().max(1)))
+            .execute(&mut *tx)
+            .await?;
+        let released = Self::release_with_conn(&mut *tx, fence).await;
+        match released {
+            Ok(released) => {
+                tx.commit().await?;
+                Ok(released)
+            }
+            Err(error) => {
+                tx.rollback().await?;
+                Err(error)
+            }
+        }
+    }
+
     pub(super) async fn release_with_conn<'e>(
         connection: impl Executor<'e, Database = Postgres>,
         fence: SensorWorkloadFence,

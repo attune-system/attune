@@ -116,15 +116,13 @@ impl SensorService {
                     .is_some_and(|secret| !secret.trim().is_empty()),
             )?;
         }
-        let api_url = select_sensor_api_url(configured_api_url.as_deref(), &config.server)?;
-        let insecure_artifact_http_origin = config
-            .sensor
-            .as_ref()
-            .and_then(|sensor| sensor.insecure_artifact_http_origin.clone())
-            .or_else(|| configured_api_url.is_none().then(|| api_url.clone()));
-        attune_common::http_client::validate_sensor_api_url(
-            &api_url,
-            insecure_artifact_http_origin.as_deref(),
+        let (api_url, insecure_artifact_http_origin) = select_sensor_api_endpoint(
+            configured_api_url.as_deref(),
+            &config.server,
+            config
+                .sensor
+                .as_ref()
+                .and_then(|sensor| sensor.insecure_artifact_http_origin.as_deref()),
         )?;
 
         // Connect to database
@@ -478,9 +476,9 @@ impl SensorService {
 
         let sensor_manager = self.inner.sensor_manager.clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(shutdown_timeout);
-        match sensor_manager.stop(deadline).await {
-            Ok(()) => info!("All sensor processes stopped"),
-            Err(e) => error!("Error stopping sensor processes: {}", e),
+        let manager_result = sensor_manager.stop(deadline).await;
+        if let Err(error) = &manager_result {
+            error!(%error, "Sensor manager shutdown was incomplete");
         }
 
         // 4. Stop rule lifecycle listener
@@ -499,6 +497,7 @@ impl SensorService {
         info!("Closing database connection...");
         self.inner.db.close().await;
 
+        manager_result?;
         info!("Sensor Service stopped successfully");
 
         Ok(())
@@ -594,6 +593,19 @@ async fn resolve_notifier_ws_url(config: &Config) -> Result<String> {
             .unwrap_or(false),
     )
     .await
+}
+
+fn select_sensor_api_endpoint(
+    configured: Option<&str>,
+    server: &attune_common::config::ServerConfig,
+    trusted_http_origin: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let api_url = select_sensor_api_url(configured, server)?;
+    let trusted_http_origin = trusted_http_origin
+        .map(str::to_owned)
+        .or_else(|| configured.is_none().then(|| api_url.clone()));
+    attune_common::http_client::validate_sensor_api_url(&api_url, trusted_http_origin.as_deref())?;
+    Ok((api_url, trusted_http_origin))
 }
 
 fn select_sensor_api_url(
@@ -750,10 +762,10 @@ mod tests {
             ("::1", "[::1]"),
         ] {
             server.host = host.into();
-            assert_eq!(
-                select_sensor_api_url(None, &server).unwrap(),
-                format!("http://{expected}:{}", server.port)
-            );
+            let (url, origin) = select_sensor_api_endpoint(None, &server, None).unwrap();
+            assert_eq!(url, format!("http://{expected}:{}", server.port));
+            assert_eq!(origin.as_deref(), Some(url.as_str()));
+            assert!(select_sensor_api_endpoint(Some(&url), &server, None).is_err());
         }
         server.host = "192.0.2.1".into();
         assert!(select_sensor_api_url(None, &server)

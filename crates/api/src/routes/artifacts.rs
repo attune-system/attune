@@ -3542,11 +3542,19 @@ async fn reserve_sensor_file_by_ref(
         .await
         .map_err(|error| ApiError::InternalServerError(error.to_string()))?;
     let deadline = SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?;
-    let now = chrono::Utc::now();
-    if deadline <= std::time::Instant::now() || user.claims.exp <= now.timestamp() {
-        return Err(ApiError::Forbidden("Sensor file authority expired".into()));
-    }
+    let ensure_fresh = || {
+        if deadline <= std::time::Instant::now()
+            || user.claims.exp <= chrono::Utc::now().timestamp()
+        {
+            return Err(ApiError::Forbidden("Sensor file authority expired".into()));
+        }
+        Ok(())
+    };
+    ensure_fresh()?;
     tx.commit().await?;
+    // A commit that outlasts authority leaves a pending allocation for normal
+    // retention. The response must still withhold its staging path.
+    ensure_fresh()?;
     Ok(version)
 }
 

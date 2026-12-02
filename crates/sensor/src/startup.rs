@@ -2,7 +2,7 @@ use crate::service::SensorService;
 use anyhow::Result;
 use attune_common::agent_runtime_detection::DetectedRuntime;
 use attune_common::config::{Config, SensorConfig};
-use tracing::{error, info};
+use tracing::info;
 
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
@@ -84,11 +84,7 @@ pub async fn run_sensor_service(
 
     info!("Shutting down gracefully...");
 
-    if let Err(e) = service.stop().await {
-        error!("Error during shutdown: {}", e);
-    }
-
-    Ok(())
+    service.stop().await
 }
 
 /// Mask sensitive parts of connection strings for logging.

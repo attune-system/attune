@@ -360,6 +360,11 @@ async fn settled_grant_can_be_renewed_without_replacing_its_identity() {
         None,
     );
     assert!(
+        !ArtifactUploadGrantRepository::mark_completed(&mut tx, original.id, "provider")
+            .await
+            .unwrap()
+    );
+    assert!(
         ArtifactUploadGrantRepository::renew(&mut tx, original.id, expires_at, settle_until,)
             .await
             .unwrap()

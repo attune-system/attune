@@ -58,12 +58,17 @@ An unconfirmed stop leaves the existing fence in place until its lease expires.
 A confirmed stop can also leave a stale process row or assignment if the
 database cleanup reaches the shutdown deadline. An unreleased assignment
 becomes eligible for takeover when its lease expires.
+With a one-connection pool, shutdown bounds the time a release can wait on a
+database lock so late stopped-state writes can reach PostgreSQL. The service
+returns an error if the manager cannot complete shutdown.
 A stopped sensor's drain waits for its previous recovery task to exit within
 the drain deadline. If that wait runs out, the staged files remain for retry.
 Background staged-file recovery streams through the API. While an upload is in
 flight, the manager refreshes the storage reservation with an exact-version
 credential every minute. It retries transient renewal failures within the
 confirmed reservation lifetime and stops the upload if renewal is rejected.
+PostgreSQL checks the settlement deadline when renewing a reservation or
+committing a completed upload.
 An upload can span credential renewals while the workload remains current.
 The API keeps verified bytes private until the manager completes the upload
 with fresh authority. The manager retains the local file until completion

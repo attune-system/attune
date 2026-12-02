@@ -34,13 +34,13 @@ struct SensorLogFixture {
     artifact: attune_common::models::Artifact,
 }
 
-async fn finish_sensor_fixture(
+async fn finish_sensor_fixture<T>(
     ctx: TestContext,
-    outcome: std::thread::Result<helpers::Result<()>>,
-) -> helpers::Result<()> {
+    outcome: std::thread::Result<helpers::Result<T>>,
+) -> helpers::Result<T> {
     let cleanup = ctx.cleanup().await;
     match outcome {
-        Ok(Ok(())) => cleanup,
+        Ok(Ok(value)) => cleanup.map(|()| value),
         Ok(Err(error)) => {
             if let Err(cleanup_error) = cleanup {
                 eprintln!("Sensor log fixture cleanup failed: {cleanup_error}");
@@ -63,105 +63,117 @@ async fn sensor_log_fixture() -> helpers::Result<SensorLogFixture> {
         runtime::{CreateWorkerInput, WorkerRepository},
         sensor_schema::SensorSchemaRepository,
     };
-    let ctx = TestContext::new().await?.with_auth().await?;
-    let identity = ctx.user.as_ref().unwrap().id;
-    let pack = helpers::create_test_pack(&ctx.pool, "c_sensor_tail").await?;
-    PackRepository::set_installed_by(&ctx.pool, pack.id, identity).await?;
-    let runtime = RuntimeRepository::create(
-        &ctx.pool,
-        CreateRuntimeInput {
-            r#ref: format!("{}.native", pack.r#ref),
-            pack: Some(pack.id),
-            pack_ref: Some(pack.r#ref.clone()),
-            name: "native".into(),
-            description: None,
-            aliases: vec![],
-            distributions: json!({}),
-            installation: None,
-            execution_config: json!({}),
-            auto_detected: false,
-            detection_config: json!({}),
-        },
-    )
-    .await?;
-    let sensor = SensorRepository::create(
-        &ctx.pool,
-        CreateSensorInput {
-            r#ref: format!("{}.tail", pack.r#ref),
-            pack: Some(pack.id),
-            pack_ref: Some(pack.r#ref.clone()),
-            label: "Tail receipt consumer".into(),
-            description: None,
-            entrypoint: "tail".into(),
-            runtime: runtime.id,
-            runtime_ref: runtime.r#ref.clone(),
-            runtime_version_constraint: None,
-            enabled: true,
-            param_schema: Some(json!({"credential":{"type":"string","secret":true}})),
-            config: Some(json!({"credential":"c-tail-protected-input"})),
-            worker_selector: json!({}),
-            worker_tolerations: json!([]),
-            worker_affinity: json!({}),
-            log_retention_policy: None,
-            log_retention_limit: None,
-            artifact_retention_policy: None,
-            artifact_retention_limit: None,
-        },
-    )
-    .await?;
-    helpers::activate_test_pack_release_with_projections(
-        &ctx.pool,
-        &pack,
-        &PackProjectionIds {
-            runtimes: vec![runtime.id],
-            sensors: vec![sensor.id],
-            ..Default::default()
-        },
-    )
-    .await?;
-    let manager =
-        WorkerTokenProvider::new(identity, "unregistered", (*ctx.state.jwt_config).clone());
-    let worker = WorkerRepository::register_incarnation(
-        &ctx.pool,
-        CreateWorkerInput {
-            name: "c-sensor-tail-worker".into(),
-            worker_type: attune_common::models::WorkerType::Local,
-            runtime: None,
-            host: None,
-            port: None,
-            status: Some(attune_common::models::WorkerStatus::Active),
-            capabilities: Some(json!({})),
-            meta: None,
-        },
-        attune_common::models::WorkerRole::Sensor,
-        manager.instance_id(),
-    )
-    .await?;
-    manager.set_worker_id(worker.id.to_string());
-    let workload =
-        admit_sensor_fixture_workload(&ctx, sensor.id, worker.id, manager.instance_id()).await?;
-    let (binding, _, _) =
-        SensorSchemaRepository::find(&ctx.pool, workload.workload_id, workload.generation)
-            .await?
-            .unwrap();
-    let artifact = ArtifactRepository::create(
-        &ctx.pool,
-        CreateArtifactInput {
-            r#ref: format!("sensor.{}.stdout", sensor.r#ref),
-            scope: OwnerType::Sensor,
-            owner: sensor.r#ref.clone(),
-            r#type: ArtifactType::FileText,
-            visibility: ArtifactVisibility::Private,
-            classification: ArtifactClassification::RuntimeLog,
-            retention_policy: RetentionPolicyType::Versions,
-            retention_limit: 4,
-            name: None,
-            description: None,
-            content_type: Some("text/plain".into()),
-            data: None,
-        },
-    )
-    .await?;
+    let mut ctx = TestContext::new().await?;
+    let setup = AssertUnwindSafe(async {
+        ctx.authenticate().await?;
+        let identity = ctx.user.as_ref().unwrap().id;
+        let pack = helpers::create_test_pack(&ctx.pool, "c_sensor_tail").await?;
+        PackRepository::set_installed_by(&ctx.pool, pack.id, identity).await?;
+        let runtime = RuntimeRepository::create(
+            &ctx.pool,
+            CreateRuntimeInput {
+                r#ref: format!("{}.native", pack.r#ref),
+                pack: Some(pack.id),
+                pack_ref: Some(pack.r#ref.clone()),
+                name: "native".into(),
+                description: None,
+                aliases: vec![],
+                distributions: json!({}),
+                installation: None,
+                execution_config: json!({}),
+                auto_detected: false,
+                detection_config: json!({}),
+            },
+        )
+        .await?;
+        let sensor = SensorRepository::create(
+            &ctx.pool,
+            CreateSensorInput {
+                r#ref: format!("{}.tail", pack.r#ref),
+                pack: Some(pack.id),
+                pack_ref: Some(pack.r#ref.clone()),
+                label: "Tail receipt consumer".into(),
+                description: None,
+                entrypoint: "tail".into(),
+                runtime: runtime.id,
+                runtime_ref: runtime.r#ref.clone(),
+                runtime_version_constraint: None,
+                enabled: true,
+                param_schema: Some(json!({"credential":{"type":"string","secret":true}})),
+                config: Some(json!({"credential":"c-tail-protected-input"})),
+                worker_selector: json!({}),
+                worker_tolerations: json!([]),
+                worker_affinity: json!({}),
+                log_retention_policy: None,
+                log_retention_limit: None,
+                artifact_retention_policy: None,
+                artifact_retention_limit: None,
+            },
+        )
+        .await?;
+        helpers::activate_test_pack_release_with_projections(
+            &ctx.pool,
+            &pack,
+            &PackProjectionIds {
+                runtimes: vec![runtime.id],
+                sensors: vec![sensor.id],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let manager =
+            WorkerTokenProvider::new(identity, "unregistered", (*ctx.state.jwt_config).clone());
+        let worker = WorkerRepository::register_incarnation(
+            &ctx.pool,
+            CreateWorkerInput {
+                name: "c-sensor-tail-worker".into(),
+                worker_type: attune_common::models::WorkerType::Local,
+                runtime: None,
+                host: None,
+                port: None,
+                status: Some(attune_common::models::WorkerStatus::Active),
+                capabilities: Some(json!({})),
+                meta: None,
+            },
+            attune_common::models::WorkerRole::Sensor,
+            manager.instance_id(),
+        )
+        .await?;
+        manager.set_worker_id(worker.id.to_string());
+        let workload =
+            admit_sensor_fixture_workload(&ctx, sensor.id, worker.id, manager.instance_id())
+                .await?;
+        let (binding, _, _) =
+            SensorSchemaRepository::find(&ctx.pool, workload.workload_id, workload.generation)
+                .await?
+                .unwrap();
+        let artifact = ArtifactRepository::create(
+            &ctx.pool,
+            CreateArtifactInput {
+                r#ref: format!("sensor.{}.stdout", sensor.r#ref),
+                scope: OwnerType::Sensor,
+                owner: sensor.r#ref.clone(),
+                r#type: ArtifactType::FileText,
+                visibility: ArtifactVisibility::Private,
+                classification: ArtifactClassification::RuntimeLog,
+                retention_policy: RetentionPolicyType::Versions,
+                retention_limit: 4,
+                name: None,
+                description: None,
+                content_type: Some("text/plain".into()),
+                data: None,
+            },
+        )
+        .await?;
+        Ok((pack, sensor, workload, manager, binding, artifact))
+    })
+    .catch_unwind()
+    .await;
+    let (pack, sensor, workload, manager, binding, artifact) = match setup {
+        Ok(Ok(fixture)) => fixture,
+        Ok(Err(error)) => return finish_sensor_fixture(ctx, Ok(Err(error))).await,
+        Err(panic) => return finish_sensor_fixture(ctx, Err(panic)).await,
+    };
     Ok(SensorLogFixture {
         ctx,
         pack,
@@ -527,6 +539,113 @@ async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Re
     finish_sensor_fixture(fixture.ctx, outcome).await
 }
 
+#[tokio::test]
+async fn sensor_allocation_withholds_path_when_authority_expires_during_commit(
+) -> helpers::Result<()> {
+    let fixture = sensor_log_fixture().await?;
+    let outcome = AssertUnwindSafe(sensor_allocation_commit_case(&fixture))
+        .catch_unwind()
+        .await;
+    finish_sensor_fixture(fixture.ctx, outcome).await
+}
+
+async fn sensor_allocation_commit_case(fixture: &SensorLogFixture) -> helpers::Result<()> {
+    use attune_common::auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence;
+    use attune_common::repositories::{artifact::ArtifactVersionRepository, FindByRef};
+
+    let SensorLogFixture {
+        ctx,
+        pack,
+        sensor,
+        workload,
+        ..
+    } = fixture;
+    let token = generate_sensor_token_with_cache_authority_and_workload_fence(
+        ctx.user.as_ref().unwrap().id,
+        &sensor.r#ref,
+        vec![],
+        Some(&pack.r#ref),
+        &[],
+        &[],
+        workload.fence(),
+        &ctx.state.jwt_config,
+        Some(120),
+    )?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_wait_for_sensor_allocation_commit() RETURNS trigger LANGUAGE plpgsql AS
+          $$ BEGIN PERFORM pg_advisory_xact_lock(741285); RETURN NEW; END; $$;
+         CREATE CONSTRAINT TRIGGER test_sensor_allocation_commit
+         AFTER INSERT ON artifact_version DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION test_wait_for_sensor_allocation_commit()",
+    )
+    .execute(&ctx.pool)
+    .await?;
+    let mut blocker = ctx.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(741285)")
+        .execute(&mut *blocker)
+        .await?;
+    let lease_expires_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "UPDATE sensor_workload_assignment
+         SET lease_expires_at = clock_timestamp() + interval '5 seconds'
+         WHERE workload = $1 RETURNING lease_expires_at",
+    )
+    .bind(workload.workload_id)
+    .fetch_one(&ctx.pool)
+    .await?;
+    let unblock = async {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                     WHERE locktype = 'advisory' AND NOT granted
+                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *blocker)
+                .await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        sqlx::query("SELECT pg_sleep_until($1)")
+            .bind(lease_expires_at)
+            .execute(&mut *blocker)
+            .await?;
+        blocker.commit().await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    let (response, ()) = tokio::try_join!(
+        ctx.post(
+            "/api/v1/artifacts/ref/sensor_commit_fixture/versions/file",
+            json!({}),
+            Some(&token),
+        ),
+        unblock,
+    )?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response: Value = response.json().await?;
+    assert!(response.get("data").is_none());
+    assert!(
+        ArtifactRepository::find_by_ref(&ctx.pool, "sensor_commit_fixture")
+            .await?
+            .is_some()
+    );
+    let staged = ArtifactVersionRepository::find_sensor_file_delivery_candidates(
+        &ctx.pool,
+        &sensor.r#ref,
+        None,
+    )
+    .await?;
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        staged[0].body_state,
+        Some(attune_common::models::ArtifactBodyState::Pending)
+    );
+    Ok(())
+}
+
 async fn sensor_metadata_case(fixture: &SensorLogFixture) -> helpers::Result<()> {
     use attune_common::auth::jwt::{
         generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
@@ -840,6 +959,12 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
             .status(),
         StatusCode::FORBIDDEN
     );
+    let complete = || {
+        Request::post(format!("/api/v1/internal/artifacts/complete/{path}"))
+            .header("authorization", format!("Bearer {credential}"))
+            .header(STAGED_UPLOAD_HEADER, "1")
+            .body(Body::empty())
+    };
     let (expired_signature, expired_settlement) =
         sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>(
             "UPDATE artifact_upload_grant
@@ -856,6 +981,17 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
             .await?
             .status(),
         StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone().oneshot(complete()?).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
+            .await?
+            .unwrap()
+            .body_state,
+        Some(ArtifactBodyState::Pending)
     );
     let expired = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
         .await?
@@ -907,12 +1043,6 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         )
         .await?;
     assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
-    let complete = || {
-        Request::post(format!("/api/v1/internal/artifacts/complete/{path}"))
-            .header("authorization", format!("Bearer {credential}"))
-            .header(STAGED_UPLOAD_HEADER, "1")
-            .body(Body::empty())
-    };
     assert_eq!(
         app.clone().oneshot(complete()?).await?.status(),
         StatusCode::OK

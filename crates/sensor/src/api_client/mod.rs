@@ -355,12 +355,13 @@ mod tests {
             .with_insecure_artifact_http_origin(Some("http://sensor-api.example.test".into()))
             .artifact_transport("test-credential", "/tmp")
             .is_ok());
+        assert!(validate_sensor_api_url("https://sensor-api.example.test", None).is_ok());
         for url in [
-            "https://sensor-api.example.test",
             "http://localhost:8080",
             "http://127.0.0.1",
             "http://[::1]:8080",
         ] {
+            assert!(validate_sensor_api_url(url, None).is_err());
             assert!(validate_sensor_api_url(url, Some(url)).is_ok());
         }
         for url in [

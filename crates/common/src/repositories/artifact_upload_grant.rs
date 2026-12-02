@@ -175,7 +175,7 @@ impl ArtifactUploadGrantRepository {
             "UPDATE artifact_upload_grant \
              SET state = 'completed', completed_provider_version = $2, \
                  completed_at = clock_timestamp() \
-             WHERE id = $1 AND state = 'issued'",
+             WHERE id = $1 AND state = 'issued' AND settle_until > clock_timestamp()",
         )
         .bind(id)
         .bind(provider_version)

@@ -1330,9 +1330,7 @@ async fn complete_artifact_upload(
             "Upload grant was completed with a different object version".to_string(),
         ));
     }
-    if locked_grant.state != ArtifactUploadGrantState::Issued
-        || locked_grant.settle_until <= chrono::Utc::now()
-    {
+    if locked_grant.state != ArtifactUploadGrantState::Issued {
         return Err((
             StatusCode::CONFLICT,
             "Artifact upload grant has expired".to_string(),
@@ -1814,9 +1812,7 @@ async fn complete_direct_log_segment_upload(
     if locked_version.body_state != Some(ArtifactBodyState::Pending) {
         return Err((StatusCode::CONFLICT, "Log artifact is not pending".into()));
     }
-    if locked_grant.state != ArtifactUploadGrantState::Issued
-        || locked_grant.settle_until <= chrono::Utc::now()
-    {
+    if locked_grant.state != ArtifactUploadGrantState::Issued {
         return Err((StatusCode::CONFLICT, "Log upload grant has expired".into()));
     }
     let existing = LogStreamRepository::find_segment(&mut transaction, stream.id, sequence)
@@ -2289,7 +2285,6 @@ async fn complete_proxy_log_grant(
         return Ok(());
     }
     if grant.state != ArtifactUploadGrantState::Issued
-        || grant.settle_until <= chrono::Utc::now()
         || grant.expected_sha256 != sha256
         || grant.expected_size != size
         || grant.object_key != object_key
@@ -3525,17 +3520,11 @@ async fn publish_stream_owned(
             "Artifact body state changed during upload".to_string(),
         ));
     }
-    let grant_to_complete = locked_grant.as_ref().filter(|grant| {
-        grant.state == ArtifactUploadGrantState::Issued
-            && grant.settle_until > chrono::Utc::now()
-            && grant.expected_size == stored.size as i64
-            && grant.expected_sha256 == digest_hex
-            && grant.object_key == key.as_str()
-    });
-    if let Some(grant) = locked_grant.as_ref() {
-        if grant.state == ArtifactUploadGrantState::Issued
-            && grant.settle_until > chrono::Utc::now()
-            && grant_to_complete.is_none()
+    if let Some(grant) = &locked_grant {
+        if grant.state != ArtifactUploadGrantState::Issued
+            || grant.expected_size != stored.size as i64
+            || grant.expected_sha256 != digest_hex
+            || grant.object_key != key.as_str()
         {
             return Err((
                 StatusCode::CONFLICT,
@@ -3571,7 +3560,7 @@ async fn publish_stream_owned(
             "Artifact body could not be marked ready".to_string(),
         )
     })?;
-    if let Some(grant) = grant_to_complete {
+    if let Some(grant) = &locked_grant {
         if !ArtifactUploadGrantRepository::mark_completed(
             &mut transaction,
             grant.id,
