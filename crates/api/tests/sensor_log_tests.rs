@@ -481,6 +481,11 @@ async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Re
     use attune_common::auth::jwt::{
         generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
     };
+    use attune_common::repositories::sensor_workload::{
+        SensorWorkloadLeaseInput, SensorWorkloadRepository,
+    };
+    use std::time::Duration;
+    use tokio::time::timeout;
 
     let SensorLogFixture {
         ctx,
@@ -523,10 +528,62 @@ async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Re
     };
     assert!(by_id().await.is_ok());
     assert!(by_ref().await.is_ok());
-    assert!(
-        attune_common::repositories::SensorWorkloadRepository::release(&ctx.pool, workload.fence())
+    let fence = workload.fence();
+    let mut barrier = ctx.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *barrier)
+        .await?;
+    assert!(SensorWorkloadRepository::renew(
+        &ctx.pool,
+        SensorWorkloadLeaseInput {
+            fence,
+            lease_seconds: 3,
+        },
+    )
+    .await?
+    .is_some());
+    // Generation validation reads this table after checking the assignment.
+    sqlx::query("LOCK TABLE managed_sensor_runtime_state IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *barrier)
+        .await?;
+    let mut pending = by_id();
+    let wait_for_validation = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pid IS NOT NULL
+                 AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&ctx.pool)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut pending => panic!("metadata read finished before the validation wait"),
+        result = timeout(Duration::from_secs(5), wait_for_validation) => result??,
+    }
+    sqlx::query(
+        "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp())))
+         FROM sensor_workload_assignment WHERE workload = $1",
+    )
+    .bind(fence.workload_id)
+    .execute(&mut *barrier)
+    .await?;
+    barrier.rollback().await?;
+    assert_eq!(
+        timeout(Duration::from_secs(5), pending)
             .await?
+            .err()
+            .unwrap()
+            .status_code(),
+        StatusCode::NOT_FOUND
     );
+
+    assert!(SensorWorkloadRepository::release(&ctx.pool, fence).await?);
     assert_eq!(
         by_id().await.err().unwrap().status_code(),
         StatusCode::NOT_FOUND

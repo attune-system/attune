@@ -382,22 +382,21 @@ impl SensorWorkloadRepository {
     ) -> Result<bool> {
         let mut tx = pool.begin().await?;
         super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
-        let current = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS ( \
-                 SELECT 1 \
-                 FROM sensor_workload_assignment AS assignment \
-                 JOIN sensor_workload AS workload ON workload.id = assignment.workload \
-                 JOIN sensor ON sensor.id = workload.sensor \
-                 WHERE assignment.workload = $1 \
-                   AND assignment.worker = $2 \
-                   AND assignment.worker_instance = $3 \
-                   AND assignment.generation = $4 \
-                   AND assignment.lease_expires_at > clock_timestamp() \
-                   AND sensor.ref = $5 \
-                   AND sensor.pack_ref = $6 \
-                   AND sensor.effective_enabled \
-                   AND sensor.retired_at IS NULL \
-             )",
+        let lease_deadline = sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT assignment.lease_expires_at
+             FROM sensor_workload_assignment AS assignment
+             JOIN sensor_workload AS workload ON workload.id = assignment.workload
+             JOIN sensor ON sensor.id = workload.sensor
+             WHERE assignment.workload = $1
+               AND assignment.worker = $2
+               AND assignment.worker_instance = $3
+               AND assignment.generation = $4
+               AND assignment.lease_expires_at > clock_timestamp()
+               AND sensor.ref = $5
+               AND sensor.pack_ref = $6
+               AND sensor.effective_enabled
+               AND sensor.retired_at IS NULL
+             FOR SHARE OF assignment",
         )
         .bind(fence.workload_id)
         .bind(fence.worker_id)
@@ -405,24 +404,34 @@ impl SensorWorkloadRepository {
         .bind(fence.generation)
         .bind(sensor_ref)
         .bind(pack_ref)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if current {
-            super::manager_sensor::ManagerSensorRepository::retain_owner(
-                &mut tx,
-                fence.workload_id,
-                fence.generation,
-            )
+        let Some(lease_deadline) = lease_deadline else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        let session_deadline = super::manager_sensor::ManagerSensorRepository::retain_owner(
+            &mut tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
+            &mut tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        let deadline =
+            session_deadline.map_or(lease_deadline, |session| session.min(lease_deadline));
+        // The assignment lock excludes release and replacement. Time can still
+        // advance during generation validation and the final commit.
+        let current: bool = sqlx::query_scalar("SELECT $1::timestamptz > clock_timestamp()")
+            .bind(deadline)
+            .fetch_one(&mut *tx)
             .await?;
-            super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
-                &mut tx,
-                fence.workload_id,
-                fence.generation,
-            )
-            .await?;
-        }
         tx.commit().await?;
-        Ok(current)
+        Ok(current && deadline > Utc::now())
     }
 
     pub async fn pack_release_for_current_fence(
