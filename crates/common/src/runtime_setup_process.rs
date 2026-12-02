@@ -1,7 +1,7 @@
 //! Process-tree ownership and bounded output drain for runtime setup commands.
 
 use std::io;
-use std::process::{Output, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
@@ -30,15 +30,17 @@ impl SetupProcessExit {
 
 pub struct SetupProcessTree {
     #[cfg(unix)]
-    group: Option<u32>,
+    group: Option<libc::pid_t>,
     #[cfg(windows)]
     job: crate::runtime_windows_process::WindowsProcessTree,
+    child: Child,
 }
 
 impl SetupProcessTree {
-    pub fn spawn(mut command: Command) -> io::Result<(Child, Self)> {
+    pub fn spawn(mut command: Command) -> io::Result<Self> {
+        // On Unix this owner controls signaling and reaping.
         command
-            .kill_on_drop(true)
+            .kill_on_drop(!cfg!(unix))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -53,89 +55,70 @@ impl SetupProcessTree {
                 &mut command,
             )?;
 
-        let tree = Self {
+        Ok(Self {
             #[cfg(unix)]
             group: Some(
                 child
                     .id()
+                    .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                    .filter(|pid| *pid > 1)
                     .ok_or_else(|| io::Error::other("No setup process group"))?,
             ),
             #[cfg(windows)]
             job,
-        };
-        Ok((child, tree))
+            child,
+        })
     }
 
-    #[cfg(unix)]
-    fn group(&self) -> Option<u32> {
-        self.group
-            .filter(|group| *group > 1 && *group <= i32::MAX as u32)
-    }
-
-    fn terminate(&self) {
+    fn terminate(&mut self) {
         #[cfg(unix)]
-        if let Some(group) = self.group() {
-            unsafe { libc::kill(-(group as i32), libc::SIGKILL) };
+        if let Some(group) = self.group.take() {
+            // Only signal while the unreaped child still owns this group ID.
+            if unix_leader_exited(group).is_ok() {
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
         }
         #[cfg(windows)]
         self.job.terminate();
     }
 
-    fn is_stopped(&self) -> io::Result<bool> {
+    async fn wait_for_leader(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            let Some(group) = self.group() else {
-                return Err(io::Error::other(
-                    "Setup process group ownership is unconfirmed",
-                ));
-            };
-            if unsafe { libc::kill(-(group as i32), 0) } == 0 {
-                return Ok(false);
+            let group = self
+                .group
+                .ok_or_else(|| io::Error::other("No setup process group"))?;
+            while !unix_leader_exited(group)? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let error = io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::ESRCH) => Ok(true),
-                Some(libc::EPERM) => Ok(false),
-                _ => Err(error),
-            }
+            Ok(())
         }
-        #[cfg(windows)]
-        return self.job.is_stopped();
-        #[cfg(not(any(unix, windows)))]
-        Err(io::Error::other(
-            "Setup process tree supervision is unavailable",
-        ))
+        #[cfg(not(unix))]
+        self.child.wait().await.map(|_| ())
     }
 
-    async fn stop(&mut self) -> bool {
+    async fn reap_leader(&mut self) -> io::Result<ExitStatus> {
         #[cfg(unix)]
         {
-            let stopped = crate::runtime_lifecycle::stop_owned_process_group(self.group())
-                .await
-                .is_ok();
-            if stopped {
-                // The pipes may still be open after the owned group stops.
-                // Retire its number before any further await or drop.
-                self.group = None;
-            }
-            stopped
+            // Retire signal authority before handing the child to wait().
+            self.group = None;
         }
-        #[cfg(windows)]
-        return self.job.stop_setup().await.is_ok();
-        #[cfg(not(any(unix, windows)))]
-        false
+        timeout(SHUTDOWN_BUDGET, self.child.wait())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Setup leader did not exit"))?
     }
 
     pub async fn collect(
-        &mut self,
-        child: &mut Child,
+        mut self,
         cancellation: &CancellationToken,
     ) -> (io::Result<Output>, SetupProcessExit) {
+        #[cfg(unix)]
+        let group = self.group;
         let cancelled = cancellation.cancelled();
         tokio::pin!(cancelled);
 
-        let mut stdout = child.stdout.take().expect("setup stdout is piped");
-        let mut stderr = child.stderr.take().expect("setup stderr is piped");
+        let mut stdout = self.child.stdout.take().expect("setup stdout is piped");
+        let mut stderr = self.child.stderr.take().expect("setup stderr is piped");
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut capture = Box::pin(async {
@@ -146,21 +129,21 @@ impl SetupProcessTree {
         let leader = async {
             #[cfg(windows)]
             crate::runtime_windows_process::resume_suspended_setup_thread(
-                child
+                self.child
                     .id()
                     .ok_or_else(|| io::Error::other("No suspended setup process ID"))?,
             )?;
             tokio::select! {
-                status = child.wait() => status,
+                status = self.wait_for_leader() => status,
                 result = &mut capture => {
                     capture_finished = true;
                     result?;
                     drained = true;
-                    child.wait().await
+                    self.wait_for_leader().await
                 }
             }
         };
-        let status = tokio::select! {
+        let leader = tokio::select! {
             biased;
             _ = &mut cancelled => Err(io::Error::new(io::ErrorKind::Interrupted, "Runtime setup cancelled")),
             status = leader => status,
@@ -168,7 +151,7 @@ impl SetupProcessTree {
 
         // Observe the leader independently of EOF. Give remaining work a short
         // chance to finish normally, including descendants that retain a pipe.
-        let completion = if status.is_ok() {
+        let completion = if leader.is_ok() {
             tokio::select! {
                 biased;
                 _ = &mut cancelled => Err(io::Error::new(io::ErrorKind::Interrupted, "Runtime setup cancelled")),
@@ -179,9 +162,10 @@ impl SetupProcessTree {
                         output?;
                         drained = true;
                     }
-                    while !self.is_stopped()? {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
+                    #[cfg(unix)]
+                    wait_until_stopped(|| unix_group_has_no_peers(group)).await?;
+                    #[cfg(windows)]
+                    wait_until_stopped(|| self.job.is_stopped()).await?;
                     Ok(())
                 }) => result.unwrap_or_else(|_| Err(io::Error::new(
                     io::ErrorKind::TimedOut, "Runtime setup did not finish before process-tree teardown",
@@ -191,43 +175,52 @@ impl SetupProcessTree {
             Err(io::Error::other("Setup leader did not complete"))
         };
 
-        let exit = if completion.is_ok() {
-            if status.as_ref().is_ok_and(|status| status.code().is_none()) {
-                SetupProcessExit::Signaled
-            } else {
-                SetupProcessExit::Natural
-            }
-        } else {
-            if status.is_err() {
-                self.terminate();
-                let _ = child.start_kill();
-            }
-            let reaped = status.is_ok()
-                || timeout(SHUTDOWN_BUDGET, child.wait())
-                    .await
-                    .is_ok_and(|result| result.is_ok());
-            let stopped = self.stop().await;
-            if !capture_finished {
-                drained = timeout(SHUTDOWN_BUDGET, capture.as_mut())
-                    .await
-                    .is_ok_and(|result| result.is_ok());
-            }
-            if stopped && reaped && drained {
-                SetupProcessExit::Forced
-            } else {
-                SetupProcessExit::Unconfirmed
-            }
-        };
-        #[cfg(unix)]
-        if exit.shutdown_confirmed() {
-            self.group = None;
+        if completion.is_err() {
+            self.terminate();
         }
+        let status = self.reap_leader().await;
+        #[cfg(unix)]
+        let stopped = timeout(
+            SHUTDOWN_BUDGET,
+            wait_until_stopped(|| unix_group_is_gone(group)),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok());
+        #[cfg(windows)]
+        let stopped = if completion.is_ok() {
+            true
+        } else {
+            self.job.stop_setup().await.is_ok()
+        };
+        #[cfg(not(any(unix, windows)))]
+        let stopped = false;
+
+        if !capture_finished {
+            drained = timeout(SHUTDOWN_BUDGET, capture.as_mut())
+                .await
+                .is_ok_and(|result| result.is_ok());
+        }
+        let shutdown_confirmed = status.is_ok() && stopped && drained;
+        let exit = if !shutdown_confirmed {
+            SetupProcessExit::Unconfirmed
+        } else if completion.is_err() {
+            SetupProcessExit::Forced
+        } else if status.as_ref().is_ok_and(|status| status.code().is_none()) {
+            SetupProcessExit::Signaled
+        } else {
+            SetupProcessExit::Natural
+        };
         drop(capture);
         // Preserve a known installer exit code even if forced teardown had to
         // finish the job, but never turn a forced stop into a successful setup.
-        let result = status.and_then(|status| {
+        let result = leader.and(status).and_then(|status| {
             if status.success() {
                 completion?;
+                if !shutdown_confirmed {
+                    return Err(io::Error::other(
+                        "Setup process-tree shutdown could not be confirmed",
+                    ));
+                }
             }
             Ok(Output {
                 status,
@@ -244,5 +237,120 @@ impl Drop for SetupProcessTree {
         #[cfg(unix)]
         self.terminate();
         // The Windows job closes on drop and terminates any remaining members.
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn wait_until_stopped(mut stopped: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+    while !stopped()? {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_leader_exited(pid: libc::pid_t) -> io::Result<bool> {
+    // WNOWAIT observes status without making the leader's PID reusable.
+    loop {
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                status.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(unsafe { status.assume_init().si_pid() } != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_group_is_gone(group: Option<libc::pid_t>) -> io::Result<bool> {
+    let group = group.ok_or_else(|| io::Error::other("No setup process group"))?;
+    // After reaping, only observe the numerical group. Its identity can change
+    // and an ambiguous result must keep the environment unavailable.
+    if unsafe { libc::kill(-group, 0) } == 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(true),
+        Some(libc::EPERM) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unix_group_has_no_peers(group: Option<libc::pid_t>) -> io::Result<bool> {
+    let group = group.ok_or_else(|| io::Error::other("No setup process group"))?;
+    for entry in std::fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        if pid != group && unsafe { libc::getpgid(pid) } == group {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn unix_group_has_no_peers(group: Option<libc::pid_t>) -> io::Result<bool> {
+    let group = group.ok_or_else(|| io::Error::other("No setup process group"))?;
+    let mut pids = [0 as libc::pid_t; 2];
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            group,
+            pids.as_mut_ptr().cast(),
+            size_of_val(&pids) as libc::c_int,
+        )
+    };
+    let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
+    let pids = pids
+        .get(..count)
+        .ok_or_else(|| io::Error::other("Invalid process group size"))?;
+    Ok(pids.iter().all(|pid| *pid == group))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn unix_group_has_no_peers(_group: Option<libc::pid_t>) -> io::Result<bool> {
+    // Still check for surviving group members after reaping the leader.
+    Ok(true)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn leader_exit_remains_waitable_until_group_signal_authority_is_retired() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut tree = SetupProcessTree::spawn(command).unwrap();
+        let group = tree.group.unwrap();
+
+        timeout(SHUTDOWN_BUDGET, tree.wait_for_leader())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unix_leader_exited(group).unwrap());
+        assert_eq!(tree.group, Some(group));
+        assert!(tree.reap_leader().await.unwrap().success());
+        assert!(tree.group.is_none());
+        assert_eq!(
+            unix_leader_exited(group).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 }

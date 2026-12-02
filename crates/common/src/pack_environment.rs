@@ -1463,10 +1463,10 @@ async fn collect_installer_output(
     process_exit: &mut Option<SetupProcessExit>,
     budget: Duration,
 ) -> std::io::Result<Output> {
-    let (mut child, mut tree) = SetupProcessTree::spawn(command.into())?;
+    let tree = SetupProcessTree::spawn(command.into())?;
     *process_exit = Some(SetupProcessExit::Unconfirmed);
     let cancellation = tokio_util::sync::CancellationToken::new();
-    let collect = tree.collect(&mut child, &cancellation);
+    let collect = tree.collect(&cancellation);
     tokio::pin!(collect);
     let (result, exit) = tokio::select! {
         biased;
