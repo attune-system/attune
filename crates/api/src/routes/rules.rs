@@ -71,6 +71,12 @@ struct SensorRuleOmissions {
     unavailable: Vec<i64>,
 }
 
+fn accepts_partial_sensor_rules(headers: &HeaderMap) -> bool {
+    headers
+        .get(ACCEPT_PARTIAL_SENSOR_RULES)
+        .is_some_and(|value| value == "true")
+}
+
 fn format_sensor_trigger_scope(allowed_trigger_refs: &[String]) -> String {
     if allowed_trigger_refs.is_empty() {
         return "none".to_string();
@@ -189,6 +195,7 @@ async fn list_sensor_rules(
     state: &AppState,
     user: &crate::auth::middleware::AuthenticatedUser,
     mut filters: RuleSearchFilters,
+    accept_partial: bool,
 ) -> ApiResult<(RuleSearchResult, SensorRuleOmissions)> {
     let trigger_ref = filters.trigger_ref.as_deref().ok_or_else(|| {
         ApiError::Forbidden("Sensor rule listing requires a trigger reference".into())
@@ -279,9 +286,16 @@ async fn list_sensor_rules(
     }
     // The original count and page bounds remain the scan cursor even if some
     // candidates could not be delivered to this generation.
-    result.rows = delivered;
     SensorWorkloadRepository::recheck_locked_fence(&mut tx, sensor.id, fence).await?;
-    tx.commit().await?;
+    result.rows =
+        if accept_partial || (omissions.exhausted.is_empty() && omissions.unavailable.is_empty()) {
+            tx.commit().await?;
+            delivered
+        } else {
+            // The caller will reject this page, so discard its delivery records and values.
+            tx.rollback().await?;
+            Vec::new()
+        };
     Ok((result, omissions))
 }
 
@@ -289,7 +303,7 @@ fn rule_list_response(
     result: RuleSearchResult,
     pagination: &PaginationParams,
     omissions: SensorRuleOmissions,
-    request_headers: &HeaderMap,
+    accept_partial: bool,
 ) -> (StatusCode, HeaderMap, Json<PaginatedResponse<RuleSummary>>) {
     let mut headers = HeaderMap::new();
     for (header, ids) in [
@@ -305,11 +319,7 @@ fn rule_list_response(
             );
         }
     }
-    let status = if headers.is_empty()
-        || request_headers
-            .get(ACCEPT_PARTIAL_SENSOR_RULES)
-            .is_some_and(|value| value == "true")
-    {
+    let status = if headers.is_empty() || accept_partial {
         StatusCode::OK
     } else {
         StatusCode::CONFLICT
@@ -406,8 +416,9 @@ pub async fn list_rules(
         offset,
     };
 
+    let accept_partial = accepts_partial_sensor_rules(&request_headers);
     let (result, omissions) = if user.claims.token_type == TokenType::Sensor {
-        list_sensor_rules(&state, &user, filters).await?
+        list_sensor_rules(&state, &user, filters, accept_partial).await?
     } else {
         (
             RuleRepository::list_search(&state.db, &filters).await?,
@@ -418,7 +429,7 @@ pub async fn list_rules(
         result,
         &pagination,
         omissions,
-        &request_headers,
+        accept_partial,
     ))
 }
 
@@ -610,9 +621,10 @@ pub async fn list_rules_by_trigger(
         offset: pagination.offset(),
         ..Default::default()
     };
+    let accept_partial = accepts_partial_sensor_rules(&request_headers);
     let (result, omissions) = if user.claims.token_type == TokenType::Sensor {
         filters.trigger_ref = Some(trigger_ref);
-        list_sensor_rules(&state, &user, filters).await?
+        list_sensor_rules(&state, &user, filters, accept_partial).await?
     } else {
         let trigger = TriggerRepository::find_by_ref(&state.db, &trigger_ref)
             .await?
@@ -627,7 +639,7 @@ pub async fn list_rules_by_trigger(
         result,
         &pagination,
         omissions,
-        &request_headers,
+        accept_partial,
     ))
 }
 
@@ -2044,7 +2056,7 @@ mod tests {
                 exhausted: vec![21, 22],
                 unavailable: vec![23],
             },
-            &accept_partial,
+            accepts_partial_sensor_rules(&accept_partial),
         );
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[SENSOR_RULE_DELIVERY_EXHAUSTED], "21,22");
@@ -2059,7 +2071,7 @@ mod tests {
             },
             &params,
             SensorRuleOmissions::default(),
-            &HeaderMap::new(),
+            false,
         );
         assert_eq!(status, StatusCode::OK);
         assert!(!headers.contains_key(SENSOR_RULE_DELIVERY_EXHAUSTED));
@@ -2073,7 +2085,7 @@ mod tests {
                 exhausted: vec![21],
                 ..Default::default()
             },
-            &HeaderMap::new(),
+            false,
         );
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(headers[SENSOR_RULE_DELIVERY_EXHAUSTED], "21");

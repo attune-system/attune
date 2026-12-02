@@ -1541,6 +1541,7 @@ async fn lock_workflow_reference_packs(
     for action_ref in collect_workflow_action_refs(&workflow) {
         let action = ActionRepository::find_by_ref(&mut **transaction, &action_ref).await?;
         if let Some(action) = &action {
+            ensure_action_reference_allowed(action, Some(pack_ref), "workflow", workflow_ref)?;
             packs.insert(action.pack_ref.clone());
         }
         references.push((action_ref, action.map(|action| (action.id, action.pack))));

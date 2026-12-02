@@ -518,6 +518,7 @@ async fn sensor_rule_lists_keep_generation_members_and_project_trigger_configura
         repositories::{
             component_lifecycle::PackProjectionIds,
             identity::CreateIdentityInput,
+            key::{CreateKeyInput, KeyRepository},
             runtime::{CreateRuntimeInput, CreateWorkerInput, RuntimeRepository, WorkerRepository},
             sensor_schema::SensorSchemaRepository,
             sensor_workload::{
@@ -529,6 +530,40 @@ async fn sensor_rule_lists_keep_generation_members_and_project_trigger_configura
 
     let ctx = TestContext::new().await?;
     let pack = create_test_pack(&ctx.pool, "sensor_rule_scope").await?;
+    let encryption_key = ctx.state.config.security.encryption_key.as_deref().unwrap();
+    let input_grants = PermissionSetRepository::create(
+        &ctx.pool,
+        CreatePermissionSetInput {
+            r#ref: "test.sensor_rule_list_inputs".into(),
+            pack: None,
+            pack_ref: None,
+            label: None,
+            description: None,
+            grants: json!([{"resource":"keys","actions":["read","decrypt"],
+                "constraints":{"refs":["system.sensor_rule_list_input"]}}]),
+        },
+    )
+    .await?;
+    KeyRepository::create_encrypted_in_pool(
+        &ctx.pool,
+        CreateKeyInput {
+            local_ref: "sensor_rule_list_input".into(),
+            owner_type: attune_common::models::OwnerType::System,
+            owner_identity: None,
+            owner_pack: None,
+            owner_pack_ref: None,
+            owner_action: None,
+            owner_action_ref: None,
+            owner_sensor: None,
+            owner_sensor_ref: None,
+            name: "Rule-list fixture".into(),
+            encrypted: true,
+            encryption_key_hash: None,
+            value: json!("fixture rule input"),
+        },
+        encryption_key,
+    )
+    .await?;
     let runtime = RuntimeRepository::create(
         &ctx.pool,
         CreateRuntimeInput {
@@ -560,7 +595,7 @@ async fn sensor_rule_lists_keep_generation_members_and_project_trigger_configura
             runtime_version_constraint: None,
             enabled: true,
             param_schema: None,
-            config: None,
+            config: Some(json!({"input_permission_set_refs":[input_grants.r#ref]})),
             worker_selector: json!({}),
             worker_tolerations: json!([]),
             worker_affinity: json!({}),
@@ -580,7 +615,10 @@ async fn sensor_rule_lists_keep_generation_members_and_project_trigger_configura
             label: "Trigger".into(),
             description: None,
             enabled: true,
-            param_schema: Some(json!({"interval": {"type": "integer", "default": 30}})),
+            param_schema: Some(json!({
+                "interval": {"type": "integer", "default": 30},
+                "credential": {"type": "string", "secret": true},
+            })),
             event_config_schema: None,
             out_schema: None,
             sensor: Some(sensor.id),
@@ -781,6 +819,61 @@ async fn sensor_rule_lists_keep_generation_members_and_project_trigger_configura
         .bind(rules[0].id)
         .execute(&ctx.pool)
         .await?;
+
+    // One candidate can spend a delivery slot and the other is invalid.
+    sqlx::query("UPDATE rule SET trigger_params = $2 WHERE id = $1")
+        .bind(rules[0].id)
+        .bind(json!({"credential": "{{ keystore['system.sensor_rule_list_input'] }}"}))
+        .execute(&ctx.pool)
+        .await?;
+    sqlx::query("UPDATE rule SET trigger_params = $2 WHERE id = $1")
+        .bind(rules[1].id)
+        .bind(json!({"interval": "invalid"}))
+        .execute(&ctx.pool)
+        .await?;
+    let page = format!("/api/v1/rules?trigger_ref={}&page_size=2", trigger.r#ref);
+    let rejected = ctx.get(&page, Some(&token)).await?;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = rejected.json().await?;
+    assert_eq!(body["items"], json!([]));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
+    )
+    .bind(binding)
+    .fetch_one(&ctx.pool)
+    .await?;
+    assert_eq!(
+        count, 0,
+        "a rejected page must not spend any delivery slots"
+    );
+    let accepted = ctx
+        .get_with_headers(
+            &page,
+            Some(&token),
+            axum::http::HeaderMap::from_iter([(
+                axum::http::HeaderName::from_static("x-attune-accept-partial-sensor-rules"),
+                axum::http::HeaderValue::from_static("true"),
+            )]),
+        )
+        .await?;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let body: serde_json::Value = accepted.json().await?;
+    assert_eq!(
+        body["items"][0]["trigger_params"]["credential"],
+        "fixture rule input"
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
+    )
+    .bind(binding)
+    .fetch_one(&ctx.pool)
+    .await?;
+    assert_eq!(count, 1, "the accepted delivery must remain available");
+    sqlx::query("UPDATE rule SET trigger_params = '{}'::jsonb WHERE id = ANY($1)")
+        .bind([rules[0].id, rules[1].id].as_slice())
+        .execute(&ctx.pool)
+        .await?;
+
     for path in [
         format!("/api/v1/rules?trigger_ref={}", other_trigger.r#ref),
         format!("/api/v1/triggers/{}/rules", other_trigger.r#ref),

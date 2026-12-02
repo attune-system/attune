@@ -69,8 +69,9 @@ configuration requires a retained delivery. A rule whose configuration
 cannot be delivered is omitted from the page. Pagination still advances
 through all candidate rules, including unavailable ones. Both trigger-scoped
 rule list endpoints return HTTP 409 for an incomplete page unless the client
-sends `X-Attune-Accept-Partial-Sensor-Rules: true`. Opted-in clients can continue
-with `pagination.has_next` and preserve the existing state for the
+sends `X-Attune-Accept-Partial-Sensor-Rules: true`. A rejected page discards its
+new delivery records and returns no rule configurations. Opted-in clients can
+continue with `pagination.has_next` and preserve the existing state for the
 comma-separated rule IDs in these headers:
 
 - `X-Attune-Sensor-Rule-Delivery-Exhausted` identifies rules omitted because the
