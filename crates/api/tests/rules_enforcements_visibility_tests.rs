@@ -728,6 +728,43 @@ async fn sensor_rule_lists_keep_generation_members_and_project_trigger_configura
             assert!(body["items"][0]["trace_tag_template"].is_null());
         }
     }
+    let (binding, _, _) =
+        SensorSchemaRepository::find(&ctx.pool, owned.workload_id, owned.generation)
+            .await?
+            .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
+    )
+    .bind(binding)
+    .fetch_one(&ctx.pool)
+    .await?;
+    assert_eq!(
+        count, 0,
+        "public configurations do not spend the delivery budget"
+    );
+    sqlx::query("UPDATE rule SET trigger_params = $2 WHERE id = $1")
+        .bind(rules[0].id)
+        .bind(json!({"interval":"invalid"}))
+        .execute(&ctx.pool)
+        .await?;
+    for path in &paths {
+        let response = ctx.get(&format!("{path}&page=1"), Some(&token)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = response.json().await?;
+        assert_eq!(body["pagination"]["total_items"], 2);
+        assert_eq!(body["pagination"]["has_next"], true);
+        assert_eq!(body["items"], json!([]));
+        let body: serde_json::Value = ctx
+            .get(&format!("{path}&page=2"), Some(&token))
+            .await?
+            .json()
+            .await?;
+        assert_eq!(body["items"][0]["id"], rules[1].id);
+    }
+    sqlx::query("UPDATE rule SET trigger_params = '{}'::jsonb WHERE id = $1")
+        .bind(rules[0].id)
+        .execute(&ctx.pool)
+        .await?;
     for path in [
         format!("/api/v1/rules?trigger_ref={}", other_trigger.r#ref),
         format!("/api/v1/triggers/{}/rules", other_trigger.r#ref),

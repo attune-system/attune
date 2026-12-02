@@ -1819,13 +1819,16 @@ pub(crate) fn authorize_selected_artifact_version<'a>(
             ))
         } else if user.claims.token_type != TokenType::Access {
             async {
-                let guard =
+                let (guard, sensor_deadline) =
                     authorize_artifact_delivery_with_receipts(state, user, artifact, selected)
                         .await?;
                 crate::receipt_disclosure::HumanReceiptGuard::finish_shared(guard)
                     .await?
                     .ensure_fresh()?;
-                if user.claims.exp <= chrono::Utc::now().timestamp() {
+                let now = chrono::Utc::now();
+                if user.claims.exp <= now.timestamp()
+                    || sensor_deadline.is_some_and(|deadline| deadline <= now)
+                {
                     return Err(ApiError::Unauthorized("Artifact credential expired".into()));
                 }
                 Ok(())
@@ -1854,7 +1857,10 @@ async fn authorize_artifact_delivery_with_receipts(
     user: &AuthenticatedUser,
     artifact: &attune_common::models::Artifact,
     selected: &attune_common::models::ArtifactVersion,
-) -> ApiResult<crate::receipt_disclosure::SharedHumanReceiptGuard> {
+) -> ApiResult<(
+    crate::receipt_disclosure::SharedHumanReceiptGuard,
+    Option<chrono::DateTime<chrono::Utc>>,
+)> {
     use attune_common::repositories::sensor_schema::SensorSchemaRepository;
     let denied = || ApiError::Forbidden("Artifact delivery is unavailable".into());
     if crate::recorded_consumers::is_recorded(user)? || selected.artifact != artifact.id {
@@ -1865,7 +1871,8 @@ async fn authorize_artifact_delivery_with_receipts(
             return crate::artifact_reads::ArtifactReads::authorize_selected_version_with_receipts(
                 state, user, artifact, selected,
             )
-            .await;
+            .await
+            .map(|guard| (guard, None));
         }
         TokenType::Execution => {}
         TokenType::Sensor => {
@@ -1946,7 +1953,7 @@ async fn authorize_artifact_delivery_with_receipts(
         return Err(denied());
     }
     drop(held);
-    Ok(guard)
+    Ok((guard, sensor_deadline))
 }
 
 fn ensure_selected_version_id(
@@ -2794,7 +2801,7 @@ pub(crate) fn guard_selected_log_download<'a>(
                     Ok::<_, ApiError>(receipts)
                 }
                 .await;
-                let receipts = allowed.map_err(|_| {
+                let (receipts, sensor_deadline) = allowed.map_err(|_| {
                     std::io::Error::other("Log disclosure authority is unavailable")
                 })?;
                 if user.claims.exp <= chrono::Utc::now().timestamp() {
@@ -2807,7 +2814,10 @@ pub(crate) fn guard_selected_log_download<'a>(
                 receipts
                     .ensure_fresh()
                     .map_err(|_| std::io::Error::other("Log receipt expired"))?;
-                if user.claims.exp <= chrono::Utc::now().timestamp() {
+                let now = chrono::Utc::now();
+                if user.claims.exp <= now.timestamp()
+                    || sensor_deadline.is_some_and(|deadline| deadline <= now)
+                {
                     return Err(std::io::Error::other("Log credential expired"));
                 }
                 Ok(())

@@ -21,6 +21,7 @@ pub fn apply_sensor_name_override(config: &mut Config, name: String) {
             passthrough_env: Vec::new(),
             notifier_ws_url: None,
             allow_insecure_notifier_ws: false,
+            allow_insecure_artifact_http: false,
             worker_name: Some(name),
             host: None,
             capabilities: None,

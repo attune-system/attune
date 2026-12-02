@@ -18,6 +18,7 @@ pub struct ApiClient {
     /// Optional admin token for authentication (if available)
     admin_token: Option<String>,
     worker_token_provider: Option<Arc<WorkerTokenProvider>>,
+    allow_insecure_artifact_http: bool,
 }
 
 /// Request to create a sensor token
@@ -164,7 +165,13 @@ impl ApiClient {
             client: Client::new(),
             admin_token,
             worker_token_provider,
+            allow_insecure_artifact_http: false,
         }
+    }
+
+    pub(crate) fn with_insecure_artifact_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_artifact_http = allow;
+        self
     }
 
     fn authorization_token(&self) -> Result<String> {
@@ -191,11 +198,14 @@ impl ApiClient {
         token: &str,
         local_dir: &str,
     ) -> Result<attune_common::artifact_transport::ApiTransport> {
-        Ok(attune_common::artifact_transport::ApiTransport::new(
-            &self.base_url,
-            token,
-            local_dir,
-        )?)
+        Ok(
+            attune_common::artifact_transport::ApiTransport::new_for_sensor(
+                &self.base_url,
+                token,
+                local_dir,
+                self.allow_insecure_artifact_http,
+            )?,
+        )
     }
 
     /// Create a sensor token via the API

@@ -100,8 +100,38 @@ impl ApiTransport {
         Ok(())
     }
     pub fn new(api_url: &str, auth_token: &str, artifacts_dir: &str) -> Result<Self> {
+        Self::new_static(api_url, auth_token, artifacts_dir, false)
+    }
+
+    pub fn new_for_sensor(
+        api_url: &str,
+        auth_token: &str,
+        artifacts_dir: &str,
+        allow_insecure_http: bool,
+    ) -> Result<Self> {
+        let url = reqwest::Url::parse(api_url)
+            .map_err(|_| Error::configuration("Invalid sensor artifact API URL"))?;
+        if !(url.scheme() == "https" || (url.scheme() == "http" && allow_insecure_http)) {
+            return Err(Error::configuration(
+                "Sensor artifact delivery requires HTTPS or an explicit sensor.allow_insecure_artifact_http override",
+            ));
+        }
+        Self::new_static(api_url, auth_token, artifacts_dir, true)
+    }
+
+    fn new_static(
+        api_url: &str,
+        auth_token: &str,
+        artifacts_dir: &str,
+        reject_redirects: bool,
+    ) -> Result<Self> {
         let client = crate::http_client::build_http_client(|| {
-            Client::builder().timeout(std::time::Duration::from_secs(300))
+            let client = Client::builder().timeout(std::time::Duration::from_secs(300));
+            if reject_redirects {
+                client.redirect(reqwest::redirect::Policy::none())
+            } else {
+                client
+            }
         })
         .map_err(|error| {
             Error::configuration(format!("Failed to build artifact HTTP client: {error}"))
@@ -404,6 +434,7 @@ impl ArtifactFileTransport for ApiTransport {
         let url = self.file_url(file_path)?;
         let ct = content_type.unwrap_or("application/octet-stream");
         let request_error = format!("API write_file request failed for {file_path}");
+        let digest = crate::runtime_cache::sha256_bytes(content);
         let resp = send_with_auth_retry(
             &self.client,
             &self.auth_token_source,
@@ -412,6 +443,8 @@ impl ArtifactFileTransport for ApiTransport {
                     .put(&url)
                     .bearer_auth(token)
                     .header("Content-Type", ct)
+                    .header("Content-Length", content.len())
+                    .header("x-attune-sha256", &digest)
                     .body(content.to_vec())
             },
             &request_error,
@@ -829,6 +862,16 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex;
     use tokio::time::{sleep, timeout, Duration};
+
+    #[test]
+    fn sensor_artifact_transport_requires_tls_by_default() {
+        let make =
+            |url, allow_http| ApiTransport::new_for_sensor(url, "fixture", "/tmp", allow_http);
+        assert!(make("http://localhost:8181", false).is_err());
+        assert!(make("http://localhost:8181", true).is_ok());
+        assert!(make("https://localhost:8181", false).is_ok());
+        assert!(make("file:///tmp/fixture", true).is_err());
+    }
 
     #[test]
     fn segment_retry_statuses_exclude_conflict_auth_and_validation() {

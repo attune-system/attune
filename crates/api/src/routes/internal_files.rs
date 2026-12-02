@@ -3919,6 +3919,13 @@ pub(crate) async fn check_file(
             if log.is_some() && !stream.sealed {
                 return Err(StatusCode::CONFLICT);
             }
+            if let Some(artifact) = &log {
+                crate::routes::artifacts::authorize_selected_artifact_version(
+                    &state, &user, artifact, &version,
+                )
+                .await
+                .map_err(|error| map_api_error(error).0)?;
+            }
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::CONTENT_LENGTH,

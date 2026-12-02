@@ -81,7 +81,7 @@ pub fn require_legacy_sensor_runtime(
     config: &crate::models::runtime::RuntimeExecutionConfig,
     environment: &ChildProcessEnvironment,
 ) -> Result<()> {
-    if config.interpreter.binary.is_empty()
+    if matches!(config.interpreter.binary.as_str(), "" | "native" | "none")
         && config.environment.is_none()
         && config.dependencies.is_none()
         && config.env_vars.is_empty()
@@ -756,6 +756,11 @@ mod tests {
             &empty
         )
         .is_ok());
+        for marker in ["native", "none"] {
+            let mut native = RuntimeExecutionConfig::default();
+            native.interpreter.binary = marker.into();
+            assert!(require_legacy_sensor_runtime("core.native", None, &native, &empty).is_ok());
+        }
         let admitted = admitted_legacy_environment(json!({
             "runtime_ref": "fixture.python", "version": null, "sensor_execution_config": config,
         }));

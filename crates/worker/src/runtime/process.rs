@@ -59,11 +59,18 @@ struct PendingEnvironment<'a> {
     root: &'a Path,
     path: &'a Path,
     ready: bool,
+    already_private: bool,
 }
 
 impl Drop for PendingEnvironment<'_> {
     fn drop(&mut self) {
         if self.ready {
+            return;
+        }
+        if self.already_private {
+            // This one-use path is already quarantined. Dropping a subprocess
+            // signals its group but does not prove every writer has exited.
+            debug!(path = %self.path.display(), "Preserving an incomplete private setup generation");
             return;
         }
         let result = quarantine_environment_directory(self.root, self.path);
@@ -475,7 +482,7 @@ impl ProcessRuntime {
             && !self.child_environment.uses_workload_sandbox()
         {
             return self
-                .setup_pack_environment_in_place(pack_dir, env_dir)
+                .setup_pack_environment_in_place(pack_dir, env_dir, false)
                 .await;
         }
         let marker = env_dir.file_name().unwrap_or_default().to_string_lossy();
@@ -500,7 +507,7 @@ impl ProcessRuntime {
         std::fs::create_dir_all(parent)?;
         let temporary = parent.join(format!(".runtime.{}.tmp", uuid::Uuid::new_v4()));
         let result = async {
-            self.setup_pack_environment_in_place(pack_dir, &temporary)
+            self.setup_pack_environment_in_place(pack_dir, &temporary, true)
                 .await?;
             if let Some(environment) = self.config.environment.as_ref() {
                 if let Some(interpreter_template) = environment.interpreter_path.as_ref() {
@@ -543,6 +550,7 @@ impl ProcessRuntime {
         &self,
         pack_dir: &Path,
         env_dir: &Path,
+        already_private: bool,
     ) -> RuntimeResult<()> {
         let env_cfg = match &self.config.environment {
             Some(cfg) if cfg.env_type != "none" => cfg,
@@ -568,6 +576,7 @@ impl ProcessRuntime {
                 root: &self.runtime_envs_dir,
                 path: env_dir,
                 ready: false,
+                already_private,
             };
             // Environment does not exist yet — create it.
             self.create_environment(env_cfg, pack_dir, env_dir, &vars)
@@ -2473,6 +2482,69 @@ mod tests {
         })
         .await
         .expect("cancelled setup child did not exit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keyed_legacy_setup_drop_keeps_private_directory_unpublished() {
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("runtime");
+        let runtime = ProcessRuntime::new(
+            "test".into(),
+            make_atomic_test_config(
+                r#"mkdir -p "$1/bin" && printf '%s' "$$" > "$1/started" && exec sleep 60"#,
+            ),
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        let key = RuntimeCacheKey::new(
+            &"a".repeat(64),
+            &sha256_bytes(&[]),
+            "test",
+            "1",
+            "worker-v1",
+        )
+        .unwrap();
+        let destination = key.path(&runtime_root);
+        let parent = destination.parent().unwrap();
+        let readiness = async {
+            loop {
+                for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    if let Some(pid) = std::fs::read_to_string(path.join("started"))
+                        .ok()
+                        .and_then(|value| value.parse::<i32>().ok())
+                    {
+                        return (path, pid);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let (private, pid) = tokio::select! {
+            result = runtime.setup_pack_environment_with_key(&pack, &destination, Some(&key)) =>
+                panic!("setup ended before cancellation: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), readiness) =>
+                result.expect("setup readiness marker"),
+        };
+        assert!(!destination.exists());
+        let temporary_name = private.file_name().unwrap().to_string_lossy();
+        assert!(temporary_name.starts_with(".runtime.") && temporary_name.ends_with(".tmp"));
+        assert!(!key.is_ready(&private));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if unsafe { libc::kill(pid, 0) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped setup child did not exit");
     }
 
     #[test]

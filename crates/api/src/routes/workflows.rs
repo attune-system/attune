@@ -578,6 +578,14 @@ pub async fn create_workflow(
     let pack = PackRepository::find_by_ref(&state.db, &request.pack_ref)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pack '{}' not found", request.pack_ref)))?;
+    super::lifecycle_authorization::preflight_create(
+        &state,
+        &user,
+        Resource::Actions,
+        &request.r#ref,
+        &pack.r#ref,
+    )
+    .await?;
     let mut tx = state.db.begin().await?;
     SchemaTypeRepository::lock_selection(&mut tx).await?;
     let references =
@@ -900,6 +908,14 @@ async fn save_workflow_file_owned(
         .ok_or_else(|| ApiError::NotFound(format!("Pack '{}' not found", pack_ref)))?;
 
     let workflow_ref = format!("{}.{}", pack_ref, request.name);
+    super::lifecycle_authorization::preflight_create(
+        &state,
+        &user,
+        Resource::Actions,
+        &workflow_ref,
+        &pack.r#ref,
+    )
+    .await?;
     let mut tx = state.db.begin().await?;
     SchemaTypeRepository::lock_selection(&mut tx).await?;
     validate_reference_visibility_request(&request)?;
@@ -918,7 +934,7 @@ async fn save_workflow_file_owned(
     validate_workflow_action_references(&mut tx, &pack.r#ref, &workflow_ref, references).await?;
 
     // Check if workflow already exists
-    if WorkflowDefinitionRepository::find_by_ref(&state.db, &workflow_ref)
+    if WorkflowDefinitionRepository::find_by_ref(&mut *tx, &workflow_ref)
         .await?
         .is_some()
     {

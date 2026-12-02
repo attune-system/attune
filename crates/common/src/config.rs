@@ -836,6 +836,11 @@ pub struct SensorConfig {
     #[serde(default)]
     pub allow_insecure_notifier_ws: bool,
 
+    /// Permit bearer-authenticated sensor artifact requests over an explicitly
+    /// trusted HTTP hop, such as the private Docker Compose network.
+    #[serde(default)]
+    pub allow_insecure_artifact_http: bool,
+
     /// Sensor worker name/identifier (optional, defaults to hostname)
     pub worker_name: Option<String>,
 
@@ -3278,10 +3283,12 @@ mod tests {
 
     #[test]
     fn distributed_docker_configuration_passes_deployed_transport_validation() {
-        let config: Config = serde_yaml_ng::from_str(include_str!(
+        let mut config: Config = serde_yaml_ng::from_str(include_str!(
             "../../../docker/distributable/config.docker.yaml"
         ))
         .expect("distributed Docker configuration must parse");
+        assert!(config.security.jwt_secret.is_none());
+        config.security.jwt_secret = Some("distributable-config-test-signing-key".into());
         config
             .validate()
             .expect("distributed Docker configuration must start deployed services");
@@ -3391,6 +3398,7 @@ mod tests {
         let sensor: SensorConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(sensor.notifier_ws_url.is_none());
         assert!(!sensor.allow_insecure_notifier_ws);
+        assert!(!sensor.allow_insecure_artifact_http);
     }
 
     #[test]

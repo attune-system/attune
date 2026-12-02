@@ -178,7 +178,13 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
     };
     use attune_common::repositories::{
-        artifact::ArtifactVersionRepository, sensor_schema::SensorSchemaRepository,
+        artifact::ArtifactVersionRepository,
+        file_evidence_retention::FileEvidenceRetentionRepository,
+        schema_type::SchemaTypeRepository,
+        sensor_schema::SensorSchemaRepository,
+        sensor_workload::{
+            AcquireSensorWorkloadInput, AcquireSensorWorkloadOutcome, SensorWorkloadRepository,
+        },
     };
     let SensorLogFixture {
         ctx,
@@ -188,7 +194,7 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         binding,
         artifact,
     } = sensor_log_fixture().await?;
-    let credential = |reference: &str| {
+    let credential = |reference: &str, fence| {
         generate_sensor_token_with_cache_authority_and_workload_fence(
             ctx.user.as_ref().unwrap().id,
             reference,
@@ -196,12 +202,12 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
             Some(&pack.r#ref),
             &[],
             &[],
-            workload.fence(),
+            fence,
             &ctx.state.jwt_config,
             Some(120),
         )
     };
-    let own_token = credential(&sensor.r#ref)?;
+    let own_token = credential(&sensor.r#ref, workload.fence())?;
     let mut tx = ctx.pool.begin().await?;
     let log = ArtifactVersionRepository::create_file_backed_with_conn(
         &mut tx,
@@ -215,7 +221,7 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
     .await?;
     SensorSchemaRepository::attach_log_version(&mut tx, log.id, binding).await?;
     tx.commit().await?;
-    let other_token = credential("other.sensor")?;
+    let other_token = credential("other.sensor", workload.fence())?;
     let other = attune_api::auth::middleware::AuthenticatedUser {
         claims: validate_token(&other_token, &ctx.state.jwt_config)?,
     };
@@ -257,6 +263,20 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
     let bytes = b"sensor file fixture";
+    let missing_digest = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/internal/files/{path}"))
+                .header("authorization", format!("Bearer {own_token}"))
+                .header("content-length", bytes.len())
+                .body(Body::from(bytes.as_slice()))?,
+        )
+        .await?;
+    assert_eq!(missing_digest.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        axum::body::to_bytes(missing_digest.into_body(), 1024).await?,
+        "This upload requires an allocated immutable version, size and digest"
+    );
     let response = app
         .clone()
         .oneshot(
@@ -282,6 +302,54 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
             .as_ref(),
         bytes
     );
+
+    assert!(SensorWorkloadRepository::release(&ctx.pool, workload.fence()).await?);
+    let AcquireSensorWorkloadOutcome::Acquired(lease) = SensorWorkloadRepository::acquire_or_renew(
+        &ctx.pool,
+        AcquireSensorWorkloadInput {
+            sensor_id: sensor.id,
+            worker_id: workload.worker_id,
+            worker_instance: uuid::Uuid::new_v4(),
+            lease_seconds: 300,
+        },
+    )
+    .await?
+    else {
+        panic!("replacement sensor workload lease unavailable");
+    };
+    let replacement = SensorWorkloadRepository::begin_process(&ctx.pool, lease)
+        .await?
+        .unwrap();
+    assert_ne!(replacement.generation, workload.generation);
+    let mut tx = ctx.pool.begin().await?;
+    FileEvidenceRetentionRepository::lock_capture(&mut tx).await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    SensorSchemaRepository::admit(
+        &mut tx,
+        &replacement,
+        ctx.state.config.security.encryption_key.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+    let same_sensor = attune_api::auth::middleware::AuthenticatedUser {
+        claims: validate_token(
+            &credential(&sensor.r#ref, replacement.fence())?,
+            &ctx.state.jwt_config,
+        )?,
+    };
+    let error = attune_api::secret_disclosure::authorize_sensor_runtime_log(
+        &ctx.state,
+        &same_sensor,
+        log.id,
+        &sensor.r#ref,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        attune_api::middleware::ApiError::Forbidden(ref message)
+            if message == "Sensor log is outside the credential scope"
+    ));
     ctx.cleanup().await?;
     Ok(())
 }

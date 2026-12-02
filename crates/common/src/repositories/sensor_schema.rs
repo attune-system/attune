@@ -399,6 +399,43 @@ impl SensorSchemaRepository {
         rule: &crate::models::Rule,
         encryption_key: Option<&str>,
     ) -> Result<Value> {
+        Self::prepare_rule_delivery(
+            connection,
+            generation_id,
+            binding,
+            rule,
+            encryption_key,
+            false,
+        )
+        .await
+    }
+
+    pub async fn capture_listed_rule_delivery(
+        connection: &mut PgConnection,
+        generation_id: i64,
+        binding: &SensorGenerationBinding,
+        rule: &crate::models::Rule,
+        encryption_key: Option<&str>,
+    ) -> Result<Value> {
+        Self::prepare_rule_delivery(
+            connection,
+            generation_id,
+            binding,
+            rule,
+            encryption_key,
+            true,
+        )
+        .await
+    }
+
+    async fn prepare_rule_delivery(
+        connection: &mut PgConnection,
+        generation_id: i64,
+        binding: &SensorGenerationBinding,
+        rule: &crate::models::Rule,
+        encryption_key: Option<&str>,
+        reuse_bootstrap: bool,
+    ) -> Result<Value> {
         super::schema_type::SchemaTypeRepository::lock_selection(&mut *connection).await?;
         binding.validate()?;
         let selected_rule = RuleRepository::find_by_id_for_share(connection, rule.id)
@@ -434,6 +471,9 @@ impl SensorSchemaRepository {
             .ok_or_else(|| {
                 Error::validation("Rule trigger was not admitted for this sensor generation")
             })?;
+        if reuse_bootstrap && !rule.enabled {
+            return Ok(json!({}));
+        }
         let contract = trigger
             .parameters
             .as_ref()
@@ -456,6 +496,59 @@ impl SensorSchemaRepository {
         } else {
             (value.clone(), Vec::new())
         };
+        // Only protected deliveries need log provenance and consume the
+        // per-generation budget. An exact bootstrap match already has it.
+        if reuse_bootstrap {
+            if secrets.is_empty() {
+                return Ok(value);
+            }
+            let key = encryption_key.ok_or_else(|| {
+                Error::validation("Secret sensor rule delivery requires encryption")
+            })?;
+            let initial: Option<Value> = sqlx::query_scalar(
+                "SELECT initial_rules->$2::text FROM sensor_generation_schema_binding WHERE id = $1",
+            )
+            .bind(generation_id)
+            .bind(rule.id.to_string())
+            .fetch_one(&mut *connection)
+            .await?;
+            let expected = json!({
+                "id": rule.id,
+                "ref": rule.r#ref,
+                "pack_id": rule.pack,
+                "pack_ref": rule.pack_ref,
+                "trigger_ref": rule.trigger_ref,
+                "config": public,
+            });
+            if initial.as_ref() == Some(&expected) {
+                let prefix = format!("/{}/config", rule.id);
+                let retained = ExecutionSecretValueRepository::find_stored_below(
+                    connection,
+                    ENTITY_SENSOR_GENERATION_RULE_CONFIG,
+                    generation_id,
+                    &prefix,
+                )
+                .await?;
+                let origins = retained
+                    .iter()
+                    .map(|field| {
+                        (
+                            field.json_path.as_str(),
+                            (&field.source_kind, &field.source_ref),
+                        )
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                if origins.len() == secrets.len()
+                    && secrets.iter().all(|field| {
+                        origins.get(field.json_path.as_str())
+                            == Some(&(&field.source_kind, &field.source_ref))
+                    })
+                    && restore_secret_values(public.clone(), &retained, key)? == value
+                {
+                    return Ok(value);
+                }
+            }
+        }
         let material = json!({"rule":rule.id,"ref":rule.r#ref,"pack_ref":rule.pack_ref,
             "trigger_ref":rule.trigger_ref,"enabled":rule.enabled,"config":value,
             "templates":rule.trigger_params,"origins":secrets.iter().map(|secret| json!({

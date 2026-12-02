@@ -744,28 +744,21 @@ impl EventRepository {
                 qb.push(" AND ");
                 count_qb.push(" AND ");
             }
-            let trace_exists = "(event.trace_tag = ";
-            qb.push(trace_exists)
-                .push_bind(trace_tag.clone())
-                .push(
-                    " OR EXISTS (\
-                SELECT 1 FROM enforcement enf \
-                JOIN execution e ON e.enforcement = enf.id \
-                WHERE enf.event = event.id AND e.trace_tag = ",
-                )
-                .push_bind(trace_tag.clone())
-                .push("))");
-            count_qb
-                .push(trace_exists)
-                .push_bind(trace_tag.clone())
-                .push(
-                    " OR EXISTS (\
-                SELECT 1 FROM enforcement enf \
-                JOIN execution e ON e.enforcement = enf.id \
-                WHERE enf.event = event.id AND e.trace_tag = ",
-                )
-                .push_bind(trace_tag.clone())
-                .push("))");
+            for query in [&mut qb, &mut count_qb] {
+                query
+                    .push("(event.trace_tag = ")
+                    .push_bind(trace_tag.clone())
+                    .push(
+                        " OR EXISTS (SELECT 1 FROM enforcement enf \
+                         JOIN execution e ON e.enforcement = enf.id \
+                         WHERE enf.event = event.id AND (enf.event_created = event.created \
+                           OR (enf.event_created IS NULL AND \
+                             NOT EXISTS (SELECT 1 FROM event twin WHERE twin.id = event.id AND twin.created <> event.created))) \
+                         AND e.trace_tag = ",
+                    )
+                    .push_bind(trace_tag.clone())
+                    .push("))");
+            }
         }
         if let Some(visibility) = &filters.visibility {
             if !has_where {

@@ -3244,11 +3244,11 @@ mod tests {
             let full_response = server.handle_request(&request).await.unwrap().unwrap();
             let full_tools = published_tools(&full_response);
             // Compare against the complete registry, not a fixed list or count.
-            // Only the existing transport-specific filesystem restriction applies.
             let expected_full = registered_names
                 .iter()
                 .copied()
                 .filter(|name| packs_check_enabled || *name != "packs_check")
+                .filter(|name| transport == "stdio" || *name != "executions_export")
                 .map(str::to_owned)
                 .collect::<BTreeSet<_>>();
             assert_eq!(

@@ -1820,6 +1820,33 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
     .await
     .unwrap();
     assert!(!public.to_string().contains("private-rule-fixture"));
+    let mut reuse = pool.begin().await.unwrap();
+    let rule = RuleRepository::find_by_id(&mut *reuse, rule_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let listed = SensorSchemaRepository::capture_listed_rule_delivery(
+        &mut reuse,
+        id,
+        &binding,
+        &rule,
+        Some(key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed,
+        json!({"credential":"private-rule-fixture", "interval":5})
+    );
+    let new_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *reuse)
+    .await
+    .unwrap();
+    assert_eq!(new_deliveries, 0);
+    reuse.commit().await.unwrap();
     sqlx::query("UPDATE rule SET trigger_params = '{}' WHERE id = $1")
         .bind(rule_id)
         .execute(&*pool)
@@ -1925,10 +1952,15 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
         .await
         .unwrap()
         .unwrap();
-    let delivered =
-        SensorSchemaRepository::capture_rule_delivery(&mut tx, id, &binding, &changed, Some(key))
-            .await
-            .unwrap();
+    let delivered = SensorSchemaRepository::capture_listed_rule_delivery(
+        &mut tx,
+        id,
+        &binding,
+        &changed,
+        Some(key),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         delivered,
         json!({"credential":"updated-rule-fixture", "interval":5})

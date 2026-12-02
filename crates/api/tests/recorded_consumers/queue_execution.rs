@@ -800,11 +800,11 @@ async fn recorded_queue_item_origin_requires_item_and_queue_disclosure_grants() 
         secret_values::ENTITY_EXECUTION_RESULT,
     };
 
-    for item_grant in [false, true] {
-        let mut grants = vec![
-            json!({"resource":"executions","actions":["read","decrypt"]}),
-            json!({"resource":"queues","actions":["read","decrypt"]}),
-        ];
+    for (item_grant, queue_grant) in [(false, true), (true, false), (true, true)] {
+        let mut grants = vec![json!({"resource":"executions","actions":["read","decrypt"]})];
+        if queue_grant {
+            grants.push(json!({"resource":"queues","actions":["read","decrypt"]}));
+        }
         if item_grant {
             grants.push(json!({"resource":"queue_items","actions":["read","decrypt"]}));
         }
@@ -891,7 +891,7 @@ async fn recorded_queue_item_origin_requires_item_and_queue_disclosure_grants() 
             fixture.ctx.state.config.security.encryption_key.as_deref(),
         )
         .await;
-        if item_grant {
+        if item_grant && queue_grant {
             result?;
         } else {
             assert!(matches!(

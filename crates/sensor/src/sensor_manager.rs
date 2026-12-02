@@ -692,6 +692,7 @@ pub struct SensorManagerConfig {
     pub worker_token_provider: Option<Arc<WorkerTokenProvider>>,
     pub notifier_ws_url: String,
     pub allow_insecure_notifier_ws: bool,
+    pub allow_insecure_artifact_http: bool,
     pub mq_url: String,
     pub log_level: String,
     pub log_format: String,
@@ -805,7 +806,8 @@ impl SensorManager {
             .map(|provider| provider.instance_id())
             .unwrap_or_else(uuid::Uuid::new_v4);
         // Create API client for token provisioning via authenticated internal endpoint.
-        let api_client = ApiClient::new(config.api_url.clone(), None, config.worker_token_provider);
+        let api_client = ApiClient::new(config.api_url.clone(), None, config.worker_token_provider)
+            .with_insecure_artifact_http(config.allow_insecure_artifact_http);
 
         Self {
             inner: Arc::new(SensorManagerInner {
@@ -2959,15 +2961,24 @@ impl SensorManager {
             );
         }
 
-        {
-            let mut status = exited.status.write().await;
-            status.running = false;
-            status.failed = true;
-            status.failure_count = status.failure_count.saturating_add(1);
-            status.last_poll = Some(Utc::now());
-        }
-
-        if !manager_running {
+        let count_active_rules = *self.inner.running.read().await;
+        let active_rule_count = if count_active_rules {
+            match self.sensor_active_rule_count(exited.sensor.id).await {
+                Ok(count) => active_rule_count_i32(count),
+                Err(e) => {
+                    warn!(
+                        "Failed to count active rules after sensor {} exited: {}",
+                        exited.sensor.r#ref, e
+                    );
+                    0
+                }
+            }
+        } else {
+            0
+        };
+        let running = self.inner.running.read().await;
+        if !*running {
+            drop(running);
             debug!(
                 "Sensor {} exited while manager is stopping; treating as intentional stop",
                 exited.sensor.r#ref
@@ -2978,16 +2989,13 @@ impl SensorManager {
             return;
         }
 
-        let active_rule_count = match self.sensor_active_rule_count(exited.sensor.id).await {
-            Ok(count) => active_rule_count_i32(count),
-            Err(e) => {
-                warn!(
-                    "Failed to count active rules after sensor {} exited: {}",
-                    exited.sensor.r#ref, e
-                );
-                0
-            }
-        };
+        {
+            let mut status = exited.status.write().await;
+            status.running = false;
+            status.failed = true;
+            status.failure_count = status.failure_count.saturating_add(1);
+            status.last_poll = Some(Utc::now());
+        }
 
         if active_rule_count <= 0 && !exited.sensor.has_transport_demand() {
             info!(
@@ -3049,6 +3057,9 @@ impl SensorManager {
             }
         };
 
+        self.schedule_sensor_restart(exited.sensor.id, exited.instance_identity, backoff_delay);
+        drop(running);
+
         if let Some(process) = process.as_ref() {
             self.maybe_emit_sensor_failure_alert(
                 &exited.sensor,
@@ -3058,8 +3069,6 @@ impl SensorManager {
             )
             .await;
         }
-
-        self.schedule_sensor_restart(exited.sensor.id, exited.instance_identity, backoff_delay);
     }
 
     fn schedule_sensor_restart(

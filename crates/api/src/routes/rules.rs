@@ -7,6 +7,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use sqlx::Acquire;
 use std::sync::Arc;
 use tracing::{info, warn};
 use validator::Validate;
@@ -220,16 +221,45 @@ async fn list_sensor_rules(
     // Count and paginate only rules with both parts of the admitted trigger identity.
     filters.trigger = Some(trigger_id);
     let mut result = RuleRepository::list_search_on(&mut tx, &filters).await?;
-    for rule in &mut result.rows {
-        rule.trigger_params =
-            sensor_rule_trigger_params(state, &mut tx, generation_id, &binding, rule).await?;
+    let mut delivered = Vec::with_capacity(result.rows.len());
+    for mut rule in result.rows {
+        let mut delivery = tx.begin().await?;
+        rule.trigger_params = match SensorSchemaRepository::capture_listed_rule_delivery(
+            &mut delivery,
+            generation_id,
+            &binding,
+            &rule,
+            state.config.security.encryption_key.as_deref(),
+        )
+        .await
+        .map_err(ApiError::from)
+        {
+            Ok(params) => {
+                delivery.commit().await?;
+                params
+            }
+            Err(ApiError::BadRequest(_) | ApiError::Forbidden(_)) => {
+                delivery.rollback().await?;
+                warn!(
+                    rule = rule.id,
+                    generation = generation_id,
+                    "Omitting an unavailable sensor rule delivery from its page"
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         rule.action_params = serde_json::json!({});
         rule.sensor_worker_selector = serde_json::json!({});
         rule.sensor_worker_tolerations = serde_json::json!([]);
         rule.sensor_worker_affinity = serde_json::json!({});
         rule.trace_tag_template = None;
         rule.permission_set_refs = None;
+        delivered.push(rule);
     }
+    // The original count and page bounds remain the scan cursor even if some
+    // candidates could not be delivered to this generation.
+    result.rows = delivered;
     SensorWorkloadRepository::recheck_locked_fence(&mut tx, sensor.id, fence).await?;
     tx.commit().await?;
     Ok(result)

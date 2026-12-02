@@ -3,6 +3,14 @@
 Runtime logs use one of two byte backends. PostgreSQL stores artifact, stream,
 segment, cursor, and retention metadata for both backends.
 
+Sensor artifact clients require HTTPS and do not follow redirects. Set
+`sensor.allow_insecure_artifact_http` only for a trusted private HTTP hop.
+The development Compose configuration opts in for its internal API connection.
+The distributable Compose configuration defaults to the shared volume. If
+you switch it to API transport over the private Compose network, set
+`ATTUNE__SENSOR__ALLOW_INSECURE_ARTIFACT_HTTP=true` in the Compose environment
+or configure an HTTPS API endpoint.
+
 ## Select the backend
 
 The worker selects the backend from `artifacts.transport` when it allocates the

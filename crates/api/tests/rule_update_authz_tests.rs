@@ -1502,7 +1502,14 @@ async fn action_visibility_update_checks_rule_committed_while_waiting() -> Resul
         .header("authorization", format!("Bearer {}", ctx.token().unwrap()))
         .body(Body::from(r#"{"reference_visibility":"private"}"#))?;
     let mut requests = tokio::task::JoinSet::new();
-    requests.spawn(async move { app.oneshot(request).await.unwrap().status() });
+    requests.spawn(async move {
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, body)
+    });
     let reference_committed: Result<()> = async {
         wait_for_rule_request(&ctx, pid).await?;
         RuleRepository::update(
@@ -1530,10 +1537,9 @@ async fn action_visibility_update_checks_rule_committed_while_waiting() -> Resul
     let current = ActionRepository::get_by_id(&ctx.pool, action.id).await;
     ctx.cleanup().await?;
     reference_committed?;
-    assert_eq!(
-        joined?.ok_or("Action PUT task disappeared")??,
-        StatusCode::BAD_REQUEST
-    );
+    let (status, body) = joined?.ok_or("Action PUT task disappeared")??;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(std::str::from_utf8(&body)?.contains(&rule_ref));
     assert_eq!(current?.reference_visibility, action.reference_visibility);
     Ok(())
 }

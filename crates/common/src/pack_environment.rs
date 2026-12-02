@@ -202,13 +202,19 @@ impl PackEnvironmentManager {
         let existing = self.get_environment(pack_id, runtime_id).await?;
 
         if let Some(env) = existing {
-            if !env.env_path.is_empty() {
+            let in_current_root = self.is_in_current_root(&env.env_path)?;
+            if in_current_root && !env.env_path.is_empty() {
                 self.validate_legacy_destination(pack_ref, Path::new(&env.env_path))?;
             }
-            if env.status == PackEnvironmentStatus::Ready {
+            if in_current_root && env.status == PackEnvironmentStatus::Ready {
                 info!("Environment already exists and is ready: {}", env.env_path);
                 return Ok(env);
             } else if env.status == PackEnvironmentStatus::Installing {
+                if !in_current_root {
+                    return Err(Error::invalid_state(
+                        "An environment install is active under a different runtime root",
+                    ));
+                }
                 warn!(
                     "Environment is currently installing, returning existing record: {}",
                     env.env_path
@@ -237,20 +243,30 @@ impl PackEnvironmentManager {
         let env_path = self.calculate_env_path(pack_ref, &runtime)?;
 
         // Create or update database record
-        let pack_env = self
+        let Some(pack_env) = self
             .upsert_environment_record(pack_id, pack_ref, runtime_id, runtime_ref, &env_path)
-            .await?;
+            .await?
+        else {
+            let current = self
+                .get_environment(pack_id, runtime_id)
+                .await?
+                .ok_or_else(|| Error::invalid_state("The environment install claim changed"))?;
+            self.validate_legacy_destination(pack_ref, Path::new(&current.env_path))?;
+            return Ok(current);
+        };
 
         // Install the environment
         if let Err(error) = self
             .install_environment(&pack_env, &runtime, pack_path)
             .await
         {
-            sqlx::query("UPDATE pack_environment SET status = 'failed', install_error = $2 WHERE id = $1 AND status IN ('pending', 'installing')")
+            if let Err(status_error) = sqlx::query("UPDATE pack_environment SET status = 'failed', install_error = $2 WHERE id = $1 AND status = 'installing'")
                 .bind(pack_env.id)
                 .bind(error.to_string())
                 .execute(&self.pool)
-                .await?;
+                .await {
+                    warn!(environment = pack_env.id, %status_error, "Could not persist the environment installation failure");
+                }
             return Err(error);
         }
 
@@ -333,34 +349,42 @@ impl PackEnvironmentManager {
 
     /// Delete a pack environment
     pub async fn delete_environment(&self, pack_id: i64, runtime_id: i64) -> Result<()> {
-        let env = match self.get_environment(pack_id, runtime_id).await? {
-            Some(e) => e,
-            None => {
-                debug!(
-                    "No environment to delete for pack {} runtime {}",
-                    pack_id, runtime_id
-                );
-                return Ok(());
-            }
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT id, pack, pack_ref, runtime, runtime_ref, env_path, status, \
+                    installed_at, last_verified, install_log, install_error, metadata \
+             FROM pack_environment \
+             WHERE pack = $1 AND runtime = $2 AND runtime_version IS NULL FOR UPDATE",
+        )
+        .bind(pack_id)
+        .bind(runtime_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(());
         };
+        let env = Self::pack_environment_from_row(&row)?;
+        if env.status == PackEnvironmentStatus::Installing {
+            return Err(Error::invalid_state("An environment install is active"));
+        }
 
         info!("Deleting environment: {}", env.env_path);
 
-        // Delete filesystem directory
-        let env_path = PathBuf::from(&env.env_path);
-        if !env.env_path.is_empty() {
-            self.validate_legacy_destination(&env.pack_ref, &env_path)?;
-        }
-        if !env.env_path.is_empty() && env_path.exists() {
-            remove_environment_directory(&self.base_path, &env_path)?;
-            info!("Deleted environment directory: {}", env.env_path);
+        if !env.env_path.is_empty() && self.is_in_current_root(&env.env_path)? {
+            let env_path = Path::new(&env.env_path);
+            self.validate_legacy_destination(&env.pack_ref, env_path)?;
+            if env_path.exists() {
+                remove_environment_directory(&self.base_path, env_path)?;
+                info!("Deleted environment directory: {}", env.env_path);
+            }
         }
 
-        // Delete database record
         sqlx::query("DELETE FROM pack_environment WHERE id = $1")
             .bind(env.id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
 
         info!(
             "Deleted environment record for pack {} runtime {}",
@@ -380,6 +404,9 @@ impl PackEnvironmentManager {
         if env.status != PackEnvironmentStatus::Ready {
             return Ok(false);
         }
+        if !self.is_in_current_root(&env.env_path)? {
+            return Ok(false);
+        }
 
         // Check if directory exists
         let env_path = PathBuf::from(&env.env_path);
@@ -388,17 +415,23 @@ impl PackEnvironmentManager {
         }
         if !env_path.exists() {
             warn!("Environment path does not exist: {}", env.env_path);
-            self.mark_environment_outdated(env.id).await?;
+            self.mark_environment_outdated(&env).await?;
             return Ok(false);
         }
 
         // Update last_verified timestamp
-        sqlx::query("UPDATE pack_environment SET last_verified = NOW() WHERE id = $1")
-            .bind(env.id)
-            .execute(&self.pool)
-            .await?;
+        let result = sqlx::query(
+            "UPDATE pack_environment SET last_verified = NOW() \
+             WHERE id = $1 AND status = 'ready' AND env_path = $2 \
+               AND installed_at IS NOT DISTINCT FROM $3",
+        )
+        .bind(env.id)
+        .bind(&env.env_path)
+        .bind(env.installed_at)
+        .execute(&self.pool)
+        .await?;
 
-        Ok(true)
+        Ok(result.rows_affected() == 1)
     }
 
     /// List all environments for a pack
@@ -525,6 +558,12 @@ impl PackEnvironmentManager {
         Ok(())
     }
 
+    fn is_in_current_root(&self, path: &str) -> Result<bool> {
+        Ok(path.is_empty()
+            || absolute_installer_path(Path::new(path))?
+                .starts_with(absolute_installer_path(&self.base_path)?))
+    }
+
     async fn upsert_environment_record(
         &self,
         pack_id: i64,
@@ -532,7 +571,7 @@ impl PackEnvironmentManager {
         runtime_id: i64,
         runtime_ref: &str,
         env_path: &Path,
-    ) -> Result<PackEnvironment> {
+    ) -> Result<Option<PackEnvironment>> {
         let env_path_str = env_path.to_string_lossy().to_string();
 
         let row = sqlx::query(
@@ -541,14 +580,16 @@ impl PackEnvironmentManager {
                 pack, pack_ref, runtime, runtime_ref, runtime_version, runtime_version_text,
                 env_path, status
             )
-            VALUES ($1, $2, $3, $4, NULL, NULL, $5, 'pending')
+            VALUES ($1, $2, $3, $4, NULL, NULL, $5, 'installing')
             ON CONFLICT (env_key)
             DO UPDATE SET
                 env_path = EXCLUDED.env_path,
-                status = 'pending',
+                status = 'installing',
                 install_log = NULL,
                 install_error = NULL,
                 updated = NOW()
+            WHERE pack_environment.status <> 'installing'
+              AND (pack_environment.status <> 'ready' OR pack_environment.env_path <> EXCLUDED.env_path)
             RETURNING id, pack, pack_ref, runtime, runtime_ref, env_path, status,
                       installed_at, last_verified, install_log, install_error, metadata
             "#,
@@ -558,10 +599,12 @@ impl PackEnvironmentManager {
         .bind(runtime_id)
         .bind(runtime_ref)
         .bind(&env_path_str)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
 
-        Self::pack_environment_from_row(&row)
+        row.as_ref()
+            .map(Self::pack_environment_from_row)
+            .transpose()
     }
 
     async fn create_no_op_environment(
@@ -579,7 +622,8 @@ impl PackEnvironmentManager {
             )
             VALUES ($1, $2, $3, $4, NULL, NULL, '', 'ready', NOW())
             ON CONFLICT (env_key)
-            DO UPDATE SET status = 'ready', installed_at = NOW(), updated = NOW()
+            DO UPDATE SET env_path = '', status = 'ready', installed_at = NOW(), updated = NOW()
+            WHERE pack_environment.status <> 'installing'
             RETURNING id, pack, pack_ref, runtime, runtime_ref, env_path, status,
                       installed_at, last_verified, install_log, install_error, metadata
             "#,
@@ -603,12 +647,6 @@ impl PackEnvironmentManager {
         info!("Installing environment: {}", pack_env.env_path);
         let env_path = Path::new(&pack_env.env_path);
         self.validate_legacy_destination(&pack_env.pack_ref, env_path)?;
-
-        // Update status to installing
-        sqlx::query("UPDATE pack_environment SET status = 'installing' WHERE id = $1")
-            .bind(pack_env.id)
-            .execute(&self.pool)
-            .await?;
 
         let mut install_log = String::new();
 
@@ -670,15 +708,17 @@ impl PackEnvironmentManager {
                     install_log.push_str(&format!("\nERROR: {}\n", error_msg));
 
                     if !action.optional {
-                        // Mark as failed
-                        sqlx::query(
-                            "UPDATE pack_environment SET status = 'failed', install_log = $1, install_error = $2 WHERE id = $3"
+                        // Retain the install claim until the caller records the
+                        // failure, so a retry cannot claim the same row early.
+                        if let Err(status_error) = sqlx::query(
+                            "UPDATE pack_environment SET install_log = $1 WHERE id = $2 AND status = 'installing'"
                         )
                         .bind(&install_log)
-                        .bind(&error_msg)
                         .bind(pack_env.id)
                         .execute(&self.pool)
-                        .await?;
+                        .await {
+                            warn!(environment = pack_env.id, %status_error, "Could not persist the environment installation log");
+                        }
 
                         return Err(Error::Internal(error_msg));
                     } else {
@@ -871,8 +911,22 @@ impl PackEnvironmentManager {
             }
             path
         } else {
-            crate::runtime_lifecycle::resolve_executable(&action.command, &environment)
-                .map_err(|error| Error::validation(error.to_string()))?
+            let mut declared_path = action.env.iter().filter(|(name, _)| {
+                *name == "PATH" || (cfg!(windows) && name.eq_ignore_ascii_case("PATH"))
+            });
+            let path = declared_path
+                .next()
+                .map(|(_, path)| std::ffi::OsStr::new(path));
+            if declared_path.next().is_some() {
+                return Err(Error::validation(
+                    "Installer PATH is declared more than once",
+                ));
+            }
+            crate::runtime_lifecycle::resolve_executable_on_path(
+                &action.command,
+                path.or_else(|| environment.get("PATH")),
+            )
+            .map_err(|error| Error::validation(error.to_string()))?
         };
         let mut cmd = Command::new(executable);
         environment.apply(&mut cmd);
@@ -930,11 +984,17 @@ impl PackEnvironmentManager {
         Ok(true)
     }
 
-    async fn mark_environment_outdated(&self, env_id: i64) -> Result<()> {
-        sqlx::query("UPDATE pack_environment SET status = 'outdated' WHERE id = $1")
-            .bind(env_id)
-            .execute(&self.pool)
-            .await?;
+    async fn mark_environment_outdated(&self, env: &PackEnvironment) -> Result<()> {
+        sqlx::query(
+            "UPDATE pack_environment SET status = 'outdated' \
+             WHERE id = $1 AND status = 'ready' AND env_path = $2 \
+               AND installed_at IS NOT DISTINCT FROM $3",
+        )
+        .bind(env.id)
+        .bind(&env.env_path)
+        .bind(env.installed_at)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

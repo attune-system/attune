@@ -273,11 +273,11 @@ pub async fn create_queue(
     request.validate()?;
 
     let (pack_id, pack_ref) = resolve_pack(&state, request.pack_ref.as_deref()).await?;
-    let mut tx = state.db.begin().await?;
     let recorded = recorded::active(&user)?;
     if !recorded {
         authorize_queue_create(&state, &user, &request.r#ref, pack_ref.as_deref()).await?;
     }
+    let mut tx = state.db.begin().await?;
     attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
     let action = lock_dispatch_action(&mut tx, None, &request.dispatch_action_ref).await?;
     if recorded {
@@ -292,7 +292,7 @@ pub async fn create_queue(
         &request.reference_allowed_pack_refs,
     )?;
 
-    if WorkQueueRepository::find_by_ref(&state.db, &request.r#ref)
+    if WorkQueueRepository::find_by_ref(&mut *tx, &request.r#ref)
         .await?
         .is_some()
     {
@@ -325,7 +325,7 @@ pub async fn create_queue(
     if !effective_permission_set_refs.is_empty()
         && !state
             .authorization_service()
-            .can_delegate_permission_sets(&user, &effective_permission_set_refs)
+            .can_delegate_permission_sets_on(&mut tx, &user, &effective_permission_set_refs)
             .await?
     {
         return Err(ApiError::Forbidden(
@@ -559,7 +559,11 @@ pub async fn update_queue(
             && !permission_refs_to_validate.is_empty()
             && !state
                 .authorization_service()
-                .can_delegate_permission_sets(&user, &permission_refs_to_validate)
+                .can_delegate_permission_sets_on(
+                    &mut transaction,
+                    &user,
+                    &permission_refs_to_validate,
+                )
                 .await?
         {
             return Err(ApiError::Forbidden(
@@ -2194,13 +2198,12 @@ async fn lock_dispatch_action(
     action_id: Option<i64>,
     action_ref: &str,
 ) -> ApiResult<Option<attune_common::models::action::Action>> {
-    let mut action = None;
-    if let Some(id) = action_id {
-        action = ActionRepository::find_by_id(&mut **transaction, id).await?;
-    }
-    if action.is_none() {
-        action = ActionRepository::find_by_ref(&mut **transaction, action_ref).await?;
-    }
+    // A stored dispatch ID is an explicit binding. Replacing it requires
+    // the caller to request a dispatch rebind and pass its authorization.
+    let action = match action_id {
+        Some(id) => ActionRepository::find_by_id(&mut **transaction, id).await?,
+        None => ActionRepository::find_by_ref(&mut **transaction, action_ref).await?,
+    };
     let Some(action) = action else {
         return Ok(None);
     };

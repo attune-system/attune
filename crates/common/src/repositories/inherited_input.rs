@@ -2407,6 +2407,17 @@ impl InheritedInputRepository {
         proof: &SecretOrigin,
         encryption_key: &str,
     ) -> Result<PreparedInputSource> {
+        Self::prepare_source_with_liveness(conn, renderer, site, proof, encryption_key, false).await
+    }
+
+    async fn prepare_source_with_liveness(
+        conn: &mut PgConnection,
+        renderer: Id,
+        site: &InputSite,
+        proof: &SecretOrigin,
+        encryption_key: &str,
+        require_live: bool,
+    ) -> Result<PreparedInputSource> {
         let record = RuntimeAuthorityRepository::execution_admission(conn, renderer)
             .await?
             .ok_or_else(denied)?;
@@ -2427,6 +2438,8 @@ impl InheritedInputRepository {
         if site.purpose == InputSitePurpose::Value {
             if let Some((actual, secrets)) = stored_field(conn, site).await? {
                 verify_stored_value(conn, actual, &secrets, &receipt, encryption_key).await?;
+            } else if require_live {
+                return Err(denied());
             }
         }
         Ok(PreparedInputSource {
@@ -2448,9 +2461,8 @@ impl InheritedInputRepository {
         if site.execution != renderer || site.purpose != InputSitePurpose::Value {
             return Err(denied());
         }
-        let prepared = Self::prepare_source(conn, renderer, site, origin, master).await?;
-        let (actual, secrets) = stored_field(conn, site).await?.ok_or_else(denied)?;
-        verify_stored_value(conn, actual, &secrets, &prepared.receipt, master).await?;
+        let prepared =
+            Self::prepare_source_with_liveness(conn, renderer, site, origin, master, true).await?;
         prepared.receipt.ensure_fresh_on(conn).await?;
         Ok(prepared.receipt)
     }

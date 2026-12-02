@@ -63,6 +63,13 @@ rule.trigger → trigger.id
 
 ### Active Rule Query
 
+Trigger-scoped sensor pages reuse matching bootstrap proof and deliver public
+configuration without creating a delivery record. A changed protected
+configuration requires a retained delivery. A rule whose configuration
+cannot be delivered is omitted from the page. Pagination still advances
+through all candidate rules, including unavailable ones. A new workload
+generation refreshes the bootstrap after the protected delivery limit.
+
 To determine if a sensor should be running:
 
 ```sql

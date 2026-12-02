@@ -956,6 +956,11 @@ async fn field_sources_available(
                 return Ok(false);
             }
         } else if let SecretOrigin::Key(key) = origin {
+            // Receipt validation owns the retained proof and its authority
+            // fence. Ordinary Key provenance still requires a live source.
+            if receipt_leaf {
+                continue;
+            }
             let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM key WHERE id=$1)")
                 .bind(key.key_id)
                 .fetch_one(&mut *conn)

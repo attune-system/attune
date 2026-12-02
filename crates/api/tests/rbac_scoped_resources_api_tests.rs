@@ -1083,8 +1083,10 @@ mod artifact_authz_tests {
         for response in [update, append] {
             assert_eq!(response.status(), StatusCode::OK);
             let body: serde_json::Value = response.json().await?;
-            assert!(body["data"].get("data").is_none());
-            assert!(body["data"].get("description").is_none());
+            assert_eq!(body["data"]["id"], artifact.id);
+            for field in ["data", "description", "content_type", "size_bytes"] {
+                assert!(body["data"].get(field).is_none(), "{field} was returned");
+            }
         }
         let stored = ArtifactRepository::find_by_id(&ctx.pool, artifact.id)
             .await?
@@ -1099,8 +1101,10 @@ mod artifact_authz_tests {
             .await?;
         assert_eq!(replace.status(), StatusCode::OK);
         let body: serde_json::Value = replace.json().await?;
-        assert!(body["data"].get("data").is_none());
-        assert!(body["data"].get("description").is_none());
+        assert_eq!(body["data"]["id"], artifact.id);
+        for field in ["data", "description", "content_type", "size_bytes"] {
+            assert!(body["data"].get(field).is_none(), "{field} was returned");
+        }
         ctx.cleanup().await?;
         Ok(())
     }

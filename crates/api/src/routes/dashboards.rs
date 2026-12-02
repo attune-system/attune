@@ -158,7 +158,7 @@ impl SourcePrimaryRefKind {
             "enforcement_count" | "enforcement_timeseries" | "last_enforcement" => Some(Self::Rule),
             "queue_backlog" | "queue_throughput" | "queue_dispatch_stats" => Some(Self::Queue),
             "inquiry_backlog" | "inquiry_sla" => Some(Self::Inquiry),
-            "worker_health" | "worker_status" => Some(Self::Worker),
+            "worker_health" | "worker_status" | "sensor_health" => Some(Self::Worker),
             _ => None,
         }
     }
@@ -1372,6 +1372,28 @@ fn sensor_process_health_label(status: SensorProcessStatus) -> &'static str {
         SensorProcessStatus::Starting | SensorProcessStatus::Stopped => "degraded",
         SensorProcessStatus::Failed | SensorProcessStatus::Backoff => "unhealthy",
     }
+}
+
+async fn dashboard_readable_workers(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    scope: &SourceQueryScope,
+    grants: &[Grant],
+) -> ApiResult<Vec<attune_common::models::Worker>> {
+    let mut workers = WorkerRepository::list(&state.db).await?;
+    if scope.authorization_mode == DashboardAuthorizationMode::IdentityFiltered {
+        let mut caller = AuthorizationContext::new(
+            user.identity_id()
+                .map_err(|_| ApiError::Unauthorized("Invalid dashboard identity".into()))?,
+        );
+        caller.identity_attributes = scope.identity_attributes.clone();
+        workers.retain(|worker| {
+            caller.target_id = Some(worker.id);
+            caller.target_ref = Some(worker.name.clone());
+            AuthorizationService::is_allowed(grants, Resource::Workers, RbacAction::Read, &caller)
+        });
+    }
+    Ok(workers)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3714,24 +3736,8 @@ async fn execute_source_handler(
                 resolve_optional_source_string_param(source, request_filters, "worker_role")?;
             let _requested_history =
                 resolve_optional_source_bool_param(source, request_filters, "history")?;
-            let mut rows = WorkerRepository::list(&state.db).await?;
-            if source_scope.authorization_mode == DashboardAuthorizationMode::IdentityFiltered {
-                let mut caller =
-                    AuthorizationContext::new(user.identity_id().map_err(|_| {
-                        ApiError::Unauthorized("Invalid dashboard identity".into())
-                    })?);
-                caller.identity_attributes = source_scope.identity_attributes.clone();
-                rows.retain(|row| {
-                    caller.target_id = Some(row.id);
-                    caller.target_ref = Some(row.name.clone());
-                    AuthorizationService::is_allowed(
-                        effective_grants,
-                        Resource::Workers,
-                        RbacAction::Read,
-                        &caller,
-                    )
-                });
-            }
+            let mut rows =
+                dashboard_readable_workers(state, user, source_scope, effective_grants).await?;
             rows.retain(|row| {
                 let status = row.status.map(worker_status_label).unwrap_or("unknown");
                 let role = worker_role_label(row.worker_role);
@@ -3781,9 +3787,25 @@ async fn execute_source_handler(
                 effective_time_range,
             )?;
             let pack_refs = source_scope.pack_refs.clone();
+            let allowed_workers = if source_scope.authorization_mode
+                == DashboardAuthorizationMode::IdentityFiltered
+            {
+                Some(
+                    dashboard_readable_workers(state, user, source_scope, effective_grants)
+                        .await?
+                        .into_iter()
+                        .map(|worker| worker.id)
+                        .collect::<BTreeSet<_>>(),
+                )
+            } else {
+                None
+            };
             let mut rows = SensorProcessRepository::list(&state.db).await?;
             rows.retain(|row| {
                 row.updated >= updated_since
+                    && allowed_workers
+                        .as_ref()
+                        .is_none_or(|workers| workers.contains(&row.worker))
                     && sensor_ref
                         .as_ref()
                         .is_none_or(|expected| row.sensor_ref == *expected)
