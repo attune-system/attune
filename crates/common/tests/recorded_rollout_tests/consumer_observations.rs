@@ -7,6 +7,7 @@ use attune_common::repositories::{
     rollout_admin::RolloutAdminRepository,
 };
 use futures::FutureExt;
+use sqlx::{Connection, PgConnection};
 
 async fn observer_login(f: &mut Fixture, can_report: bool) -> PgPool {
     let name = format!("ws2_observer_{}", Uuid::new_v4().simple());
@@ -81,20 +82,17 @@ async fn evidence_ready(pool: &PgPool) -> bool {
     }
 }
 
-async fn heartbeat_during_sampling_keeps_the_worker_ready(f: &mut Fixture, worker: i64) {
-    // Use a fresh reader so the evidence statement resolves the fixture clock
-    // when it first plans the query. The clock holds the read after sampling
-    // while a separate transaction commits the new heartbeat.
-    let reader = observer_login(f, false).await;
-    let mut read = reader.begin().await.unwrap();
-    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *read)
-        .await
-        .unwrap();
+async fn heartbeat_during_sampling_keeps_the_worker_ready(
+    f: &Fixture,
+    reader: &PgPool,
+    worker: i64,
+) {
+    // Hold the evidence read after sampling while a separate transaction
+    // commits a heartbeat. Keep the reader's production search path.
     let schema = f.db.schema();
     const SAMPLE_LOCK: i64 = 240_118_752;
     sqlx::query(&format!(
-        "CREATE FUNCTION \"{schema}\".clock_timestamp() RETURNS TIMESTAMPTZ
+        "CREATE FUNCTION \"{schema}\".test_rollout_clock() RETURNS TIMESTAMPTZ
          LANGUAGE plpgsql VOLATILE AS $clock$
          DECLARE sampled TIMESTAMPTZ := pg_catalog.clock_timestamp();
          BEGIN
@@ -106,6 +104,25 @@ async fn heartbeat_during_sampling_keeps_the_worker_ready(f: &mut Fixture, worke
     .execute(&*f.db)
     .await
     .unwrap();
+    let original: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('current_recorded_consumer_evidence(uuid)'::regprocedure)",
+    )
+    .fetch_one(&*f.db)
+    .await
+    .unwrap();
+    assert_eq!(original.matches("clock_timestamp()").count(), 1);
+    let instrumented = original.replace(
+        "clock_timestamp()",
+        &format!("\"{schema}\".test_rollout_clock()"),
+    );
+    sqlx::raw_sql(&instrumented).execute(&*f.db).await.unwrap();
+    let mut probe = PgConnection::connect_with(&reader.connect_options())
+        .await
+        .unwrap();
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut probe)
+        .await
+        .unwrap();
     let mut write = f.db.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(SAMPLE_LOCK)
@@ -113,8 +130,10 @@ async fn heartbeat_during_sampling_keeps_the_worker_ready(f: &mut Fixture, worke
         .await
         .unwrap();
     let sampled = tokio::spawn(async move {
+        let mut read = probe.begin().await.unwrap();
         let result = Observations::require_current(&mut read).await;
         read.rollback().await.unwrap();
+        probe.close().await.unwrap();
         result
     });
     let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -145,7 +164,8 @@ async fn heartbeat_during_sampling_keeps_the_worker_ready(f: &mut Fixture, worke
     }
     write.commit().await.unwrap();
     let evidence = sampled.await.unwrap();
-    sqlx::query(&format!("DROP FUNCTION \"{schema}\".clock_timestamp()"))
+    sqlx::raw_sql(&original).execute(&*f.db).await.unwrap();
+    sqlx::query(&format!("DROP FUNCTION \"{schema}\".test_rollout_clock()"))
         .execute(&*f.db)
         .await
         .unwrap();
@@ -377,7 +397,7 @@ async fn exercise(f: &mut Fixture) {
         (&second_process, peer_identity)
     };
     assert!(evidence_ready(&reader).await);
-    heartbeat_during_sampling_keeps_the_worker_ready(f, worker_id).await;
+    heartbeat_during_sampling_keeps_the_worker_ready(f, &reader, worker_id).await;
 
     let first_name: String = sqlx::query_scalar("SELECT session_user::TEXT")
         .fetch_one(first_login)
