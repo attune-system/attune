@@ -5,7 +5,8 @@ use crate::{
     Error, Result,
 };
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::Value;
 
 pub const SCOPE: &str = "sensor_file_delivery";
 pub const STAGED_UPLOAD_HEADER: &str = "x-attune-sensor-staged-upload";
@@ -22,8 +23,7 @@ struct DeliveryClaims<'a> {
     aud: &'static str,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SensorFileDelivery {
     pub sensor_id: Id,
     pub sensor_ref: String,
@@ -32,6 +32,25 @@ pub struct SensorFileDelivery {
 }
 
 impl SensorFileDelivery {
+    fn from_metadata(metadata: &Value) -> Option<Self> {
+        let fields = metadata.as_object()?;
+        let fence = fields.get("fence")?.as_object()?;
+        if fields.len() != 4 || fence.len() != 4 {
+            return None;
+        }
+        Some(Self {
+            sensor_id: fields.get("sensor_id")?.as_i64()?,
+            sensor_ref: fields.get("sensor_ref")?.as_str()?.to_owned(),
+            fence: SensorWorkloadFence {
+                workload_id: fence.get("workload_id")?.as_i64()?,
+                worker_id: fence.get("worker_id")?.as_i64()?,
+                worker_instance: fence.get("worker_instance")?.as_str()?.parse().ok()?,
+                generation: fence.get("generation")?.as_i64()?,
+            },
+            version: fields.get("version")?.as_i64()?,
+        })
+    }
+
     fn validates(&self, worker: &str) -> bool {
         self.sensor_id > 0
             && !self.sensor_ref.is_empty()
@@ -49,10 +68,15 @@ pub fn credential(claims: &Claims) -> Result<Option<SensorFileDelivery>> {
         return Ok(None);
     }
     let denied = || Error::PermissionDenied("Invalid sensor file delivery credential".into());
-    let delivery: SensorFileDelivery =
-        serde_json::from_value(claims.metadata.clone().unwrap_or_default())
-            .map_err(|_| denied())?;
-    if claims.token_type != TokenType::Worker || !delivery.validates(&claims.sub) {
+    if claims.token_type != TokenType::Worker {
+        return Err(denied());
+    }
+    let delivery = claims
+        .metadata
+        .as_ref()
+        .and_then(SensorFileDelivery::from_metadata)
+        .ok_or_else(denied)?;
+    if !delivery.validates(&claims.sub) {
         return Err(denied());
     }
     Ok(Some(delivery))
@@ -104,4 +128,73 @@ pub(crate) fn mint(
         &jsonwebtoken::EncodingKey::from_secret(config.secret.as_bytes()),
     )
     .map_err(|_| Error::PermissionDenied("Unable to sign sensor file delivery credential".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn signed_delivery_round_trips_and_requires_exact_metadata() {
+        crate::auth::crypto_provider::install();
+        let expected = SensorFileDelivery {
+            sensor_id: 11,
+            sensor_ref: "test.sensor".into(),
+            fence: SensorWorkloadFence {
+                workload_id: 12,
+                worker_id: 13,
+                worker_instance: uuid::Uuid::new_v4(),
+                generation: 14,
+            },
+            version: 15,
+        };
+        let config = JwtConfig::default();
+        let token = mint(&expected, "13", &config).unwrap();
+        assert!(crate::auth::jwt::validate_token(&token, &config).is_err());
+        let claims = validate_token(&token, &config).unwrap();
+        let parsed = credential(&claims).unwrap().unwrap();
+        assert_eq!(parsed.sensor_id, expected.sensor_id);
+        assert_eq!(parsed.sensor_ref, expected.sensor_ref);
+        assert_eq!(parsed.fence, expected.fence);
+        assert_eq!(parsed.version, expected.version);
+
+        let metadata = claims.metadata.as_ref().unwrap();
+        for (path, value) in [
+            ("/version", json!("15")),
+            ("/sensor_ref", json!("")),
+            ("/fence/generation", json!(0)),
+            ("/fence/worker_instance", json!("invalid UUID")),
+            ("/fence/worker_instance", json!(uuid::Uuid::nil())),
+            ("/fence/worker_id", json!(99)),
+        ] {
+            let mut invalid = claims.clone();
+            *invalid
+                .metadata
+                .as_mut()
+                .unwrap()
+                .pointer_mut(path)
+                .unwrap() = value;
+            assert!(credential(&invalid).is_err(), "{path}");
+        }
+        for malformed in [
+            json!(null),
+            json!([]),
+            json!({"sensor_id": 11, "sensor_ref": "test.sensor", "version": 15}),
+            {
+                let mut extra = metadata.clone();
+                extra["unexpected"] = json!(true);
+                extra
+            },
+            {
+                let mut extra = metadata.clone();
+                extra["fence"]["unexpected"] = json!(true);
+                extra
+            },
+        ] {
+            let mut invalid = claims.clone();
+            invalid.metadata = Some(malformed);
+            assert!(credential(&invalid).is_err());
+        }
+    }
 }
