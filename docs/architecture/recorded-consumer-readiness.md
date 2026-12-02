@@ -1,9 +1,10 @@
 # Recorded execution consumer readiness
 
-Recorded execution is currently denied by default. `RecordedConsumerReadiness`
-in `crates/common/src/execution_authority.rs` requires every authority and secret
-delivery consumer. Its missing-consumer diagnostics describe prerequisites;
-they are not a deployment toggle or evidence that a consumer is ready.
+Managed rule and queue admission depend on a current operator-staged rollout.
+API, executor, notifier and action workers each report evidence for their own
+deployment-assigned boots. Missing, stale or incompatible evidence denies new
+admission and scheduling. Default Compose and Helm startup leave those paths
+disabled.
 
 ## Consumer inventory
 
@@ -21,19 +22,19 @@ establishing coordinated production startup or successful queue execution.
 | Worker completion | worker `executor.rs`, common staged completion and worker-delivery repositories | worker `support/recorded_completion_cases.rs`, recorded restoration tests |
 | Native executor consumers | executor scheduler, retry manager, workflow/native common repositories | common native materialization, retry and outcome cases plus executor consumer tests |
 
-Managed enqueue, dispatch and recorded scheduling require a complete current
-rollout and the local session's binding to that rollout. Retry still uses the
-unready default, and worker construction has no production caller for its
-recorded readiness builder. Missing recorded evidence must never select an
-older delegated credential or ambient service identity.
+The API checks the rollout before accepting managed queue items. The executor
+checks before admitting a managed enforcement, creating its execution, dispatching
+a managed queue item, or creating a recorded workflow retry. Each write
+transaction checks again before commit. Scheduling also verifies the worker
+registration and boot. Missing recorded evidence never authorizes delegation.
 
 ### Current startup and compatibility gaps
 
-- `WorkerService::new` constructs `ActionExecutor` with its default readiness.
-  `ActionExecutor::with_recorded_readiness` validates the complete contract but
-  has no production caller. Worker registration advertises
-  `delegated_execution_authority_v1` when encryption is configured; that is not
-  recorded execution, input restoration or completion support.
+- A recorded action worker reserves the operator-assigned boot while registering.
+  It publishes after its execution and cancellation subscriptions are live and
+  its recorded delivery access checks pass. Its installed boot, registration and
+  scheduled attempt fence the claim. Subsequent worker delivery and completion
+  use the retained attempt, admission and delivery permits.
 - Scheduler worker selection matches recorded work to the admitted registration
   and boot as well as the normal runtime and placement checks. A recorded
   delivery names that boot and the scheduling attempt. The worker checks both
@@ -43,12 +44,11 @@ older delegated credential or ambient service identity.
   routes, but a marker alone does not prove the route's data-origin, revocation
   or commit/delivery fences. API health exposes catalog compatibility rather
   than a coordinated recorded-consumer handshake.
-- Notifier startup publishes only its own delivery observation through the
-  candidate transport. The API, worker and executor still need their own
-  local observations and validation.
-- Managed queue admission and dispatch check the aggregate under their write
-  transactions, before materialization and again before commit. Retry and
-  recorded ad hoc enqueue still deny through their existing gates.
+- The notifier verifies its listener, signing configuration and database
+  access. The API verifies its serving and broker dependencies and recorded
+  storage access. The executor checks its subscriptions and the database
+  privileges required for recorded processing. Each role renews its own lease.
+- Recorded ad hoc enqueue and manual recorded rescheduling remain disabled.
 - Managed dispatch locks the queue and the selected item before resolving that
   item's admitted concurrency, batch size, coalescing and delay settings. The
   owning record retains their configuration and Key versions. A Key used only
@@ -60,18 +60,10 @@ wiring must preserve that release contract, reject unsupported workers, and
 validate the actual owning consumer paths. Neither configuration booleans nor
 process-hygiene and executable-sink inventories certify these seven consumers.
 
-The current catalog cannot identify an expected service rollout.
-`platform_catalog_state` stores only `singleton`, `compatibility_epoch` and
-`revision`; pack-release and publication descriptors identify pack content, not
-API/notifier/executor replicas or their expected boots/generation. Worker rows
-cover Action/Sensor hosts only. The operator-owned PostgreSQL foundation below records expected membership;
-production aggregation still has no deployed membership writer or service integration.
-
-The `execution_authority::consumer_contract` protocol models role-local
-descriptors and validates them against an explicit expected membership.
-The remaining service publishers and readiness conversion still need wiring. One health
-response, an empty expected set, or support claimed by another role cannot
-satisfy the contract.
+The catalog identifies the schema contract. The offline rollout operator
+separately stages the exact expected replicas and boots. The
+`execution_authority::consumer_contract` protocol validates role-local evidence
+against that membership. See the [offline provisioning procedure](../../deployment/rollout-admin/README.md).
 
 ### Candidate PostgreSQL observation transport
 
@@ -125,9 +117,9 @@ configured, it checks the dedicated LISTEN connection every five idle seconds.
 It withdraws its report at the next reporting check if the listener is
 disconnected, and attempts withdrawal during supervised shutdown. If
 connectivity is lost, the database lease expires. Service startup without
-this identity keeps the existing listener interval. API, executor, and
-worker publication still need wiring before the aggregate can authorize new
-work.
+this identity keeps the existing listener interval. API, executor and workers
+use the same identity file format with their own dedicated logins. The sensor
+manager produces events through its existing generation-scoped credential.
 
 Actions and sensors are trusted, inspected, approved cooperative workloads.
 Hostile sibling-process containment and candidate process isolation are not
@@ -158,8 +150,8 @@ Restoration must preserve three distinct proofs:
    a credential parameter does not grant Key API access. Protected completion,
    acknowledgements, retries and leases retain their existing attempt fences.
 
-The non-activation implementation keeps fixed input material in the canonical
-v1 `work_queue_item_configuration_input` owning record. Its stable ID and exact
+Fixed input material lives in the canonical v1
+`work_queue_item_configuration_input` owning record. Its stable ID and exact
 item/queue/policy/configuration, target/schema, declaration and owner-qualified
 Key bindings are also authenticated inside its encrypted envelope. Key value or
 configuration drift does not select new bytes for historical items. Applicable
@@ -195,22 +187,13 @@ transfers determine the exact retained parent-receipt ID set; those IDs alone
 never authorize delivery. Corruption, conversion rollback and last-reference
 reclamation cases exercise the owning record and canonical graph.
 
-This remains work in progress under disabled readiness gates. These fixtures do
-not establish coordinated consumer readiness. The public enqueue API still
-accepts literal secret fields only; its internal typed-transfer seam is not
-user-facing protected contributor support. The owned PostgreSQL capture/reclaim
-case also checks shared/exclusive graph ordering, cancellation with a bounded
-statement deadline, and visibility of committed source references. Complete
-affected-consumer validation and SQLx preparation remain restoration
-requirements. Existing live contributor credential resolution is not a
-substitute for these proofs.
+The public enqueue API accepts literal secret fields. Retained receipt transfer
+is internal. The owned PostgreSQL capture/reclaim tests check shared/exclusive
+graph ordering, cancellation and visibility of committed references. The
+[host acceptance lane](../testing/running-tests.md#managed-queue-acceptance-on-owned-services)
+exercises publication, admission and terminal acknowledgement with live consumers.
 
-Positive restoration evidence requires real publication/admission through
-terminal item acknowledgement, including mixed enqueue-only contributors,
-configuration changes, revocation, protected output and existing ad hoc queues.
-A successful repository fixture, enqueue response or build is insufficient.
-
-## Operator-owned membership foundation (not activated)
+## Operator-owned rollout membership
 
 Forward migration `20261119000007` adds append-only staged deployment generations
 and a separate singleton active pointer. This state is independent of platform
@@ -245,12 +228,8 @@ Runtime logins must not be database
 owners/superusers or have schema/trigger/function replacement privileges. A DBA
 can always change database enforcement; this boundary does not constrain DBAs.
 
-Writer inventory: SQLx migration setup owns schema installation; platform catalog
-reconciliation owns catalog definitions; the offline encryption conversion tool
-owns a distinct maintenance capability. None supplies a reviewed deployment
-membership stage/activate command. The future offline operator/deployment caller,
-its credential provisioning and deployment sequencing remain integration gaps.
-There is no HTTP/MQ mutation route, service caller, observation transport,
-scheduler/admission binding or readiness conversion in this foundation. An active
-expected set alone supplies none of the seven consumer proofs. Retained work does
-not require continued membership residency.
+The offline `attune-rollout-admin` CLI stages and activates membership with
+receipts. The DBA installs the observation transport and binds dedicated reporter
+logins before the services start. The expected set and the independently
+published observations must both be current for new recorded admission.
+Retained execution effects use the original admission and attempt fences.
