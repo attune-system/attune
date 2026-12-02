@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 
 use attune_common::metadata_cache::MetadataCache;
 use attune_common::{
+    execution_authority::consumer_contract::ConsumerRole,
     models::{EnforcementCondition, EnforcementStatus, Event, Rule},
     mq::{
         Consumer, EnforcementCreatedPayload, EventCreatedPayload, MessageEnvelope, MessageType,
@@ -22,6 +23,7 @@ use attune_common::{
         event::{CreateEnforcementInput, EnforcementRepository, EventRepository},
         execution_secret_value::ExecutionSecretValueRepository,
         pack::PackRepository,
+        recorded_consumer_observations::RecordedConsumerIdentity,
         rule::RuleRepository,
         FindById, FindByRef, List,
     },
@@ -62,6 +64,7 @@ pub struct EventProcessor {
     publisher: Arc<Publisher>,
     consumer: Arc<Consumer>,
     encryption_key: Option<String>,
+    recorded_identity: Option<Arc<RecordedConsumerIdentity>>,
     rule_cache_by_id: Arc<MetadataCache<String, Rule>>,
     rule_cache_by_trigger_ref: Arc<MetadataCache<String, Vec<Rule>>>,
 }
@@ -76,12 +79,14 @@ impl EventProcessor {
         publisher: Arc<Publisher>,
         consumer: Arc<Consumer>,
         encryption_key: Option<String>,
+        recorded_identity: Option<Arc<RecordedConsumerIdentity>>,
     ) -> Self {
         Self {
             pool,
             publisher,
             consumer,
             encryption_key,
+            recorded_identity,
             rule_cache_by_id: Arc::new(MetadataCache::new(
                 RULE_METADATA_CACHE_TTL,
                 RULE_METADATA_CACHE_MAX_ENTRIES,
@@ -100,6 +105,7 @@ impl EventProcessor {
         let pool = self.pool.clone();
         let publisher = self.publisher.clone();
         let encryption_key = self.encryption_key.clone();
+        let recorded_identity = self.recorded_identity.clone();
         let rule_cache_by_id = self.rule_cache_by_id.clone();
         let rule_cache_by_trigger_ref = self.rule_cache_by_trigger_ref.clone();
 
@@ -109,6 +115,7 @@ impl EventProcessor {
                 let pool = pool.clone();
                 let publisher = publisher.clone();
                 let encryption_key = encryption_key.clone();
+                let recorded_identity = recorded_identity.clone();
                 let rule_cache_by_id = rule_cache_by_id.clone();
                 let rule_cache_by_trigger_ref = rule_cache_by_trigger_ref.clone();
 
@@ -117,6 +124,7 @@ impl EventProcessor {
                         &pool,
                         &publisher,
                         &encryption_key,
+                        recorded_identity.as_deref(),
                         &rule_cache_by_id,
                         &rule_cache_by_trigger_ref,
                         &envelope,
@@ -140,6 +148,7 @@ impl EventProcessor {
         pool: &PgPool,
         publisher: &Publisher,
         encryption_key: &Option<String>,
+        recorded_identity: Option<&RecordedConsumerIdentity>,
         rule_cache_by_id: &MetadataCache<String, Rule>,
         rule_cache_by_trigger_ref: &MetadataCache<String, Vec<Rule>>,
         envelope: &MessageEnvelope<EventCreatedPayload>,
@@ -180,8 +189,15 @@ impl EventProcessor {
 
         // Create enforcements for each matching rule
         for rule in matching_rules {
-            if let Err(e) =
-                Self::create_enforcement(pool, publisher, encryption_key, &rule, &event).await
+            if let Err(e) = Self::create_enforcement(
+                pool,
+                publisher,
+                encryption_key,
+                recorded_identity,
+                &rule,
+                &event,
+            )
+            .await
             {
                 error!(
                     "Failed to create enforcement for rule {} and event {}: {}",
@@ -322,6 +338,7 @@ impl EventProcessor {
         pool: &PgPool,
         publisher: &Publisher,
         encryption_key: &Option<String>,
+        recorded_identity: Option<&RecordedConsumerIdentity>,
         rule: &Rule,
         event: &Event,
     ) -> Result<()> {
@@ -408,14 +425,22 @@ impl EventProcessor {
         // Select code and contracts before defaults, rendering, or secret
         // persistence. Execution handoff inherits this choice rather than
         // resolving external revisions a second time.
-        if !rule.is_adhoc {
-            attune_common::execution_authority::RecordedConsumerReadiness::default()
-                .require_ready()?;
-        } else if encryption_key.is_none() {
-            return Err(anyhow::anyhow!(
-                "Delegated rule execution output encryption is unavailable"
-            ));
-        }
+        let recorded_identity = if rule.is_adhoc {
+            if encryption_key.is_none() {
+                return Err(anyhow::anyhow!(
+                    "Delegated rule execution output encryption is unavailable"
+                ));
+            }
+            None
+        } else {
+            let identity = recorded_identity.ok_or_else(|| {
+                anyhow::anyhow!("Recorded rule admission requires coordinated runtime readiness")
+            })?;
+            identity
+                .require_current(&mut tx, ConsumerRole::Executor)
+                .await?;
+            Some(identity)
+        };
         let snapshot = if !rule.is_adhoc {
             attune_common::repositories::execution_admission::ExecutionAdmissionRepository::resolve_current_snapshot(
                 &mut tx, input_snapshot.as_ref().ok_or_else(|| anyhow::anyhow!("Rule input authority unavailable"))?.pack_id,
@@ -593,6 +618,11 @@ impl EventProcessor {
         }
         if let Some(admission) = &admission {
             admission.ensure_fresh_on(&mut tx).await?;
+        }
+        if let Some(identity) = recorded_identity {
+            identity
+                .require_current(&mut tx, ConsumerRole::Executor)
+                .await?;
         }
         tx.commit().await?;
 

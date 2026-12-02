@@ -7,7 +7,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-fn reference_allowed(
+pub fn reference_allowed(
     owner_pack_ref: Option<&str>,
     visibility: ActionReferenceVisibility,
     allowed_pack_refs: &[String],

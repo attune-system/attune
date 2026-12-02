@@ -42,6 +42,13 @@ owner. A matching ref prefix is not proof. Foreign permission selections use the
 same fixed external-approval checks as deployment. Neither an administrator nor
 an approval can bypass a foreign private component's reference gate.
 
+Managed queue dispatch edits require an access credential with `queues:update`
+for the queue. Readmission evaluates pack-local grants under the managing pack's
+runtime sponsor. An editor can select external grants covered by the pack's
+current approvals, including their concrete target bindings. Issuing a new
+approval during the edit requires the editor's current personal grant coverage.
+Execution credentials can update ordinary metadata within their queue scope.
+
 ## Dynamic workflow actions
 
 Canonical v1 tasks can declare a finite target ceiling:

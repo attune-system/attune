@@ -159,16 +159,19 @@ while [[ $# -gt 0 ]]; do
 done
 printf '%s\n' "$request_url" >"$CURL_URL_FILE"
 printf '#!/bin/sh\nexit 0\n' >"$output_file"
+printf '200'
 EOF
 chmod +x "$test_dir/curl"
 
 agent_url='https://agent-user:agent-password@agent.example:9443/private/agent?token=download-secret'
+agent_digest=$(printf '#!/bin/sh\nexit 0\n' | sha256sum)
 agent_output=$(
     PATH="$test_dir:$PATH" \
     CURL_URL_FILE="$test_dir/curl-url" \
     ATTUNE_AGENT_DIR="$test_dir/agent" \
     ATTUNE_AGENT_URL="$agent_url" \
     ATTUNE_AGENT_TOKEN='agent-bootstrap-secret' \
+    ATTUNE_AGENT_SHA256="${agent_digest%% *}" \
     ATTUNE_AGENT_ARCH=x86_64 \
         scripts/attune-agent-wrapper.sh
 )
@@ -177,7 +180,8 @@ agent_output=$(
 [[ $agent_output != *'agent-password'* ]]
 [[ $agent_output != *'private/agent'* ]]
 [[ $agent_output != *'download-secret'* ]]
-[[ $(<"$test_dir/curl-url") == "${agent_url}?arch=x86_64" ]]
+[[ $agent_output != *'agent-bootstrap-secret'* ]]
+[[ $(<"$test_dir/curl-url") == "${agent_url}&arch=x86_64" ]]
 
 grep -Fq "Authorization: Bearer <token>" scripts/quick-test-happy-path.sh
 grep -Fq "Authorization: Bearer <token>" scripts/setup_timer_echo_rule.sh
