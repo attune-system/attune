@@ -2266,7 +2266,7 @@ impl SensorManager {
         .await
         .context("Timed out listing staged files")??;
         Ok(self
-            .sync_staged_sensor_files(sensor, workload, &versions, SENSOR_FILE_UPLOAD_IDLE_TIMEOUT)
+            .sync_staged_sensor_files(sensor, workload, &versions)
             .await)
     }
 
@@ -2275,7 +2275,6 @@ impl SensorManager {
         sensor: &Sensor,
         workload: &OwnedSensorWorkload,
         versions: &[attune_common::models::ArtifactVersion],
-        upload_idle_timeout: Duration,
     ) -> bool {
         let base_dir = self.inner.artifact_transport.base_dir();
         let artifacts_dir = std::path::Path::new(base_dir);
@@ -2321,7 +2320,7 @@ impl SensorManager {
                 let transport = self
                     .inner
                     .api_client
-                    .staged_file_transport(&delivery, base_dir, upload_idle_timeout)
+                    .staged_file_transport(&delivery, base_dir, SENSOR_FILE_UPLOAD_IDLE_TIMEOUT)
                     .context("Could not authorize delivery")?;
                 if sync_local_file_to_transport(
                     artifacts_dir,
@@ -4762,14 +4761,29 @@ mod tests {
         use attune_common::auth::{crypto_provider, JwtConfig};
         use attune_common::sensor_file_delivery::{STAGED_UPLOAD_HEADER, TOKEN_TTL};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::mpsc;
 
         crypto_provider::install();
+        // Real TCP backpressure keeps the source streaming while the test clock
+        // advances. Each batch drains several MiB to make room for new writes.
+        const CHUNK_BYTES: usize = 5 * 1024 * 1024;
+        let time_step = Duration::from_secs(4 * 60);
+        let steps = TOKEN_TTL.as_secs() / time_step.as_secs() + 1;
+        let size = (steps + 1) * CHUNK_BYTES as u64;
         let staging = tempfile::tempdir().unwrap();
         let base_dir = staging.path().to_str().unwrap().to_owned();
         let source = staging.path().join("staged.txt");
-        fs::write(&source, b"file").await.unwrap();
+        fs::File::create(&source)
+            .await
+            .unwrap()
+            .set_len(size)
+            .await
+            .unwrap();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(128 * 1024).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(16).unwrap();
         let api_url = format!("http://{}", listener.local_addr().unwrap());
         let jwt = JwtConfig::default();
         let provider = Arc::new(WorkerTokenProvider::new(1, "20", jwt.clone()));
@@ -4795,33 +4809,37 @@ mod tests {
         }))
         .unwrap();
 
-        let (receiving, received) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        let (renewal_response, renewed) = tokio::sync::oneshot::channel();
+        let (chunk_sent, mut chunks) = mpsc::channel(1);
+        let (next_chunk, resume_body) = mpsc::channel(1);
+        let (renewal_response, mut renewals) = mpsc::channel(1);
         let expected_fence = workload.fence();
         let server = tokio::spawn(async move {
-            let mut put_gate = Some((receiving, released));
-            let mut gated_response = None;
-            let mut renewal_response = Some(renewal_response);
-            for (method, path, status) in [
-                ("PUT", "/api/v1/internal/files/staged.txt", "202 Accepted"),
-                (
-                    "POST",
-                    "/api/v1/internal/artifacts/renew-staged/staged.txt",
-                    "204 No Content",
-                ),
-                (
-                    "POST",
-                    "/api/v1/internal/artifacts/complete/staged.txt",
-                    "503 Service Unavailable",
-                ),
-                ("PUT", "/api/v1/internal/files/staged.txt", "202 Accepted"),
-                (
-                    "POST",
-                    "/api/v1/internal/artifacts/complete/staged.txt",
-                    "200 OK",
-                ),
-            ] {
+            let requests = [("PUT", "/api/v1/internal/files/staged.txt", "202 Accepted")]
+                .into_iter()
+                .chain(std::iter::repeat_n(
+                    (
+                        "POST",
+                        "/api/v1/internal/artifacts/renew-staged/staged.txt",
+                        "204 No Content",
+                    ),
+                    steps as usize,
+                ))
+                .chain([
+                    (
+                        "POST",
+                        "/api/v1/internal/artifacts/complete/staged.txt",
+                        "503 Service Unavailable",
+                    ),
+                    ("PUT", "/api/v1/internal/files/staged.txt", "202 Accepted"),
+                    (
+                        "POST",
+                        "/api/v1/internal/artifacts/complete/staged.txt",
+                        "200 OK",
+                    ),
+                ]);
+            let mut paced_body = Some((chunk_sent, resume_body));
+            let mut first_upload = None;
+            for (method, path, status) in requests {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
@@ -4829,6 +4847,7 @@ mod tests {
                 assert_eq!(line, format!("{method} {path} HTTP/1.1\r\n"));
                 let mut authorized = false;
                 let mut staging_header = false;
+                let mut content_length = None;
                 loop {
                     line.clear();
                     assert!(stream.read_line(&mut line).await.unwrap() > 0);
@@ -4847,19 +4866,26 @@ mod tests {
                         authorized = true;
                     }
                     staging_header |= line.trim_end() == format!("{STAGED_UPLOAD_HEADER}: 1");
+                    if let Some(length) = line.strip_prefix("content-length: ") {
+                        content_length = length.trim().parse::<u64>().ok();
+                    }
                 }
                 assert!(authorized);
                 let renew_request = path.contains("/renew-staged/");
                 assert_eq!(staging_header, !renew_request);
-                let response = format!("HTTP/1.1 {status}\r\nx-attune-size: 4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let response = format!("HTTP/1.1 {status}\r\nx-attune-size: {size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 if method == "PUT" {
-                    let mut body = [0; 4];
-                    stream.read_exact(&mut body).await.unwrap();
-                    assert_eq!(&body, b"file");
-                    if let Some((receiving, released)) = put_gate.take() {
-                        receiving.send(()).unwrap();
-                        gated_response = Some(tokio::spawn(async move {
-                            released.await.unwrap();
+                    assert_eq!(content_length, Some(size));
+                    let mut body = vec![0; CHUNK_BYTES];
+                    if let Some((chunk_sent, mut resume_body)) = paced_body.take() {
+                        first_upload = Some(tokio::spawn(async move {
+                            for chunk in 0..=steps {
+                                stream.read_exact(&mut body).await.unwrap();
+                                chunk_sent.send(chunk).await.unwrap();
+                                if chunk < steps {
+                                    resume_body.recv().await.unwrap();
+                                }
+                            }
                             stream
                                 .get_mut()
                                 .write_all(response.as_bytes())
@@ -4868,6 +4894,9 @@ mod tests {
                         }));
                         continue;
                     }
+                    for _ in 0..=steps {
+                        stream.read_exact(&mut body).await.unwrap();
+                    }
                 }
                 stream
                     .get_mut()
@@ -4875,50 +4904,45 @@ mod tests {
                     .await
                     .unwrap();
                 if renew_request {
-                    renewal_response.take().unwrap().send(()).unwrap();
+                    renewal_response.send(()).await.unwrap();
                 }
             }
-            gated_response.unwrap().await.unwrap();
+            first_upload.unwrap().await.unwrap();
         });
 
         let retry_source = source.clone();
         let recovery = tokio::spawn(async move {
             let versions = [version];
-            // The mock holds its response with no traffic. Use a longer idle
-            // threshold here to exercise the former total deadline and the
-            // authenticated renewal separately from the I/O watchdog.
             assert!(
                 manager
-                    .sync_staged_sensor_files(
-                        &sensor,
-                        &workload,
-                        &versions,
-                        TOKEN_TTL + Duration::from_secs(60),
-                    )
+                    .sync_staged_sensor_files(&sensor, &workload, &versions)
                     .await
             );
             assert!(retry_source.is_file());
             assert!(
                 !manager
-                    .sync_staged_sensor_files(
-                        &sensor,
-                        &workload,
-                        &versions,
-                        SENSOR_FILE_UPLOAD_IDLE_TIMEOUT
-                    )
+                    .sync_staged_sensor_files(&sensor, &workload, &versions)
                     .await
             );
         });
-        let test_timeout = Duration::from_secs(5);
-        timeout(test_timeout, received).await.unwrap().unwrap();
-        tokio::time::pause();
-        tokio::time::advance(TOKEN_TTL + Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        tokio::time::resume();
-        assert!(!recovery.is_finished());
-        timeout(test_timeout, renewed).await.unwrap().unwrap();
-        assert!(source.is_file());
-        release.send(()).unwrap();
+        let test_timeout = Duration::from_secs(20);
+        assert_eq!(timeout(test_timeout, chunks.recv()).await.unwrap(), Some(0));
+        for chunk in 1..=steps {
+            tokio::time::pause();
+            tokio::time::advance(time_step).await;
+            tokio::time::resume();
+            assert!(!recovery.is_finished());
+            assert!(source.is_file());
+            timeout(test_timeout, renewals.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            next_chunk.send(()).await.unwrap();
+            assert_eq!(
+                timeout(test_timeout, chunks.recv()).await.unwrap(),
+                Some(chunk)
+            );
+        }
         timeout(test_timeout, recovery).await.unwrap().unwrap();
         timeout(test_timeout, server).await.unwrap().unwrap();
         assert!(!source.exists());
