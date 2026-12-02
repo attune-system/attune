@@ -79,6 +79,19 @@ matches_agent_digest() {
     [ "${actual%% *}" = "$AGENT_SHA256" ]
 }
 
+on_read_only_mount() {
+    # Check the mount of the opened file, including file bind mounts and
+    # writable submounts. File permissions alone cannot identify a mount.
+    awk '
+        NR == FNR && $1 == "mnt_id:" { mount_id = $2 }
+        NR != FNR && $1 == mount_id && $5 != "/" && $6 ~ /(^|,)ro(,|$)/ {
+            read_only = 1
+            exit
+        }
+        END { exit !read_only }
+    ' /proc/self/fdinfo/3 /proc/self/mountinfo 3< "$1"
+}
+
 if [ -n "$AGENT_SHA256" ]; then
     case "$AGENT_SHA256" in
         *[!0123456789abcdefABCDEF]*) fail "ATTUNE_AGENT_SHA256 must contain 64 hexadecimal digits." ;;
@@ -91,14 +104,20 @@ fi
 # Reserve this path for the operator-supplied binary. Downloaded copies use
 # digest-specific paths so a restart cannot treat them as pre-mounted binaries.
 if [ -f "$AGENT_BIN" ] && [ -x "$AGENT_BIN" ]; then
-    if [ -n "$AGENT_SHA256" ]; then
-        matches_agent_digest "$AGENT_BIN" || fail "Existing agent binary does not match ATTUNE_AGENT_SHA256."
-    elif [ -n "$AGENT_TOKEN" ] || [ -n "${ATTUNE_AGENT_URL:-}" ]; then
-        # Older wrappers cached network downloads at the pre-mounted path.
-        fail "Set ATTUNE_AGENT_SHA256 when configuring network bootstrap."
+    if [ -z "$AGENT_SHA256" ]; then
+        if { [ -n "$AGENT_TOKEN" ] || [ -n "${ATTUNE_AGENT_URL:-}" ]; } &&
+            ! on_read_only_mount "$AGENT_BIN" 2>/dev/null; then
+            # Older wrappers cached network downloads at the pre-mounted path.
+            fail "Set ATTUNE_AGENT_SHA256 when configuring network bootstrap."
+        fi
+        echo "[attune] Agent binary found at $AGENT_BIN"
+        exec "$AGENT_BIN" "$@"
     fi
-    echo "[attune] Agent binary found at $AGENT_BIN"
-    exec "$AGENT_BIN" "$@"
+    if matches_agent_digest "$AGENT_BIN"; then
+        echo "[attune] Verified existing agent binary."
+        exec "$AGENT_BIN" "$@"
+    fi
+    echo "[attune] Existing agent binary does not match ATTUNE_AGENT_SHA256. Checking the pinned cache or download." >&2
 fi
 
 [ -n "$AGENT_SHA256" ] || fail "Set ATTUNE_AGENT_SHA256 to a trusted digest or mount the agent binary at $AGENT_BIN."

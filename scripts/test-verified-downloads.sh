@@ -7,7 +7,7 @@ trap 'rm -rf -- "$test_dir"' EXIT
 tools_dir="$test_dir/tools"
 wget_dir="$test_dir/wget-tools"
 mkdir -p "$tools_dir" "$wget_dir"
-for tool in sha256sum tr mkdir mktemp chmod mv rmdir rm cp; do
+for tool in sha256sum tr mkdir mktemp chmod mv rmdir rm cp awk; do
     ln -s "$(command -v "$tool")" "$tools_dir/$tool"
 done
 
@@ -122,10 +122,44 @@ reject_agent 'Set ATTUNE_AGENT_SHA256 when configuring network bootstrap' '' "$t
 TEST_AGENT_TOKEN='' run_agent '' "$test_dir" '--mounted'
 [[ $(< "$AGENT_EXEC_LOG") == --mounted && ! -e "$REQUEST_LOG" ]]
 rm -- "$AGENT_EXEC_LOG"
-reject_agent 'Existing agent binary does not match' "$other_pin" "$tools_dir"
-[[ ! -e "$REQUEST_LOG" ]]
 run_agent "$pin" "$tools_dir" '--existing-verified'
 [[ $(< "$AGENT_EXEC_LOG") == --existing-verified && ! -e "$REQUEST_LOG" ]]
+rm -- "$AGENT_EXEC_LOG"
+
+# Feed synthetic mount records keyed to the real descriptor opened by the
+# wrapper. Other mounts' read-only flags must have no effect.
+mount_tools="$test_dir/mount-tools"
+mkdir "$mount_tools"
+export REAL_AWK
+REAL_AWK=$(command -v awk)
+export MOUNT_INFO_FIXTURE="$test_dir/mountinfo"
+cat > "$mount_tools/awk" <<'EOF'
+#!/bin/sh
+exec "$REAL_AWK" "$1" "$2" "$MOUNT_INFO_FIXTURE"
+EOF
+chmod +x "$mount_tools/awk"
+mount_id=$(awk '$1 == "mnt_id:" { print $2 }' /proc/self/fdinfo/3 3< "$agent_dir/attune-agent")
+[[ -n "$mount_id" ]]
+printf '%s 1 0:1 / /agent ro,relatime - tmpfs tmpfs rw\n' "$mount_id" > "$MOUNT_INFO_FIXTURE"
+TEST_AGENT_URL=https://api.example/agent run_agent '' "$mount_tools:$tools_dir" '--mounted-with-network-settings'
+[[ $(< "$AGENT_EXEC_LOG") == --mounted-with-network-settings && ! -e "$REQUEST_LOG" ]]
+rm -- "$AGENT_EXEC_LOG"
+printf '%s 1 0:1 / /agent ro - tmpfs tmpfs rw\n' "$((mount_id + 1))" > "$MOUNT_INFO_FIXTURE"
+printf '%s 1 0:1 / /agent/nested rw - tmpfs tmpfs rw\n' "$mount_id" >> "$MOUNT_INFO_FIXTURE"
+reject_agent 'Set ATTUNE_AGENT_SHA256 when configuring network bootstrap' '' "$mount_tools:$tools_dir"
+[[ ! -e "$REQUEST_LOG" ]]
+
+cat > "$agent_dir/attune-agent" <<'EOF'
+#!/bin/sh
+printf 'older fixture\n' > "$AGENT_EXEC_LOG"
+EOF
+run_agent "$pin" "$tools_dir" '--replacement-download'
+[[ $(< "$AGENT_EXEC_LOG") == --replacement-download && -e "$REQUEST_LOG" ]]
+cmp "$FIXTURE" "$downloaded_agent"
+grep -Fq 'older fixture' "$agent_dir/attune-agent"
+rm -- "$REQUEST_LOG" "$AGENT_EXEC_LOG"
+run_agent "$pin" "$tools_dir" '--replacement-cache'
+[[ $(< "$AGENT_EXEC_LOG") == --replacement-cache && ! -e "$REQUEST_LOG" ]]
 
 nfpm_dir="$test_dir/nfpm files"
 mkdir "$nfpm_dir"
