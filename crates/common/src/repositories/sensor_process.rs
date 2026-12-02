@@ -68,6 +68,9 @@ pub struct RecordSensorProcessAlertedInput {
     pub worker: Id,
     pub failure_count: i32,
     pub alerted_at: Option<DateTime<Utc>>,
+    /// The observed process metadata includes its workload fence or manager
+    /// generation and is replaced on every process start.
+    pub process_meta: JsonDict,
 }
 
 #[async_trait::async_trait]
@@ -268,12 +271,14 @@ impl SensorProcessRepository {
                  last_alerted_at = COALESCE($2, NOW()),
                  updated = NOW()
              WHERE sensor = $3 AND worker = $4
+               AND meta = $5 AND last_alerted_failure_count < $1
              RETURNING {SELECT_COLUMNS}"
         ))
         .bind(input.failure_count)
         .bind(input.alerted_at)
         .bind(input.sensor)
         .bind(input.worker)
+        .bind(input.process_meta)
         .fetch_optional(executor)
         .await?;
 

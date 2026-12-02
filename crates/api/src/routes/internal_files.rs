@@ -251,6 +251,7 @@ fn is_workflow_log_producer(user: &AuthenticatedUser) -> bool {
     request_body(content = String, content_type = "application/octet-stream"),
     responses(
         (status = 201, description = "File uploaded"),
+        (status = 202, description = "File staged and awaiting publication"),
         (status = 400, description = "Invalid file path"),
         (status = 401, description = "Unauthorized"),
         (status = 413, description = "Payload too large"),
@@ -689,17 +690,7 @@ async fn complete_file(
             .ensure_fresh_on(&mut tx)
             .await
             .map_err(map_api_error)?;
-        let cleanup = VolumeTransport::new(&state.config.artifacts_dir)
-            .delete_file(&file_path)
-            .await;
-        if let Err(error) = cleanup {
-            if !staged {
-                return Err(map_transport_error(error));
-            }
-            // The staged body was committed to object storage. This replica's
-            // local staging directory can be absent or independently retired.
-            warn!(artifact_version = version.id, %error, "Could not clean up API staging file");
-        }
+        clean_completed_staging_file(&state, &file_path, version.id).await;
         effect.commit(tx).await.map_err(map_api_error)?;
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -723,10 +714,7 @@ async fn complete_file(
     .await
     .map_err(map_transport_error)?;
     publish_file_authorized(&state, &user, &version, &staged_path).await?;
-    VolumeTransport::new(&state.config.artifacts_dir)
-        .delete_file(&file_path)
-        .await
-        .map_err(map_transport_error)?;
+    clean_completed_staging_file(&state, &file_path, version.id).await;
     let ready = ArtifactVersionRepository::find_by_id(&state.db, version.id)
         .await
         .map_err(map_repository_error)?
@@ -742,6 +730,15 @@ async fn complete_file(
         ready.size_bytes.unwrap_or(0).to_string().parse().unwrap(),
     );
     Ok((StatusCode::OK, headers))
+}
+
+async fn clean_completed_staging_file(state: &AppState, file_path: &str, version: i64) {
+    if let Err(error) = VolumeTransport::new(&state.config.artifacts_dir)
+        .delete_file(file_path)
+        .await
+    {
+        warn!(artifact_version = version, %error, "Could not clean up API staging file");
+    }
 }
 
 fn require_staged_delivery_mode(
@@ -6804,9 +6801,15 @@ mod tests {
             Some(serde_json::json!({"worker_id": worker_id.to_string()})),
         );
 
-        for _ in 0..2 {
+        let mut remote_replica = (*state).clone();
+        Arc::make_mut(&mut remote_replica.config).artifacts_dir = directory
+            .path()
+            .join("unmounted")
+            .to_string_lossy()
+            .into_owned();
+        for replica in [state.clone(), Arc::new(remote_replica)] {
             let response = complete_file(
-                State(state.clone()),
+                State(replica),
                 RequireAuth(worker.clone()),
                 Path(file_path.clone()),
                 HeaderMap::new(),

@@ -1000,6 +1000,7 @@ export class ArtifactsService {
       errors: {
         401: `Unauthorized`,
         404: `Artifact not found or not file-backed`,
+        409: `Artifact file has not been published`,
       },
     });
   }

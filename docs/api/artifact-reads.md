@@ -61,8 +61,9 @@ permitted metadata header is absent. Database/internal failures remain real
 request failures rather than successful empty results or masked disclosure denials.
 Stream frames and guarded download chunks retain live revocation/freshness checks.
 Ordinary artifact data/progress reads retain their existing protected semantics.
-Pending file versions cannot be downloaded or inspected for file size until
-publication completes.
+Pending files cannot be downloaded, streamed, or inspected for file size until
+publication completes. Authorized live log streams support streaming before
+their versions are sealed.
 Artifact update, progress append, and data replacement return a metadata
 projection. A separate GET retrieves the current data for callers authorized to
 read the artifact. A caller with update permission alone may receive 404 on

@@ -3,10 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     process::Stdio,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -22,13 +19,14 @@ use attune_common::{
     pack_transport::PackFileTransport,
     runtime_cache::{sha256_bytes, RuntimeCacheKey},
     runtime_detection::{normalize_runtime_name, probe_manager_catalog},
-    runtime_lifecycle::RuntimeSource,
+    runtime_lifecycle::{PreparedTarget, RuntimeSource},
     Error,
 };
 use chrono::Utc;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    sync::watch,
+    process::Child,
+    sync::{watch, Mutex},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -39,10 +37,39 @@ use crate::sensor_manager::{
     apply_notifier_env, apply_runtime_env_vars, build_recipe_sensor_command, build_sensor_command,
     configure_sensor_process, deliver_sensor_bootstrap, parse_sensor_token_expiry,
     resolve_sensor_script, sandbox_sensor_command, sensor_restart_backoff_delay,
-    sensor_token_rotation_delay, terminate_sensor_child, SensorManager, StartupProcessGuard,
+    sensor_token_rotation_delay, terminate_sensor_child, SensorManager, SensorProcessGroup,
+    StartupProcessGuard,
 };
 
 type Session = watch::Receiver<Arc<ManagerSession>>;
+type PendingTeardowns = Mutex<HashMap<Id, UnconfirmedSensorTeardown>>;
+
+struct UnconfirmedSensorTeardown {
+    child: Child,
+    group: SensorProcessGroup,
+    target: Option<PreparedTarget>,
+}
+
+impl UnconfirmedSensorTeardown {
+    async fn observe_exit(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_))) && self.group.observe_exit().await.is_ok()
+    }
+}
+
+/// A retained child can leave this map only after both the leader and its group
+/// are gone. Subsequent checks observe the group without delivering signals.
+async fn take_confirmed_teardown(
+    pending: &PendingTeardowns,
+    sensor: Id,
+) -> Result<Option<UnconfirmedSensorTeardown>> {
+    let mut pending = pending.lock().await;
+    if let Some(teardown) = pending.get_mut(&sensor) {
+        if !teardown.observe_exit().await {
+            return Err(anyhow!("Managed sensor teardown remains unconfirmed"));
+        }
+    }
+    Ok(pending.remove(&sensor))
+}
 
 pub struct SensorManagerConfig {
     pub packs: PathBuf,
@@ -131,14 +158,14 @@ async fn run_with_database(
     let renewal = tokio::spawn(renew_session(api.clone(), sessions, stop.clone()));
     let database = database
         .map(|database| tokio::spawn(database.run(api.clone(), session.clone(), stop.clone())));
-    let unconfirmed_teardown = Arc::new(AtomicBool::new(false));
+    let unconfirmed_teardown = Arc::new(PendingTeardowns::default());
     let result = reconcile(&api, &session, local, &stop, &unconfirmed_teardown).await;
     stop.cancel();
     renewal.await?;
     if let Some(database) = database {
         database.await?;
     }
-    if unconfirmed_teardown.load(Ordering::Acquire) {
+    if !unconfirmed_teardown.lock().await.is_empty() {
         // Withdrawal would revoke the session immediately and allow takeover
         // even though a child group could still be running.
         result?;
@@ -189,7 +216,7 @@ async fn reconcile(
     session: &Session,
     local: Arc<SensorManagerConfig>,
     stop: &CancellationToken,
-    unconfirmed_teardown: &Arc<AtomicBool>,
+    unconfirmed_teardown: &Arc<PendingTeardowns>,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
     let mut running = HashSet::new();
@@ -221,7 +248,7 @@ async fn reconcile_loop(
     session: &Session,
     local: &Arc<SensorManagerConfig>,
     stop: &CancellationToken,
-    unconfirmed_teardown: &Arc<AtomicBool>,
+    unconfirmed_teardown: &Arc<PendingTeardowns>,
     tasks: &mut JoinSet<(Id, bool)>,
     running: &mut HashSet<Id>,
     failures: &mut HashMap<Id, (i32, tokio::time::Instant)>,
@@ -283,13 +310,25 @@ async fn reconcile_loop(
                 };
                 let now = tokio::time::Instant::now();
                 for sensor in available {
-                    if !failures.get(&sensor).is_some_and(|(_, until)| *until > now) && running.insert(sensor) {
+                    if !failures.get(&sensor).is_some_and(|(_, until)| *until > now) && !running.contains(&sensor) {
+                        let Ok(prior) = take_confirmed_teardown(unconfirmed_teardown, sensor).await else {
+                            continue;
+                        };
+                        running.insert(sensor);
                         let api = api.clone();
                         let session = session.clone();
                         let local = local.clone();
                         let stop = stop.child_token();
                         let unconfirmed_teardown = unconfirmed_teardown.clone();
                         tasks.spawn(async move {
+                            if let Some(target) = prior.and_then(|teardown| teardown.target) {
+                                if let Err(error) = target.cleanup().await {
+                                    warn!(sensor, %error, "Could not clean up the previous sensor runtime");
+                                }
+                            }
+                            if stop.is_cancelled() {
+                                return (sensor, false);
+                            }
                             let failed = match run_generation(&api, &session, &local, sensor, stop, &unconfirmed_teardown).await {
                                 Ok(()) => false,
                                 Err(error) => {
@@ -312,7 +351,7 @@ async fn run_generation(
     local: &SensorManagerConfig,
     sensor: Id,
     stop: CancellationToken,
-    unconfirmed_teardown: &AtomicBool,
+    unconfirmed_teardown: &PendingTeardowns,
 ) -> Result<()> {
     let request = Uuid::new_v4();
     let current = session.borrow().clone();
@@ -342,16 +381,9 @@ async fn run_generation(
             }
         }
     };
-    let mut teardown_confirmed = true;
+    let mut pending = None;
     let result = {
-        let process = launch_sensor(
-            api,
-            session,
-            local,
-            launch,
-            &child_stop,
-            &mut teardown_confirmed,
-        );
+        let process = launch_sensor(api, session, local, launch, &child_stop, &mut pending);
         tokio::pin!(process, lease);
         tokio::select! {
             result = &mut process => result,
@@ -361,8 +393,8 @@ async fn run_generation(
             }
         }
     };
-    if !teardown_confirmed {
-        unconfirmed_teardown.store(true, Ordering::Release);
+    if let Some(teardown) = pending {
+        unconfirmed_teardown.lock().await.insert(sensor, teardown);
         // Both terminal reports release the workload. Retain the lease until
         // expiry if the former child or its process group could still run.
         return result.and(Err(anyhow!("Managed sensor teardown remains unconfirmed")));
@@ -404,7 +436,7 @@ async fn launch_sensor(
     local: &SensorManagerConfig,
     launch: SensorLaunch,
     stop: &CancellationToken,
-    teardown_confirmed: &mut bool,
+    pending: &mut Option<UnconfirmedSensorTeardown>,
 ) -> Result<()> {
     let executable = launch.executable;
     let sensor = executable.sensor;
@@ -549,47 +581,64 @@ async fn launch_sensor(
         }
         let mut child = command.kill_on_drop(true).stdin(Stdio::piped())
             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        *teardown_confirmed = false;
         let leader = child.id();
         let mut group = StartupProcessGuard::new(leader);
         let mut output = JoinSet::new();
-        let writer = |channel| crate::sensor_log::RotatingLogWriter::new_managed(
-            api.clone(), session.clone(), &launch.token, launch.fence, channel,
-        );
-        output.spawn(forward_log(
-            child.stdout.take().ok_or_else(|| anyhow!("Missing sensor stdout"))?,
-            writer(LogChannel::Stdout),
-        ));
-        output.spawn(forward_log(
-            child.stderr.take().ok_or_else(|| anyhow!("Missing sensor stderr"))?,
-            writer(LogChannel::Stderr),
-        ));
-        let result = tokio::select! {
-            _ = stop.cancelled() => Ok(()),
-            result = deliver_sensor_bootstrap(&mut child, &bootstrap, Duration::from_secs(10)) => result,
-        };
-        let result = if result.is_ok() && !stop.is_cancelled() {
+        let result = async {
+            let writer = |channel| {
+                crate::sensor_log::RotatingLogWriter::new_managed(
+                    api.clone(), session.clone(), &launch.token, launch.fence, channel,
+                )
+            };
+            output.spawn(forward_log(
+                child.stdout.take().ok_or_else(|| anyhow!("Missing sensor stdout"))?,
+                writer(LogChannel::Stdout),
+            ));
+            output.spawn(forward_log(
+                child.stderr.take().ok_or_else(|| anyhow!("Missing sensor stderr"))?,
+                writer(LogChannel::Stderr),
+            ));
+            let bootstrap_result = tokio::select! {
+                _ = stop.cancelled() => Ok(()),
+                result = deliver_sensor_bootstrap(&mut child, &bootstrap, Duration::from_secs(10)) => result,
+            };
+            bootstrap_result?;
+            if stop.is_cancelled() {
+                return Ok(());
+            }
             let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
             if let Some(pid) = pid {
-                if let Err(error) = publish_process(api, session, launch.fence, SensorProcessReport::Running { pid }).await {
+                let report = SensorProcessReport::Running { pid };
+                if let Err(error) = publish_process(api, session, launch.fence, report).await {
                     warn!(%error, sensor = sensor.id, "Managed sensor startup was not acknowledged");
                 }
             }
-            let rotate = sensor_token_rotation_delay(Utc::now(), parse_sensor_token_expiry(&launch.token_expiry)?);
+            let expires = parse_sensor_token_expiry(&launch.token_expiry)?;
+            let rotate = sensor_token_rotation_delay(Utc::now(), expires);
             tokio::select! {
                 _ = stop.cancelled() => Ok(()),
                 _ = tokio::time::sleep(rotate) => Ok(()),
                 exit = child.wait() => Err(anyhow!("Sensor process exited ({})", exit?)),
             }
-        } else {
-            result
-        };
-        terminate_sensor_child(&mut child, &sensor.r#ref)
-            .await
-            .context("Failed to reap managed sensor")?;
-        #[cfg(unix)]
-        attune_common::runtime_lifecycle::stop_owned_process_group(leader).await?;
-        *teardown_confirmed = true;
+        }.await;
+        let teardown = async {
+            terminate_sensor_child(&mut child, &sensor.r#ref)
+                .await
+                .context("Failed to reap managed sensor")?;
+            #[cfg(unix)]
+            attune_common::runtime_lifecycle::stop_owned_process_group(leader).await?;
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        if let Err(error) = teardown {
+            drop(group);
+            output.shutdown().await;
+            *pending = Some(UnconfirmedSensorTeardown {
+                child,
+                group: SensorProcessGroup::new(leader),
+                target: None,
+            });
+            return Err(error);
+        }
         group.disarm();
         let joined = async {
             while let Some(result) = output.join_next().await {
@@ -604,10 +653,10 @@ async fn launch_sensor(
         }
         result
     }.await;
-    if *teardown_confirmed {
-        if let Some(target) = target {
-            target.cleanup().await?;
-        }
+    if let Some(teardown) = pending {
+        teardown.target = target;
+    } else if let Some(target) = target {
+        target.cleanup().await?;
     }
     result
 }
@@ -631,4 +680,43 @@ async fn forward_log(
         }
     }
     writer.close().await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn replacement_waits_for_the_previous_process_group() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let leader = child.id().unwrap();
+        let mut group_member = tokio::process::Command::new("sleep")
+            .arg("60")
+            .process_group(i32::try_from(leader).unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        child.kill().await.unwrap();
+        let pending = PendingTeardowns::new(HashMap::from([(
+            1,
+            UnconfirmedSensorTeardown {
+                child,
+                group: SensorProcessGroup::new(Some(leader)),
+                target: None,
+            },
+        )]));
+        let blocked = take_confirmed_teardown(&pending, 1).await.is_err();
+        let unrelated = take_confirmed_teardown(&pending, 2).await.unwrap();
+        group_member.kill().await.unwrap();
+        let confirmed = take_confirmed_teardown(&pending, 1).await.unwrap();
+        assert!(blocked);
+        assert!(unrelated.is_none());
+        assert!(confirmed.is_some());
+        assert!(pending.lock().await.is_empty());
+    }
 }

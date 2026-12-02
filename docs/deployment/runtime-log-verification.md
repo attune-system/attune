@@ -9,9 +9,10 @@ the URL matches `sensor.insecure_artifact_http_origin`
 redirects. Set the exception to a trusted private origin, including the port when
 it is nondefault. The included Compose sensor services approve only
 `http://attune-api:8080`. This hop relies on the private network to protect the
-sensor bearer and log traffic. Both sensor log backends use the API to publish
-and seal immutable segments. Use HTTPS when the API connection crosses that
-network boundary.
+sensor and staged-delivery bearers, file bytes, and log traffic. The origin check
+restricts where the client sends those credentials. Use HTTPS when the API
+connection crosses that network boundary. Both sensor log backends use the API
+to publish and seal immutable segments.
 
 Client-facing presigned uploads require HTTPS. When object storage uses an HTTP
 endpoint, the API proxies the upload through its configured storage connection.
@@ -70,9 +71,10 @@ reach PostgreSQL. The service
 returns an error if the manager cannot complete shutdown.
 A stopped sensor's drain waits for its previous recovery task to exit within
 the drain deadline. If that wait runs out, the staged files remain for retry.
-Background staged-file recovery streams through the API. While an upload is in
-flight, the manager refreshes the storage reservation with an exact-version
-credential every minute. It retries transient renewal failures within the
+Background staged-file recovery streams through the API. The manager reserves
+one of four transfer slots for each file and returns it between files. While an
+upload is in flight, the manager refreshes the storage reservation every minute
+with an exact-version credential. It retries transient renewal failures within the
 confirmed reservation lifetime and stops the upload if renewal is rejected.
 PostgreSQL checks the settlement deadline when renewing a reservation or
 committing a completed upload.

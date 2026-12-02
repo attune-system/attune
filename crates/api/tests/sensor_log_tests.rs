@@ -452,6 +452,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
             format!("{artifact_path}/versions/{}/download", staged[0].version),
         ),
         ("GET", format!("{artifact_path}/download")),
+        ("GET", format!("{artifact_path}/stream")),
         ("GET", format!("/api/v1/internal/files/{path}")),
         ("HEAD", format!("/api/v1/internal/files/{path}")),
     ] {
@@ -1099,39 +1100,50 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     pool_config.min_connections = 0;
     pool_config.connect_timeout = 2;
     let single_connection = attune_common::db::Database::new(&pool_config).await?;
-    let mut cleanup_state = (*ctx.state).clone();
-    cleanup_state.db = single_connection.pool().clone();
-    let mut remote_replica = cleanup_state.clone();
-    let missing = std::path::Path::new(&ctx.state.config.artifacts_dir).join("unmounted-root");
-    std::sync::Arc::make_mut(&mut remote_replica.config).artifacts_dir =
-        missing.to_string_lossy().into_owned();
-    let remote_app = attune_api::server::Server::new(std::sync::Arc::new(remote_replica)).router();
-    let response = remote_app.oneshot(complete()?).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()["x-attune-size"]
-            .to_str()?
-            .parse::<usize>()?,
-        bytes.len()
-    );
-    let cleanup_app = attune_api::server::Server::new(std::sync::Arc::new(cleanup_state)).router();
-    tokio::fs::create_dir(&residual).await?;
-    assert_eq!(
-        cleanup_app.clone().oneshot(complete()?).await?.status(),
-        StatusCode::OK
-    );
-    let still_ready = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
-        .await?
-        .unwrap();
-    assert_eq!(still_ready.body_state, Some(ArtifactBodyState::Ready));
-    tokio::fs::remove_dir(&residual).await?;
-    tokio::fs::write(&residual, bytes).await?;
-    assert_eq!(
-        cleanup_app.oneshot(complete()?).await?.status(),
-        StatusCode::OK
-    );
+    let replica_checks = AssertUnwindSafe(async {
+        let mut cleanup_state = (*ctx.state).clone();
+        cleanup_state.db = single_connection.pool().clone();
+        let mut remote_replica = cleanup_state.clone();
+        let missing = std::path::Path::new(&ctx.state.config.artifacts_dir).join("unmounted-root");
+        std::sync::Arc::make_mut(&mut remote_replica.config).artifacts_dir =
+            missing.to_string_lossy().into_owned();
+        let remote_app =
+            attune_api::server::Server::new(std::sync::Arc::new(remote_replica)).router();
+        let response = remote_app.oneshot(complete()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-attune-size"]
+                .to_str()?
+                .parse::<usize>()?,
+            bytes.len()
+        );
+        let cleanup_app =
+            attune_api::server::Server::new(std::sync::Arc::new(cleanup_state)).router();
+        tokio::fs::create_dir(&residual).await?;
+        assert_eq!(
+            cleanup_app.clone().oneshot(complete()?).await?.status(),
+            StatusCode::OK
+        );
+        let still_ready = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
+            .await?
+            .unwrap();
+        assert_eq!(still_ready.body_state, Some(ArtifactBodyState::Ready));
+        tokio::fs::remove_dir(&residual).await?;
+        tokio::fs::write(&residual, bytes).await?;
+        assert_eq!(
+            cleanup_app.oneshot(complete()?).await?.status(),
+            StatusCode::OK
+        );
+        assert!(!tokio::fs::try_exists(residual).await?);
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+    .catch_unwind()
+    .await;
     single_connection.close().await;
-    assert!(!tokio::fs::try_exists(residual).await?);
+    match replica_checks {
+        Ok(result) => result?,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
     sqlx::query(
         "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp() - INTERVAL '1 second'
          WHERE workload = $1",

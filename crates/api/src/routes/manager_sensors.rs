@@ -360,6 +360,7 @@ async fn sensor_alert(state: &SharedState, failed: attune_common::models::Sensor
                     worker: failed.worker,
                     failure_count: failed.consecutive_failures,
                     alerted_at: None,
+                    process_meta: failed.meta.clone(),
                 },
             )
             .await

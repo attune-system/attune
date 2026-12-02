@@ -178,7 +178,9 @@ idempotency receipt together. The scoped sensor token can ingest only admitted
 trigger events. Lease renewal rechecks placement, demand, and changes to the
 sensor definition or installed release. The manager stops the process and joins
 its writers before releasing its generation. A replacement gets a higher
-generation. A stale process cannot ingest events or write the replacement's
+generation. If teardown cannot be confirmed, the manager retains the child
+and checks that both the child and its group have exited before starting a
+replacement. A stale process cannot ingest events or write the replacement's
 logs. Sensor log rotation and provenance use existing private sensor artifacts.
 
 For protected action logs, the API allocates the exact version and derives an

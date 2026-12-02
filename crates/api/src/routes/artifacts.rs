@@ -4623,6 +4623,7 @@ async fn checked_tail_path(
         (status = 200, description = "SSE stream of file content", content_type = "text/event-stream"),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Artifact not found or not file-backed"),
+        (status = 409, description = "Artifact file has not been published"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -4790,6 +4791,9 @@ pub async fn stream_artifact(
     authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
     let execution_id = ver.execution;
     let log_stream = LogStreamRepository::find_by_artifact_version(&state.db, ver.id).await?;
+    if log_stream.is_none() {
+        require_published_file(&ver)?;
+    }
     let selected_version = ver.clone();
     let stream_pin = log_stream
         .as_ref()

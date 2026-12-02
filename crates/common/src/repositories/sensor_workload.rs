@@ -512,8 +512,31 @@ impl SensorWorkloadRepository {
         sensor_id: Id,
         fence: SensorWorkloadFence,
     ) -> Result<Option<SensorWorkload>> {
+        let Some((mut workload, binding)) =
+            Self::lock_current_fence_workload_with_binding(tx, sensor_id, fence).await?
+        else {
+            return Ok(None);
+        };
+        if let Some(binding) = binding {
+            workload.pack_release = Some(binding.executable.release.id);
+            workload.pack_release_digest = Some(binding.executable.release.digest.clone());
+            workload.executable_snapshot = Some(serde_json::to_value(binding.executable)?);
+        }
+        Ok(Some(workload))
+    }
+
+    async fn lock_current_fence_workload_with_binding(
+        tx: &mut Transaction<'_, Postgres>,
+        sensor_id: Id,
+        fence: SensorWorkloadFence,
+    ) -> Result<
+        Option<(
+            SensorWorkload,
+            Option<crate::sensor_schema::SensorGenerationBinding>,
+        )>,
+    > {
         super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
-        let mut workload = sqlx::query_as::<_, SensorWorkload>(&format!(
+        let workload = sqlx::query_as::<_, SensorWorkload>(&format!(
             "SELECT {WORKLOAD_SELECT_COLUMNS_QUALIFIED} \
              FROM sensor_workload_assignment AS assignment \
              JOIN sensor_workload AS workload ON workload.id = assignment.workload \
@@ -532,34 +555,29 @@ impl SensorWorkloadRepository {
         .bind(fence.generation)
         .fetch_optional(&mut **tx)
         .await?;
-        if workload.is_some() {
-            super::manager_sensor::ManagerSensorRepository::retain_owner(
-                tx,
-                fence.workload_id,
-                fence.generation,
-            )
-            .await?;
-            super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
-                tx,
-                fence.workload_id,
-                fence.generation,
-            )
-            .await?;
-        }
-        if let Some(workload) = &mut workload {
-            if let Some((_, binding, _)) = super::sensor_schema::SensorSchemaRepository::find(
-                &mut **tx,
-                fence.workload_id,
-                fence.generation,
-            )
-            .await?
-            {
-                workload.pack_release = Some(binding.executable.release.id);
-                workload.pack_release_digest = Some(binding.executable.release.digest.clone());
-                workload.executable_snapshot = Some(serde_json::to_value(binding.executable)?);
-            }
-        }
-        Ok(workload)
+        let Some(workload) = workload else {
+            return Ok(None);
+        };
+        super::manager_sensor::ManagerSensorRepository::retain_owner(
+            tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
+            tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        let binding = super::sensor_schema::SensorSchemaRepository::find(
+            &mut **tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?
+        .map(|(_, binding, _)| binding);
+        Ok(Some((workload, binding)))
     }
 
     /// Retain the registered local sensor process and its assignment while it
@@ -582,16 +600,11 @@ impl SensorWorkloadRepository {
         if registered.is_none() {
             return Err(denied());
         }
-        Self::lock_current_fence_workload(tx, delivery.sensor_id, fence)
-            .await?
-            .ok_or_else(denied)?;
-        let (_, binding, _) = super::sensor_schema::SensorSchemaRepository::find(
-            &mut **tx,
-            fence.workload_id,
-            fence.generation,
-        )
-        .await?
-        .ok_or_else(denied)?;
+        let (_, binding) =
+            Self::lock_current_fence_workload_with_binding(tx, delivery.sensor_id, fence)
+                .await?
+                .ok_or_else(denied)?;
+        let binding = binding.ok_or_else(denied)?;
         if binding.executable.sensor.r#ref != delivery.sensor_ref {
             return Err(denied());
         }
