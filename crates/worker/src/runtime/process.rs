@@ -3407,7 +3407,7 @@ mod tests {
     async fn sandboxed_unkeyed_setup_publishes_only_after_dependencies_succeed() {
         let temp_dir = TempDir::new().unwrap();
         let pack_dir = temp_dir.path().join("pack");
-        let env_dir = temp_dir.path().join("environment");
+        let env_dir = temp_dir.path().join("fixture/environment");
         std::fs::create_dir(&pack_dir).unwrap();
         let manifest = pack_dir.join("requirements.txt");
         std::fs::write(&manifest, "waiting").unwrap();

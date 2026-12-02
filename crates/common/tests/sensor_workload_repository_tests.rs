@@ -1848,6 +1848,48 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
     .unwrap();
     assert_eq!(new_deliveries, 0);
     reuse.commit().await.unwrap();
+
+    // Current Key authority and provenance still match, but the caller can no
+    // longer decrypt the bootstrap ciphertext with the current key.
+    let rotated_key = "abcdef0123456789abcdef0123456789";
+    let mut rotate = pool.begin().await.unwrap();
+    attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut rotate)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE key SET value = $1, encryption_key_hash = $2 WHERE id = $3")
+        .bind(
+            attune_common::crypto::keystore::encrypt_json(
+                &json!("private-rule-fixture"),
+                rotated_key,
+                input_key.id,
+            )
+            .unwrap(),
+        )
+        .bind(attune_common::crypto::hash_encryption_key(rotated_key))
+        .bind(input_key.id)
+        .execute(&mut *rotate)
+        .await
+        .unwrap();
+    let captured = SensorSchemaRepository::capture_listed_rule_delivery(
+        &mut rotate,
+        id,
+        &binding,
+        &rule,
+        Some(rotated_key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(captured, Some(listed));
+    let new_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *rotate)
+    .await
+    .unwrap();
+    assert_eq!(new_deliveries, 1);
+    rotate.rollback().await.unwrap();
+
     sqlx::query("UPDATE rule SET trigger_params = '{}' WHERE id = $1")
         .bind(rule_id)
         .execute(&*pool)

@@ -3,7 +3,7 @@
 //! Listens for rule lifecycle events from the notifier WebSocket stream and
 //! manages timer instances accordingly.
 
-use crate::api_client::{ApiClient, ManagedRule};
+use crate::api_client::{ActiveRuleSnapshot, ApiClient};
 use crate::timer_manager::TimerManager;
 use crate::types::{RuleLifecycleEvent, TimerConfig};
 use crate::url_safety::url_for_log;
@@ -12,7 +12,6 @@ use base64::{engine::general_purpose, Engine as _};
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use serde_json::Value as JsonValue;
-use std::collections::HashSet;
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{lookup_host, TcpStream};
@@ -341,17 +340,19 @@ impl RuleLifecycleListener {
             .iter()
             .map(std::string::String::as_str)
             .collect();
-        let rules = self
+        let snapshot = self
             .api_client
             .list_active_rules_by_trigger_refs(&trigger_refs)
             .await
             .context("Failed to fetch active timer rules during websocket reconciliation")?;
 
-        self.reconcile_rule_snapshot(rules).await
+        self.reconcile_rule_snapshot(snapshot).await
     }
 
-    async fn reconcile_rule_snapshot(&self, rules: Vec<ManagedRule>) -> Result<()> {
-        let snapshot_rule_ids: HashSet<i64> = rules.iter().map(|rule| rule.id).collect();
+    async fn reconcile_rule_snapshot(&self, snapshot: ActiveRuleSnapshot) -> Result<()> {
+        let ActiveRuleSnapshot { rules, unavailable } = snapshot;
+        let mut retained_rule_ids = unavailable;
+        retained_rule_ids.extend(rules.iter().map(|rule| rule.id));
 
         info!(
             "Reconciling timer rules from snapshot after websocket connect: {} active rule(s)",
@@ -359,7 +360,7 @@ impl RuleLifecycleListener {
         );
 
         for active_rule_id in self.timer_manager.active_rule_ids().await {
-            if !snapshot_rule_ids.contains(&active_rule_id) {
+            if !retained_rule_ids.contains(&active_rule_id) {
                 info!(
                     "Stopping timer for rule {} because it is no longer active in websocket reconciliation snapshot",
                     active_rule_id
@@ -683,6 +684,8 @@ fn parse_rule_lifecycle_payload(payload: &JsonValue) -> Option<RuleLifecycleEven
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_client::ManagedRule;
+    use std::collections::HashSet;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
@@ -909,34 +912,48 @@ mod tests {
             .job_uuid_for_rule(1)
             .await
             .expect("rule 1 timer should exist");
-
-        listener
-            .reconcile_rule_snapshot(vec![
-                ManagedRule {
-                    id: 1,
-                    r#ref: "core.rule_1".to_string(),
-                    trigger_ref: "core.intervaltimer".to_string(),
-                    trigger_params: serde_json::json!({"interval": 60, "unit": "seconds"}),
-                    enabled: true,
+        timer_manager
+            .start_timer(
+                4,
+                TimerConfig::Interval {
+                    interval: 45,
+                    unit: crate::types::TimeUnit::Seconds,
                 },
-                ManagedRule {
-                    id: 3,
-                    r#ref: "core.rule_3".to_string(),
-                    trigger_ref: "core.intervaltimer".to_string(),
-                    trigger_params: serde_json::json!({"interval": 15, "unit": "seconds"}),
-                    enabled: true,
-                },
-            ])
+            )
             .await
             .unwrap();
 
-        assert_eq!(timer_manager.timer_count().await, 2);
+        listener
+            .reconcile_rule_snapshot(ActiveRuleSnapshot {
+                unavailable: HashSet::from([2]),
+                rules: vec![
+                    ManagedRule {
+                        id: 1,
+                        r#ref: "core.rule_1".to_string(),
+                        trigger_ref: "core.intervaltimer".to_string(),
+                        trigger_params: serde_json::json!({"interval": 60, "unit": "seconds"}),
+                        enabled: true,
+                    },
+                    ManagedRule {
+                        id: 3,
+                        r#ref: "core.rule_3".to_string(),
+                        trigger_ref: "core.intervaltimer".to_string(),
+                        trigger_params: serde_json::json!({"interval": 15, "unit": "seconds"}),
+                        enabled: true,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(timer_manager.timer_count().await, 3);
         assert_eq!(
             timer_manager.job_uuid_for_rule(1).await,
             Some(unchanged_job)
         );
-        assert!(timer_manager.job_uuid_for_rule(2).await.is_none());
+        assert!(timer_manager.job_uuid_for_rule(2).await.is_some());
         assert!(timer_manager.job_uuid_for_rule(3).await.is_some());
+        assert!(timer_manager.job_uuid_for_rule(4).await.is_none());
 
         timer_manager.shutdown().await.unwrap();
     }

@@ -68,14 +68,20 @@ configuration without creating a delivery record. A changed protected
 configuration requires a retained delivery. A rule whose configuration
 cannot be delivered is omitted from the page. Pagination still advances
 through all candidate rules, including unavailable ones. Both trigger-scoped
-rule list endpoints return `X-Attune-Sensor-Rule-Delivery-Exhausted` with the
-comma-separated IDs omitted from a page because the generation reached its
-1,024-delivery limit. Continue paging with `pagination.has_next`. A scan that
-sees this header is incomplete. Restart the managed sensor to get a fresh
-workload generation and rescan using its new token. The new bootstrap captures
-the current rule configurations and allows matching rules to reuse that proof.
-The core timer keeps its existing schedule when it encounters the header and
-reports that the sensor needs a restart.
+rule list endpoints return HTTP 409 for an incomplete page unless the client
+sends `X-Attune-Accept-Partial-Sensor-Rules: true`. Opted-in clients can continue
+with `pagination.has_next` and preserve the existing state for the
+comma-separated rule IDs in these headers:
+
+- `X-Attune-Sensor-Rule-Delivery-Exhausted` identifies rules omitted because the
+  generation reached its 1,024-delivery limit. Restart the managed sensor to
+  get a new generation and bootstrap the current rule configurations.
+- `X-Attune-Sensor-Rule-Delivery-Unavailable` identifies rules whose
+  configuration could not be delivered. Correct persistent configuration or
+  authorization failures and rescan.
+
+The core timer applies available configurations, keeps the existing timers for
+unavailable rule IDs, and continues listening for rule updates.
 
 To determine if a sensor should be running:
 

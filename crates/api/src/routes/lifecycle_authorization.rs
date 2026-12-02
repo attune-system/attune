@@ -116,9 +116,11 @@ pub(super) async fn preflight_create(
     let mut context = AuthorizationContext::new(identity);
     context.target_ref = Some(reference.to_owned());
     context.pack_ref = Some(pack_ref.to_owned());
+    let mut transaction = state.db.begin().await?;
     state
         .authorization_service()
-        .authorize(
+        .authorize_access_fresh(
+            &mut transaction,
             user,
             AuthorizationCheck {
                 resource,
@@ -126,5 +128,7 @@ pub(super) async fn preflight_create(
                 context,
             },
         )
-        .await
+        .await?;
+    transaction.commit().await?;
+    Ok(())
 }

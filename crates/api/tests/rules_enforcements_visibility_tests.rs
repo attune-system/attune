@@ -748,8 +748,24 @@ async fn sensor_rule_lists_keep_generation_members_and_project_trigger_configura
         .execute(&ctx.pool)
         .await?;
     for path in &paths {
-        let response = ctx.get(&format!("{path}&page=1"), Some(&token)).await?;
+        let page = format!("{path}&page=1");
+        let legacy = ctx.get(&page, Some(&token)).await?;
+        assert_eq!(legacy.status(), StatusCode::CONFLICT);
+        let response = ctx
+            .get_with_headers(
+                &page,
+                Some(&token),
+                axum::http::HeaderMap::from_iter([(
+                    axum::http::HeaderName::from_static("x-attune-accept-partial-sensor-rules"),
+                    axum::http::HeaderValue::from_static("true"),
+                )]),
+            )
+            .await?;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-attune-sensor-rule-delivery-unavailable"].to_str()?,
+            rules[0].id.to_string(),
+        );
         let body: serde_json::Value = response.json().await?;
         assert_eq!(body["pagination"]["total_items"], 2);
         assert_eq!(body["pagination"]["has_next"], true);

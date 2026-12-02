@@ -60,6 +60,16 @@ use attune_common::sensor_schema::SensorGenerationBinding;
 
 pub(crate) const SENSOR_RULE_DELIVERY_EXHAUSTED: HeaderName =
     HeaderName::from_static("x-attune-sensor-rule-delivery-exhausted");
+pub(crate) const SENSOR_RULE_DELIVERY_UNAVAILABLE: HeaderName =
+    HeaderName::from_static("x-attune-sensor-rule-delivery-unavailable");
+pub(crate) const ACCEPT_PARTIAL_SENSOR_RULES: HeaderName =
+    HeaderName::from_static("x-attune-accept-partial-sensor-rules");
+
+#[derive(Default)]
+struct SensorRuleOmissions {
+    exhausted: Vec<i64>,
+    unavailable: Vec<i64>,
+}
 
 fn format_sensor_trigger_scope(allowed_trigger_refs: &[String]) -> String {
     if allowed_trigger_refs.is_empty() {
@@ -179,7 +189,7 @@ async fn list_sensor_rules(
     state: &AppState,
     user: &crate::auth::middleware::AuthenticatedUser,
     mut filters: RuleSearchFilters,
-) -> ApiResult<(RuleSearchResult, Vec<i64>)> {
+) -> ApiResult<(RuleSearchResult, SensorRuleOmissions)> {
     let trigger_ref = filters.trigger_ref.as_deref().ok_or_else(|| {
         ApiError::Forbidden("Sensor rule listing requires a trigger reference".into())
     })?;
@@ -225,7 +235,7 @@ async fn list_sensor_rules(
     filters.trigger = Some(trigger_id);
     let mut result = RuleRepository::list_search_on(&mut tx, &filters).await?;
     let mut delivered = Vec::with_capacity(result.rows.len());
-    let mut exhausted = Vec::new();
+    let mut omissions = SensorRuleOmissions::default();
     for mut rule in result.rows {
         let mut delivery = tx.begin().await?;
         rule.trigger_params = match SensorSchemaRepository::capture_listed_rule_delivery(
@@ -244,7 +254,7 @@ async fn list_sensor_rules(
             }
             Ok(None) => {
                 delivery.rollback().await?;
-                exhausted.push(rule.id);
+                omissions.exhausted.push(rule.id);
                 continue;
             }
             Err(ApiError::BadRequest(_) | ApiError::Forbidden(_)) => {
@@ -254,6 +264,7 @@ async fn list_sensor_rules(
                     generation = generation_id,
                     "Omitting an unavailable sensor rule delivery from its page"
                 );
+                omissions.unavailable.push(rule.id);
                 continue;
             }
             Err(error) => return Err(error),
@@ -271,24 +282,47 @@ async fn list_sensor_rules(
     result.rows = delivered;
     SensorWorkloadRepository::recheck_locked_fence(&mut tx, sensor.id, fence).await?;
     tx.commit().await?;
-    Ok((result, exhausted))
+    Ok((result, omissions))
 }
 
 fn rule_list_response(
     result: RuleSearchResult,
     pagination: &PaginationParams,
-    exhausted: Vec<i64>,
-) -> (HeaderMap, Json<PaginatedResponse<RuleSummary>>) {
+    omissions: SensorRuleOmissions,
+    request_headers: &HeaderMap,
+) -> (StatusCode, HeaderMap, Json<PaginatedResponse<RuleSummary>>) {
     let mut headers = HeaderMap::new();
-    if !exhausted.is_empty() {
-        let ids = exhausted.iter().map(i64::to_string).collect::<Vec<_>>();
+    for (header, ids) in [
+        (SENSOR_RULE_DELIVERY_EXHAUSTED, omissions.exhausted),
+        (SENSOR_RULE_DELIVERY_UNAVAILABLE, omissions.unavailable),
+    ] {
+        if !ids.is_empty() {
+            let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>();
+            headers.insert(
+                header,
+                HeaderValue::from_str(&ids.join(","))
+                    .expect("decimal rule IDs form a valid header"),
+            );
+        }
+    }
+    let status = if headers.is_empty()
+        || request_headers
+            .get(ACCEPT_PARTIAL_SENSOR_RULES)
+            .is_some_and(|value| value == "true")
+    {
+        StatusCode::OK
+    } else {
+        StatusCode::CONFLICT
+    };
+    if !headers.is_empty() {
         headers.insert(
-            SENSOR_RULE_DELIVERY_EXHAUSTED,
-            HeaderValue::from_str(&ids.join(",")).expect("decimal rule IDs form a valid header"),
+            axum::http::header::VARY,
+            HeaderValue::from_static("x-attune-accept-partial-sensor-rules"),
         );
     }
     let rules = result.rows.into_iter().map(RuleSummary::from).collect();
     (
+        status,
         headers,
         Json(PaginatedResponse::new(rules, pagination, result.total)),
     )
@@ -328,11 +362,18 @@ async fn sensor_rule_trigger_params(
     get,
     path = "/api/v1/rules",
     tag = "rules",
-    params(RuleListParams),
+    params(
+        RuleListParams,
+        ("X-Attune-Accept-Partial-Sensor-Rules" = Option<bool>, Header,
+            description = "Accept a sensor page with explicit unavailable rule IDs")
+    ),
     responses(
         (status = 200, description = "List of rules", body = PaginatedResponse<RuleSummary>,
             headers(("X-Attune-Sensor-Rule-Delivery-Exhausted" = String,
-                description = "Comma-separated rule IDs omitted because the sensor generation reached its delivery cap"))),
+                description = "Comma-separated rule IDs omitted because the sensor generation reached its delivery cap"),
+                ("X-Attune-Sensor-Rule-Delivery-Unavailable" = String,
+                    description = "Comma-separated rule IDs whose configuration was unavailable"))),
+        (status = 409, description = "Rule delivery is incomplete and the sensor did not accept a partial page"),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -340,6 +381,7 @@ pub async fn list_rules(
     State(state): State<Arc<AppState>>,
     RequireAuth(user): RequireAuth,
     Query(query): Query<RuleListParams>,
+    request_headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
     ensure_sensor_trigger_scope_for_rule_listing(&user, query.trigger_ref.as_deref())?;
     let visibility = rule_read_visibility(&state, &user).await?;
@@ -364,15 +406,20 @@ pub async fn list_rules(
         offset,
     };
 
-    let (result, exhausted) = if user.claims.token_type == TokenType::Sensor {
+    let (result, omissions) = if user.claims.token_type == TokenType::Sensor {
         list_sensor_rules(&state, &user, filters).await?
     } else {
         (
             RuleRepository::list_search(&state.db, &filters).await?,
-            Vec::new(),
+            SensorRuleOmissions::default(),
         )
     };
-    Ok(rule_list_response(result, &pagination, exhausted))
+    Ok(rule_list_response(
+        result,
+        &pagination,
+        omissions,
+        &request_headers,
+    ))
 }
 
 /// List enabled rules
@@ -532,12 +579,17 @@ pub async fn list_rules_by_action(
     tag = "rules",
     params(
         ("trigger_ref" = String, Path, description = "Trigger reference"),
-        PaginationParams
+        PaginationParams,
+        ("X-Attune-Accept-Partial-Sensor-Rules" = Option<bool>, Header,
+            description = "Accept a sensor page with explicit unavailable rule IDs")
     ),
     responses(
         (status = 200, description = "List of rules using this trigger", body = PaginatedResponse<RuleSummary>,
             headers(("X-Attune-Sensor-Rule-Delivery-Exhausted" = String,
-                description = "Comma-separated rule IDs omitted because the sensor generation reached its delivery cap"))),
+                description = "Comma-separated rule IDs omitted because the sensor generation reached its delivery cap"),
+                ("X-Attune-Sensor-Rule-Delivery-Unavailable" = String,
+                    description = "Comma-separated rule IDs whose configuration was unavailable"))),
+        (status = 409, description = "Rule delivery is incomplete and the sensor did not accept a partial page"),
         (status = 404, description = "Trigger not found"),
         (status = 500, description = "Internal server error")
     )
@@ -547,6 +599,7 @@ pub async fn list_rules_by_trigger(
     RequireAuth(user): RequireAuth,
     Path(trigger_ref): Path<String>,
     Query(pagination): Query<PaginationParams>,
+    request_headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
     ensure_sensor_trigger_scope_for_rule_listing(&user, Some(trigger_ref.as_str()))?;
     let visibility = rule_read_visibility(&state, &user).await?;
@@ -557,7 +610,7 @@ pub async fn list_rules_by_trigger(
         offset: pagination.offset(),
         ..Default::default()
     };
-    let (result, exhausted) = if user.claims.token_type == TokenType::Sensor {
+    let (result, omissions) = if user.claims.token_type == TokenType::Sensor {
         filters.trigger_ref = Some(trigger_ref);
         list_sensor_rules(&state, &user, filters).await?
     } else {
@@ -567,10 +620,15 @@ pub async fn list_rules_by_trigger(
         filters.trigger = Some(trigger.id);
         (
             RuleRepository::list_search(&state.db, &filters).await?,
-            Vec::new(),
+            SensorRuleOmissions::default(),
         )
     };
-    Ok(rule_list_response(result, &pagination, exhausted))
+    Ok(rule_list_response(
+        result,
+        &pagination,
+        omissions,
+        &request_headers,
+    ))
 }
 
 /// Get a single rule by reference
@@ -1971,27 +2029,54 @@ mod tests {
             page: 1,
             page_size: 2,
         };
-        let (headers, Json(response)) = rule_list_response(
+        let mut accept_partial = HeaderMap::new();
+        accept_partial.insert(
+            ACCEPT_PARTIAL_SENSOR_RULES,
+            HeaderValue::from_static("true"),
+        );
+        let (status, headers, Json(response)) = rule_list_response(
             RuleSearchResult {
                 rows: Vec::new(),
                 total: 3,
             },
             &params,
-            vec![21, 22],
+            SensorRuleOmissions {
+                exhausted: vec![21, 22],
+                unavailable: vec![23],
+            },
+            &accept_partial,
         );
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[SENSOR_RULE_DELIVERY_EXHAUSTED], "21,22");
+        assert_eq!(headers[SENSOR_RULE_DELIVERY_UNAVAILABLE], "23");
         assert!(response.items.is_empty());
         assert!(response.pagination.has_next);
         assert_eq!(response.pagination.total_items, Some(3));
-        let (headers, _) = rule_list_response(
+        let (status, headers, _) = rule_list_response(
             RuleSearchResult {
                 rows: Vec::new(),
                 total: 0,
             },
             &params,
-            Vec::new(),
+            SensorRuleOmissions::default(),
+            &HeaderMap::new(),
         );
+        assert_eq!(status, StatusCode::OK);
         assert!(!headers.contains_key(SENSOR_RULE_DELIVERY_EXHAUSTED));
+        let (status, headers, _) = rule_list_response(
+            RuleSearchResult {
+                rows: Vec::new(),
+                total: 1,
+            },
+            &params,
+            SensorRuleOmissions {
+                exhausted: vec![21],
+                ..Default::default()
+            },
+            &HeaderMap::new(),
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(headers[SENSOR_RULE_DELIVERY_EXHAUSTED], "21");
     }
 
     #[test]

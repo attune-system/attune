@@ -488,7 +488,14 @@ impl SensorSchemaRepository {
             .map(CompiledContract::new)
             .transpose()
             .map_err(|_| Error::validation("Invalid admitted sensor rule contract"))?;
-        let rendered = Self::prepare_rule_inputs(connection, binding, rule, encryption_key).await?;
+        let rendered = Self::prepare_rule_inputs(connection, binding, rule, encryption_key)
+            .await
+            .map_err(|error| match error {
+                Error::Encryption(_) => {
+                    Error::validation("Sensor rule inputs could not be decrypted")
+                }
+                other => other,
+            })?;
         let value = rendered.value;
         if !value.is_object() {
             return Err(Error::validation(
@@ -551,9 +558,16 @@ impl SensorSchemaRepository {
                         origins.get(field.json_path.as_str())
                             == Some(&(&field.source_kind, &field.source_ref))
                     })
-                    && restore_secret_values(public.clone(), &retained, key)? == value
                 {
-                    return Ok(Some(value));
+                    match restore_secret_values(public.clone(), &retained, key) {
+                        Ok(restored) if restored == value => return Ok(Some(value)),
+                        Ok(_) => {}
+                        Err(_) => tracing::warn!(
+                            rule = rule.id,
+                            generation = generation_id,
+                            "An unreadable sensor bootstrap rule requires a new delivery"
+                        ),
+                    }
                 }
             }
         }
