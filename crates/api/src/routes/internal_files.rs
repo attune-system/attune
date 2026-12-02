@@ -39,6 +39,7 @@ use attune_common::repositories::artifact_upload_grant::{
 };
 use attune_common::repositories::log_stream::LogStreamRepository;
 use attune_common::repositories::pack_install::PackInstallRepository;
+use attune_common::repositories::sensor_schema::SensorSchemaRepository;
 use attune_common::repositories::worker_delivery::DeliveryOperation;
 use attune_common::repositories::{
     ExecutionRepository, FindById, FindByRef, ObjectMaintenanceRepository, PackReleaseRepository,
@@ -527,9 +528,7 @@ async fn authorize_internal_log_read(
     version: &attune_common::models::ArtifactVersion,
 ) -> Result<Option<attune_common::models::Artifact>, (StatusCode, String)> {
     use attune_common::models::ArtifactClassification;
-    use attune_common::repositories::{
-        artifact::ArtifactRepository, sensor_schema::SensorSchemaRepository,
-    };
+    use attune_common::repositories::artifact::ArtifactRepository;
     let artifact = ArtifactRepository::find_by_id(&state.db, version.artifact)
         .await
         .map_err(map_repository_error)?
@@ -5023,6 +5022,10 @@ async fn authorize_file_transfer(
                 .await
                 .map_err(map_repository_error)?
                 .is_some()
+                || SensorSchemaRepository::find_log_generation(&state.db, version.id)
+                    .await
+                    .map_err(map_repository_error)?
+                    .is_some()
             {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -5339,7 +5342,6 @@ async fn authorize_version_mutation_source(
         }
     }
     if user.claims.token_type == TokenType::Sensor {
-        use attune_common::repositories::sensor_schema::SensorSchemaRepository;
         let deny = || {
             (
                 StatusCode::FORBIDDEN,

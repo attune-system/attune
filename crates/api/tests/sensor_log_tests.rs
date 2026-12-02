@@ -180,6 +180,7 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
     use attune_common::repositories::{
         artifact::ArtifactVersionRepository,
         file_evidence_retention::FileEvidenceRetentionRepository,
+        log_stream::LogStreamRepository,
         schema_type::SchemaTypeRepository,
         sensor_schema::SensorSchemaRepository,
         sensor_workload::{
@@ -262,6 +263,28 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
     use axum::{body::Body, http::Request};
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
+    assert!(
+        LogStreamRepository::find_by_artifact_version(&ctx.pool, log.id)
+            .await?
+            .is_none()
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::delete(format!(
+                "/api/v1/internal/files/{}",
+                log.file_path.as_deref().unwrap(),
+            ))
+            .header("authorization", format!("Bearer {own_token}"))
+            .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 1024).await?,
+        "Runtime logs require their dedicated delivery endpoints"
+    );
+
     let bytes = b"sensor file fixture";
     let missing_digest = app
         .clone()
