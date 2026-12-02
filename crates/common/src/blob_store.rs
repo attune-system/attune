@@ -512,6 +512,13 @@ pub async fn body_from_file(path: impl AsRef<StdPath>) -> Result<BlobBody, BlobS
 }
 
 pub async fn hash_file(path: impl AsRef<StdPath>) -> Result<(u64, [u8; 32]), BlobStoreError> {
+    hash_file_with_progress(path, || {}).await
+}
+
+pub(crate) async fn hash_file_with_progress(
+    path: impl AsRef<StdPath>,
+    mut on_chunk: impl FnMut(),
+) -> Result<(u64, [u8; 32]), BlobStoreError> {
     let mut body = body_from_file(path).await?;
     let mut size = 0_u64;
     let mut hasher = Sha256::new();
@@ -521,6 +528,7 @@ pub async fn hash_file(path: impl AsRef<StdPath>) -> Result<(u64, [u8; 32]), Blo
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| BlobStoreError::Backend("blob size overflow".into()))?;
         hasher.update(chunk);
+        on_chunk();
     }
     Ok((size, hasher.finalize().into()))
 }

@@ -409,7 +409,7 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
         sensor_workload::SensorWorkloadRepository,
         trigger::UpdateSensorInput,
     };
-    use attune_common::sensor_file_delivery::SensorFileDelivery;
+    use attune_common::sensor_file_delivery::{SensorFileDelivery, STAGED_UPLOAD_HEADER};
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
 
@@ -501,28 +501,34 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
     )
     .await?;
     let ordinary_worker = manager.token()?;
-    let upload = |path: &str, token: &str| {
-        Request::put(format!("/api/v1/internal/files/{path}"))
+    let upload = |path: &str, token: &str, staged: bool| {
+        let mut request = Request::put(format!("/api/v1/internal/files/{path}"))
             .header("authorization", format!("Bearer {token}"))
             .header("content-length", bytes.len())
-            .header("x-attune-sha256", &digest)
-            .body(Body::from(bytes.as_slice()))
+            .header("x-attune-sha256", &digest);
+        if staged {
+            request = request.header(STAGED_UPLOAD_HEADER, "1");
+        }
+        request.body(Body::from(bytes.as_slice()))
     };
     for (path, token, expected) in [
         (path, &own_token, StatusCode::UNAUTHORIZED),
         (path, &ordinary_worker, StatusCode::FORBIDDEN),
         (other_path, &credential, StatusCode::FORBIDDEN),
-        (path, &credential, StatusCode::CREATED),
+        (path, &credential, StatusCode::ACCEPTED),
     ] {
         assert_eq!(
-            app.clone().oneshot(upload(path, token)?).await?.status(),
+            app.clone()
+                .oneshot(upload(path, token, true)?)
+                .await?
+                .status(),
             expected
         );
     }
-    let ready = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
+    let pending = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
         .await?
         .unwrap();
-    assert_eq!(ready.body_state, Some(ArtifactBodyState::Ready));
+    assert_eq!(pending.body_state, Some(ArtifactBodyState::Pending));
     let settled = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
         .await?
         .unwrap();
@@ -530,6 +536,41 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
         attune_common::sensor_file_delivery::validate_token(&credential, &ctx.state.jwt_config)?;
     assert_eq!(settled.expires_at, previous_grant.expires_at);
     assert_eq!(settled.settle_until.timestamp(), claims.exp);
+    let renew = |path: &str, token: &str| {
+        Request::post(format!("/api/v1/internal/artifacts/renew-staged/{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(renew(other_path, &credential)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(renew(path, &ordinary_worker)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE artifact_upload_grant SET settle_until = expires_at WHERE id = $1")
+        .bind(settled.id)
+        .execute(&ctx.pool)
+        .await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(renew(path, &credential)?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let refreshed = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    assert_eq!(refreshed.expires_at, previous_grant.expires_at);
+    assert_eq!(refreshed.settle_until.timestamp(), claims.exp);
 
     let read = app
         .clone()
@@ -543,8 +584,17 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
     let complete = || {
         Request::post(format!("/api/v1/internal/artifacts/complete/{path}"))
             .header("authorization", format!("Bearer {credential}"))
+            .header(STAGED_UPLOAD_HEADER, "1")
             .body(Body::empty())
     };
+    assert_eq!(
+        app.clone().oneshot(complete()?).await?.status(),
+        StatusCode::OK
+    );
+    let ready = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    assert_eq!(ready.body_state, Some(ArtifactBodyState::Ready));
     let residual = std::path::Path::new(&ctx.state.config.artifacts_dir).join(path);
     let mut pool_config = ctx.state.config.database.clone();
     pool_config.max_connections = 1;
@@ -579,6 +629,13 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
     .execute(&ctx.pool)
     .await?;
     assert_eq!(
+        app.clone()
+            .oneshot(renew(path, &credential)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
         app.clone().oneshot(complete()?).await?.status(),
         StatusCode::FORBIDDEN
     );
@@ -607,7 +664,7 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
         version: staged[1].0,
     })?;
     assert_eq!(
-        app.oneshot(upload(other_path, &recovery_credential)?)
+        app.oneshot(upload(other_path, &recovery_credential, false)?)
             .await?
             .status(),
         StatusCode::CREATED

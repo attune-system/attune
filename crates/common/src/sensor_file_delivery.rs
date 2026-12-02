@@ -8,7 +8,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 pub const SCOPE: &str = "sensor_file_delivery";
+pub const STAGED_UPLOAD_HEADER: &str = "x-attune-sensor-staged-upload";
 pub const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+pub const STAGED_UPLOAD_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const AUDIENCE: &str = "attune:sensor-file-delivery";
 
 #[derive(Serialize)]
@@ -18,7 +20,7 @@ struct DeliveryClaims<'a> {
     aud: &'static str,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SensorFileDelivery {
     pub sensor_id: Id,

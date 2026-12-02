@@ -116,9 +116,7 @@ impl SensorService {
                     .is_some_and(|secret| !secret.trim().is_empty()),
             )?;
         }
-        let api_url = configured_api_url
-            .clone()
-            .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.server.port));
+        let api_url = select_sensor_api_url(configured_api_url.as_deref(), &config.server)?;
         let allow_insecure_api_http = config
             .sensor
             .as_ref()
@@ -598,6 +596,35 @@ async fn resolve_notifier_ws_url(config: &Config) -> Result<String> {
     .await
 }
 
+fn select_sensor_api_url(
+    configured: Option<&str>,
+    server: &attune_common::config::ServerConfig,
+) -> Result<String> {
+    if let Some(url) = configured {
+        return Ok(url.to_owned());
+    }
+    let host = server.host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(format!("http://localhost:{}", server.port));
+    }
+    let ip = match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(address)) if address.is_unspecified() => {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        }
+        Ok(std::net::IpAddr::V6(address)) if address.is_unspecified() => {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        }
+        Ok(address) if address.is_loopback() => address,
+        _ => anyhow::bail!(
+            "ATTUNE_API_URL is required when the API binds only to a non-loopback address"
+        ),
+    };
+    Ok(format!(
+        "http://{}",
+        std::net::SocketAddr::new(ip, server.port)
+    ))
+}
+
 fn select_notifier_ws_url(config: &Config, legacy_url: Option<String>) -> String {
     legacy_url
         .or_else(|| {
@@ -711,6 +738,32 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("artifacts.transport is 'api'"));
+    }
+
+    #[test]
+    fn sensor_api_fallback_matches_a_local_bind() {
+        let mut server = attune_common::config::ServerConfig::default();
+        for (host, expected) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.2", "127.0.0.2"),
+            ("::", "[::1]"),
+            ("::1", "[::1]"),
+        ] {
+            server.host = host.into();
+            assert_eq!(
+                select_sensor_api_url(None, &server).unwrap(),
+                format!("http://{expected}:{}", server.port)
+            );
+        }
+        server.host = "192.0.2.1".into();
+        assert!(select_sensor_api_url(None, &server)
+            .unwrap_err()
+            .to_string()
+            .contains("ATTUNE_API_URL"));
+        assert_eq!(
+            select_sensor_api_url(Some("https://api.example.test"), &server).unwrap(),
+            "https://api.example.test"
+        );
     }
 
     #[tokio::test]

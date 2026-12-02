@@ -23,7 +23,7 @@ pub struct ApiClient {
 
 pub(crate) fn validate_sensor_api_url(value: &str, allow_insecure: bool) -> Result<()> {
     let url = reqwest::Url::parse(value).context("Invalid sensor API URL")?;
-    let host = url.host_str().context("Sensor API URL requires a host")?;
+    url.host_str().context("Sensor API URL requires a host")?;
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -31,11 +31,7 @@ pub(crate) fn validate_sensor_api_url(value: &str, allow_insecure: bool) -> Resu
     {
         anyhow::bail!("Sensor API URL must omit credentials, query, and fragment");
     }
-    let loopback = host == "localhost"
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
+    let loopback = attune_common::http_client::api_url_is_loopback(&url);
     match url.scheme() {
         "https" => Ok(()),
         "http" if allow_insecure || loopback => Ok(()),
@@ -185,12 +181,13 @@ impl ApiClient {
         admin_token: Option<String>,
         worker_token_provider: Option<Arc<WorkerTokenProvider>>,
     ) -> Self {
+        let client = attune_common::http_client::build_api_http_client(&base_url, || {
+            Client::builder().redirect(reqwest::redirect::Policy::none())
+        })
+        .expect("build sensor API client");
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("build sensor API client"),
+            client,
             admin_token,
             worker_token_provider,
             allow_insecure_api_http: false,
@@ -247,11 +244,11 @@ impl ApiClient {
             .worker_token_provider
             .as_ref()
             .context("Sensor file delivery requires a registered worker")?;
-        let token = provider.sensor_file_delivery(delivery)?;
         Ok(
             attune_common::artifact_transport::ApiTransport::new_staged_recovery(
                 &self.base_url,
-                &token,
+                provider.clone(),
+                delivery.clone(),
                 local_dir,
                 upload_idle_timeout,
             )?,

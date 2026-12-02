@@ -32,19 +32,28 @@ failures with backoff under its current lease. On service shutdown, the manager
 stops children before draining their files within a shared deadline. Individual
 sensor drains are limited to 30 seconds. After disablement, publication also
 requires time remaining on the existing lease.
-Background staged-file recovery streams through the API. An upload can continue
-while bytes are flowing and the workload and delivery credential remain valid.
-The manager stops a stalled upload after five minutes and keeps the local
-staging file for a fresh upload on the next retry. The API protects the pending
-body from abandonment cleanup through the delivery credential's expiry.
+Background staged-file recovery streams through the API. While an upload is in
+flight, the manager refreshes the storage reservation with an exact-version
+credential every minute. An upload can span credential renewals while the
+workload remains current. The API keeps verified bytes private until the manager
+completes the upload with fresh authority. The manager retains the local file
+until completion succeeds and stops hashing or uploading after five minutes
+without progress. A retry can reuse an already verified object.
 The database-connected sensor API client requires HTTPS for non-loopback URLs.
 Private networks that deliberately use HTTP can set
 `sensor.allow_insecure_api_http: true` or `ATTUNE__SENSOR__ALLOW_INSECURE_API_HTTP=true`.
 The included Compose sensor services opt in for their internal HTTP endpoints.
+The sensor's default API URL connects directly to the loopback interface.
+Set `ATTUNE_API_URL` when the API binds only to a non-loopback address.
 Upgrade API replicas and database-connected sensor managers together for staged
 file delivery. A dedicated JWT audience confines the new credential to
 supporting API endpoints. Older replicas reject it and leave staged files
 eligible for retry.
+Before recreating a standalone sensor container, verify that its staged files
+have drained or copy the unfinished files under `/opt/attune/artifacts` to
+persistent storage. Standalone Compose uses the container's writable layer for
+this path. Restore any saved files under the same relative paths with the sensor
+service's ownership before starting its replacement.
 Ordinary Worker credentials can publish files allocated to an execution assigned
 to that worker. Artifact reads use identity, execution, or sensor authorization.
 

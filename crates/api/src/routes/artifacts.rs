@@ -2815,6 +2815,9 @@ pub(crate) fn guard_selected_log_download<'a>(
         authorize()
             .await
             .map_err(|_| ApiError::NotFound("Log disclosure authority is unavailable".into()))?;
+        if parts.status == StatusCode::RANGE_NOT_SATISFIABLE {
+            return Ok(axum::response::Response::from_parts(parts, body));
+        }
         let stream = crate::recorded_reads::guarded_chunks(body.into_data_stream(), authorize);
         Ok(audit_log_download_eof(
             audit,

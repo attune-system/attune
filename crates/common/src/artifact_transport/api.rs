@@ -18,8 +18,11 @@ use super::{
     DirectUploadRequest, DirectUploadResponse, ValidatedRelativePath,
 };
 use crate::auth::WorkerTokenProvider;
-use crate::blob_store::hash_file;
+use crate::blob_store::{hash_file, hash_file_with_progress};
 use crate::error::{Error, Result};
+use crate::sensor_file_delivery::{
+    SensorFileDelivery, STAGED_UPLOAD_HEADER, STAGED_UPLOAD_RENEW_INTERVAL,
+};
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -27,6 +30,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 enum AuthTokenSource {
     Static(String),
     WorkerProvider(Arc<WorkerTokenProvider>),
+    SensorFileDelivery(Arc<WorkerTokenProvider>, SensorFileDelivery),
 }
 
 impl AuthTokenSource {
@@ -36,6 +40,7 @@ impl AuthTokenSource {
             Self::WorkerProvider(provider) => provider
                 .token()
                 .map_err(|e| Error::Internal(format!("Failed to get worker auth token: {e}"))),
+            Self::SensorFileDelivery(provider, delivery) => provider.sensor_file_delivery(delivery),
         }
     }
 
@@ -45,10 +50,10 @@ impl AuthTokenSource {
 
     fn force_refresh(&self) -> Result<String> {
         match self {
-            Self::Static(token) => Ok(token.clone()),
             Self::WorkerProvider(provider) => provider
                 .force_refresh()
                 .map_err(|e| Error::Internal(format!("Failed to refresh worker auth token: {e}"))),
+            _ => self.token(),
         }
     }
 }
@@ -106,7 +111,7 @@ impl ApiTransport {
     pub fn new(api_url: &str, auth_token: &str, artifacts_dir: &str) -> Result<Self> {
         Self::new_static(
             api_url,
-            auth_token,
+            AuthTokenSource::Static(auth_token.to_owned()),
             artifacts_dir,
             reqwest::redirect::Policy::default,
         )
@@ -119,7 +124,7 @@ impl ApiTransport {
     ) -> Result<Self> {
         Self::new_static(
             api_url,
-            auth_token,
+            AuthTokenSource::Static(auth_token.to_owned()),
             artifacts_dir,
             reqwest::redirect::Policy::none,
         )
@@ -130,12 +135,18 @@ impl ApiTransport {
     /// usual HTTP deadline, and it must keep making progress.
     pub fn new_staged_recovery(
         api_url: &str,
-        auth_token: &str,
+        provider: Arc<WorkerTokenProvider>,
+        delivery: SensorFileDelivery,
         artifacts_dir: &str,
         upload_idle_timeout: Duration,
     ) -> Result<Self> {
-        let mut transport = Self::new_without_redirects(api_url, auth_token, artifacts_dir)?;
-        let upload_client = crate::http_client::build_http_client(|| {
+        let mut transport = Self::new_static(
+            api_url,
+            AuthTokenSource::SensorFileDelivery(provider, delivery),
+            artifacts_dir,
+            reqwest::redirect::Policy::none,
+        )?;
+        let upload_client = crate::http_client::build_api_http_client(api_url, || {
             Client::builder()
                 .connect_timeout(DEFAULT_REQUEST_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
@@ -149,11 +160,11 @@ impl ApiTransport {
 
     fn new_static(
         api_url: &str,
-        auth_token: &str,
+        auth_token_source: AuthTokenSource,
         artifacts_dir: &str,
         redirect: fn() -> reqwest::redirect::Policy,
     ) -> Result<Self> {
-        let client = crate::http_client::build_http_client(|| {
+        let client = crate::http_client::build_api_http_client(api_url, || {
             Client::builder()
                 .timeout(DEFAULT_REQUEST_TIMEOUT)
                 .redirect(redirect())
@@ -164,7 +175,7 @@ impl ApiTransport {
 
         Ok(Self {
             base_url: api_url.trim_end_matches('/').to_string(),
-            auth_token_source: AuthTokenSource::Static(auth_token.to_string()),
+            auth_token_source,
             artifacts_dir: artifacts_dir.to_string(),
             client,
             proxy_only_logs: false,
@@ -188,7 +199,7 @@ impl ApiTransport {
         token_provider: Arc<WorkerTokenProvider>,
         artifacts_dir: &str,
     ) -> Result<Self> {
-        let client = crate::http_client::build_http_client(|| {
+        let client = crate::http_client::build_api_http_client(api_url, || {
             Client::builder().timeout(DEFAULT_REQUEST_TIMEOUT)
         })
         .map_err(|error| {
@@ -301,20 +312,24 @@ impl ApiTransport {
             }
         });
         let request = async {
-            client
+            let mut request = client
                 .put(url)
                 .bearer_auth(token)
                 .header("Content-Type", content_type)
                 .header(reqwest::header::CONTENT_LENGTH, size)
                 .header("x-attune-sha256", sha256)
-                .body(reqwest::Body::wrap_stream(reader))
+                .body(reqwest::Body::wrap_stream(reader));
+            if self.file_recovery.is_some() {
+                request = request.header(STAGED_UPLOAD_HEADER, "1");
+            }
+            request
                 .send()
                 .await
                 .map_err(|error| Error::Io(format!("API streamed upload failed: {error}")))
         };
         match progress.zip(idle_timeout) {
             Some((progress, idle_timeout)) => {
-                with_upload_idle_timeout(request, &progress, idle_timeout).await
+                with_io_idle_timeout(request, &progress, idle_timeout).await
             }
             _ => request.await,
         }
@@ -356,9 +371,16 @@ impl ApiTransport {
     ) -> Result<()> {
         let url = self.file_url(file_path)?;
         let token = self.auth_token_source.token()?;
-        let mut response = self
-            .send_file(&url, &token, source_path, size, digest, content_type)
-            .await?;
+        let upload = self.send_file(&url, &token, source_path, size, digest, content_type);
+        let mut response = if self.file_recovery.is_some() {
+            tokio::select! {
+                biased;
+                response = upload => response?,
+                renewal = self.renew_staged_upload(file_path) => return renewal,
+            }
+        } else {
+            upload.await?
+        };
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
             && self.auth_token_source.can_force_refresh()
         {
@@ -367,7 +389,9 @@ impl ApiTransport {
                 .send_file(&url, &token, source_path, size, digest, content_type)
                 .await?;
         }
-        if !response.status().is_success() {
+        if !response.status().is_success()
+            || (self.file_recovery.is_some() && response.status() != reqwest::StatusCode::ACCEPTED)
+        {
             let status = response.status();
             let body = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, response.text())
                 .await
@@ -379,6 +403,30 @@ impl ApiTransport {
             )));
         }
         Ok(())
+    }
+
+    async fn renew_staged_upload(&self, file_path: &str) -> Result<()> {
+        let url = self.file_url(file_path)?.replacen(
+            "/internal/files/",
+            "/internal/artifacts/renew-staged/",
+            1,
+        );
+        loop {
+            tokio::time::sleep(STAGED_UPLOAD_RENEW_INTERVAL).await;
+            let response = self
+                .client
+                .post(&url)
+                .bearer_auth(self.auth_token_source.token()?)
+                .send()
+                .await
+                .map_err(|error| Error::Io(format!("Staged upload renewal failed: {error}")))?;
+            if response.status() != reqwest::StatusCode::NO_CONTENT {
+                return Err(Error::Io(format!(
+                    "Staged upload renewal failed with HTTP {}",
+                    response.status()
+                )));
+            }
+        }
     }
 
     /// Exact scoped log custody uses the proxy endpoint and its source fence.
@@ -515,9 +563,19 @@ impl ArtifactFileTransport for ApiTransport {
         source_path: &Path,
         content_type: Option<&str>,
     ) -> Result<u64> {
-        let (size, digest) = hash_file(source_path)
-            .await
-            .map_err(|error| Error::Io(error.to_string()))?;
+        let (size, digest) = if let Some((_, idle_timeout)) = &self.file_recovery {
+            let progress = tokio::sync::Notify::new();
+            let hash = async {
+                hash_file_with_progress(source_path, || progress.notify_one())
+                    .await
+                    .map_err(|error| Error::Io(error.to_string()))
+            };
+            with_io_idle_timeout(hash, &progress, *idle_timeout).await?
+        } else {
+            hash_file(source_path)
+                .await
+                .map_err(|error| Error::Io(error.to_string()))?
+        };
         let digest = digest
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -801,7 +859,14 @@ impl ArtifactFileTransport for ApiTransport {
         let resp = send_with_auth_retry(
             &self.client,
             &self.auth_token_source,
-            |client, token| client.post(&url).bearer_auth(token),
+            |client, token| {
+                let request = client.post(&url).bearer_auth(token);
+                if self.file_recovery.is_some() {
+                    request.header(STAGED_UPLOAD_HEADER, "1")
+                } else {
+                    request
+                }
+            },
             &request_error,
         )
         .await?;
@@ -907,7 +972,7 @@ impl ArtifactFileTransport for ApiTransport {
     }
 }
 
-async fn with_upload_idle_timeout<T>(
+async fn with_io_idle_timeout<T>(
     request: impl std::future::Future<Output = Result<T>>,
     progress: &tokio::sync::Notify,
     idle_timeout: Duration,
@@ -919,7 +984,7 @@ async fn with_upload_idle_timeout<T>(
             result = &mut request => return result,
             _ = progress.notified() => {},
             _ = tokio::time::sleep(idle_timeout) => {
-                return Err(Error::Io("Staged file upload stalled".into()));
+                return Err(Error::Io("Staged file I/O stalled".into()));
             }
         }
     }
@@ -931,7 +996,7 @@ mod tests {
     use crate::auth::{crypto_provider, JwtConfig};
     use std::collections::VecDeque;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::{oneshot, Mutex};
+    use tokio::sync::Mutex;
     use tokio::time::{sleep, timeout, Duration};
 
     #[test]
@@ -961,7 +1026,6 @@ mod tests {
         body: &'static str,
         extra_headers: &'static str,
         delay: Duration,
-        gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     }
 
     impl MockResponse {
@@ -971,7 +1035,6 @@ mod tests {
                 body,
                 extra_headers: "",
                 delay: Duration::from_millis(0),
-                gate: None,
             }
         }
 
@@ -981,7 +1044,6 @@ mod tests {
                 body,
                 extra_headers: "",
                 delay,
-                gate: None,
             }
         }
 
@@ -989,20 +1051,12 @@ mod tests {
             self.extra_headers = headers;
             self
         }
-
-        fn with_gate(
-            mut self,
-            arrived: oneshot::Sender<()>,
-            release: oneshot::Receiver<()>,
-        ) -> Self {
-            self.gate = Some((arrived, release));
-            self
-        }
     }
 
     fn status_text(status: u16) -> &'static str {
         match status {
             200 => "OK",
+            202 => "Accepted",
             401 => "Unauthorized",
             500 => "Internal Server Error",
             _ => "Unknown",
@@ -1058,10 +1112,6 @@ mod tests {
                 }
 
                 let response = planned.pop_front().expect("planned response");
-                if let Some((arrived, release)) = response.gate {
-                    arrived.send(()).expect("request observer");
-                    release.await.expect("response released");
-                }
                 if !response.delay.is_zero() {
                     sleep(response.delay).await;
                 }
@@ -1397,11 +1447,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn staged_upload_can_complete_after_the_default_http_timeout() {
-        let (arrived, uploading) = oneshot::channel();
-        let (release, gated_response) = oneshot::channel();
-        let (base_url, _, server) = spawn_mock_server(vec![
-            MockResponse::new(200, "").with_gate(arrived, gated_response),
+    async fn staged_upload_and_completion_use_exact_delivery_credentials() {
+        crypto_provider::install();
+        let jwt = JwtConfig::default();
+        let provider = Arc::new(WorkerTokenProvider::new(1, "20", jwt.clone()));
+        let fence = crate::models::SensorWorkloadFence {
+            workload_id: 1,
+            worker_id: 20,
+            worker_instance: provider.instance_id(),
+            generation: 2,
+        };
+        let (base_url, headers, server) = spawn_mock_server(vec![
+            MockResponse::new(202, ""),
             MockResponse::new(200, "").with_headers("x-attune-size: 4\r\n"),
         ])
         .await;
@@ -1410,30 +1467,43 @@ mod tests {
         tokio::fs::write(&source, b"file").await.unwrap();
         let transport = ApiTransport::new_staged_recovery(
             &base_url,
-            "test-token",
+            provider,
+            SensorFileDelivery {
+                sensor_id: 1,
+                sensor_ref: "test.sensor".into(),
+                fence,
+                version: 42,
+            },
             staging.path().to_str().unwrap(),
             Duration::from_secs(20 * 60),
         )
         .unwrap();
-        let upload = tokio::spawn(async move {
-            let size = transport
-                .write_file_from_path("staged.txt", &source, Some("text/plain"))
-                .await?;
-            let verified_size = transport.complete_file("staged.txt").await?;
-            Ok::<_, Error>((size, verified_size))
-        });
-        timeout(Duration::from_secs(5), uploading)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::pause();
-        tokio::time::advance(DEFAULT_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        tokio::time::resume();
-        assert!(!upload.is_finished());
-        release.send(()).unwrap();
-        assert_eq!(upload.await.unwrap().unwrap(), (4, Some(4)));
+        assert_eq!(
+            transport
+                .write_file_from_path("staged.txt", &source, None)
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            transport.complete_file("staged.txt").await.unwrap(),
+            Some(4)
+        );
         server.await.unwrap();
+        let headers = headers.lock().await;
+        assert_eq!(headers.len(), 2);
+        for header in headers.iter() {
+            let claims = crate::sensor_file_delivery::validate_token(
+                header.strip_prefix("Bearer ").unwrap(),
+                &jwt,
+            )
+            .unwrap();
+            let delivery = crate::sensor_file_delivery::credential(&claims)
+                .unwrap()
+                .unwrap();
+            assert_eq!(delivery.fence, fence);
+            assert_eq!(delivery.version, 42);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1442,10 +1512,10 @@ mod tests {
         let progress = Arc::new(tokio::sync::Notify::new());
         let observer = progress.clone();
         let upload = tokio::spawn(async move {
-            with_upload_idle_timeout(std::future::pending::<Result<()>>(), &observer, idle).await
+            with_io_idle_timeout(std::future::pending::<Result<()>>(), &observer, idle).await
         });
         tokio::task::yield_now().await;
-        for _ in 0..6 {
+        for _ in 0..16 {
             tokio::time::advance(Duration::from_secs(4 * 60)).await;
             assert!(!upload.is_finished());
             progress.notify_one();
@@ -1454,7 +1524,7 @@ mod tests {
         tokio::time::advance(idle + Duration::from_secs(1)).await;
         assert!(matches!(
             upload.await.unwrap(),
-            Err(Error::Io(message)) if message == "Staged file upload stalled"
+            Err(Error::Io(message)) if message == "Staged file I/O stalled"
         ));
     }
 

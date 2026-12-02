@@ -197,9 +197,11 @@ completion only. The sensor child credential still requires an enabled,
 nonretired sensor, and protected logs retain their dedicated disclosure rules.
 The manager uses the database timestamp from the pre-launch binding lookup to
 select prior staged versions after startup. A background task retries them with
-backoff while the assignment is current. A progressing upload can run for the
-life of its delivery credential. The manager cancels and joins recovery before
-draining on stop. After an interrupted pass, the next pass begins after the
+backoff while the assignment is current. The manager renews the pending object
+reservation with fresh exact-version authority during transfer. Publication
+separately retains the same assignment and verifies the stored bytes and
+current credential. The manager cancels and joins recovery before draining on
+stop. After an interrupted pass, the next pass begins after the
 last attempted version and wraps around. Published files can be revisited to
 finish staging cleanup.
 Pending bytes available only on an inaccessible node remain unpublished.

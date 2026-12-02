@@ -44,6 +44,7 @@ use attune_common::repositories::{
     ExecutionRepository, FindById, FindByRef, ObjectMaintenanceRepository, PackReleaseRepository,
     SensorRepository, SensorWorkloadRepository,
 };
+use attune_common::sensor_file_delivery::{self, STAGED_UPLOAD_HEADER};
 
 use crate::{
     auth::{jwt::TokenType, middleware::AuthenticatedUser, middleware::RequireAuth},
@@ -260,6 +261,10 @@ pub(crate) async fn upload_file(
     headers: HeaderMap,
     body: Body,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let stage_only = headers.contains_key(STAGED_UPLOAD_HEADER);
+    if stage_only {
+        require_sensor_file_delivery(&user)?;
+    }
     authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
 
     let artifacts_dir = &state.config.artifacts_dir;
@@ -326,14 +331,27 @@ pub(crate) async fn upload_file(
                     }
                 },
             );
-            publish_stream(&state, &user, &version, body.boxed(), size, digest).await?;
+            publish_stream(
+                &state,
+                &user,
+                &version,
+                body.boxed(),
+                size,
+                digest,
+                stage_only,
+            )
+            .await?;
             debug!(
                 path = %file_path,
                 size,
                 content_type = %content_type,
                 "File streamed into durable storage via internal endpoint"
             );
-            return Ok(StatusCode::CREATED);
+            return Ok(if stage_only {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::CREATED
+            });
         }
     }
 
@@ -444,18 +462,17 @@ pub(crate) async fn download_file(
                         "Invalid log size".to_string(),
                     )
                 })?;
-                let range = match resolve_range(&request_headers, size) {
-                    Ok(range) => range,
-                    Err(message) => return Ok(range_not_satisfiable(size, message)),
-                };
-                stream_download_response(
-                    stream_log_stream(&state, stream.id, range.bytes)
-                        .await
-                        .map_err(map_log_stream_read_error)?,
-                    size,
-                    range,
-                    &file_path,
-                )?
+                match resolve_range(&request_headers, size) {
+                    Ok(range) => stream_download_response(
+                        stream_log_stream(&state, stream.id, range.bytes)
+                            .await
+                            .map_err(map_log_stream_read_error)?,
+                        size,
+                        range,
+                        &file_path,
+                    )?,
+                    Err(message) => range_not_satisfiable(size, message),
+                }
             } else if version.body_state == Some(ArtifactBodyState::Ready) {
                 let size = u64::try_from(version.size_bytes.ok_or_else(|| {
                     (
@@ -469,16 +486,15 @@ pub(crate) async fn download_file(
                         "Invalid object size".to_string(),
                     )
                 })?;
-                let range = match resolve_range(&request_headers, size) {
-                    Ok(range) => range,
-                    Err(message) => return Ok(range_not_satisfiable(size, message)),
-                };
-                stream_download_response(
-                    stream_object_body(&state, &version, range.bytes).await?,
-                    size,
-                    range,
-                    &file_path,
-                )?
+                match resolve_range(&request_headers, size) {
+                    Ok(range) => stream_download_response(
+                        stream_object_body(&state, &version, range.bytes).await?,
+                        size,
+                        range,
+                        &file_path,
+                    )?,
+                    Err(message) => range_not_satisfiable(size, message),
+                }
             } else {
                 if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
                     return Err((StatusCode::CONFLICT, "Log stream is not ready".into()));
@@ -606,9 +622,14 @@ async fn complete_file(
     State(state): State<Arc<AppState>>,
     RequireAuth(user): RequireAuth,
     Path(file_path): Path<String>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let staged = headers.contains_key(STAGED_UPLOAD_HEADER);
+    if staged {
+        require_sensor_file_delivery(&user)?;
+    }
     authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
-    let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
+    let mut version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
         .await
         .map_err(map_repository_error)?
         .ok_or_else(|| {
@@ -629,6 +650,23 @@ async fn complete_file(
             StatusCode::FORBIDDEN,
             "Runtime logs require the seal operation".into(),
         ));
+    }
+
+    if staged && version.body_state == Some(ArtifactBodyState::Pending) {
+        let grant = ArtifactUploadGrantRepository::find_by_artifact_version(&state.db, version.id)
+            .await
+            .map_err(map_repository_error)?
+            .ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    "Staged artifact upload is unavailable".into(),
+                )
+            })?;
+        complete_artifact_upload(&state, &user, grant.token, None).await?;
+        version = ArtifactVersionRepository::find_by_id(&state.db, version.id)
+            .await
+            .map_err(map_repository_error)?
+            .ok_or_else(|| (StatusCode::CONFLICT, "Staged artifact disappeared".into()))?;
     }
 
     if version.body_state == Some(ArtifactBodyState::Ready) {
@@ -700,6 +738,82 @@ async fn complete_file(
         ready.size_bytes.unwrap_or(0).to_string().parse().unwrap(),
     );
     Ok((StatusCode::OK, headers))
+}
+
+fn require_sensor_file_delivery(user: &AuthenticatedUser) -> Result<(), (StatusCode, String)> {
+    sensor_file_delivery::credential(&user.claims)
+        .map_err(map_transport_error)?
+        .map(|_| ())
+        .ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                "Sensor file delivery credential required".into(),
+            )
+        })
+}
+
+async fn renew_staged_sensor_upload(
+    State(state): State<Arc<AppState>>,
+    RequireAuth(user): RequireAuth,
+    Path(file_path): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_sensor_file_delivery(&user)?;
+    authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
+    let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
+        .await
+        .map_err(map_repository_error)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Artifact version not found".into()))?;
+    let deadline = chrono::DateTime::from_timestamp(user.claims.exp, 0).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Invalid delivery credential expiry".into(),
+        )
+    })?;
+    let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
+    attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::lock_capture(&mut tx)
+        .await
+        .map_err(map_transport_error)?;
+    let effect = authorize_version_mutation(&state, &mut tx, &user, &version).await?;
+    let locked = ArtifactVersionRepository::find_by_id_for_update(&mut tx, version.id)
+        .await
+        .map_err(map_repository_error)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Artifact version not found".into()))?;
+    if !matches!(
+        locked.body_state,
+        Some(ArtifactBodyState::Pending | ArtifactBodyState::Ready)
+    ) {
+        return Err((
+            StatusCode::CONFLICT,
+            "Staged artifact is unavailable".into(),
+        ));
+    }
+    if locked.body_state == Some(ArtifactBodyState::Pending) {
+        // A renewal can arrive while the initial PUT is still being admitted.
+        if let Some(grant) =
+            ArtifactUploadGrantRepository::find_by_artifact_version_for_update(&mut tx, version.id)
+                .await
+                .map_err(map_repository_error)?
+        {
+            if grant.state != ArtifactUploadGrantState::Issued
+                || grant.settle_until <= chrono::Utc::now()
+                || locked.object_key.as_deref() != Some(grant.object_key.as_str())
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Staged upload reservation is unavailable".into(),
+                ));
+            }
+            ArtifactUploadGrantRepository::extend_settlement(&mut tx, grant.id, deadline)
+                .await
+                .map_err(map_repository_error)?;
+        }
+    }
+    effect
+        .ensure_fresh_on(&mut tx)
+        .await
+        .map_err(map_api_error)?;
+    effect.commit(tx).await.map_err(map_api_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn authorize_direct_artifact_upload(
@@ -1054,6 +1168,21 @@ async fn complete_direct_artifact_upload(
     Json(request): Json<DirectUploadCompletionRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     require_direct_upload_manager(&user)?;
+    complete_artifact_upload(
+        &state,
+        &user,
+        grant_token,
+        request.provider_version.as_deref(),
+    )
+    .await
+}
+
+async fn complete_artifact_upload(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    grant_token: uuid::Uuid,
+    provider_version: Option<&str>,
+) -> Result<(StatusCode, HeaderMap), (StatusCode, String)> {
     let grant = ArtifactUploadGrantRepository::find_by_token(&state.db, grant_token)
         .await
         .map_err(map_repository_error)?
@@ -1079,12 +1208,10 @@ async fn complete_direct_artifact_upload(
             "Artifact version has no authorization path".to_string(),
         )
     })?;
-    authorize_file_transfer(&state, &user, file_path, FileOperation::Mutate).await?;
+    authorize_file_transfer(state, user, file_path, FileOperation::Mutate).await?;
 
     let key = ObjectKey::new(&grant.object_key).map_err(map_blob_error)?;
-    let requested_version = request
-        .provider_version
-        .as_deref()
+    let requested_version = provider_version
         .map(ProviderVersion::from_stored)
         .transpose()
         .map_err(map_blob_error)?;
@@ -1120,10 +1247,10 @@ async fn complete_direct_artifact_upload(
     }
 
     let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
-    let effect = authorize_version_mutation(&state, &mut transaction, &user, &version).await?;
+    let effect = authorize_version_mutation(state, &mut transaction, user, &version).await?;
     check_delivery_bounds(
         &mut transaction,
-        &user,
+        user,
         version.id,
         None,
         DeliveryOperation::Complete {
@@ -3010,7 +3137,7 @@ pub(crate) async fn publish_file_authorized(
     let digest: [u8; 32] = digest.finalize().into();
     drop(reader);
     let body = body_from_file(path).await.map_err(map_blob_error)?;
-    publish_stream(state, user, version, body, size, digest).await
+    publish_stream(state, user, version, body, size, digest, false).await
 }
 
 async fn publish_stream(
@@ -3020,6 +3147,7 @@ async fn publish_stream(
     body: BlobBody,
     size: u64,
     digest: [u8; 32],
+    stage_only: bool,
 ) -> Result<(), (StatusCode, String)> {
     let protected = {
         let mut conn = state.db.acquire().await.map_err(map_sqlx_error)?;
@@ -3028,6 +3156,12 @@ async fn publish_stream(
             .map_err(map_transport_error)?
             .is_some()
     };
+    if stage_only && protected {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Origin-bound files require their authorized publication path".into(),
+        ));
+    }
     let lease = state
         .file_transfers
         .upload(protected.then_some(size))
@@ -3038,7 +3172,7 @@ async fn publish_stream(
     state
         .file_transfers
         .spawn(lease, async move {
-            publish_stream_owned(&owned, &user, &version, body, size, digest).await
+            publish_stream_owned(&owned, &user, &version, body, size, digest, stage_only).await
         })
         .await
         .map_err(|_| {
@@ -3063,6 +3197,7 @@ async fn publish_stream_owned(
     body: BlobBody,
     size: u64,
     digest: [u8; 32],
+    stage_only: bool,
 ) -> Result<(), (StatusCode, String)> {
     use attune_common::repositories::file_origin::FileOriginRepository;
     use attune_common::runtime_file_body;
@@ -3072,6 +3207,12 @@ async fn publish_stream_owned(
     let source = FileOriginRepository::find(&mut preparation, version.id)
         .await
         .map_err(map_transport_error)?;
+    if stage_only && source.is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Origin-bound files require their authorized publication path".into(),
+        ));
+    }
     let delivery_size = size;
     let (body, size, digest, file_proof) = if let Some(source) = source {
         // Encrypt one bounded byte snapshot, not a second opening of staging.
@@ -3218,6 +3359,14 @@ async fn publish_stream_owned(
     let put_key = key.clone();
     let result = async {
         let result = async {
+            if stage_only {
+                if let Some(stored) = blob_store.head(&put_key).await.map_err(map_blob_error)? {
+                    if stored_object_matches(&stored, size, digest) {
+                        return Ok(stored);
+                    }
+                    return Err((StatusCode::CONFLICT, "Staged object contains different bytes".into()));
+                }
+            }
             let outcome = if retention_put.is_some() {
                 blob_store
                     .put_file_atomic(&put_key, body, size, digest)
@@ -3261,6 +3410,11 @@ async fn publish_stream_owned(
         result
     }.await;
     let stored = result?;
+    if stage_only {
+        // The verified body stays private in object storage. A separate
+        // completion request retains current authority through publication.
+        return Ok(());
+    }
     let digest_hex = hex_digest(&digest);
     let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
     let effect = authorize_version_mutation(state, &mut transaction, user, version).await?;
@@ -4084,6 +4238,10 @@ pub fn routes() -> Router<Arc<AppState>> {
                 .layer::<_, std::convert::Infallible>(delivery)
                 .layer::<_, std::convert::Infallible>(sensor_delivery)
                 .layer(recorded),
+        )
+        .route(
+            "/internal/artifacts/renew-staged/{*file_path}",
+            post(renew_staged_sensor_upload).layer(sensor_delivery),
         )
         .route(
             "/internal/artifacts/direct-upload/{*file_path}",
@@ -6530,6 +6688,7 @@ mod tests {
                 State(state.clone()),
                 RequireAuth(worker.clone()),
                 Path(file_path.clone()),
+                HeaderMap::new(),
             )
             .await
             .expect("completion")
@@ -7765,6 +7924,21 @@ mod tests {
             bytes.extend_from_slice(&chunk.expect("chunk"));
         }
         assert_eq!(bytes, b"3456");
+        let unsatisfiable = range_not_satisfiable(10, "Range starts after EOF");
+        assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(unsatisfiable.headers()[header::CONTENT_RANGE], "bytes */10");
+        let mut expired = user(TokenType::Execution, None);
+        expired.claims.exp = Utc::now().timestamp() - 1;
+        let denied = crate::routes::artifacts::guard_selected_log_download(
+            &state,
+            &expired,
+            &artifact,
+            &ready,
+            unsatisfiable,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.status_code(), StatusCode::NOT_FOUND);
         let mut tx = state.db.begin().await.unwrap();
         attune_common::repositories::delegated_execution::DelegatedExecutionRepository::close(
             &mut tx, execution,

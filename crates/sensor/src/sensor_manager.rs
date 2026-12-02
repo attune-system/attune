@@ -41,7 +41,7 @@ use attune_common::runtime_cache::{
     purge_pack_runtime_environments, sha256_bytes, RuntimeCacheKey,
 };
 use attune_common::runtime_detection::normalize_runtime_name;
-use attune_common::sensor_file_delivery::{SensorFileDelivery, TOKEN_TTL};
+use attune_common::sensor_file_delivery::SensorFileDelivery;
 use attune_common::system_alert::{emit_core_alert, SystemAlert};
 use attune_common::version_matching::select_best_version;
 use chrono::{DateTime, Utc};
@@ -764,6 +764,7 @@ struct SensorManagerInner {
     sensors: Arc<RwLock<HashMap<Id, SensorInstance>>>,
     running: Arc<RwLock<bool>>,
     shutdown: Mutex<CancellationToken>,
+    stopped_for_shutdown: Mutex<Vec<SensorInstance>>,
     lifecycle_gate: RwLock<()>,
     lifecycle_locks: Mutex<HashMap<Id, Arc<Mutex<()>>>>,
     reconciliation_notify: Notify,
@@ -820,6 +821,7 @@ impl SensorManager {
                 sensors: Arc::new(RwLock::new(HashMap::new())),
                 running: Arc::new(RwLock::new(false)),
                 shutdown: Mutex::new(CancellationToken::new()),
+                stopped_for_shutdown: Mutex::new(Vec::new()),
                 lifecycle_gate: RwLock::new(()),
                 lifecycle_locks: Mutex::new(HashMap::new()),
                 reconciliation_notify: Notify::new(),
@@ -936,15 +938,18 @@ impl SensorManager {
         // from entering until every managed child has been terminated.
         let _shutdown_guard = self.inner.lifecycle_gate.write().await;
 
-        let mut instances = std::mem::take(&mut *self.inner.sensors.write().await);
-        for instance in instances.values() {
+        let mut instances: Vec<_> = std::mem::take(&mut *self.inner.sensors.write().await)
+            .into_values()
+            .collect();
+        for instance in &instances {
             instance.cancel_token_rotation();
         }
-        futures::future::join_all(instances.values_mut().map(SensorInstance::stop)).await;
+        futures::future::join_all(instances.iter_mut().map(SensorInstance::stop)).await;
+        instances.append(&mut *self.inner.stopped_for_shutdown.lock().await);
 
         let drain_deadline = deadline - release_reserve;
         if Instant::now() < drain_deadline {
-            let drain = futures::stream::iter(instances.values())
+            let drain = futures::stream::iter(&instances)
                 .for_each_concurrent(SENSOR_FILE_RECOVERY_CONCURRENCY, |instance| {
                     self.drain_sensor_files_once(&instance.sensor, &instance.workload)
                 });
@@ -953,12 +958,12 @@ impl SensorManager {
             }
         }
 
-        futures::stream::iter(instances.values())
+        futures::stream::iter(&instances)
             .for_each_concurrent(SENSOR_FILE_RECOVERY_CONCURRENCY, |instance| {
                 self.release_stopped_sensor(instance)
             })
             .await;
-        futures::stream::iter(instances.values())
+        futures::stream::iter(&instances)
             .for_each_concurrent(SENSOR_FILE_RECOVERY_CONCURRENCY, |instance| {
                 self.persist_sensor_process_stopped(&instance.sensor)
             })
@@ -1308,10 +1313,7 @@ impl SensorManager {
         if !*self.inner.running.read().await {
             instance.cancel_token_rotation();
             instance.stop().await;
-            self.sync_sensor_file_artifacts(&instance.sensor, &instance.workload)
-                .await;
-            self.persist_sensor_process_stopped(&instance.sensor).await;
-            let _ = SensorWorkloadRepository::release(&self.inner.db, workload.fence()).await;
+            self.inner.stopped_for_shutdown.lock().await.push(instance);
             debug!(
                 "Terminated sensor {} created concurrently with manager shutdown",
                 sensor.r#ref
@@ -1338,8 +1340,7 @@ impl SensorManager {
         if let Some(mut replaced) = replaced {
             replaced.cancel_token_rotation();
             replaced.stop().await;
-            self.sync_sensor_file_artifacts(&replaced.sensor, &replaced.workload)
-                .await;
+            drop(self.drain_or_handoff_stopped_sensor(replaced).await);
         }
         self.schedule_sensor_token_rotation(
             sensor.id,
@@ -2169,12 +2170,33 @@ impl SensorManager {
             .clone()
     }
 
-    async fn sync_sensor_file_artifacts(&self, sensor: &Sensor, workload: &OwnedSensorWorkload) {
+    /// Returns whether shutdown took responsibility for the drain.
+    async fn sync_sensor_file_artifacts(
+        &self,
+        sensor: &Sensor,
+        workload: &OwnedSensorWorkload,
+    ) -> bool {
         let shutdown = self.inner.shutdown.lock().await.clone();
         tokio::select! {
             biased;
-            _ = shutdown.cancelled() => {}
-            _ = self.drain_sensor_files_once(sensor, workload) => {}
+            _ = shutdown.cancelled() => true,
+            _ = self.drain_sensor_files_once(sensor, workload) => false,
+        }
+    }
+
+    async fn drain_or_handoff_stopped_sensor(
+        &self,
+        instance: SensorInstance,
+    ) -> Option<SensorInstance> {
+        if self
+            .sync_sensor_file_artifacts(&instance.sensor, &instance.workload)
+            .await
+        {
+            // Lifecycle callers hold the shared gate until ownership transfers.
+            self.inner.stopped_for_shutdown.lock().await.push(instance);
+            None
+        } else {
+            Some(instance)
         }
     }
 
@@ -2323,11 +2345,7 @@ impl SensorManager {
                     .context("Could not remove local staging")?;
                 Ok(true)
             };
-            match timeout(TOKEN_TTL, transfer)
-                .await
-                .context("Delivery credential lifetime reached")
-                .and_then(|result| result)
-            {
+            match transfer.await {
                 Ok(true) => synced_count += 1,
                 Ok(false) => {}
                 Err(error) => {
@@ -2955,8 +2973,9 @@ impl SensorManager {
         let old_fence = old_instance.workload.fence();
         old_instance.cancel_token_rotation();
         old_instance.stop().await;
-        self.sync_sensor_file_artifacts(&old_instance.sensor, &old_instance.workload)
-            .await;
+        let Some(old_instance) = self.drain_or_handoff_stopped_sensor(old_instance).await else {
+            return Ok(());
+        };
         self.persist_sensor_process_stopped(&old_instance.sensor)
             .await;
         old_instance.workload_renewal.cancel();
@@ -3036,8 +3055,9 @@ impl SensorManager {
             let sensor = instance.sensor.clone();
             instance.cancel_token_rotation();
             instance.stop().await;
-            self.sync_sensor_file_artifacts(&sensor, &instance.workload)
-                .await;
+            let Some(instance) = self.drain_or_handoff_stopped_sensor(instance).await else {
+                return Ok(());
+            };
             self.persist_sensor_process_stopped(&sensor).await;
             self.release_stopped_sensor(&instance).await;
             info!("Sensor {} stopped", sensor_id);
@@ -3121,10 +3141,14 @@ impl SensorManager {
                 })
             }
         };
-        let ((), stderr_excerpt) = tokio::join!(
+        let (interrupted, stderr_excerpt) = tokio::join!(
             self.sync_sensor_file_artifacts(&exited.sensor, &workload),
             diagnostics,
         );
+        if interrupted {
+            // The reaped instance is still in the map for the batch shutdown.
+            return;
+        }
         renewal.cancel();
         let workload_fence = workload.fence();
         if let Err(error) = SensorWorkloadRepository::release(&self.inner.db, workload_fence).await
@@ -4734,8 +4758,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn staged_file_recovery_can_finish_after_the_previous_attempt_deadline() {
+    async fn staged_file_recovery_renews_while_the_same_upload_is_in_flight() {
         use attune_common::auth::{crypto_provider, JwtConfig};
+        use attune_common::sensor_file_delivery::{STAGED_UPLOAD_HEADER, TOKEN_TTL};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         crypto_provider::install();
@@ -4772,17 +4797,25 @@ mod tests {
 
         let (receiving, received) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
+        let (renewal_response, renewed) = tokio::sync::oneshot::channel();
         let expected_fence = workload.fence();
         let server = tokio::spawn(async move {
             let mut put_gate = Some((receiving, released));
+            let mut gated_response = None;
+            let mut renewal_response = Some(renewal_response);
             for (method, path, status) in [
-                ("PUT", "/api/v1/internal/files/staged.txt", "200 OK"),
+                ("PUT", "/api/v1/internal/files/staged.txt", "202 Accepted"),
+                (
+                    "POST",
+                    "/api/v1/internal/artifacts/renew-staged/staged.txt",
+                    "204 No Content",
+                ),
                 (
                     "POST",
                     "/api/v1/internal/artifacts/complete/staged.txt",
                     "503 Service Unavailable",
                 ),
-                ("PUT", "/api/v1/internal/files/staged.txt", "200 OK"),
+                ("PUT", "/api/v1/internal/files/staged.txt", "202 Accepted"),
                 (
                     "POST",
                     "/api/v1/internal/artifacts/complete/staged.txt",
@@ -4795,6 +4828,7 @@ mod tests {
                 stream.read_line(&mut line).await.unwrap();
                 assert_eq!(line, format!("{method} {path} HTTP/1.1\r\n"));
                 let mut authorized = false;
+                let mut staging_header = false;
                 loop {
                     line.clear();
                     assert!(stream.read_line(&mut line).await.unwrap() > 0);
@@ -4812,38 +4846,54 @@ mod tests {
                         assert_eq!(delivery.fence, expected_fence);
                         authorized = true;
                     }
+                    staging_header |= line.trim_end() == format!("{STAGED_UPLOAD_HEADER}: 1");
                 }
                 assert!(authorized);
+                let renew_request = path.contains("/renew-staged/");
+                assert_eq!(staging_header, !renew_request);
+                let response = format!("HTTP/1.1 {status}\r\nx-attune-size: 4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 if method == "PUT" {
                     let mut body = [0; 4];
                     stream.read_exact(&mut body).await.unwrap();
                     assert_eq!(&body, b"file");
                     if let Some((receiving, released)) = put_gate.take() {
                         receiving.send(()).unwrap();
-                        released.await.unwrap();
+                        gated_response = Some(tokio::spawn(async move {
+                            released.await.unwrap();
+                            stream
+                                .get_mut()
+                                .write_all(response.as_bytes())
+                                .await
+                                .unwrap();
+                        }));
+                        continue;
                     }
                 }
-                let response = format!("HTTP/1.1 {status}\r\nx-attune-size: 4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 stream
                     .get_mut()
                     .write_all(response.as_bytes())
                     .await
                     .unwrap();
+                if renew_request {
+                    renewal_response.take().unwrap().send(()).unwrap();
+                }
             }
+            gated_response.unwrap().await.unwrap();
         });
 
         let retry_source = source.clone();
         let recovery = tokio::spawn(async move {
             let versions = [version];
             // The mock holds its response with no traffic. Use a longer idle
-            // threshold here to exercise the manager's former total deadline.
+            // threshold here to exercise the former total deadline and the
+            // authenticated renewal separately from the I/O watchdog.
             assert!(
                 manager
                     .sync_staged_sensor_files(
                         &sensor,
                         &workload,
                         &versions,
-                        Duration::from_secs(30 * 60),
+                        TOKEN_TTL + Duration::from_secs(60),
                     )
                     .await
             );
@@ -4862,10 +4912,11 @@ mod tests {
         let test_timeout = Duration::from_secs(5);
         timeout(test_timeout, received).await.unwrap().unwrap();
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(20 * 60 + 1)).await;
+        tokio::time::advance(TOKEN_TTL + Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         tokio::time::resume();
         assert!(!recovery.is_finished());
+        timeout(test_timeout, renewed).await.unwrap().unwrap();
         assert!(source.is_file());
         release.send(()).unwrap();
         timeout(test_timeout, recovery).await.unwrap().unwrap();
@@ -4887,7 +4938,8 @@ mod tests {
         let base_dir = directory.path().to_str().unwrap();
         let manager = test_file_manager(pool.clone(), "http://127.0.0.1:1".into(), base_dir, None);
         let mut statuses = Vec::new();
-        for id in [1, 2] {
+        let mut child_pids = Vec::new();
+        for id in [1, 2, 3] {
             let mut sensor = test_stoppable_sensor(Utc::now());
             sensor.id = id;
             let child = Command::new("sleep")
@@ -4896,6 +4948,7 @@ mod tests {
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
+            child_pids.push(child.id().unwrap() as libc::pid_t);
             let instance = SensorInstance::new_standalone(
                 sensor,
                 child,
@@ -4915,6 +4968,14 @@ mod tests {
             statuses.push(instance.status.clone());
             manager.inner.sensors.write().await.insert(id, instance);
         }
+        let handoff_renewal = manager.inner.sensors.read().await[&1]
+            .workload_renewal
+            .clone();
+        manager.inner.shutdown.lock().await.cancel();
+        manager.stop_sensor(1).await.unwrap();
+        assert!(!manager.inner.sensors.read().await.contains_key(&1));
+        assert_eq!(manager.inner.stopped_for_shutdown.lock().await.len(), 1);
+        assert!(!handoff_renewal.is_cancelled());
         let deadline = Instant::now() + Duration::from_secs(10);
         let stop = tokio::spawn(async move { timeout_at(deadline, manager.stop(deadline)).await });
         let first_drain = timeout_at(deadline, listener.accept())
@@ -4924,10 +4985,23 @@ mod tests {
         for status in statuses {
             assert!(!status.read().await.running);
         }
+        for pid in child_pids {
+            // Signal zero checks the task's existence without sending a signal.
+            assert_eq!(
+                unsafe { libc::kill(pid, 0) },
+                -1,
+                "child {pid} was not reaped before the drain"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
         drop(first_drain);
         drop(listener);
         timeout_at(deadline, pool.close()).await.unwrap();
         stop.await.unwrap().unwrap().unwrap();
+        assert!(handoff_renewal.is_cancelled());
     }
 
     #[test]

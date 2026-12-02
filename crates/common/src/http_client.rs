@@ -1,6 +1,30 @@
-//! HTTP clients for injected workers may run without a system CA bundle.
+//! Shared HTTP client settings for workers and sensors.
 
 use std::error::Error as StdError;
+
+/// A local API URL is trusted for plaintext only over a direct connection.
+pub fn api_url_is_loopback(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(host)) => host.is_loopback(),
+        Some(url::Host::Ipv6(host)) => host.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    }
+}
+
+pub fn build_api_http_client(
+    api_url: &str,
+    builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let direct = reqwest::Url::parse(api_url).is_ok_and(|url| api_url_is_loopback(&url));
+    build_http_client(|| {
+        if direct {
+            builder().no_proxy()
+        } else {
+            builder()
+        }
+    })
+}
 
 /// Keep platform trust, including private CAs. Only an empty platform trust
 /// store permits a retry with the bundled Mozilla roots. Recreate the same
@@ -46,6 +70,42 @@ fn empty_system_roots(error: &reqwest::Error) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn loopback_api_client_bypasses_a_configured_proxy() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", api.local_addr().unwrap());
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let client = build_api_http_client(&url, || {
+            reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+                .timeout(std::time::Duration::from_secs(2))
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            tokio::select! {
+                connection = api.accept() => {
+                    let (connection, _) = connection.unwrap();
+                    let mut connection = BufReader::new(connection);
+                    let mut line = String::new();
+                    loop {
+                        assert!(connection.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" { break; }
+                        line.clear();
+                    }
+                    connection.get_mut().write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
+                _ = proxy.accept() => panic!("loopback request reached the proxy"),
+            }
+        });
+        let response = client.get(url).bearer_auth("fixture").send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+        server.await.unwrap();
+    }
 
     #[test]
     fn unrelated_builder_error_is_not_retried() {
