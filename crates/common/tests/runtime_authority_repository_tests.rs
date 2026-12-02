@@ -620,6 +620,145 @@ async fn concrete_effect_targets_and_fixed_approvals_never_follow_ref_reuse() {
 }
 
 #[tokio::test]
+async fn managed_action_readmission_uses_only_its_direct_admission() {
+    use attune_common::{
+        repositories::{
+            action::{ActionRepository, UpdateActionInput},
+            managed_executable::ManagedExecutableRepository,
+            work_queue::{UpdateWorkQueueInput, WorkQueueRepository},
+            Patch,
+        },
+        runtime_authority::AdmittedPermissionSet,
+    };
+    let (db, fixture) = fixture().await;
+    let mut tx = db.begin().await.unwrap();
+    let mut policy = fixture.policy.policy.0.clone();
+    let direct_binding = fixture.admission.authority.binding.clone();
+    let action = ManagedExecutableRepository::resolve_invocation(&mut tx, &policy, &direct_binding)
+        .await
+        .unwrap();
+    let action_id = action.executable.action.id;
+    let foreign_ref = "shared.dispatch_events".to_owned();
+    PermissionSetRepository::create(
+        &mut *tx,
+        CreatePermissionSetInput {
+            r#ref: foreign_ref.clone(),
+            pack: Some(fixture.external_pack_id),
+            pack_ref: Some("shared".into()),
+            label: None,
+            description: None,
+            grants: json!([{"resource":"events","actions":["create"],"scope":"external",
+                "constraints":{"refs":["shared.completed"]}}]),
+        },
+    )
+    .await
+    .unwrap();
+    let foreign = AdmittedPermissionSet::external(
+        &foreign_ref,
+        &policy.owner,
+        &fixture.approval.grants.0,
+        &[fixture.approval.approval().unwrap()],
+    )
+    .unwrap();
+    let queue = owned_queue(
+        &mut tx,
+        &policy.owner,
+        action_id,
+        direct_binding.action_ref(),
+    )
+    .await;
+    WorkQueueRepository::update(
+        &mut *tx,
+        queue.id,
+        UpdateWorkQueueInput {
+            permission_set_refs: Some(Patch::Set(vec![foreign_ref.clone()])),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    policy.invocations.push(
+        InvocationPolicy::from_executable(
+            InvocationBinding::Queue {
+                queue_ref: queue.r#ref,
+                action_ref: action.executable.action.r#ref.clone(),
+            },
+            &action,
+            Some(std::slice::from_ref(&foreign_ref)),
+            &BTreeMap::from([(foreign_ref.clone(), foreign.clone())]),
+        )
+        .unwrap(),
+    );
+    let admitted = RuntimeAuthorityRepository::capture_policy(&mut tx, &policy)
+        .await
+        .unwrap();
+    RuntimeAuthorityRepository::activate_policy(&mut tx, admitted.id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let defaults = UpdateActionInput {
+        default_execution_permission_set_refs: Some(vec![foreign_ref.clone()]),
+        ..Default::default()
+    };
+    let mut edit = db.begin().await.unwrap();
+    ActionRepository::update(&mut *edit, action_id, defaults.clone())
+        .await
+        .unwrap();
+    let denied =
+        ManagedExecutableRepository::readmit_action(&mut edit, action_id, fixture.human_id).await;
+    edit.rollback().await.unwrap();
+    assert!(matches!(
+        denied,
+        Err(attune_common::Error::PermissionDenied(_))
+    ));
+    let mut tx = db.begin().await.unwrap();
+    assert_eq!(
+        RuntimeAuthorityRepository::current_policy(&mut tx, policy.owner.pack_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        admitted.id
+    );
+
+    // An exact direct admission keeps the foreign grant body and approval.
+    let mut policy = admitted.policy.0;
+    policy.invocations[0]
+        .permission_sets
+        .insert(foreign_ref.clone(), foreign.clone());
+    let admitted = RuntimeAuthorityRepository::capture_policy(&mut tx, &policy)
+        .await
+        .unwrap();
+    RuntimeAuthorityRepository::activate_policy(&mut tx, admitted.id)
+        .await
+        .unwrap();
+    ActionRepository::update(&mut *tx, action_id, defaults)
+        .await
+        .unwrap();
+    let readmitted =
+        ManagedExecutableRepository::readmit_action(&mut tx, action_id, fixture.human_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let direct = &readmitted.policy.invocations[0];
+    assert_eq!(direct.binding, direct_binding);
+    assert_eq!(direct.source_id, Some(action_id));
+    assert_eq!(direct.target_release_id, action.release.id);
+    assert_eq!(direct.target_release_digest, action.release.digest);
+    assert_eq!(
+        direct.permission_sets,
+        BTreeMap::from([(foreign_ref, foreign)])
+    );
+    assert_eq!(
+        readmitted.policy.invocations[1].permission_sets,
+        admitted.policy.invocations[1].permission_sets
+    );
+    tx.rollback().await.unwrap();
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn managed_action_edit_creates_metadata_revision_without_rewriting_code_or_old_admission() {
     use attune_common::repositories::{
         action::{ActionRepository, UpdateActionInput},
@@ -2180,6 +2319,20 @@ async fn accepted_ad_hoc_batch_retains_all_source_fences_after_item_and_executio
     )
     .await
     .is_ok());
+    let mut aggregate = originals[0].clone();
+    aggregate.merge(originals[1].clone());
+    let root_site = InputSite {
+        path: String::new(),
+        ..accepted_site
+    };
+    let retained =
+        Accepted::prepare_source(&mut tx, batch.id, &root_site, &aggregate, encryption_key)
+            .await
+            .unwrap();
+    assert_eq!(
+        retained.value(),
+        &json!({"first":"unchanged","second":"unchanged"})
+    );
     ExecutionRepository::delete(&mut *tx, fixture.admission.owner_id)
         .await
         .unwrap();
@@ -3576,6 +3729,47 @@ async fn purpose_receipts_preserve_external_input_consent_without_api_grants_or_
         .await
         .unwrap();
     assert_eq!(self_source.value(), &foreign.value);
+    {
+        use attune_common::secret_values::{
+            prepare_secret_values, SecretValueInput, ENTITY_EXECUTION_RESULT,
+        };
+        let mut savepoint = sqlx::Connection::begin(&mut *tx).await.unwrap();
+        let overlap = prepare_secret_values(
+            vec![SecretValueInput {
+                json_path: String::new(),
+                value: json!({"token":foreign.value}),
+                source_kind: "provenance".into(),
+                source_ref: Some(
+                    serde_json::to_string(
+                        &attune_common::secret_values::SecretSource::ParameterSchema {
+                            path: String::new(),
+                        }
+                        .provenance(),
+                    )
+                    .unwrap(),
+                ),
+            }],
+            key,
+        )
+        .unwrap();
+        attune_common::repositories::execution_secret_value::ExecutionSecretValueRepository::upsert_many_with_conn(&mut savepoint, ENTITY_EXECUTION_RESULT, execution.id, &overlap).await.unwrap();
+        assert!(matches!(
+            Inputs::prepare_recorded_source(&mut savepoint, execution.id, &receipt, key).await,
+            Err(attune_common::Error::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            Inputs::prepare_source(
+                &mut savepoint,
+                execution.id,
+                &result_site,
+                &receipt.origin(),
+                key
+            )
+            .await,
+            Err(attune_common::Error::PermissionDenied(_))
+        ));
+        savepoint.rollback().await.unwrap();
+    }
     let reread = Inputs::receipt_context(&mut tx, &result_site, &receipt.origin(), key)
         .await
         .unwrap();

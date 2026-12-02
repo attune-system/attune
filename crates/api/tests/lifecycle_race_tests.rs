@@ -3,6 +3,7 @@ mod helpers;
 use attune_common::{
     auth::jwt::generate_access_token,
     repositories::{
+        action::{ActionRepository, UpdateActionInput},
         identity::{
             CreateIdentityInput, CreatePermissionAssignmentInput, CreatePermissionSetInput,
             IdentityRepository, PermissionAssignmentRepository, PermissionSetRepository,
@@ -197,6 +198,134 @@ async fn create_rechecks_freeze_after_pack_lock_wait() -> Result<()> {
 #[tokio::test]
 async fn create_rechecks_revoked_assignment_after_pack_lock_wait() -> Result<()> {
     create_after_revocation("revoke").await
+}
+
+#[tokio::test]
+async fn workflow_rejects_private_foreign_action_while_its_pack_is_locked() -> Result<()> {
+    let ctx = TestContext::new().await?;
+    let destination = helpers::create_test_pack(&ctx.pool, "workflow_destination").await?;
+    let foreign = helpers::create_test_pack(&ctx.pool, "workflow_foreign").await?;
+    let action = helpers::create_test_action(
+        &ctx.pool,
+        foreign.id,
+        &foreign.r#ref,
+        "workflow_foreign.run",
+    )
+    .await?;
+    ActionRepository::update(
+        &ctx.pool,
+        action.id,
+        UpdateActionInput {
+            reference_visibility: Some(attune_common::models::ActionReferenceVisibility::Private),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (_, _, token) = actor(&ctx, "workflow_creator", json!([
+        {"resource":"actions","actions":["create"],"constraints":{"pack_refs":[destination.r#ref]}}
+    ]))
+    .await?;
+    let mut blocker = ctx.pool.begin().await?;
+    PackRepository::acquire_mutation_lock(&mut blocker, &foreign.r#ref).await?;
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        ctx.post(
+            "/api/v1/workflows",
+            json!({
+                "ref":"workflow_destination.denied",
+                "pack_ref":destination.r#ref,
+                "label":"Denied",
+                "version":"1.0.0",
+                "definition":{"version":"1.0.0","tasks":[{"name":"run","action":action.r#ref}]}
+            }),
+            Some(&token),
+        ),
+    )
+    .await;
+    blocker.rollback().await?;
+    let response = response??;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response.text().await?.contains("cannot reference action"));
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_edit_retries_when_a_referenced_pack_is_being_modified() -> Result<()> {
+    let ctx = TestContext::new().await?;
+    let destination = helpers::create_test_pack(&ctx.pool, "workflow_destination").await?;
+    let foreign = helpers::create_test_pack(&ctx.pool, "workflow_foreign").await?;
+    let action = helpers::create_test_action(
+        &ctx.pool,
+        foreign.id,
+        &foreign.r#ref,
+        "workflow_foreign.run",
+    )
+    .await?;
+    let (_, _, token) = actor(&ctx, "workflow_editor", json!([
+        {"resource":"actions","actions":["create","update"],"constraints":{"pack_refs":[destination.r#ref]}}
+    ])).await?;
+    let reference = "workflow_destination.retriable";
+    let initial = json!({"version":"1.0.0","tasks":[]});
+    let created = ctx
+        .post(
+            "/api/v1/workflows",
+            json!({
+                "ref":reference, "pack_ref":destination.r#ref, "label":"Retry fixture",
+                "version":"1.0.0", "definition":initial
+            }),
+            Some(&token),
+        )
+        .await?;
+    assert_eq!(
+        created.status(),
+        StatusCode::CREATED,
+        "{}",
+        created.text().await?
+    );
+
+    let path = format!("/api/v1/workflows/{reference}");
+    let update = json!({"definition":{
+        "version":"1.0.0","tasks":[{"name":"run","action":action.r#ref}]
+    }});
+    let mut blocker = ctx.pool.begin().await?;
+    PackRepository::acquire_mutation_lock(&mut blocker, &foreign.r#ref).await?;
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        ctx.put(&path, &update, Some(&token)),
+    )
+    .await;
+    blocker.rollback().await?;
+    let response = response??;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(response.text().await?.contains("Retry the workflow edit"));
+    assert_eq!(
+        attune_common::repositories::workflow::WorkflowDefinitionRepository::find_by_ref(
+            &ctx.pool, reference,
+        )
+        .await?
+        .unwrap()
+        .definition,
+        initial
+    );
+    let mut reader = ctx.pool.begin().await?;
+    assert!(PackRepository::try_acquire_reference_lock(&mut reader, &foreign.r#ref).await?);
+    let retried = tokio::time::timeout(
+        Duration::from_secs(10),
+        ctx.put(&path, &update, Some(&token)),
+    )
+    .await;
+    reader.rollback().await?;
+    let retried = retried??;
+    assert_eq!(
+        retried.status(),
+        StatusCode::OK,
+        "{}",
+        retried.text().await?
+    );
+    ctx.cleanup().await?;
+    Ok(())
 }
 
 // A SHARE table lock admits preflight SELECTs but fences the INSERT after IAM.

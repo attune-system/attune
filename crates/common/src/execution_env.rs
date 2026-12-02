@@ -293,6 +293,21 @@ fn inspect_runtime_config(
     errors: &mut Vec<String>,
 ) {
     if let Some(config) = config {
+        if let Some(dependencies) = config.get("dependencies").filter(|value| !value.is_null()) {
+            match dependencies
+                .get("manifest_file")
+                .and_then(|value| value.as_str())
+            {
+                Some(name) => {
+                    if let Err(error) = crate::runtime_paths::validate_manifest_name(name) {
+                        errors.push(format!("{path}.dependencies.manifest_file: {error}"));
+                    }
+                }
+                None => errors.push(format!(
+                    "{path}.dependencies.manifest_file must be a string"
+                )),
+            }
+        }
         if let Some(recipe) = config.get("lifecycle") {
             match serde_json::from_value::<crate::runtime_lifecycle::RuntimeRecipe>(recipe.clone())
             {

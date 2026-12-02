@@ -258,6 +258,10 @@ impl SensorService {
                 worker_token_provider: Some(worker_token_provider),
                 notifier_ws_url,
                 allow_insecure_notifier_ws,
+                insecure_artifact_http_origin: config
+                    .sensor
+                    .as_ref()
+                    .and_then(|sensor| sensor.insecure_artifact_http_origin.clone()),
                 mq_url,
                 log_level: config.log.level.clone(),
                 log_format: config.log.format.clone(),

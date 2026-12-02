@@ -17,8 +17,8 @@ use super::{
     },
     sensor_schema::SensorSchemaRepository,
     sensor_workload::{
-        AcquireSensorWorkloadInput, AcquireSensorWorkloadOutcome, SensorWorkloadLeaseInput,
-        SensorWorkloadRepository,
+        AcquireSensorWorkloadInput, AcquireSensorWorkloadOutcome, SensorLaunchRevision,
+        SensorWorkloadLeaseInput, SensorWorkloadRepository,
     },
     FindById,
 };
@@ -94,7 +94,7 @@ impl ManagerSensorRepository {
                     .await?;
                 }
             }
-            let desired = SensorWorkloadRepository::refresh_default_with_conn(tx, sensor).await?;
+            SensorWorkloadRepository::refresh_default_with_conn(tx, sensor).await?;
             let acquired = SensorWorkloadRepository::acquire_or_renew_with_conn(
                 tx,
                 AcquireSensorWorkloadInput {
@@ -115,9 +115,9 @@ impl ManagerSensorRepository {
             sqlx::query(
                 "INSERT INTO manager_sensor_generation
                    (workload,generation,request,manager_session,instance,worker,definition_updated,release)
-                 SELECT $1,$2,$3,$4,$5,$6,updated,$7 FROM sensor WHERE id=$8",
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
             ).bind(workload.id).bind(owned.generation).bind(request).bind(manager.id)
-                .bind(manager.instance).bind(worker).bind(desired.pack_release).bind(sensor)
+                .bind(manager.instance).bind(worker).bind(owned.definition_updated).bind(owned.pack_release)
                 .execute(&mut **tx).await?;
             owned.generation
         };
@@ -152,18 +152,20 @@ impl ManagerSensorRepository {
         {
             return Ok(None);
         }
-        let same_definition: bool = sqlx::query_scalar(
-            "SELECT g.definition_updated IS NOT DISTINCT FROM s.updated
-                AND g.release IS NOT DISTINCT FROM s.managed_release
-             FROM sensor s JOIN manager_sensor_generation g ON g.workload=$1 AND g.generation=$2
-             WHERE s.id=$3",
+        let launched: Option<SensorLaunchRevision> = sqlx::query_as(
+            "SELECT g.definition_updated, g.release, b.revision AS metadata_revision
+             FROM manager_sensor_generation g
+             LEFT JOIN managed_sensor_generation b
+               ON b.workload = g.workload AND b.generation = g.generation
+             WHERE g.workload = $1 AND g.generation = $2 AND g.release IS NOT NULL",
         )
         .bind(fence.workload_id)
         .bind(fence.generation)
-        .bind(workload.sensor)
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await?;
-        if !same_definition {
+        let desired =
+            SensorWorkloadRepository::current_launch_revision(&mut **tx, workload.sensor).await?;
+        if launched.is_none() || launched != desired {
             return Ok(None);
         }
         Ok(SensorWorkloadRepository::renew_with_conn(

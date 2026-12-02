@@ -71,6 +71,7 @@ pub mod runtime_file_body;
 pub mod runtime_lifecycle;
 pub mod runtime_log_completion;
 pub mod runtime_log_mirror;
+pub mod runtime_paths;
 pub mod runtime_read_log;
 pub mod scheduling;
 pub mod schema;

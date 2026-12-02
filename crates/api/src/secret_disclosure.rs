@@ -772,6 +772,15 @@ pub(crate) async fn authorize_sensor_runtime_log_prepared(
     sensor_ref: &str,
     receipt_guard: &crate::receipt_disclosure::SharedHumanReceiptGuard,
 ) -> ApiResult<()> {
+    use attune_common::auth::jwt::TokenType;
+    if !matches!(
+        user.claims.token_type,
+        TokenType::Access | TokenType::Execution | TokenType::Sensor
+    ) {
+        return Err(ApiError::Forbidden(
+            "Credential does not authorize sensor log reads".into(),
+        ));
+    }
     let mut held = receipt_guard.lock().await;
     held.close_sources();
     use attune_common::repositories::sensor_schema::{
@@ -799,6 +808,27 @@ pub(crate) async fn authorize_sensor_runtime_log_prepared(
     if binding.executable.sensor.r#ref != sensor_ref || binding.binding_digest()? != expected_digest
     {
         return Err(ApiError::Forbidden("Sensor log generation mismatch".into()));
+    }
+    if user.claims.token_type == TokenType::Sensor {
+        let denied = || ApiError::Forbidden("Sensor log is outside the credential scope".into());
+        let sensor = &binding.executable.sensor;
+        if user.claims.sensor_ref().ok() != Some(sensor_ref)
+            || user.claims.sensor_pack_ref().ok() != sensor.pack_ref.as_deref()
+        {
+            return Err(denied());
+        }
+        let fence = user.sensor_workload_fence().map_err(|_| denied())?;
+        let current =
+            SensorSchemaRepository::find(held.connection(), fence.workload_id, fence.generation)
+                .await?;
+        if current.as_ref().map(|(current_id, _, _)| *current_id) != Some(id) {
+            return Err(denied());
+        }
+        attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_deadline(
+            held.connection(),
+            fence,
+        )
+        .await?;
     }
     let mut secrets = Vec::new();
     let mut rule_secrets = Vec::new();
@@ -2043,9 +2073,9 @@ impl OriginAuthorization<'_> {
                                 };
                                 for &action in actions {
                                     if !grants.iter().any(|grant| grant.allows(target.resource(), action, &context)
-                                        && (context.visibility != Some(attune_common::models::ArtifactVisibility::Private) || grant.constraints.is_some())) {
+                                        && (context.visibility != Some(attune_common::models::ArtifactVisibility::Private) || grant.has_artifact_scope())) {
                                         let unscoped_private = context.visibility == Some(attune_common::models::ArtifactVisibility::Private)
-                                            && grants.iter().any(|grant| grant.constraints.is_none() && grant.allows(target.resource(), action, &context));
+                                            && grants.iter().any(|grant| !grant.has_artifact_scope() && grant.allows(target.resource(), action, &context));
                                         let stage = match (action, unscoped_private) {
                                             (Action::Read, true) => HumanFileOriginStage::PrivateArtifactReadScope,
                                             (Action::Decrypt, true) => HumanFileOriginStage::PrivateArtifactDecryptScope,

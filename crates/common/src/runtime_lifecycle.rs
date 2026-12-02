@@ -868,11 +868,18 @@ fn resolve_cwd(
 }
 
 pub fn resolve_executable(binary: &str, environment: &ChildProcessEnvironment) -> Result<PathBuf> {
+    resolve_executable_on_path(binary, environment.get("PATH"))
+}
+
+pub(crate) fn resolve_executable_on_path(
+    binary: &str,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
     let path = Path::new(binary);
     let candidates = if path.is_absolute() {
         vec![path.to_owned()]
     } else if path.components().count() == 1 {
-        std::env::split_paths(environment.get("PATH").unwrap_or_default())
+        std::env::split_paths(search_path.unwrap_or_default())
             .filter(|path| path.is_absolute())
             .map(|path| path.join(binary))
             .collect()

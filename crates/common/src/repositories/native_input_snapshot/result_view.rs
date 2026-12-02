@@ -108,6 +108,7 @@ pub struct PreparedNativeResultView {
     pub(crate) value: Value,
     pub(crate) task_name: String,
     pub(crate) fence: ApprovalEffectFence,
+    unavailable_fields: BTreeSet<String>,
     pub(super) source: ResultViewSource,
     pub(super) archived: bool,
 }
@@ -116,7 +117,7 @@ impl PreparedNativeResultView {
         NativeResultSelectionGuard {
             task: self.source.task_name.clone(),
             mappings: self.source.mappings.clone(),
-            unavailable: self.source.unavailable_fields.clone(),
+            unavailable: self.unavailable_fields.clone(),
         }
     }
     pub fn snapshot(&self) -> Id {
@@ -473,6 +474,7 @@ impl NativeInputSnapshotRepository {
             value,
             task_name: source.task_name.clone(),
             fence,
+            unavailable_fields: source.unavailable_fields.clone(),
             source,
             archived: false,
         })
@@ -506,18 +508,37 @@ impl NativeInputSnapshotRepository {
             .intersect(&ApprovalEffectFence::from_input_approval(
                 body.approval_deadline,
             )?);
-        for (parent, site) in &source.parents {
-            let origin = SecretOrigin::Entity {
-                entity_type: site.kind.origin_kind(site.purpose),
-                entity_id: *parent,
-                path: site.path.clone(),
-            };
-            fence = fence.intersect(
-                InheritedInputRepository::receipt_context(conn, site, &origin, key)
-                    .await?
-                    .accepted_fence(),
-            );
+        fence = fence.intersect(&result_parent_fence(conn, &source.parents, key).await?);
+        let mut unavailable_fields = source.unavailable_fields.clone();
+        for field in &source.field_disclosures {
+            if result_field_available(conn, source.execution, field).await? {
+                let field_fence = ApprovalEffectFence::from_input_approval(field.deadline)?
+                    .intersect(&result_parent_fence(conn, &field.parents, key).await?);
+                fence = fence.intersect(&field_fence);
+            } else {
+                unavailable_fields.insert(field.path.clone());
+            }
         }
+        let value = if unavailable_fields == source.unavailable_fields {
+            value
+        } else {
+            // Keep the authenticated storage and its pointer mappings intact.
+            // The new projection can omit aliases of a withheld field.
+            let restored = restore_available_fields(&source, &unavailable_fields, key)?;
+            if unavailable_fields.contains("") {
+                restored
+            } else {
+                let (value, mappings) =
+                    project_with_data_aliases(&restored, !unavailable_fields.contains("/data"))?;
+                if mappings
+                    .iter()
+                    .any(|mapping| !source.mappings.contains(mapping))
+                {
+                    return Err(denied());
+                }
+                value
+            }
+        };
         fence.ensure_fresh_on(conn).await?;
         Ok(PreparedNativeResultView {
             transaction: transaction(conn).await?,
@@ -526,6 +547,7 @@ impl NativeInputSnapshotRepository {
             value,
             task_name: source.task_name.clone(),
             fence,
+            unavailable_fields,
             source,
             archived: true,
         })
@@ -656,10 +678,14 @@ async fn field_sources_available(
     sources: &[SecretOrigin],
     check_grants: bool,
 ) -> Result<bool> {
-    let mut pending = sources.to_vec();
+    let mut pending: Vec<_> = sources
+        .iter()
+        .cloned()
+        .map(|origin| (origin, false))
+        .collect();
     let mut receipts = BTreeSet::new();
     let mut work = 0usize;
-    while let Some(origin) = pending.pop() {
+    while let Some((origin, receipt_leaf)) = pending.pop() {
         work += 1;
         if work > 256 {
             return Err(denied());
@@ -718,13 +744,22 @@ async fn field_sources_available(
                         .await?;
                 let site: InputSite =
                     serde_json::from_value(row.get("site").cloned().ok_or_else(denied)?)?;
-                pending.push(SecretOrigin::Entity {
-                    entity_type: site.kind.origin_kind(site.purpose),
-                    entity_id: *parent,
-                    path: site.path,
-                });
+                pending.push((
+                    SecretOrigin::Entity {
+                        entity_type: site.kind.origin_kind(site.purpose),
+                        entity_id: *parent,
+                        path: site.path,
+                    },
+                    true,
+                ));
             }
-            pending.extend(inventory.origins().iter().cloned());
+            pending.extend(
+                inventory
+                    .origins()
+                    .iter()
+                    .cloned()
+                    .map(|origin| (origin, true)),
+            );
         } else if let SecretOrigin::Entity {
             entity_type,
             entity_id,
@@ -758,20 +793,49 @@ async fn field_sources_available(
                 if !matches!(state, Some(None)) {
                     return Ok(false);
                 }
+                if !receipt_leaf {
+                    let record = RuntimeAuthorityRepository::execution_admission(conn, child)
+                        .await?
+                        .ok_or_else(denied)?;
+                    if !super::super::runtime_read::RuntimeReadRepository::target_available(
+                        conn,
+                        &read.target,
+                        record.authority.owner.sponsor_identity_id,
+                    )
+                    .await?
+                    {
+                        return Ok(false);
+                    }
+                }
                 pending.extend(
                     read.provenance
                         .into_iter()
-                        .flat_map(|provenance| provenance.origins),
+                        .flat_map(|provenance| provenance.origins)
+                        .map(|origin| (origin, receipt_leaf)),
                 );
                 pending.extend(
                     read.parents
                         .into_iter()
-                        .flat_map(|parent| parent.provenance.origins),
+                        .flat_map(|parent| parent.provenance.origins)
+                        .map(|origin| (origin, receipt_leaf)),
                 );
+            } else if matches!(
+                entity_type.as_str(),
+                crate::secret_values::ENTITY_INQUIRY_OPTIONS
+                    | crate::secret_values::ENTITY_INQUIRY_RESPONSE
+            ) {
+                if !receipt_leaf
+                    && !inquiry_source_available(conn, child, *entity_id, entity_type).await?
+                {
+                    return Ok(false);
+                }
             } else if matches!(
                 entity_type.as_str(),
                 "execution_config" | "execution_result" | "workflow_variables"
             ) {
+                if receipt_leaf {
+                    continue;
+                }
                 let owner_exists: bool = if entity_type == "workflow_variables" {
                     sqlx::query_scalar(
                         "SELECT EXISTS(SELECT 1 FROM workflow_execution WHERE execution=$1)",
@@ -812,10 +876,118 @@ async fn field_sources_available(
                     if provenance.origins.is_empty() {
                         return Err(denied());
                     }
-                    pending.extend(provenance.origins);
+                    pending.extend(
+                        provenance
+                            .origins
+                            .into_iter()
+                            .map(|origin| (origin, receipt_leaf)),
+                    );
                 }
+            } else if entity_type
+                == super::super::component_configuration::ENTITY_COMPONENT_CONFIGURATION
+            {
+                use super::super::component_configuration::ComponentConfigurationRepository as Configurations;
+                let Some(revision) = Configurations::find(&mut *conn, *entity_id).await? else {
+                    return Ok(false);
+                };
+                if !Configurations::owner_survives(conn, &revision).await? {
+                    return Ok(false);
+                }
+            } else if matches!(
+                entity_type.as_str(),
+                super::super::event_origin::EVENT_SOURCE_PAYLOAD
+                    | super::super::event_origin::EVENT_SOURCE_CONFIG
+            ) {
+                use super::super::event_origin::EventOriginRepository as Events;
+                let Some((_, evidence)) = Events::evidence_many(&mut *conn, &[*entity_id])
+                    .await?
+                    .pop()
+                else {
+                    return Ok(false);
+                };
+                let Some(event) = super::super::event::EventRepository::find_by_identity(
+                    &mut *conn,
+                    evidence.event,
+                    evidence.created,
+                )
+                .await?
+                else {
+                    return Ok(false);
+                };
+                if !evidence.matches(&event) {
+                    return Ok(false);
+                }
+                pending.extend(
+                    evidence
+                        .parent(entity_type, path)?
+                        .origins
+                        .iter()
+                        .cloned()
+                        .map(|origin| (origin, receipt_leaf)),
+                );
+            } else if matches!(
+                entity_type.as_str(),
+                super::super::sensor_schema::ENTITY_SENSOR_GENERATION_CONFIG
+                    | super::super::sensor_schema::ENTITY_SENSOR_GENERATION_RULE_CONFIG
+                    | super::super::sensor_schema::ENTITY_SENSOR_RULE_DELIVERY_CONFIG
+            ) {
+                let mut frontier =
+                    super::super::sensor_read_origin::SensorOriginFrontier::default();
+                frontier
+                    .prepare_provenance(
+                        conn,
+                        &[crate::secret_provenance::SecretProvenance {
+                            origins: vec![origin.clone()],
+                            templates: vec![],
+                        }],
+                    )
+                    .await?;
+                let generation = if entity_type
+                    == super::super::sensor_schema::ENTITY_SENSOR_RULE_DELIVERY_CONFIG
+                {
+                    frontier.delivery(*entity_id).ok_or_else(denied)?.0
+                } else {
+                    *entity_id
+                };
+                frontier.validated_binding(conn, generation).await?;
+            } else if !receipt_leaf
+                || !matches!(
+                    entity_type.as_str(),
+                    "cache_namespace"
+                        | "queue_item_result"
+                        | "ordinary_success_metadata"
+                        | "wait_completion_metadata"
+                        | "ordinary_iteration_outcome"
+                        | "workflow_failure_metadata"
+                )
+            {
+                return Err(denied());
+            }
+        } else if matches!(origin, SecretOrigin::QueueItem { .. }) {
+            // The typed receipt reader validates accepted input values and
+            // their fences. Ordinary result provenance needs the live target.
+            if receipt_leaf {
+                continue;
+            }
+            let record = RuntimeAuthorityRepository::execution_admission(conn, child)
+                .await?
+                .ok_or_else(denied)?;
+            if RuntimeTargetRepository::resolve_recorded_queue_item(
+                conn,
+                record.authority.owner.sponsor_identity_id,
+                &origin,
+            )
+            .await?
+            .is_none()
+            {
+                return Ok(false);
             }
         } else if let SecretOrigin::Key(key) = origin {
+            // Receipt validation owns the retained proof and its authority
+            // fence. Ordinary Key provenance still requires a live source.
+            if receipt_leaf {
+                continue;
+            }
             let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM key WHERE id=$1)")
                 .bind(key.key_id)
                 .fetch_one(&mut *conn)
@@ -853,6 +1025,84 @@ async fn field_sources_available(
         }
     }
     Ok(true)
+}
+
+async fn result_field_available(
+    conn: &mut PgConnection,
+    execution: Id,
+    field: &ResultFieldDisclosure,
+) -> Result<bool> {
+    Ok(field
+        .deadline
+        .is_none_or(|deadline| deadline > chrono::Utc::now())
+        && field_sources_available(conn, execution, &field.origins, false).await?)
+}
+
+async fn result_parent_fence(
+    conn: &mut PgConnection,
+    parents: &[(Id, InputSite)],
+    key: &str,
+) -> Result<ApprovalEffectFence> {
+    let mut fence = ApprovalEffectFence::from_input_approval(None)?;
+    for (receipt, site) in parents {
+        let origin = SecretOrigin::Entity {
+            entity_type: site.kind.origin_kind(site.purpose),
+            entity_id: *receipt,
+            path: site.path.clone(),
+        };
+        let context = Box::pin(InheritedInputRepository::receipt_context(
+            conn, site, &origin, key,
+        ))
+        .await?;
+        fence = fence.intersect(context.accepted_fence());
+    }
+    Ok(fence)
+}
+
+async fn inquiry_source_available(
+    conn: &mut PgConnection,
+    child: Id,
+    id: Id,
+    kind: &str,
+) -> Result<bool> {
+    use super::super::{
+        execution::ExecutionRepository, inquiry::InquiryRepository,
+        inquiry_schema::InquirySchemaRepository, FindById,
+    };
+
+    let record = RuntimeAuthorityRepository::execution_admission(conn, child)
+        .await?
+        .ok_or_else(denied)?;
+    let principal = record.authority.owner.sponsor_identity_id;
+    let Some(target) =
+        RuntimeTargetRepository::resolve(conn, RuntimeTarget::Inquiry(id), principal).await?
+    else {
+        return Ok(false);
+    };
+    let Some(inquiry) = InquiryRepository::find_by_id(&mut *conn, id).await? else {
+        return Ok(false);
+    };
+    if kind == crate::secret_values::ENTITY_INQUIRY_RESPONSE
+        && (inquiry.status != crate::models::InquiryStatus::Responded || inquiry.response.is_none())
+    {
+        return Ok(false);
+    }
+    let Some(schema) = InquirySchemaRepository::find(&mut *conn, id).await? else {
+        return Ok(false);
+    };
+    let Some(creator) =
+        ExecutionRepository::find_by_id(&mut *conn, inquiry.created_by_execution).await?
+    else {
+        return Ok(false);
+    };
+    let Some(snapshot) = creator.executable_snapshot.as_ref() else {
+        return Ok(false);
+    };
+    Ok(
+        schema.binding.contract.source.component_ref() == creator.action_ref
+            && snapshot.executable.action.r#ref == creator.action_ref
+            && target.pack_id() == Some(snapshot.executable.action.pack),
+    )
 }
 
 pub(super) fn validate_storage(source: &ResultViewSource) -> Result<()> {
@@ -1369,23 +1619,14 @@ pub(super) async fn selection_evidence(
         .iter()
         .filter(|field| covers(&field.path, &actual) || covers(&actual, &field.path))
     {
-        if !field_sources_available(conn, source.execution, &field.origins, false).await? {
+        if !result_field_available(conn, source.execution, field).await? {
             return Err(denied());
         }
         fence = fence.intersect(&ApprovalEffectFence::from_input_approval(field.deadline)?);
-        for (receipt, site) in &field.parents {
-            let origin = SecretOrigin::Entity {
-                entity_type: site.kind.origin_kind(site.purpose),
-                entity_id: *receipt,
-                path: site.path.clone(),
-            };
-            let context = Box::pin(InheritedInputRepository::receipt_context(
-                conn, site, &origin, key,
-            ))
-            .await?;
-            fence = fence.intersect(context.accepted_fence());
-            if !parents.contains(&(*receipt, site.clone())) {
-                parents.push((*receipt, site.clone()));
+        fence = fence.intersect(&result_parent_fence(conn, &field.parents, key).await?);
+        for parent in &field.parents {
+            if !parents.contains(parent) {
+                parents.push(parent.clone());
             }
         }
         for origin in &field.origins {
@@ -1415,16 +1656,7 @@ pub(super) async fn validate_value(
 }
 pub(super) fn original_value(source: &ResultViewSource, key: &str) -> Result<Value> {
     validate_storage(source)?;
-    let raw = crate::secret_values::restore_secret_values(
-        source.raw.clone(),
-        &source
-            .fields
-            .iter()
-            .filter(|field| !source.unavailable_fields.contains(&field.json_path))
-            .map(ArchivedField::stored)
-            .collect::<Vec<_>>(),
-        key,
-    )?;
+    let raw = restore_available_fields(source, &source.unavailable_fields, key)?;
     let mut check = raw.clone();
     for path in &source.unavailable_fields {
         let value = check.pointer_mut(path).ok_or_else(denied)?;
@@ -1472,6 +1704,23 @@ pub(super) fn original_value(source: &ResultViewSource, key: &str) -> Result<Val
         crate::value_schema::CompiledContract::new(&contract).map_err(|_| denied())?;
     }
     Ok(expected)
+}
+
+fn restore_available_fields(
+    source: &ResultViewSource,
+    unavailable: &BTreeSet<String>,
+    key: &str,
+) -> Result<Value> {
+    crate::secret_values::restore_secret_values(
+        source.raw.clone(),
+        &source
+            .fields
+            .iter()
+            .filter(|field| !unavailable.contains(&field.json_path))
+            .map(ArchivedField::stored)
+            .collect::<Vec<_>>(),
+        key,
+    )
 }
 pub(super) async fn require_release(
     conn: &mut PgConnection,
@@ -1541,6 +1790,13 @@ pub(super) async fn compare_current(
 }
 
 fn project(raw: &Value) -> Result<(Value, Vec<NativeResultPointerMapping>)> {
+    project_with_data_aliases(raw, true)
+}
+
+fn project_with_data_aliases(
+    raw: &Value,
+    include_data_aliases: bool,
+) -> Result<(Value, Vec<NativeResultPointerMapping>)> {
     bounded(raw)?;
     let mut mappings = vec![NativeResultPointerMapping {
         view: String::new(),
@@ -1559,7 +1815,7 @@ fn project(raw: &Value) -> Result<(Value, Vec<NativeResultPointerMapping>)> {
             decoded: None,
         });
     }
-    if let Some(Value::Object(data)) = object.get("data") {
+    if let Some(Value::Object(data)) = object.get("data").filter(|_| include_data_aliases) {
         for (name, value) in data {
             if !merged.contains_key(name) {
                 let path = format!("/{}", name.replace('~', "~0").replace('/', "~1"));

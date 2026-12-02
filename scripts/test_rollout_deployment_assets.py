@@ -32,6 +32,7 @@ class Assets(unittest.TestCase):
         self.assertEqual(main['command'],['/usr/local/bin/attune-rollout-admin'])
         self.assertNotIn('projected', [m['name'] for m in main['volumeMounts']])
         self.assertNotIn('custody', [m['name'] for m in init['volumeMounts']])
+        self.assertIn('install -m 600 /projected/ca.pem /private/input/ca.pem', init['command'][2])
         self.assertEqual(main['securityContext']['capabilities']['drop'],['ALL'])
         self.assertEqual(job.render(self.args())['spec']['backoffLimit'],0)
         self.assertNotIn('env',main)
@@ -74,6 +75,20 @@ class Assets(unittest.TestCase):
             with self.assertRaises(ValueError):dba.private_json(p,100)
             link.unlink();p.chmod(0o640)
             with self.assertRaises(ValueError):dba.private_json(p,100)
+    def test_dba_url_requires_one_verified_tcp_connection(self):
+        base = 'postgresql://dba:fixture-password@db.example.test/attune'
+        valid = base + '?sslmode=verify-full&sslrootcert=/private/ca.pem'
+        self.assertEqual(dba.database_url(valid), valid)
+        for query in ('', '?sslmode=disable', '?sslmode=require', '?sslmode=verify-ca',
+                      '?sslmode=verify-full&sslmode=verify-full',
+                      '?sslmode=verify-full&sslrootcert=',
+                      '?sslmode=verify-full&sslrootcert=a&sslrootcert=b',
+                      '?sslmode=verify-full&gssencmode=prefer'):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                dba.database_url(base + query)
+        for host in ('%2Ftmp', '@socket', 'db.example.test,other.example.test'):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                dba.database_url(valid.replace('db.example.test', host))
     def test_redacted_driver_argument_error(self):
         result=subprocess.run([sys.executable,str(ROOT/'scripts/provision-rollout-admin.py'),'--unexpected','dummy-secret-marker'],env={},capture_output=True,timeout=10)
         self.assertEqual(result.returncode,1)

@@ -1820,6 +1820,76 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
     .await
     .unwrap();
     assert!(!public.to_string().contains("private-rule-fixture"));
+    let mut reuse = pool.begin().await.unwrap();
+    let rule = RuleRepository::find_by_id(&mut *reuse, rule_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let listed = SensorSchemaRepository::capture_listed_rule_delivery(
+        &mut reuse,
+        id,
+        &binding,
+        &rule,
+        Some(key),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        listed,
+        json!({"credential":"private-rule-fixture", "interval":5})
+    );
+    let new_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *reuse)
+    .await
+    .unwrap();
+    assert_eq!(new_deliveries, 0);
+    reuse.commit().await.unwrap();
+
+    // Current Key authority and provenance still match, but the caller can no
+    // longer decrypt the bootstrap ciphertext with the current key.
+    let rotated_key = Uuid::new_v4().simple().to_string();
+    let mut rotate = pool.begin().await.unwrap();
+    attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut rotate)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE key SET value = $1, encryption_key_hash = $2 WHERE id = $3")
+        .bind(
+            attune_common::crypto::keystore::encrypt_json(
+                &json!("private-rule-fixture"),
+                &rotated_key,
+                input_key.id,
+            )
+            .unwrap(),
+        )
+        .bind(attune_common::crypto::hash_encryption_key(&rotated_key))
+        .bind(input_key.id)
+        .execute(&mut *rotate)
+        .await
+        .unwrap();
+    let captured = SensorSchemaRepository::capture_listed_rule_delivery(
+        &mut rotate,
+        id,
+        &binding,
+        &rule,
+        Some(&rotated_key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(captured, Some(listed));
+    let new_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *rotate)
+    .await
+    .unwrap();
+    assert_eq!(new_deliveries, 1);
+    rotate.rollback().await.unwrap();
+
     sqlx::query("UPDATE rule SET trigger_params = '{}' WHERE id = $1")
         .bind(rule_id)
         .execute(&*pool)
@@ -1925,10 +1995,16 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
         .await
         .unwrap()
         .unwrap();
-    let delivered =
-        SensorSchemaRepository::capture_rule_delivery(&mut tx, id, &binding, &changed, Some(key))
-            .await
-            .unwrap();
+    let delivered = SensorSchemaRepository::capture_listed_rule_delivery(
+        &mut tx,
+        id,
+        &binding,
+        &changed,
+        Some(key),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         delivered,
         json!({"credential":"updated-rule-fixture", "interval":5})
@@ -1937,6 +2013,58 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    let mut at_limit = pool.begin().await.unwrap();
+    attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut at_limit)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sensor_rule_config_delivery
+            (generation_binding, rule, rule_ref, pack_ref, trigger_ref, fingerprint, config)
+         SELECT $1, $2, $3, $4, $5, lpad(to_hex(n), 64, '0'), '{}'::jsonb
+         FROM generate_series(1, 1022) AS n",
+    )
+    .bind(id)
+    .bind(rule_id)
+    .bind(&changed.r#ref)
+    .bind(&changed.pack_ref)
+    .bind(&changed.trigger_ref)
+    .execute(&mut *at_limit)
+    .await
+    .unwrap();
+    for (interval, can_deliver) in [(6, true), (7, false), (6, true)] {
+        sqlx::query("UPDATE rule SET trigger_params = $1 WHERE id = $2")
+            .bind(json!({"credential":"{{ keystore['system.sensor_input'] }}","interval":interval}))
+            .bind(rule_id)
+            .execute(&mut *at_limit)
+            .await
+            .unwrap();
+        let rule = RuleRepository::find_by_id(&mut *at_limit, rule_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let result = SensorSchemaRepository::capture_listed_rule_delivery(
+            &mut at_limit,
+            id,
+            &binding,
+            &rule,
+            Some(key),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            can_deliver.then(|| json!({"credential":"updated-rule-fixture","interval":interval})),
+        );
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sensor_rule_config_delivery WHERE generation_binding = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *at_limit)
+    .await
+    .unwrap();
+    assert_eq!(count, 1024);
+    at_limit.rollback().await.unwrap();
     let stored: Vec<(i64, serde_json::Value)> = sqlx::query_as(
         "SELECT id, config FROM sensor_rule_config_delivery WHERE generation_binding = $1",
     )

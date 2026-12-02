@@ -20,10 +20,12 @@ use sqlx::PgConnection;
 use validator::Validate;
 
 use attune_common::{
-    action_visibility::{ensure_action_reference_allowed, queue_reference_allowed},
+    action_visibility::{
+        ensure_action_reference_allowed, queue_reference_allowed, reference_allowed,
+    },
     models::{
-        key::Key, Pack, WorkQueue, WorkQueueBatchMode, WorkQueueConfig, WorkQueueItem,
-        WorkQueueTunableValue,
+        key::Key, ActionReferenceVisibility, Pack, WorkQueue, WorkQueueBatchMode, WorkQueueConfig,
+        WorkQueueItem, WorkQueueTunableValue,
     },
     rbac::{Action as RbacAction, AuthorizationContext, ExecutionScopeConstraint, Grant, Resource},
     repositories::{
@@ -36,6 +38,7 @@ use attune_common::{
             CreateWorkQueueInput, CreateWorkQueueItemInput, UpdateWorkQueueInput,
             UpdateWorkQueueItemInput, WorkQueueItemJsonPathSelector, WorkQueueItemRepository,
             WorkQueueItemSearchFilters, WorkQueueRepository, WorkQueueSearchFilters,
+            WorkQueueVisibility,
         },
         Delete, FindById, FindByRef, Patch,
     },
@@ -44,7 +47,10 @@ use attune_common::{
 
 use crate::{
     auth::{jwt::TokenType, middleware::AuthenticatedUser, middleware::RequireAuth},
-    authz::{execution_standard_pack_refs, AuthorizationCheck, AuthorizationService},
+    authz::{
+        execution_standard_pack_refs, AuthorizationCheck, AuthorizationService,
+        AuthorizationSnapshot,
+    },
     dto::{
         common::{PaginatedResponse, PaginationParams},
         runtime::NullableStringPatch,
@@ -273,12 +279,15 @@ pub async fn create_queue(
     request.validate()?;
 
     let (pack_id, pack_ref) = resolve_pack(&state, request.pack_ref.as_deref()).await?;
-    let mut tx = state.db.begin().await?;
     let recorded = recorded::active(&user)?;
+    if !recorded {
+        authorize_queue_create(&state, &user, &request.r#ref, pack_ref.as_deref()).await?;
+    }
+    let mut tx = state.db.begin().await?;
+    attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
+    let action = lock_dispatch_action(&mut tx, None, &request.dispatch_action_ref).await?;
     if recorded {
         recorded::creation(&mut tx, &user, pack_id, &request.r#ref).await?;
-    } else {
-        authorize_queue_create(&state, &user, &request.r#ref, pack_ref.as_deref()).await?;
     }
     attune_common::queue_definition::validate_work_queue_config_for_batch_mode(
         request.batch_mode,
@@ -289,7 +298,7 @@ pub async fn create_queue(
         &request.reference_allowed_pack_refs,
     )?;
 
-    if WorkQueueRepository::find_by_ref(&state.db, &request.r#ref)
+    if WorkQueueRepository::find_by_ref(&mut *tx, &request.r#ref)
         .await?
         .is_some()
     {
@@ -299,7 +308,12 @@ pub async fn create_queue(
         )));
     }
 
-    let action = resolve_dispatch_action(&state, &request.dispatch_action_ref).await?;
+    let action = action.ok_or_else(|| {
+        ApiError::NotFound(format!(
+            "Action '{}' not found",
+            request.dispatch_action_ref
+        ))
+    })?;
     if recorded {
         recorded::dispatch_target(&mut tx, &user, action.id).await?;
     }
@@ -317,7 +331,7 @@ pub async fn create_queue(
     if !effective_permission_set_refs.is_empty()
         && !state
             .authorization_service()
-            .can_delegate_permission_sets(&user, &effective_permission_set_refs)
+            .can_delegate_permission_sets_on(&mut tx, &user, &effective_permission_set_refs)
             .await?
     {
         return Err(ApiError::Forbidden(
@@ -411,6 +425,21 @@ pub async fn update_queue(
         &mut transaction,
     )
     .await?;
+    // Enter graph admission before locking the dispatch action's pack, and
+    // take that lock before recorded authorization can lock a queue row.
+    let reference_changed = request.dispatch_action_ref.is_some() || request.pack_ref.is_some();
+    let dispatch_target = if reference_changed || request.permission_set_refs == Some(None) {
+        let (id, reference) = match request.dispatch_action_ref.as_deref() {
+            Some(reference) => (None, reference),
+            None => (queue.dispatch_action, queue.dispatch_action_ref.as_str()),
+        };
+        Some((
+            reference,
+            lock_dispatch_action(&mut transaction, id, reference).await?,
+        ))
+    } else {
+        None
+    };
     let effect_fence = recorded::fence(
         &mut transaction,
         &user,
@@ -453,10 +482,11 @@ pub async fn update_queue(
         || request.trace_tag_template.is_some()
         || request.permission_set_refs.is_some()
         || request.config.is_some();
-    if recorded::active(&user)? && metadata_changed && !queue.is_adhoc {
+    // Managed readmission can issue durable external approvals from the editor's
+    // live IAM. An execution token cannot spend its requester's personal grants.
+    if metadata_changed && !queue.is_adhoc && user.claims.token_type != TokenType::Access {
         return Err(ApiError::Forbidden(
-            "Recorded queue behavior edits require a typed control-plane readmission authorizer"
-                .into(),
+            "Managed queue behavior edits require an access token".into(),
         ));
     }
 
@@ -491,57 +521,39 @@ pub async fn update_queue(
         }
     }
 
-    let (dispatch_action_patch, dispatch_action_ref, loaded_dispatch_action) =
-        if let Some(dispatch_action_ref) = request.dispatch_action_ref {
-            let action = resolve_dispatch_action(&state, &dispatch_action_ref).await?;
+    let mut dispatch_action_patch = None;
+    let mut dispatch_action_ref = None;
+    let mut inherited_permission_refs = None;
+    if let Some((reference, action)) = dispatch_target {
+        let action = action
+            .ok_or_else(|| ApiError::NotFound(format!("Action '{}' not found", reference)))?;
+        if request.dispatch_action_ref.is_some() {
             if recorded::active(&user)? {
                 recorded::dispatch_target(&mut transaction, &user, action.id).await?;
             }
-            let r = action.r#ref.clone();
-            (Some(Patch::Set(action.id)), Some(r), Some(action))
-        } else {
-            (None, None, None)
-        };
-
-    if dispatch_action_ref.is_some() || request.pack_ref.is_some() {
-        let effective_action = match &loaded_dispatch_action {
-            Some(action) => action.clone(),
-            None => resolve_effective_dispatch_action(&state, &queue, None).await?,
-        };
-        ensure_action_reference_allowed(
-            &effective_action,
-            resolved_pack_ref.as_deref(),
-            "work queue",
-            &queue.r#ref,
-        )?;
+            dispatch_action_patch = Some(Patch::Set(action.id));
+            dispatch_action_ref = Some(action.r#ref.clone());
+        }
+        if reference_changed {
+            ensure_action_reference_allowed(
+                &action,
+                resolved_pack_ref.as_deref(),
+                "work queue",
+                &queue.r#ref,
+            )?;
+        }
+        inherited_permission_refs = Some(action.default_execution_permission_set_refs);
     }
 
     let permission_refs_to_validate = match &request.permission_set_refs {
         Some(Some(refs)) => Some(refs.clone()),
-        Some(None) | None
-            if request.permission_set_refs.is_some() || dispatch_action_ref.is_some() =>
-        {
-            // Need the effective action's defaults — reuse already-loaded action or fetch
-            let effective_action = match &loaded_dispatch_action {
-                Some(action) => action.clone(),
-                None => resolve_effective_dispatch_action(&state, &queue, None).await?,
-            };
-            if request.permission_set_refs == Some(None) {
-                // Explicit null = inherit from action
-                Some(effective_action.default_execution_permission_set_refs)
-            } else {
-                // Dispatch action is changing — re-validate the effective permissions (either
-                // the queue's explicit override or the new action's defaults) to prevent a user
-                // from redirecting privileged permissions to an action they control.
-                Some(
-                    queue
-                        .permission_set_refs
-                        .clone()
-                        .unwrap_or(effective_action.default_execution_permission_set_refs),
-                )
-            }
-        }
-        _ => None,
+        Some(None) => inherited_permission_refs,
+        // Revalidate the effective permissions before rebinding dispatch.
+        None if dispatch_action_ref.is_some() => queue
+            .permission_set_refs
+            .clone()
+            .or(inherited_permission_refs),
+        None => None,
     };
     if let Some(permission_refs_to_validate) = permission_refs_to_validate {
         if recorded::active(&user)? && !permission_refs_to_validate.is_empty() {
@@ -553,7 +565,11 @@ pub async fn update_queue(
             && !permission_refs_to_validate.is_empty()
             && !state
                 .authorization_service()
-                .can_delegate_permission_sets(&user, &permission_refs_to_validate)
+                .can_delegate_permission_sets_on(
+                    &mut transaction,
+                    &user,
+                    &permission_refs_to_validate,
+                )
                 .await?
         {
             return Err(ApiError::Forbidden(
@@ -2183,31 +2199,24 @@ async fn resolve_pack(
     Ok((Some(pack.id), Some(pack.r#ref)))
 }
 
-async fn resolve_dispatch_action(
-    state: &Arc<AppState>,
+async fn lock_dispatch_action(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    action_id: Option<i64>,
     action_ref: &str,
-) -> ApiResult<attune_common::models::action::Action> {
-    ActionRepository::find_by_ref(&state.db, action_ref)
+) -> ApiResult<Option<attune_common::models::action::Action>> {
+    // A stored dispatch ID is an explicit binding. Replacing it requires
+    // the caller to request a dispatch rebind and pass its authorization.
+    let action = match action_id {
+        Some(id) => ActionRepository::find_by_id(&mut **transaction, id).await?,
+        None => ActionRepository::find_by_ref(&mut **transaction, action_ref).await?,
+    };
+    let Some(action) = action else {
+        return Ok(None);
+    };
+    PackRepository::acquire_mutation_lock(transaction, &action.pack_ref).await?;
+    Ok(ActionRepository::find_by_id(&mut **transaction, action.id)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Action '{}' not found", action_ref)))
-}
-
-async fn resolve_effective_dispatch_action(
-    state: &Arc<AppState>,
-    queue: &attune_common::models::WorkQueue,
-    updated_action_ref: Option<&str>,
-) -> ApiResult<attune_common::models::action::Action> {
-    if let Some(updated_action_ref) = updated_action_ref {
-        return resolve_dispatch_action(state, updated_action_ref).await;
-    }
-
-    if let Some(action_id) = queue.dispatch_action {
-        if let Some(action) = ActionRepository::find_by_id(&state.db, action_id).await? {
-            return Ok(action);
-        }
-    }
-
-    resolve_dispatch_action(state, &queue.dispatch_action_ref).await
+        .filter(|current| current.pack == action.pack && current.pack_ref == action.pack_ref))
 }
 
 async fn resolve_queue_dispatch_tuning(
@@ -2480,21 +2489,12 @@ async fn authorize_queue_action(
     if recorded::active(user)? {
         return Ok(());
     }
-    if !matches!(
-        user.claims.token_type,
-        TokenType::Access | TokenType::Execution
-    ) {
-        return Ok(());
-    }
 
-    let identity_id = user
-        .identity_id()
-        .map_err(|_| ApiError::Unauthorized("Invalid user identity".to_string()))?;
     authorize_queue_context_action(
         state,
         user,
         action,
-        queue_authorization_context(identity_id, queue),
+        queue_authorization_context_for_token(user, queue)?,
     )
     .await
 }
@@ -2510,6 +2510,15 @@ async fn preflight_item(
     if recorded::active(user)? {
         return Ok(());
     }
+    authorize_legacy_queue_item(state, user, action, queue).await
+}
+
+async fn authorize_legacy_queue_item(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    action: RbacAction,
+    queue: &WorkQueue,
+) -> ApiResult<()> {
     authorize_queue_item_action(state, user, action, queue).await?;
     ensure_queue_item_visibility(state, user, action, queue).await
 }
@@ -2526,31 +2535,73 @@ pub(crate) async fn authorize_queue_item_action(
         ));
     }
     let authz = state.authorization_service();
-    if !matches!(
-        user.claims.token_type,
-        TokenType::Access | TokenType::Execution
-    ) {
-        return Ok(());
-    }
-    let context = item_queue_authorization_context(state, user, queue).await?;
-
     let grants = authz.effective_grants(user).await?;
-    if AuthorizationService::is_allowed(&grants, Resource::QueueItems, action, &context)
-        || AuthorizationService::is_allowed(&grants, Resource::Queues, action, &context)
-    {
+    let mut context = item_queue_authorization_context(state, user, queue).await?;
+    if queue_item_operation_allowed(&grants, action, &context) {
         return Ok(());
     }
 
-    authz
-        .authorize(
-            user,
-            AuthorizationCheck {
-                resource: Resource::QueueItems,
+    let snapshot = authz.load_snapshot(user).await?;
+    if let Some(snapshot) = &snapshot {
+        context
+            .identity_attributes
+            .clone_from(&snapshot.identity_attributes);
+        if queue_item_operation_allowed(&grants, action, &context) {
+            return Ok(());
+        }
+    }
+    authz.authorize_with_snapshot(
+        user,
+        snapshot.as_ref(),
+        AuthorizationCheck {
+            resource: Resource::QueueItems,
+            action,
+            context,
+        },
+    )
+}
+
+fn queue_item_operation_allowed(
+    grants: &[Grant],
+    action: RbacAction,
+    context: &AuthorizationContext,
+) -> bool {
+    AuthorizationService::is_allowed(grants, Resource::QueueItems, action, context)
+        || AuthorizationService::is_allowed(grants, Resource::Queues, action, context)
+}
+
+/// Match the item endpoint's grant and visibility checks against request-local
+/// authority. A filtered trace row does not emit a denial audit event.
+pub(crate) fn queue_item_readable_from_snapshot(
+    queue: &WorkQueueVisibility,
+    grants: &[Grant],
+    snapshot: &AuthorizationSnapshot,
+    caller_packs: &[String],
+) -> bool {
+    let mut context = AuthorizationContext::new(snapshot.identity_id);
+    context
+        .identity_attributes
+        .clone_from(&snapshot.identity_attributes);
+    context.target_id = Some(queue.id);
+    context.target_ref = Some(queue.reference.clone());
+    context.pack_ref = queue.pack_ref.clone();
+    context.managing_pack_id = queue.managing_pack_id;
+    let action = RbacAction::Read;
+    let visible = queue_item_reference_visible(
+        queue.pack_ref.as_deref(),
+        queue.reference_visibility,
+        &queue.reference_allowed_pack_refs,
+        caller_packs,
+    ) || constrained_queue_item_grant_allowed(grants, action, &context)
+        || has_queue_management_grant(&snapshot.grants, &context);
+    visible
+        && (queue_item_operation_allowed(grants, action, &context)
+            || AuthorizationService::is_allowed(
+                &snapshot.grants,
+                Resource::QueueItems,
                 action,
-                context,
-            },
-        )
-        .await
+                &context,
+            ))
 }
 
 async fn filter_visible_queues_for_discovery(
@@ -2581,20 +2632,42 @@ async fn queue_visible_for_discovery(
     has_queue_management_access(state, user, queue).await
 }
 
-/// Determine whether the caller may see items belonging to the given queue,
-/// applying the same per-queue visibility rules used by queue-item endpoints.
-pub(crate) async fn queue_item_visible(
+/// Apply reference visibility after checking authorization for the operation.
+async fn queue_item_visible(
     state: &Arc<AppState>,
     user: &AuthenticatedUser,
     action: RbacAction,
     queue: &attune_common::models::WorkQueue,
 ) -> Result<bool, ApiError> {
-    Ok(queue_reference_allowed(queue, None)
-        || execution_caller_pack_refs(user)
-            .iter()
-            .any(|pack_ref| queue_reference_allowed(queue, Some(pack_ref)))
-        || constrained_queue_item_grant_allowed(state, user, action, queue).await?
-        || has_queue_management_access(state, user, queue).await?)
+    if queue_item_reference_visible(
+        queue.pack_ref.as_deref(),
+        queue.reference_visibility,
+        &queue.reference_allowed_pack_refs,
+        &execution_caller_pack_refs(user),
+    ) {
+        return Ok(true);
+    }
+    let Some(snapshot) = state.authorization_service().load_snapshot(user).await? else {
+        return Ok(false);
+    };
+    let mut context = item_queue_authorization_context(state, user, queue).await?;
+    context.identity_attributes = snapshot.identity_attributes;
+    Ok(
+        constrained_queue_item_grant_allowed(&snapshot.grants, action, &context)
+            || has_queue_management_grant(&snapshot.grants, &context),
+    )
+}
+
+fn queue_item_reference_visible(
+    owner_pack: Option<&str>,
+    visibility: ActionReferenceVisibility,
+    allowed_packs: &[String],
+    caller_packs: &[String],
+) -> bool {
+    reference_allowed(owner_pack, visibility, allowed_packs, None)
+        || caller_packs.iter().any(|pack_ref| {
+            reference_allowed(owner_pack, visibility, allowed_packs, Some(pack_ref))
+        })
 }
 
 pub(crate) async fn ensure_queue_item_visibility(
@@ -2618,25 +2691,21 @@ pub(crate) async fn ensure_queue_item_visibility(
     )))
 }
 
-async fn constrained_queue_item_grant_allowed(
-    state: &Arc<AppState>,
-    user: &AuthenticatedUser,
+fn constrained_queue_item_grant_allowed(
+    grants: &[Grant],
     action: RbacAction,
-    queue: &attune_common::models::WorkQueue,
-) -> Result<bool, ApiError> {
-    let authz = state.authorization_service();
-    let grants = authz.effective_grants(user).await?;
-    let ctx = item_queue_authorization_context(state, user, queue).await?;
-
-    Ok(grants.iter().any(|grant| {
+    ctx: &AuthorizationContext,
+) -> bool {
+    grants.iter().any(|grant| {
         grant.resource == Resource::QueueItems
             && grant.actions.contains(&action)
-            && grant
-                .constraints
-                .as_ref()
-                .is_some_and(|constraints| queue_constraints_match(constraints, queue))
-            && grant.allows(Resource::QueueItems, action, &ctx)
-    }))
+            && grant.constraints.as_ref().is_some_and(|constraints| {
+                constraints.ids.is_some()
+                    || constraints.refs.is_some()
+                    || constraints.pack_refs.is_some()
+            })
+            && grant.allows(Resource::QueueItems, action, ctx)
+    })
 }
 
 async fn has_queue_management_access(
@@ -2648,29 +2717,13 @@ async fn has_queue_management_access(
     let grants = authz.resolved_grants(user).await?;
     let ctx = item_queue_authorization_context(state, user, queue).await?;
 
-    Ok([RbacAction::Update, RbacAction::Delete]
-        .into_iter()
-        .any(|action| AuthorizationService::is_allowed(&grants, Resource::Queues, action, &ctx)))
+    Ok(has_queue_management_grant(&grants, &ctx))
 }
 
-fn queue_constraints_match(
-    constraints: &attune_common::rbac::GrantConstraints,
-    queue: &attune_common::models::WorkQueue,
-) -> bool {
-    constraints
-        .ids
-        .as_ref()
-        .is_some_and(|ids| ids.contains(&queue.id))
-        || constraints
-            .refs
-            .as_ref()
-            .is_some_and(|refs| refs.contains(&queue.r#ref))
-        || constraints.pack_refs.as_ref().is_some_and(|pack_refs| {
-            queue
-                .pack_ref
-                .as_ref()
-                .is_some_and(|pack_ref| pack_refs.contains(pack_ref))
-        })
+fn has_queue_management_grant(grants: &[Grant], ctx: &AuthorizationContext) -> bool {
+    [RbacAction::Update, RbacAction::Delete]
+        .into_iter()
+        .any(|action| AuthorizationService::is_allowed(grants, Resource::Queues, action, ctx))
 }
 
 async fn authorize_queue_create(
@@ -2799,7 +2852,7 @@ async fn item_queue_authorization_context(
     Ok(context)
 }
 
-fn execution_caller_pack_refs(user: &AuthenticatedUser) -> Vec<String> {
+pub(crate) fn execution_caller_pack_refs(user: &AuthenticatedUser) -> Vec<String> {
     if user.claims.token_type != TokenType::Execution {
         return Vec::new();
     }

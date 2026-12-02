@@ -10,8 +10,9 @@ fn server(api: &MockServer) -> McpServer {
     let mut server = McpServer::new(
         ApiClient::from_config(&config, &None).unwrap(),
         config.current_profile.clone(),
+        Transport::Stdio,
         None,
-        PacksCheckAccess::Disabled,
+        PacksCheckAccess::Unrestricted,
     );
     server.tool_policy = ToolPolicy::FullAccess;
     server
@@ -39,8 +40,10 @@ async fn export_returns_only_file_metadata_in_all_mcp_representations() {
         .await;
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("execution.json");
+    let mut server = server(&api);
+    server.tool_policy = ToolPolicy::Allowlist(vec!["executions_export".into()]);
     let response = call(
-        &mut server(&api),
+        &mut server,
         "executions_export",
         json!({"id":42,"output_file":target}),
     )

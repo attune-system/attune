@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 
 def private_json(path, limit):
@@ -32,6 +33,24 @@ class RedactedParser(argparse.ArgumentParser):
         raise ValueError("invalid arguments")
 
 
+def database_url(value):
+    url = urlsplit(value)
+    if (url.scheme not in ('postgres', 'postgresql') or url.netloc.count('@') != 1
+            or not url.username or not url.password or not url.hostname
+            or not url.path.strip('/') or url.fragment):
+        raise ValueError('explicit connection required')
+    host = unquote(url.hostname)
+    if host.startswith(('/', '@')) or ',' in host:
+        raise ValueError('one TCP host required')
+    pairs = parse_qsl(url.query, keep_blank_values=True, strict_parsing=True)
+    options = dict(pairs)
+    if (len(options) != len(pairs) or options.get('sslmode') != 'verify-full'
+            or any(key not in ('sslmode', 'sslrootcert') or not val
+                   for key, val in pairs)):
+        raise ValueError('verified TLS required')
+    return value
+
+
 def main():
     if sys.platform != 'linux' or ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
         raise ValueError('parent protection')
@@ -46,14 +65,10 @@ def main():
     inventory = private_json(args.inventory, 65536)
     if set(credential) != {'database_url'}:
         raise ValueError('credential shape')
-    from urllib.parse import urlsplit, parse_qs
-    url = urlsplit(credential['database_url'])
-    if (url.scheme not in ('postgres','postgresql') or not url.username or not url.password
-            or not url.hostname or not url.path.strip('/') or url.fragment
-            or set(parse_qs(url.query)) - {'sslmode'}):
-        raise ValueError('explicit connection required')
+    url = database_url(credential['database_url'])
     import psycopg
-    with psycopg.connect(credential['database_url'], connect_timeout=10,
+    # libpq can prefer GSS encryption over TLS unless explicitly disabled.
+    with psycopg.connect(url, connect_timeout=10, gssencmode='disable',
                           application_name='attune-offline-dba', options='-c search_path=pg_catalog,pg_temp -c statement_timeout=15000 -c lock_timeout=10000 -c idle_in_transaction_session_timeout=20000') as conn:
         with conn.cursor() as cur:
             cur.execute('SELECT current_user=session_user AND rolsuper FROM pg_catalog.pg_roles WHERE rolname=session_user')

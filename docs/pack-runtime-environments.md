@@ -48,7 +48,7 @@ Stores instructions for creating pack-specific environments:
 
 ```json
 {
-  "base_path_template": "/opt/attune/packenvs/{pack_ref}/{runtime_name_lower}",
+  "base_path_template": "{pack_ref}/{runtime_name_lower}",
   "installers": [
     {
       "name": "create_venv",
@@ -130,6 +130,10 @@ Installer commands support template variable substitution:
 ## Runtime-Specific Configuration
 
 ### Python
+
+Legacy installer destinations resolve below `runtime_envs_dir` within the
+owning pack's directory. Environment creation and removal reject symlinked
+destinations. Dependency manifests use regular, pack-relative files.
 
 **Installer Actions:**
 1. Create virtual environment: `python3 -m venv {env_path}`
@@ -260,12 +264,11 @@ For each runtime dependency:
    - Query `pack_environment` table
    - If `status = 'ready'`, skip creation
 
-2. **Create environment record**
-   - Insert into `pack_environment` with `status = 'pending'`
-   - Calculate `env_path` using template
+2. **Claim the environment record**
+   - Calculate `env_path` using the current root
+   - Claim the row for installation and set `status = 'installing'` atomically
 
 3. **Execute installer actions**
-   - Update `status = 'installing'`
    - Run each installer in `order` sequence
    - Capture logs in `install_log`
    - On success: `status = 'ready'`, `installed_at = NOW()`
@@ -276,6 +279,17 @@ For each runtime dependency:
    - Store metadata (installed packages, versions)
 
 ### 4. Pack Ready
+
+When changing `runtime_envs_dir`, stop managers using the old root before
+starting managers with the new path. Idle legacy environment records from
+the old root are rebuilt under the new root on demand. The manager leaves
+the old directory alone. An active install must finish before its record
+can be repointed.
+
+A cancelled worker setup can leave a private `.runtime.<uuid>.tmp` directory.
+These names are never selected for execution or reused for another setup.
+Reclaim abandoned directories after stopping the owning worker and confirming
+its setup processes have exited.
 
 Once all environments are `ready`, pack is available for use.
 

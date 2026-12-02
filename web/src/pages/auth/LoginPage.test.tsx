@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import { InstallationSettingsProvider } from "@/contexts/InstallationSettingsContext";
@@ -86,7 +86,9 @@ it("shows the configured plain-text disclosure and branding before sign-in", asy
       "src",
       "/branding/logo.svg",
     );
-    expect(favicon).toHaveAttribute("href", "/branding/favicon.png");
+    await waitFor(() =>
+      expect(favicon).toHaveAttribute("href", "/branding/favicon.png"),
+    );
     expect(favicon).not.toHaveAttribute("type");
   } finally {
     unmount();

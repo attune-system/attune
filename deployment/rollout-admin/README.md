@@ -6,9 +6,9 @@ owned host PostgreSQL evidence only; migration 9 remains outside the ledger and
 the target Compose profile is not accepted. The original rollout provisioning
 transaction below retains its existing conflict checks and defaults.
 
-The original rollout assets do not make current production role grants compliant. They
-never create/adopt roles, transfer ownership, change startup/defaults, migrate,
-activate a queue gate, or deploy anything. All seven gates remain false.
+The receipt and provisioning assets configure the offline operator. Recorded
+rule and queue admission also requires the observation transport and the service
+identities below.
 
 ## DBA ownership and configure/rotation
 
@@ -34,8 +34,12 @@ inventory. Do not infer them from Compose or a test fixture.
 DBA driver `scripts/provision-rollout-admin.py`. Driver dependency: psycopg 3 and
 Linux. Install that dependency into a DBA-managed environment; the API image and
 service do not run it. Use a minimal environment and an explicit regular,
-single-link, owner-0600 credential file containing only `database_url` (explicit
-user/password/host/database; optional sslmode). No credential in argv/env. The
+single-link, owner-0600 credential file containing only `database_url`. Include an
+explicit TCP host/user/password/database and exactly one `sslmode=verify-full`.
+Make the CA PEM available through libpq's trust configuration, or add one
+`sslrootcert` URL parameter with its absolute path. The server certificate
+must match the URL host. The driver requires certificate-verified TLS even
+where GSS encryption is available. No credential in argv/env. The
 DBA session must be a direct superuser session, never SET ROLE. Inputs have
 bounded no-follow FD checks; errors are fixed redacted codes. No helper processes
 or role creation occur. A lost commit acknowledgement is an unknown outcome;
@@ -86,7 +90,9 @@ Standalone `compose.yaml` has only profile `offline-rollout`, no dependencies,
 no service environment, no automatic migration, healthcheck disabled and no
 restart/retry. Supply an immutable API image digest; do not use the default
 shared-owner Compose database credentials. Run on an existing SQLx-ledger
-installation reachable through its explicit network URL. The bind sources must
+installation reachable through its explicit network URL with verified TLS.
+With a private CA, place its PEM in the read-only input bind and reference
+`/private/ca.pem` in the credential URL. The bind sources must
 already exist: input directory UID1000 mode0700 containing regular UID1000 0600
 `database.json` and `manifest.json`; separate receipt custody UID1000 mode0700.
 Bind source auto-creation is disabled. No operator credential is mounted in an
@@ -111,8 +117,10 @@ restartPolicyNever and 120s deadline; automatic retry is unsafe for lost ACKs.
 No service account token or service-link environment is mounted. UID1000,
 dropALL, no privilege escalation, read-only root and RuntimeDefault apply.
 
-The Secret holds `database.json` and `manifest.json`. A bounded nonroot init
-container using the same immutable API image copies the projected files with
+The Secret holds `database.json` and `manifest.json`. For a private CA, add
+`ca.pem` to that Secret and set `sslrootcert=/private/ca.pem` in the credential
+URL. A bounded nonroot init container using the same immutable API image copies
+the projected files with
 `install -m 600` into private memory-backed emptyDir/input mode0700. Only init
 mounts projection; main mounts the regular private copies read-only, never the
 projected symlinks. Init cannot access receipts. The main directly starts only
@@ -136,7 +144,7 @@ Rendering is not applying. Exact boot IDs/release digest must come from deployme
 no asset discovers replicas or self-elects boots. SQLx ledger remains mandatory;
 Docker/manual ledger conversion is not attempted.
 
-## Owned recorded-queue validation
+## Recorded consumer startup
 
 The receipt-only provisioning above does not grant consumer publication or
 enable managed-queue admission. The owned acceptance runner separately installs
@@ -147,14 +155,30 @@ operator-assigned identity from `ATTUNE_RECORDED_CONSUMER_IDENTITY_FILE` and
 publish only their local observation. An observation cannot add a member or
 replace a process boot in an existing generation.
 
-The host lane uses an isolated SQLx ledger and test-specific DML grants. Default
-Compose and Helm startup have no consumer identity files, reporter bindings or
-active expected membership. A target deployment needs its own least-privilege
-grant inventory, one distinct login and exact identity file per expected member,
-and an explicit installation and receipt activation sequence. An exact-boot
-process replacement requires a new staged generation. The queue admission gate
-still requires every expected current observation. See the
-[managed-queue acceptance procedure](../../docs/testing/running-tests.md#managed-queue-acceptance-on-owned-services).
+For an explicit deployment, use this sequence.
+
+1. Verify the installation's SQLx ledger, trusted schema ownership and
+   service-specific runtime grants. Install
+   [the observation SQL](consumer-observations.candidate.sql) in a transaction
+   as the NOLOGIN installation owner, with the installation schema first on
+   the search path.
+2. Stage a receipt for the exact expected API, executor, notifier and action
+   worker boots. Assign each member a distinct unprivileged PostgreSQL login.
+   From the direct DBA session, use
+   `bind_recorded_consumer(generation, instance, boot, login)` for each member.
+   Grant schema usage and `EXECUTE` on
+   `report_recorded_consumer(jsonb, uuid, uuid, uuid, integer, bigint, boolean)`
+   to those logins. Grant `EXECUTE` on
+   `current_recorded_consumer_evidence(uuid)` to API and executor logins.
+3. Configure each service to use its dedicated login and supply its owner-0600
+   identity file with the staged `snapshot`, `instance` and `boot`. Activate the
+   receipt and start the services. Admission requires fresh observations for
+   every expected member. Stage a new generation when a process boot changes.
+
+Default Compose and Helm startup omit these provisioning steps. The host
+acceptance lane uses a separate SQLx ledger and test-specific DML grants.
+Validate the grant inventory and startup sequence on each target deployment.
+See the [managed-work acceptance procedure](../../docs/testing/running-tests.md#managed-queue-acceptance-on-owned-services).
 
 ## Unfrozen cache DDL candidate
 

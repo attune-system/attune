@@ -4,13 +4,12 @@
 //! - Listening for EnforcementCreated messages
 //! - Evaluating rule conditions and context
 //! - Determining whether to create executions
-//! - Applying execution policies (via PolicyEnforcer + QueueManager)
-//! - Waiting for queue slot if concurrency limited
 //! - Creating execution records
 //! - Publishing ExecutionRequested messages
 
 use anyhow::{bail, Result};
 use attune_common::{
+    execution_authority::consumer_contract::ConsumerRole,
     models::{Enforcement, EnforcementStatus, Event, Rule},
     mq::{
         Consumer, EnforcementCreatedPayload, ExecutionRequestedPayload, MessageEnvelope, Publisher,
@@ -19,6 +18,7 @@ use attune_common::{
         event::{EnforcementRepository, UpdateEnforcementInput},
         execution::{CreateExecutionInput, ExecutionRepository},
         execution_secret_value::ExecutionSecretValueRepository,
+        recorded_consumer_observations::RecordedConsumerIdentity,
         rule::RuleRepository,
         FindById,
     },
@@ -31,17 +31,13 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
-use crate::policy_enforcer::PolicyEnforcer;
-use crate::queue_manager::ExecutionQueueManager;
-
 /// Enforcement processor that handles enforcement messages
 pub struct EnforcementProcessor {
     pool: PgPool,
     publisher: Arc<Publisher>,
     consumer: Arc<Consumer>,
-    policy_enforcer: Arc<PolicyEnforcer>,
-    queue_manager: Arc<ExecutionQueueManager>,
     encryption_key: Option<String>,
+    recorded_identity: Option<Arc<RecordedConsumerIdentity>>,
 }
 
 fn log_enforcement_message_metadata(envelope: &MessageEnvelope<EnforcementCreatedPayload>) {
@@ -62,17 +58,15 @@ impl EnforcementProcessor {
         pool: PgPool,
         publisher: Arc<Publisher>,
         consumer: Arc<Consumer>,
-        policy_enforcer: Arc<PolicyEnforcer>,
-        queue_manager: Arc<ExecutionQueueManager>,
         encryption_key: Option<String>,
+        recorded_identity: Option<Arc<RecordedConsumerIdentity>>,
     ) -> Self {
         Self {
             pool,
             publisher,
             consumer,
-            policy_enforcer,
-            queue_manager,
             encryption_key,
+            recorded_identity,
         }
     }
 
@@ -82,9 +76,8 @@ impl EnforcementProcessor {
 
         let pool = self.pool.clone();
         let publisher = self.publisher.clone();
-        let policy_enforcer = self.policy_enforcer.clone();
-        let queue_manager = self.queue_manager.clone();
         let encryption_key = self.encryption_key.clone();
+        let recorded_identity = self.recorded_identity.clone();
 
         // Use the handler pattern to consume messages
         self.consumer
@@ -92,18 +85,16 @@ impl EnforcementProcessor {
                 move |envelope: MessageEnvelope<EnforcementCreatedPayload>| {
                     let pool = pool.clone();
                     let publisher = publisher.clone();
-                    let policy_enforcer = policy_enforcer.clone();
-                    let queue_manager = queue_manager.clone();
                     let encryption_key = encryption_key.clone();
+                    let recorded_identity = recorded_identity.clone();
 
                     async move {
                         if let Err(e) = Self::process_enforcement_created(
                             &pool,
                             &publisher,
-                            &policy_enforcer,
-                            &queue_manager,
                             &envelope,
                             encryption_key.as_deref(),
+                            recorded_identity.as_deref(),
                         )
                         .await
                         {
@@ -180,10 +171,9 @@ impl EnforcementProcessor {
     async fn process_enforcement_created(
         pool: &PgPool,
         publisher: &Publisher,
-        policy_enforcer: &PolicyEnforcer,
-        queue_manager: &ExecutionQueueManager,
         envelope: &MessageEnvelope<EnforcementCreatedPayload>,
         encryption_key: Option<&str>,
+        recorded_identity: Option<&RecordedConsumerIdentity>,
     ) -> Result<()> {
         log_enforcement_message_metadata(envelope);
 
@@ -221,11 +211,10 @@ impl EnforcementProcessor {
             let execution_created = Self::create_execution(
                 pool,
                 publisher,
-                policy_enforcer,
-                queue_manager,
                 &enforcement,
                 &rule,
                 encryption_key,
+                recorded_identity,
             )
             .await?;
 
@@ -326,11 +315,10 @@ impl EnforcementProcessor {
     async fn create_execution(
         pool: &PgPool,
         publisher: &Publisher,
-        _policy_enforcer: &PolicyEnforcer,
-        _queue_manager: &ExecutionQueueManager,
         enforcement: &Enforcement,
         rule: &Rule,
         encryption_key: Option<&str>,
+        recorded_identity: Option<&RecordedConsumerIdentity>,
     ) -> Result<bool> {
         let mut tx = pool.begin().await?;
         attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx)
@@ -353,10 +341,17 @@ impl EnforcementProcessor {
             )
             .await?;
         let retained = attune_common::repositories::execution_admission::ExecutionAdmissionRepository::enforcement_is_recorded(&mut tx, enforcement.id).await?;
-        if !rule.is_adhoc || retained {
-            attune_common::execution_authority::RecordedConsumerReadiness::default()
-                .require_ready()?;
-        }
+        let recorded_identity = if !rule.is_adhoc || retained {
+            let identity = recorded_identity.ok_or_else(|| {
+                anyhow::anyhow!("Recorded enforcement requires coordinated runtime readiness")
+            })?;
+            identity
+                .require_current(&mut tx, ConsumerRole::Executor)
+                .await?;
+            Some(identity)
+        } else {
+            None
+        };
         let delegated = if rule.is_adhoc && !retained {
             Some(attune_common::repositories::delegated_execution::DelegatedExecutionRepository::enforcement_selection(&mut tx, enforcement).await?)
         } else {
@@ -515,6 +510,11 @@ impl EnforcementProcessor {
         }
         for receipt in &input_receipts {
             receipt.ensure_fresh_on(&mut tx).await?;
+        }
+        if let Some(identity) = recorded_identity {
+            identity
+                .require_current(&mut tx, ConsumerRole::Executor)
+                .await?;
         }
         tx.commit().await?;
         for receipt in &input_receipts {

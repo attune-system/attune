@@ -1186,6 +1186,59 @@ async fn scoped_install_authority_admits_only_the_named_fresh_pack() -> Result<(
 }
 
 #[tokio::test]
+async fn action_visibility_update_checks_workflows_beyond_the_list_page() -> Result<()> {
+    let ctx = namespace_claim_test_context().await?;
+    let publisher = helpers::create_test_pack(&ctx.pool, "visibility_publisher").await?;
+    let consumer = helpers::create_test_pack(&ctx.pool, "visibility_consumer").await?;
+    let action_ref = "visibility_publisher.run";
+    let action =
+        helpers::create_test_action(&ctx.pool, publisher.id, &publisher.r#ref, action_ref).await?;
+    // Bulk seed unrelated definitions ahead of an active finite target edge.
+    sqlx::query(
+        "INSERT INTO workflow_definition (ref, pack, pack_ref, label, version, definition)
+         SELECT $2 || '.a' || position, $1, $2, 'Other workflow', '1.0', $3
+         FROM generate_series(1, 10000) position",
+    )
+    .bind(consumer.id)
+    .bind(&consumer.r#ref)
+    .bind(json!({"version":"1.0","tasks":[]}))
+    .execute(&ctx.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO workflow_definition (ref, pack, pack_ref, label, version, definition)
+         VALUES ($1, $2, $3, 'Referencing workflow', '1.0', $4)",
+    )
+    .bind("visibility_consumer.zzz")
+    .bind(consumer.id)
+    .bind(&consumer.r#ref)
+    .bind(
+        json!({"version":"1.0","tasks":{"nested":{"tasks":{"choose":{
+            "action":"{{ parameters.target }}","allowed_action_refs":[action_ref]
+        }}}}}),
+    )
+    .execute(&ctx.pool)
+    .await?;
+    let url = format!("/api/v1/actions/{action_ref}");
+    let response = ctx
+        .put(&url, json!({"reference_visibility":"private"}), ctx.token())
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await?;
+    assert!(body.to_string().contains("visibility_consumer.zzz"));
+    let current = ActionRepository::get_by_id(&ctx.pool, action.id).await?;
+    assert_eq!(current.reference_visibility, action.reference_visibility);
+    ctx.put(
+        &url,
+        json!({"reference_visibility":"restricted","reference_allowed_pack_refs":[consumer.r#ref]}),
+        ctx.token(),
+    )
+    .await?
+    .assert_status(StatusCode::OK);
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn managed_action_api_edit_readmits_metadata_over_the_same_immutable_release() -> Result<()> {
     use attune_common::repositories::{
         executable_snapshot::ExecutableSnapshotRepository,

@@ -31,7 +31,7 @@ class InitPacksAdmissionTests(unittest.TestCase):
             binaries.mkdir()
             for name in ("pip", "chown"):
                 script = binaries / name
-                script.write_text("#!/bin/sh\nexit 0\n")
+                script.write_text('#!/bin/sh\ntest "$ATTUNE_BOOTSTRAP_MODE" = volume\n')
                 script.chmod(0o755)
             python = binaries / "python3"
             python.write_text(

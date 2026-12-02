@@ -41,6 +41,7 @@ const WINDOWS_BASE_VARIABLES: &[&str] = &[
 pub struct ChildProcessEnvironment {
     values: BTreeMap<OsString, OsString>,
     runtime_recipe_digests: BTreeSet<String>,
+    legacy_runtime_digests: BTreeSet<String>,
     workload_sandbox: crate::workload_sandbox::WorkloadSandbox,
     preparation_revision: Option<String>,
     object_backed_preparation: bool,
@@ -60,6 +61,31 @@ impl Default for ChildProcessEnvironment {
     fn default() -> Self {
         Self::capture(&[]).expect("the default child environment has no invalid passthrough names")
     }
+}
+
+fn read_digests(parent: &[(OsString, OsString)], name: &str) -> crate::Result<BTreeSet<String>> {
+    let Some((_, value)) = parent.iter().find(|(key, _)| key == name) else {
+        return Ok(BTreeSet::new());
+    };
+    let value = value
+        .to_str()
+        .ok_or_else(|| crate::Error::validation(format!("{name} must be UTF-8")))?;
+    let digests = value
+        .split(',')
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    if digests.iter().any(|digest| {
+        digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }) {
+        return Err(crate::Error::validation(format!(
+            "{name} requires lowercase SHA-256 digests"
+        )));
+    }
+    Ok(digests)
 }
 
 impl ChildProcessEnvironment {
@@ -101,31 +127,8 @@ impl ChildProcessEnvironment {
                     .ok_or_else(|| crate::Error::validation("Invalid runtime preparation revision"))
             })
             .transpose()?;
-        let runtime_recipe_digests = parent
-            .iter()
-            .find(|(name, _)| name == "ATTUNE_RUNTIME_RECIPE_DIGESTS")
-            .map(|(_, value)| {
-                value
-                    .to_str()
-                    .ok_or_else(|| crate::Error::validation("Runtime recipe digests must be UTF-8"))
-            })
-            .transpose()?
-            .unwrap_or("")
-            .split(',')
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
-        for digest in &runtime_recipe_digests {
-            if digest.len() != 64
-                || !digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return Err(crate::Error::validation(
-                    "Runtime recipe admission requires lowercase SHA-256 digests",
-                ));
-            }
-        }
+        let runtime_recipe_digests = read_digests(&parent, "ATTUNE_RUNTIME_RECIPE_DIGESTS")?;
+        let legacy_runtime_digests = read_digests(&parent, "ATTUNE_LEGACY_RUNTIME_DIGESTS")?;
         let mut names: BTreeSet<&str> = BASE_VARIABLES.iter().copied().collect();
         names.extend(passthrough.iter().map(String::as_str));
         #[cfg(windows)]
@@ -148,6 +151,7 @@ impl ChildProcessEnvironment {
         Ok(Self {
             values,
             runtime_recipe_digests,
+            legacy_runtime_digests,
             workload_sandbox: Default::default(),
             preparation_revision,
             object_backed_preparation: false,
@@ -163,6 +167,10 @@ impl ChildProcessEnvironment {
     /// Operator policy captured at startup, never inherited by workload children.
     pub fn admits_runtime_recipe(&self, digest: &str) -> bool {
         self.runtime_recipe_digests.contains(digest)
+    }
+
+    pub(crate) fn admits_legacy_runtime(&self, digest: &str) -> bool {
+        self.legacy_runtime_digests.contains(digest)
     }
 
     pub fn runtime_recipe_digests(&self) -> impl Iterator<Item = &str> {

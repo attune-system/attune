@@ -39,10 +39,12 @@ COPY --from=builder /build/dist /usr/share/nginx/html
 
 # Copy environment variable injection script
 COPY docker/inject-env.sh /docker-entrypoint.d/40-inject-env.sh
-RUN chmod +x /docker-entrypoint.d/40-inject-env.sh
+RUN chmod +x /docker-entrypoint.d/40-inject-env.sh \
+    && sed -i '/^user[[:space:]]/d; s@^pid[[:space:]].*;@pid /tmp/nginx.pid;@' /etc/nginx/nginx.conf \
+    && mkdir -p /usr/share/nginx/html/config \
+    && chown -R nginx:nginx /var/cache/nginx /usr/share/nginx/html/config
 
-# Create config directory for runtime config
-RUN mkdir -p /usr/share/nginx/html/config
+USER 101:101
 
 # Expose port 80
 EXPOSE 80

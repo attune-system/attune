@@ -339,6 +339,17 @@ joins its processes and verifies removal of its exact database and roles. The
 test result establishes host behavior with the explicit role-separated fixture.
 Compose and Kubernetes deployment profiles require their own validation.
 
+Build the `attune-sensor` binary with the same profile and add `--sensor` to run
+the managed sensor and rule acceptance case. This uses Bubblewrap and API
+artifact transport on the sensor and worker. It checks generation stability
+across lifecycle reconciliations, exactly one replacement after a live config
+or release change, and completed actions from released-rule events. When Node.js
+22 is available as `node` and `node22` is absent on the service path, it repeats
+the case with a Node.js sensor.
+
+The default runner leaves `RUST_MIN_STACK` unset. An explicit
+`--runtime-stack-bytes` run records a diagnostic override in the runner output.
+
 ## Delegated execution authority acceptance
 
 Build production service binaries, then run the owned system-Key scenario:

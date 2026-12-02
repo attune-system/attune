@@ -203,10 +203,10 @@ snapshots effective. API grant refreshes revalidate the source attempt, and
 bounded disclosure receipts retain it through commit. Streaming execution
 transports and notifier frames recheck it after connection authentication.
 
-Recorded runtime authority remains disabled until coordinated readiness is
-established. Recorded origins, managed rule sponsorship and managed queue
-sponsorship remain separate and fail closed before dispatch. Missing or revoked
-admission never enables human delegation. The coordinated migration requires old
+An active rollout with fresh consumer observations is required for managed rule
+and queue admission. Recorded origins, rule sponsorship and queue sponsorship
+remain separate. Missing or revoked admission never enables human delegation.
+The coordinated migration requires old
 unrecorded active work to drain first, retains recorded bindings, and marks
 historical rows without proof unavailable for new execution authority. It does
 not retrospectively authorize delegation or rewrite recorded approvals. See
@@ -503,10 +503,13 @@ parameters do not classify emitted payloads or transport metadata.
 Current pack metadata never substitutes for a missing historical binding.
 
 Queue-derived execution values record the original queue ID, ref, pack ref, item
-ID, and path. Plaintext disclosure requires read and decrypt rights on that
-recorded queue in addition to execution visibility and decrypt authority. Payload
-updates do not change historical origins. Locally supplied queue values may still
-flow through unattributed batches without granting Key or execution API rights.
+ID, and path. Recorded execution credentials need read and decrypt authority on
+both the surviving item and its recorded parent queue, in addition to execution
+visibility and decrypt authority. Payload updates do not change historical
+origins. Accepted input receipts retain their original buffers and purpose
+authority through independent source retention. Locally supplied queue values
+may still flow through unattributed batches without granting Key or execution
+API rights.
 
 Schema definitions are non-sensitive metadata available to any authenticated
 caller. Type visibility governs pack references, not schema inspection or Key

@@ -1,9 +1,7 @@
 //! Internal file transfer endpoints for artifact content distribution.
 //!
-//! These endpoints allow workers and sensors to upload and download
-//! raw file content when they do not share a mounted volume with the API.
-//!
-//! **Authentication**: Requires a valid JWT (Access, Execution, or Worker token).
+//! Workers publish allocated versions, and sensor and execution credentials
+//! are restricted to their authorized files and log sources.
 //!
 //! **Path parameter**: `file_path` is the relative path within `artifacts_dir`,
 //! matching what is stored in `artifact_version.file_path`.
@@ -41,6 +39,7 @@ use attune_common::repositories::artifact_upload_grant::{
 };
 use attune_common::repositories::log_stream::LogStreamRepository;
 use attune_common::repositories::pack_install::PackInstallRepository;
+use attune_common::repositories::sensor_schema::SensorSchemaRepository;
 use attune_common::repositories::worker_delivery::DeliveryOperation;
 use attune_common::repositories::{
     ExecutionRepository, FindById, FindByRef, ObjectMaintenanceRepository, PackReleaseRepository,
@@ -68,6 +67,7 @@ pub struct PackArchiveBody(pub Vec<u8>);
 enum FileOperation {
     Read,
     Mutate,
+    LogMutation,
 }
 
 const DIRECT_UPLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -164,10 +164,10 @@ fn validate_candidate_archive_source(
 
 #[derive(Debug, Eq, PartialEq)]
 enum FileAuthorizationScope<'a> {
-    Worker,
+    Delivery,
     ExecutionRead,
     ExecutionMutation(i64),
-    Sensor(&'a str),
+    SensorRead(&'a str),
 }
 
 fn file_authorization_scope(
@@ -175,7 +175,19 @@ fn file_authorization_scope(
     operation: FileOperation,
 ) -> Result<FileAuthorizationScope<'_>, (StatusCode, String)> {
     match user.claims.token_type {
-        TokenType::Worker => Ok(FileAuthorizationScope::Worker),
+        TokenType::Worker if operation != FileOperation::Read => {
+            if operation != FileOperation::LogMutation && is_workflow_log_producer(user) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Workflow producer requires a log operation".into(),
+                ));
+            }
+            Ok(FileAuthorizationScope::Delivery)
+        }
+        TokenType::Worker => Err((
+            StatusCode::FORBIDDEN,
+            "Worker credentials do not authorize artifact reads".into(),
+        )),
         TokenType::Execution if operation == FileOperation::Read => {
             Ok(FileAuthorizationScope::ExecutionRead)
         }
@@ -188,26 +200,38 @@ fn file_authorization_scope(
                     "Execution token is missing its execution scope".to_string(),
                 )
             }),
-        TokenType::Sensor => user
+        TokenType::Sensor if user.claims.sensor_pack_ref().is_ok() => user
             .claims
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("sensor_ref"))
-            .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty())
-            .map(FileAuthorizationScope::Sensor)
+            .sensor_ref()
+            .ok()
+            .map(|sensor_ref| {
+                if operation == FileOperation::Read {
+                    FileAuthorizationScope::SensorRead(sensor_ref)
+                } else {
+                    FileAuthorizationScope::Delivery
+                }
+            })
             .ok_or_else(|| {
                 (
                     StatusCode::FORBIDDEN,
                     "Sensor token is missing its sensor scope".to_string(),
                 )
             }),
+        TokenType::Sensor => Err((
+            StatusCode::FORBIDDEN,
+            "Sensor token is missing its pack scope".into(),
+        )),
         TokenType::Access | TokenType::Refresh => Err((
             StatusCode::FORBIDDEN,
             "Internal file transfer endpoints require execution, sensor, or worker tokens"
                 .to_string(),
         )),
     }
+}
+
+fn is_workflow_log_producer(user: &AuthenticatedUser) -> bool {
+    user.claims.sub == "0"
+        && scoped_metadata_value(user, "worker_id", "Worker").ok() == Some("executor")
 }
 
 /// Upload or overwrite a file at the given path.
@@ -315,13 +339,14 @@ pub(crate) async fn upload_file(
     }
 
     if crate::recorded_consumers::is_recorded(&user).map_err(map_api_error)?
-        || attune_common::worker_delivery::credential(&user.claims)
-            .map_err(map_transport_error)?
-            .is_some()
+        || matches!(
+            user.claims.token_type,
+            TokenType::Worker | TokenType::Sensor
+        )
     {
         return Err((
             StatusCode::FORBIDDEN,
-            "Recorded uploads require a pending immutable version, size and digest".into(),
+            "This upload requires an allocated immutable version, size and digest".into(),
         ));
     }
     use futures::StreamExt;
@@ -377,6 +402,9 @@ pub(crate) async fn download_file(
     Path(file_path): Path<String>,
     request_headers: HeaderMap,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
+    if user.claims.token_type == TokenType::Worker {
+        file_authorization_scope(&user, FileOperation::Read)?;
+    }
     ValidatedRelativePath::new(&file_path).map_err(map_transport_error)?;
 
     let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
@@ -396,13 +424,14 @@ pub(crate) async fn download_file(
                 return Ok(response);
             }
             authorize_file_transfer(&state, &user, &file_path, FileOperation::Read).await?;
+            let log = authorize_internal_log_read(&state, &user, &version).await?;
             if matches!(
                 version.body_state,
                 Some(ArtifactBodyState::Deleting | ArtifactBodyState::CleanupClaimed)
             ) {
                 return Err((StatusCode::NOT_FOUND, "File not found".to_string()));
             }
-            if let Some(stream) =
+            let response = if let Some(stream) =
                 LogStreamRepository::find_by_artifact_version(&state.db, version.id)
                     .await
                     .map_err(map_repository_error)?
@@ -416,18 +445,17 @@ pub(crate) async fn download_file(
                         "Invalid log size".to_string(),
                     )
                 })?;
-                let range = match resolve_range(&request_headers, size) {
-                    Ok(range) => range,
-                    Err(message) => return Ok(range_not_satisfiable(size, message)),
-                };
-                return stream_download_response(
-                    stream_log_stream(&state, stream.id, range.bytes)
-                        .await
-                        .map_err(map_log_stream_read_error)?,
-                    size,
-                    range,
-                    &file_path,
-                );
+                match resolve_range(&request_headers, size) {
+                    Ok(range) => stream_download_response(
+                        stream_log_stream(&state, stream.id, range.bytes)
+                            .await
+                            .map_err(map_log_stream_read_error)?,
+                        size,
+                        range,
+                        &file_path,
+                    )?,
+                    Err(message) => range_not_satisfiable(size, message),
+                }
             } else if version.body_state == Some(ArtifactBodyState::Ready) {
                 let size = u64::try_from(version.size_bytes.ok_or_else(|| {
                     (
@@ -441,23 +469,29 @@ pub(crate) async fn download_file(
                         "Invalid object size".to_string(),
                     )
                 })?;
-                let range = match resolve_range(&request_headers, size) {
-                    Ok(range) => range,
-                    Err(message) => return Ok(range_not_satisfiable(size, message)),
-                };
-                return stream_download_response(
-                    stream_object_body(&state, &version, range.bytes).await?,
-                    size,
-                    range,
-                    &file_path,
-                );
+                match resolve_range(&request_headers, size) {
+                    Ok(range) => stream_download_response(
+                        stream_object_body(&state, &version, range.bytes).await?,
+                        size,
+                        range,
+                        &file_path,
+                    )?,
+                    Err(message) => range_not_satisfiable(size, message),
+                }
             } else {
-                return stream_volume_download(
-                    &state.config.artifacts_dir,
-                    &file_path,
-                    &request_headers,
+                if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
+                    return Err((StatusCode::CONFLICT, "Log stream is not ready".into()));
+                }
+                stream_volume_download(&state.config.artifacts_dir, &file_path, &request_headers)
+                    .await?
+            };
+            match log {
+                Some(artifact) => crate::routes::artifacts::guard_selected_log_download(
+                    &state, &user, &artifact, &version, response,
                 )
-                .await;
+                .await
+                .map_err(map_api_error),
+                None => Ok(response),
             }
         }
         None => {
@@ -484,6 +518,39 @@ pub(crate) async fn download_file(
             .await;
         }
     }
+}
+
+async fn authorize_internal_log_read(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    version: &attune_common::models::ArtifactVersion,
+) -> Result<Option<attune_common::models::Artifact>, (StatusCode, String)> {
+    use attune_common::models::ArtifactClassification;
+    use attune_common::repositories::artifact::ArtifactRepository;
+    let artifact = ArtifactRepository::find_by_id(&state.db, version.artifact)
+        .await
+        .map_err(map_repository_error)?
+        .ok_or_else(|| (StatusCode::FORBIDDEN, "Artifact unavailable".into()))?;
+    if artifact.classification != ArtifactClassification::RuntimeLog
+        && SensorSchemaRepository::find_log_generation(&state.db, version.id)
+            .await
+            .map_err(map_repository_error)?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    if version.meta.as_ref().is_some_and(|meta| {
+        meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
+    }) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Protected logs require a typed reader".into(),
+        ));
+    }
+    crate::routes::artifacts::authorize_selected_artifact_version(state, user, &artifact, version)
+        .await
+        .map_err(map_api_error)?;
+    Ok(Some(artifact))
 }
 
 async fn stream_volume_download(
@@ -820,7 +887,7 @@ async fn authorize_direct_artifact_upload(
         )
         .await
         .map_err(map_blob_error)?;
-    let Some(authorization) = authorization else {
+    let Some(authorization) = authorization.filter(|grant| grant.uses_https()) else {
         return Ok(Json(DirectUploadResponse::ProxyRequired));
     };
 
@@ -1301,7 +1368,7 @@ async fn authorize_direct_log_segment_upload(
         )
         .await
         .map_err(map_blob_error)?;
-    let Some(authorization) = authorization else {
+    let Some(authorization) = authorization.filter(|grant| grant.uses_https()) else {
         return Ok(Json(DirectUploadResponse::ProxyRequired));
     };
 
@@ -2157,7 +2224,7 @@ async fn seal_log_stream(
         .map_err(map_repository_error)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Log stream not found".to_string()))?;
     if stream.backend == LogStreamBackend::ObjectSegments {
-        file_authorization_scope(&user, FileOperation::Mutate)?;
+        file_authorization_scope(&user, FileOperation::LogMutation)?;
         let path = version.file_path.as_deref().ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
@@ -2869,7 +2936,7 @@ async fn authorize_log_version(
         )
     })?;
     if log_credential.is_none() && workflow_credential.is_none() && capture_credential.is_none() {
-        authorize_file_transfer(state, user, file_path, FileOperation::Mutate).await?;
+        authorize_file_transfer(state, user, file_path, FileOperation::LogMutation).await?;
     }
     Ok(version)
 }
@@ -3784,6 +3851,9 @@ pub(crate) async fn check_file(
     RequireAuth(user): RequireAuth,
     Path(file_path): Path<String>,
 ) -> Result<axum::response::Response, StatusCode> {
+    if user.claims.token_type == TokenType::Worker {
+        file_authorization_scope(&user, FileOperation::Read).map_err(|(status, _)| status)?;
+    }
     ValidatedRelativePath::new(&file_path).map_err(|error| map_transport_error(error).0)?;
     if let Some(version) =
         ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
@@ -3829,7 +3899,12 @@ pub(crate) async fn check_file(
     let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut selected_log = None;
+    let mut metadata = None;
     if let Some(version) = version {
+        let log = authorize_internal_log_read(&state, &user, &version)
+            .await
+            .map_err(|(status, _)| status)?;
         if matches!(
             version.body_state,
             Some(ArtifactBodyState::Deleting | ArtifactBodyState::CleanupClaimed)
@@ -3840,42 +3915,43 @@ pub(crate) async fn check_file(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_LENGTH,
-                stream.total_bytes.to_string().parse().unwrap(),
-            );
-            headers.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
-            return Ok((StatusCode::OK, headers).into_response());
+            if log.is_some() && !stream.sealed {
+                return Err(StatusCode::CONFLICT);
+            }
+            metadata = Some((stream.total_bytes, "text/plain"));
+        } else if version.body_state == Some(ArtifactBodyState::Ready) {
+            metadata = Some((
+                version.size_bytes.unwrap_or(0),
+                mime_from_extension(&file_path),
+            ));
+        } else if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
+            return Err(StatusCode::CONFLICT);
         }
-        if version.body_state == Some(ArtifactBodyState::Ready) {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_LENGTH,
-                version.size_bytes.unwrap_or(0).to_string().parse().unwrap(),
-            );
-            headers.insert(
-                header::CONTENT_TYPE,
-                mime_from_extension(&file_path).parse().unwrap(),
-            );
-            return Ok((StatusCode::OK, headers).into_response());
-        }
+        selected_log = log.map(|artifact| (artifact, version));
     }
 
-    match VolumeTransport::new(&state.config.artifacts_dir)
-        .file_size(&file_path)
-        .await
-    {
-        Ok(Some(size)) => {
-            let mut headers = HeaderMap::new();
-            headers.insert("Content-Length", size.to_string().parse().unwrap());
-            let content_type = mime_from_extension(&file_path);
-            headers.insert("Content-Type", content_type.parse().unwrap());
-            Ok((StatusCode::OK, headers).into_response())
+    let (size, content_type) = match metadata {
+        Some((size, content_type)) => (size.to_string(), content_type),
+        None => {
+            let size = VolumeTransport::new(&state.config.artifacts_dir)
+                .file_size(&file_path)
+                .await
+                .map_err(|error| map_transport_error(error).0)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            (size.to_string(), mime_from_extension(&file_path))
         }
-        Ok(None) => Err(StatusCode::NOT_FOUND),
-        Err(error) => Err(map_transport_error(error).0),
+    };
+    if let Some((artifact, version)) = selected_log {
+        crate::routes::artifacts::authorize_selected_artifact_version(
+            &state, &user, &artifact, &version,
+        )
+        .await
+        .map_err(|error| map_api_error(error).0)?;
     }
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_LENGTH, size.parse().unwrap());
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    Ok((StatusCode::OK, headers).into_response())
 }
 
 /// Delete a file. Returns 204 on success, 404 if not found.
@@ -3884,6 +3960,12 @@ async fn delete_file(
     RequireAuth(user): RequireAuth,
     Path(file_path): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    if user.claims.token_type == TokenType::Worker {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Worker credentials cannot delete artifact files".into(),
+        ));
+    }
     authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
 
     let artifacts_dir = &state.config.artifacts_dir;
@@ -4928,20 +5010,32 @@ async fn authorize_file_transfer(
     file_path: &str,
     operation: FileOperation,
 ) -> Result<(), (StatusCode, String)> {
-    validate_file_path_binding(state, file_path).await?;
-
-    if operation == FileOperation::Mutate
-        && !crate::recorded_consumers::is_recorded(user).map_err(map_api_error)?
-        && attune_common::worker_delivery::credential(&user.claims)
-            .map_err(map_transport_error)?
-            .is_none()
-    {
-        let mut conn = state.db.acquire().await.map_err(map_sqlx_error)?;
-        if let Some(version) =
-            ArtifactVersionRepository::find_unique_by_file_path(&mut *conn, file_path)
+    let version = validate_file_path_binding(state, file_path).await?;
+    let recorded = crate::recorded_consumers::is_recorded(user).map_err(map_api_error)?;
+    let worker_delivery =
+        attune_common::worker_delivery::credential(&user.claims).map_err(map_transport_error)?;
+    if operation == FileOperation::Mutate {
+        if let Some(version) = &version {
+            if LogStreamRepository::find_by_artifact_version(&state.db, version.id)
                 .await
                 .map_err(map_repository_error)?
-        {
+                .is_some()
+                || SensorSchemaRepository::find_log_generation(&state.db, version.id)
+                    .await
+                    .map_err(map_repository_error)?
+                    .is_some()
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Runtime logs require their dedicated delivery endpoints".into(),
+                ));
+            }
+        }
+    }
+
+    if operation != FileOperation::Read && !recorded && worker_delivery.is_none() {
+        if let Some(version) = &version {
+            let mut conn = state.db.acquire().await.map_err(map_sqlx_error)?;
             if attune_common::repositories::file_origin::FileOriginRepository::find(
                 &mut conn, version.id,
             )
@@ -4954,17 +5048,15 @@ async fn authorize_file_transfer(
         }
     }
 
-    if crate::recorded_consumers::is_recorded(user).map_err(map_api_error)? {
-        if operation != FileOperation::Mutate {
+    if recorded {
+        if operation == FileOperation::Read {
             return Err((
                 StatusCode::FORBIDDEN,
                 "Recorded file reads require retained read provenance".into(),
             ));
         }
         let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
-        let version = ArtifactVersionRepository::find_unique_by_file_path(&mut *tx, file_path)
-            .await
-            .map_err(map_repository_error)?
+        let version = version
             .ok_or_else(|| (StatusCode::FORBIDDEN, "Artifact version unavailable".into()))?;
         if version.execution != user.execution_id() {
             return Err((
@@ -4981,29 +5073,19 @@ async fn authorize_file_transfer(
     }
 
     let allowed = match file_authorization_scope(user, operation)? {
-        FileAuthorizationScope::Worker => {
-            if operation == FileOperation::Mutate {
-                let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
-                if let Some(version) =
-                    ArtifactVersionRepository::find_unique_by_file_path(&mut *tx, file_path)
-                        .await
-                        .map_err(map_repository_error)?
-                {
-                    let effect = authorize_version_mutation(state, &mut tx, user, &version).await?;
-                    effect
-                        .ensure_fresh_on(&mut tx)
-                        .await
-                        .map_err(map_api_error)?;
-                } else if attune_common::worker_delivery::credential(&user.claims)
-                    .map_err(map_transport_error)?
-                    .is_some()
-                {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "Worker delivery version unavailable".into(),
-                    ));
-                }
-            }
+        FileAuthorizationScope::Delivery => {
+            let version = version.ok_or_else(|| {
+                (
+                    StatusCode::FORBIDDEN,
+                    "Artifact delivery version unavailable".into(),
+                )
+            })?;
+            let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
+            let effect = authorize_version_mutation(state, &mut tx, user, &version).await?;
+            effect
+                .ensure_fresh_on(&mut tx)
+                .await
+                .map_err(map_api_error)?;
             true
         }
         FileAuthorizationScope::ExecutionMutation(execution_id) => {
@@ -5029,7 +5111,7 @@ async fn authorize_file_transfer(
                 .await
                 .map_err(map_repository_error)?
         }
-        FileAuthorizationScope::Sensor(sensor_ref) => {
+        FileAuthorizationScope::SensorRead(sensor_ref) => {
             ArtifactVersionRepository::file_path_owned_by_sensor(&state.db, file_path, sensor_ref)
                 .await
                 .map_err(map_repository_error)?
@@ -5195,26 +5277,23 @@ async fn authorize_version_mutation_source(
         .is_none()
         && user.claims.token_type == TokenType::Worker
     {
-        if let Some(execution) = version.execution {
-            let native = user.claims.sub == "0"
-                && user
-                    .claims
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.get("worker_id"))
-                    .and_then(|v| v.as_str())
-                    == Some("executor")
-                && version
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.get("kind"))
-                    .and_then(|v| v.as_str())
-                    == Some("workflow_log");
-            if native {
-                attune_common::repositories::delegated_execution::DelegatedExecutionRepository::require_native_log(tx,execution).await.map_err(map_transport_error)?;
-            } else {
-                attune_common::repositories::delegated_execution::DelegatedExecutionRepository::require_completion(tx,execution,pack_candidate_worker_id(user)?).await.map_err(map_transport_error)?;
-            }
+        let execution = version.execution.ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                "Worker artifact delivery requires an execution binding".into(),
+            )
+        })?;
+        let native = is_workflow_log_producer(user)
+            && version
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("kind"))
+                .and_then(|v| v.as_str())
+                == Some("workflow_log");
+        if native {
+            attune_common::repositories::delegated_execution::DelegatedExecutionRepository::require_native_log(tx,execution).await.map_err(map_transport_error)?;
+        } else {
+            attune_common::repositories::delegated_execution::DelegatedExecutionRepository::require_completion(tx,execution,pack_candidate_worker_id(user)?).await.map_err(map_transport_error)?;
         }
     }
     let file_origin_budget = if process.is_some() || worker.is_some() {
@@ -5261,28 +5340,32 @@ async fn authorize_version_mutation_source(
         }
     }
     if user.claims.token_type == TokenType::Sensor {
-        use attune_common::repositories::sensor_schema::SensorSchemaRepository;
+        let deny = || {
+            (
+                StatusCode::FORBIDDEN,
+                "Sensor artifact source unavailable".into(),
+            )
+        };
+        let reference = user.claims.sensor_ref().map_err(|_| deny())?;
+        let pack_ref = user.claims.sensor_pack_ref().map_err(|_| deny())?;
+        let fence = user.sensor_workload_fence().map_err(|_| deny())?;
+        let sensor = SensorRepository::find_by_ref(&mut **tx, reference)
+            .await
+            .map_err(map_transport_error)?
+            .filter(|sensor| sensor.pack_ref.as_deref() == Some(pack_ref))
+            .ok_or_else(deny)?;
+        if version.execution.is_some() {
+            return Err(deny());
+        }
+        SensorWorkloadRepository::lock_current_fence_workload(tx, sensor.id, fence)
+            .await
+            .map_err(map_transport_error)?
+            .ok_or_else(deny)?;
         if let Some((binding_id, _)) =
             SensorSchemaRepository::find_log_generation(&mut **tx, version.id)
                 .await
                 .map_err(map_transport_error)?
         {
-            let deny = || {
-                (
-                    StatusCode::FORBIDDEN,
-                    "Sensor log generation unavailable".into(),
-                )
-            };
-            let fence = user.sensor_workload_fence().map_err(|_| deny())?;
-            let sensor = SensorWorkloadRepository::find_by_id(&mut **tx, fence.workload_id)
-                .await
-                .map_err(map_transport_error)?
-                .ok_or_else(deny)?
-                .sensor;
-            SensorWorkloadRepository::lock_current_fence_workload(tx, sensor, fence)
-                .await
-                .map_err(map_transport_error)?
-                .ok_or_else(deny)?;
             let (current_id, _, _) =
                 SensorSchemaRepository::find(&mut **tx, fence.workload_id, fence.generation)
                     .await
@@ -5294,11 +5377,11 @@ async fn authorize_version_mutation_source(
             SensorSchemaRepository::attach_current_log_deliveries(tx, version.id, binding_id)
                 .await
                 .map_err(map_transport_error)?;
-            let end = SensorWorkloadRepository::retained_deadline(tx, fence)
-                .await
-                .map_err(map_transport_error)?;
-            credential_deadline = credential_deadline.min(end.timestamp());
         }
+        let end = SensorWorkloadRepository::retained_deadline(tx, fence)
+            .await
+            .map_err(map_transport_error)?;
+        credential_deadline = credential_deadline.min(end.timestamp());
     }
     let proof = crate::recorded_files::FileMutationProof {
         log_delivery,
@@ -5327,13 +5410,23 @@ async fn authorize_version_mutation_target(
     .await
     .map_err(map_api_error)?;
     // Even legacy writers acquire the advisory lock before version/stream rows.
-    attune_common::repositories::artifact::ArtifactRepository::find_by_id_for_update(
-        tx,
-        version.artifact,
-    )
-    .await
-    .map_err(map_repository_error)?
-    .ok_or_else(|| (StatusCode::FORBIDDEN, "Artifact unavailable".into()))?;
+    let artifact =
+        attune_common::repositories::artifact::ArtifactRepository::find_by_id_for_update(
+            tx,
+            version.artifact,
+        )
+        .await
+        .map_err(map_repository_error)?
+        .ok_or_else(|| (StatusCode::FORBIDDEN, "Artifact unavailable".into()))?;
+    if user.claims.token_type == TokenType::Sensor
+        && (artifact.scope != attune_common::models::OwnerType::Sensor
+            || user.claims.sensor_ref().ok() != Some(artifact.owner.as_str()))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Artifact is outside the sensor credential scope".into(),
+        ));
+    }
     if let Some(credential) =
         attune_common::worker_delivery::credential(&user.claims).map_err(map_transport_error)?
     {
@@ -5457,6 +5550,7 @@ mod tests {
     struct DirectUploadTestStore {
         inner: FilesystemBlobStore,
         pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        https: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Debug for DirectUploadTestStore {
@@ -5496,7 +5590,12 @@ mod tests {
             _spec: &DirectUploadSpec,
         ) -> Result<Option<DirectUploadAuthorization>, BlobStoreError> {
             Ok(Some(DirectUploadAuthorization {
-                url: "http://storage.test/upload".to_string(),
+                url: if self.https.load(std::sync::atomic::Ordering::Relaxed) {
+                    "https://storage.test/upload"
+                } else {
+                    "http://127.0.0.1/upload"
+                }
+                .to_string(),
                 required_headers: std::collections::BTreeMap::from([(
                     "if-none-match".to_string(),
                     "*".to_string(),
@@ -6010,7 +6109,7 @@ mod tests {
         assert_eq!(
             file_authorization_scope(&user(TokenType::Worker, None), FileOperation::Mutate)
                 .unwrap(),
-            FileAuthorizationScope::Worker
+            FileAuthorizationScope::Delivery
         );
         assert_eq!(
             file_authorization_scope(
@@ -6038,12 +6137,12 @@ mod tests {
             file_authorization_scope(
                 &user(
                     TokenType::Sensor,
-                    Some(serde_json::json!({"sensor_ref": "core.timer"})),
+                    Some(serde_json::json!({"sensor_ref": "core.timer", "pack_ref": "core"})),
                 ),
                 FileOperation::Read,
             )
             .unwrap(),
-            FileAuthorizationScope::Sensor("core.timer")
+            FileAuthorizationScope::SensorRead("core.timer")
         );
         assert_eq!(
             file_authorization_scope(&user(TokenType::Execution, None), FileOperation::Mutate)
@@ -6101,6 +6200,7 @@ mod tests {
         };
         let store = Arc::new(DirectUploadTestStore {
             pause: None,
+            https: std::sync::atomic::AtomicBool::new(false),
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
         });
         let state = Arc::new(AppState::new_with_audit_and_blob_store(
@@ -6109,6 +6209,9 @@ mod tests {
             attune_common::audit::AuditEmitter::noop(),
             store.clone(),
         ));
+        let (_, execution_id, worker_id, _, _) = delegated_log_owner(&state.db)
+            .await
+            .expect("delegated file owner");
         let artifact = ArtifactRepository::create(
             &state.db,
             CreateArtifactInput {
@@ -6133,7 +6236,7 @@ mod tests {
             artifact.id,
             &artifact.r#ref,
             "application/octet-stream".to_string(),
-            None,
+            Some(execution_id),
             None,
             Some("test".to_string()),
         )
@@ -6143,7 +6246,10 @@ mod tests {
         let content = b"direct artifact body".to_vec();
         let digest = sha256(&content);
         let digest_hex = hex_digest(&digest);
-        let mut worker = user(TokenType::Worker, None);
+        let mut worker = user(
+            TokenType::Worker,
+            Some(serde_json::json!({"worker_id": worker_id.to_string()})),
+        );
         worker.claims.exp = (Utc::now() + Duration::hours(1)).timestamp();
 
         let mut execution = user(
@@ -6164,6 +6270,29 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(denied.0, StatusCode::FORBIDDEN);
+
+        let Json(proxy) = authorize_direct_artifact_upload(
+            State(state.clone()),
+            RequireAuth(worker.clone()),
+            Path(file_path.clone()),
+            Json(DirectUploadRequest {
+                size_bytes: content.len() as u64,
+                sha256: digest_hex.clone(),
+                content_type: "application/octet-stream".to_string(),
+            }),
+        )
+        .await
+        .expect("proxy response for HTTP provider");
+        assert!(matches!(proxy, DirectUploadResponse::ProxyRequired));
+        assert!(
+            ArtifactUploadGrantRepository::find_by_artifact_version(&state.db, version.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .https
+            .store(true, std::sync::atomic::Ordering::Relaxed);
 
         let Json(grant_response) = authorize_direct_artifact_upload(
             State(state.clone()),
@@ -6295,6 +6424,9 @@ mod tests {
             root: directory.path().join("objects"),
         };
         let state = Arc::new(AppState::new(database.pool().clone(), config));
+        let (identity, execution_id, worker_id, _, _) = delegated_log_owner(&state.db)
+            .await
+            .expect("delegated file owner");
 
         let artifact = ArtifactRepository::create(
             &state.db,
@@ -6320,7 +6452,7 @@ mod tests {
             artifact.id,
             &artifact.r#ref,
             "application/octet-stream".to_string(),
-            None,
+            Some(execution_id),
             None,
             Some("test".to_string()),
         )
@@ -6331,7 +6463,10 @@ mod tests {
             .write_file(&file_path, b"", Some("application/octet-stream"))
             .await
             .expect("empty staging file");
-        let worker = user(TokenType::Worker, None);
+        let worker = user(
+            TokenType::Worker,
+            Some(serde_json::json!({"worker_id": worker_id.to_string()})),
+        );
 
         for _ in 0..2 {
             let response = complete_file(
@@ -6359,10 +6494,45 @@ mod tests {
         assert!(ready.object_key.is_some());
         assert!(ready.provider_version.is_some());
 
-        let response = download_file(
+        use attune_common::repositories::identity::{
+            CreatePermissionAssignmentInput, CreatePermissionSetInput,
+            PermissionAssignmentRepository, PermissionSetRepository,
+        };
+        let permission_set = PermissionSetRepository::create(
+            &state.db,
+            CreatePermissionSetInput {
+                r#ref: "test.empty_file_reader".into(),
+                pack: None,
+                pack_ref: None,
+                label: None,
+                description: None,
+                grants: serde_json::json!([{
+                    "resource": "artifacts",
+                    "actions": ["read"],
+                    "constraints": {"refs": [artifact.r#ref]},
+                }]),
+            },
+        )
+        .await
+        .expect("scoped artifact read grant");
+        PermissionAssignmentRepository::create(
+            &state.db,
+            CreatePermissionAssignmentInput {
+                identity,
+                permset: permission_set.id,
+            },
+        )
+        .await
+        .expect("assign artifact read grant");
+        let mut reader = user(TokenType::Access, None);
+        reader.claims.sub = identity.to_string();
+        let response = crate::routes::artifacts::download_version(
+            RequireAuth(reader),
             State(state.clone()),
-            RequireAuth(worker),
-            Path(file_path),
+            Path((artifact.id, version.version)),
+            Query(crate::dto::artifact_content::ArtifactContentSelector {
+                version_id: Some(version.id),
+            }),
             HeaderMap::new(),
         )
         .await
@@ -6713,6 +6883,7 @@ mod tests {
         let store = Arc::new(DirectUploadTestStore {
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
             pause: Some((entered.clone(), release.clone())),
+            https: std::sync::atomic::AtomicBool::new(true),
         });
         let mut state = AppState::new(database.pool().clone(), config);
         state.blob_store = store;

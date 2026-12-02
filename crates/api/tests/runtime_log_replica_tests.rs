@@ -44,7 +44,6 @@ use eventsource_stream::{Event, Eventsource};
 use futures::{future::join_all, Stream, StreamExt, TryStreamExt};
 use helpers::init_test_env;
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -840,8 +839,9 @@ fn metric(metrics: &str, name: &str) -> u64 {
 
 #[tokio::test]
 #[ignore = "integration test - requires PostgreSQL and versioned S3 storage"]
-async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay() -> Result<()> {
+async fn ordinary_artifact_upload_uses_direct_s3_only_over_https() -> Result<()> {
     let harness = Harness::start(&[false]).await?;
+    let execution = harness.create_execution("replica.direct_upload").await?;
     let artifact_ref = format!("direct_upload_{}", uuid::Uuid::new_v4().simple());
     let artifact = ArtifactRepository::create(
         harness.database.pool(),
@@ -866,7 +866,7 @@ async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay
         artifact.id,
         &artifact_ref,
         "application/octet-stream".to_string(),
-        None,
+        Some(execution.id),
         None,
         Some("replica-test".to_string()),
     )
@@ -893,8 +893,8 @@ async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay
     );
     assert_eq!(
         harness.counts.puts.load(Ordering::Relaxed),
-        0,
-        "the API BlobStore::put path must not receive artifact bytes"
+        u64::from(reqwest::Url::parse(&S3TestConfig::from_env()?.endpoint)?.scheme() != "https"),
+        "only an HTTPS S3 endpoint can receive direct artifact uploads"
     );
     let ready = ArtifactVersionRepository::find_by_id(harness.database.pool(), version.id)
         .await?
@@ -904,16 +904,57 @@ async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay
         Some(attune_common::models::enums::ArtifactBodyState::Ready)
     );
     assert!(ready.provider_version.as_deref().unwrap().starts_with("v:"));
-    let mut reader = transport.open_reader(&file_path, 0).await?;
-    let mut downloaded = Vec::new();
-    reader.read_to_end(&mut downloaded).await?;
-    assert_eq!(downloaded, content);
+    let identity = IdentityRepository::create(
+        harness.database.pool(),
+        CreateIdentityInput {
+            login: "artifact-reader".into(),
+            display_name: None,
+            password_hash: None,
+            attributes: serde_json::json!({}),
+        },
+    )
+    .await?;
+    let permissions = PermissionSetRepository::create(
+        harness.database.pool(),
+        CreatePermissionSetInput {
+            r#ref: "test.direct_upload_reader".into(),
+            pack: None,
+            pack_ref: None,
+            label: None,
+            description: None,
+            grants: serde_json::json!([{
+                "resource": "artifacts",
+                "actions": ["read"],
+                "constraints": {"refs": [artifact_ref]},
+            }]),
+        },
+    )
+    .await?;
+    PermissionAssignmentRepository::create(
+        harness.database.pool(),
+        CreatePermissionAssignmentInput {
+            identity: identity.id,
+            permset: permissions.id,
+        },
+    )
+    .await?;
+    let reader = generate_access_token(identity.id, &identity.login, &harness.jwt)?;
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/artifacts/{}/versions/{}/download?version_id={}",
+            harness.replicas[0].url, artifact.id, version.version, version.id
+        ))
+        .bearer_auth(reader)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.bytes().await?.as_ref(), content);
     harness.stop().await
 }
 
 #[tokio::test]
 #[ignore = "integration test - requires PostgreSQL and versioned S3 storage"]
-async fn log_segment_upload_goes_from_manager_to_s3_without_api_body_relay() -> Result<()> {
+async fn log_segment_upload_uses_direct_s3_only_over_https() -> Result<()> {
     let harness = Harness::start(&[false]).await?;
     let fixture = harness.fixture(LogStreamBackend::ObjectSegments).await?;
     let transport = ApiTransport::new(
@@ -929,8 +970,8 @@ async fn log_segment_upload_goes_from_manager_to_s3_without_api_body_relay() -> 
 
     assert_eq!(
         harness.counts.puts.load(Ordering::Relaxed),
-        0,
-        "the API BlobStore::put path must not receive log bytes"
+        u64::from(reqwest::Url::parse(&S3TestConfig::from_env()?.endpoint)?.scheme() != "https"),
+        "only an HTTPS S3 endpoint can receive direct log uploads"
     );
     let segments =
         LogStreamRepository::segments(harness.database.pool(), fixture.stream_id).await?;

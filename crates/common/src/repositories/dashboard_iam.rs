@@ -91,10 +91,12 @@ fn build_query(
         execution_owner: None,
         ancestor_identities: None,
     };
+    let inquiry_pack_ref =
+        "CASE WHEN position('.' in e.action_ref) > 0 THEN split_part(e.action_ref,'.',1) END";
     let inquiry = IamTargetSql {
         id: "i.id",
         reference: "('inquiry:' || i.id::TEXT)",
-        pack_ref: "split_part(e.action_ref,'.',1)",
+        pack_ref: inquiry_pack_ref,
         managing_pack: &execution_pack,
         owner_identity: Some("e.executor"),
         execution_owner: Some("e.executor"),
@@ -160,11 +162,13 @@ fn build_query(
             "enforcement ef LEFT JOIN rule r ON r.id = ef.rule AND r.ref = ef.rule_ref", Some("ef.created"), &enforcement, Resource::Enforcements,
             "ORDER BY ef.rule_ref, ef.created DESC, ef.id DESC"),
         "inquiry_backlog" => (
-            "split_part(e.action_ref,'.',1) AS pack_ref, i.assigned_to, COUNT(*)::BIGINT AS pending_count, \
+            "CASE WHEN position('.' in e.action_ref) > 0 THEN split_part(e.action_ref,'.',1) END AS pack_ref, \
+             i.assigned_to, COUNT(*)::BIGINT AS pending_count, \
              COUNT(*) FILTER(WHERE i.timeout_at IS NOT NULL AND i.timeout_at < NOW())::BIGINT AS overdue_count",
             "inquiry i LEFT JOIN execution e ON e.id = i.created_by_execution", None, &inquiry, Resource::Inquiries, "GROUP BY 1,2 ORDER BY 1,2"),
         "inquiry_sla" => (
-            "date_trunc('hour',i.created,'UTC') AS bucket_start, split_part(e.action_ref,'.',1) AS pack_ref, i.assigned_to, \
+            "date_trunc('hour',i.created,'UTC') AS bucket_start, \
+             CASE WHEN position('.' in e.action_ref) > 0 THEN split_part(e.action_ref,'.',1) END AS pack_ref, i.assigned_to, \
              COUNT(*)::BIGINT AS total_inquiries, COUNT(*) FILTER(WHERE elapsed <= target_seconds)::BIGINT AS within_sla_count, \
              COUNT(*) FILTER(WHERE elapsed > target_seconds)::BIGINT AS breached_count, COUNT(*) FILTER(WHERE i.status::TEXT = 'pending')::BIGINT AS open_count, \
              target_seconds::BIGINT AS sla_target_seconds, (COUNT(*) FILTER(WHERE elapsed <= target_seconds))::DOUBLE PRECISION / NULLIF(COUNT(*),0) AS compliance_rate",
