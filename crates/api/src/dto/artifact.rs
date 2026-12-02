@@ -553,7 +553,7 @@ impl ArtifactResponse {
         response
     }
 
-    /// Explicit human runtime-log header allowlist. No aggregate latest fields,
+    /// Explicit runtime-log metadata allowlist. No aggregate latest fields,
     /// descriptions, arbitrary data, or body/provenance records are disclosed.
     pub fn runtime_log_header(
         header: attune_common::repositories::artifact::ArtifactMetadataRow,

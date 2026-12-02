@@ -13,10 +13,10 @@ use attune_common::{
         schema_type::SchemaTypeRepository, sensor_workload::SensorWorkloadRepository,
     },
 };
-use chrono::{DateTime, Utc};
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
+    time::Instant,
 };
 
 pub(crate) type SharedHumanReceiptGuard = Arc<tokio::sync::Mutex<HumanReceiptGuard>>;
@@ -27,7 +27,7 @@ pub(crate) struct HumanReceiptGuard {
     frontier: InputReceiptFrontier,
     sources_closed: bool,
     sensor_versions: BTreeSet<i64>,
-    sensor_deadline: Option<DateTime<Utc>>,
+    sensor_deadline: Option<Instant>,
     iam: Option<iam::HeldIam>,
     // Token-named legacy caps plus their canonical metadata projection. These
     // never contain the sponsor's full Access authority or recorded envelopes.
@@ -357,7 +357,7 @@ impl HumanReceiptGuard {
         fence: SensorWorkloadFence,
     ) -> ApiResult<()> {
         let deadline =
-            SensorWorkloadRepository::retained_deadline(self.connection(), fence).await?;
+            SensorWorkloadRepository::retained_freshness_deadline(self.connection(), fence).await?;
         self.sensor_deadline = Some(
             self.sensor_deadline
                 .map_or(deadline, |held| held.min(deadline)),
@@ -366,7 +366,7 @@ impl HumanReceiptGuard {
     }
 
     pub(crate) fn ensure_sensor_workload_fresh(&self) -> ApiResult<()> {
-        ensure_sensor_deadline(self.sensor_deadline, Utc::now())
+        ensure_sensor_deadline(self.sensor_deadline, Instant::now())
     }
 
     pub(crate) fn shared(self) -> SharedHumanReceiptGuard {
@@ -395,12 +395,12 @@ impl HumanReceiptGuard {
         frontier.ensure_fresh_on(&mut transaction).await?;
         transaction.commit().await?;
         frontier.ensure_fresh()?;
-        ensure_sensor_deadline(sensor_deadline, Utc::now())?;
+        ensure_sensor_deadline(sensor_deadline, Instant::now())?;
         Ok(frontier)
     }
 }
 
-fn ensure_sensor_deadline(deadline: Option<DateTime<Utc>>, now: DateTime<Utc>) -> ApiResult<()> {
+fn ensure_sensor_deadline(deadline: Option<Instant>, now: Instant) -> ApiResult<()> {
     if deadline.is_some_and(|deadline| deadline <= now) {
         return Err(ApiError::Forbidden(
             "Sensor workload expired before disclosure".into(),
@@ -412,14 +412,12 @@ fn ensure_sensor_deadline(deadline: Option<DateTime<Utc>>, now: DateTime<Utc>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
+    use std::time::Duration;
 
     #[test]
     fn final_receipt_check_enforces_subsecond_sensor_deadline() {
-        let deadline = DateTime::from_timestamp(1_800_000_000, 900_000_000).unwrap();
-        assert!(
-            ensure_sensor_deadline(Some(deadline), deadline - TimeDelta::nanoseconds(1)).is_ok()
-        );
+        let deadline = Instant::now() + Duration::from_millis(900);
+        assert!(ensure_sensor_deadline(Some(deadline), deadline - Duration::from_nanos(1)).is_ok());
         assert!(ensure_sensor_deadline(Some(deadline), deadline).is_err());
         assert!(ensure_sensor_deadline(None, deadline).is_ok());
     }

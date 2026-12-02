@@ -40,6 +40,8 @@ the remaining deadline to update process state and release their workload.
 The manager runs output-task joins and runtime-directory cleanup alongside
 these operations and waits for local cleanup within the shutdown deadline.
 An unconfirmed stop leaves the existing fence in place until its lease expires.
+A stopped sensor's drain waits for its previous recovery task to exit within
+the drain deadline. If that wait runs out, the staged files remain for retry.
 Background staged-file recovery streams through the API. While an upload is in
 flight, the manager refreshes the storage reservation with an exact-version
 credential every minute. It retries transient renewal failures within the

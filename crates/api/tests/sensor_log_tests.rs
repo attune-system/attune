@@ -18,7 +18,9 @@ use attune_common::{
     },
 };
 use axum::http::StatusCode;
+use futures::FutureExt;
 use serde_json::{json, Value};
+use std::panic::{resume_unwind, AssertUnwindSafe};
 
 use helpers::TestContext;
 
@@ -30,6 +32,28 @@ struct SensorLogFixture {
     manager: WorkerTokenProvider,
     binding: i64,
     artifact: attune_common::models::Artifact,
+}
+
+async fn finish_sensor_fixture(
+    ctx: TestContext,
+    outcome: std::thread::Result<helpers::Result<()>>,
+) -> helpers::Result<()> {
+    let cleanup = ctx.cleanup().await;
+    match outcome {
+        Ok(Ok(())) => cleanup,
+        Ok(Err(error)) => {
+            if let Err(cleanup_error) = cleanup {
+                eprintln!("Sensor log fixture cleanup failed: {cleanup_error}");
+            }
+            Err(error)
+        }
+        Err(panic) => {
+            if let Err(cleanup_error) = cleanup {
+                eprintln!("Sensor log fixture cleanup failed: {cleanup_error}");
+            }
+            resume_unwind(panic)
+        }
+    }
 }
 
 async fn sensor_log_fixture() -> helpers::Result<SensorLogFixture> {
@@ -196,6 +220,14 @@ async fn admit_sensor_fixture_workload(
 #[tokio::test]
 async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workload(
 ) -> helpers::Result<()> {
+    let fixture = sensor_log_fixture().await?;
+    let outcome = AssertUnwindSafe(sensor_artifact_delivery_case(&fixture))
+        .catch_unwind()
+        .await;
+    finish_sensor_fixture(fixture.ctx, outcome).await
+}
+
+async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::Result<()> {
     use attune_common::auth::jwt::{
         generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
     };
@@ -216,7 +248,7 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         binding,
         artifact,
         ..
-    } = sensor_log_fixture().await?;
+    } = fixture;
     let credential = |reference: &str| {
         generate_sensor_token_with_cache_authority_and_workload_fence(
             ctx.user.as_ref().unwrap().id,
@@ -242,7 +274,7 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
         None,
     )
     .await?;
-    SensorSchemaRepository::attach_log_version(&mut tx, log.id, binding).await?;
+    SensorSchemaRepository::attach_log_version(&mut tx, log.id, *binding).await?;
     const CONTENT: &str = "sensor workload log\n";
     let key = ObjectKey::new(log.object_key.as_deref().unwrap())?;
     let stored = ctx
@@ -472,12 +504,19 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
             .as_ref(),
         bytes
     );
-    ctx.cleanup().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Result<()> {
+    let fixture = sensor_log_fixture().await?;
+    let outcome = AssertUnwindSafe(sensor_metadata_case(&fixture))
+        .catch_unwind()
+        .await;
+    finish_sensor_fixture(fixture.ctx, outcome).await
+}
+
+async fn sensor_metadata_case(fixture: &SensorLogFixture) -> helpers::Result<()> {
     use attune_common::auth::jwt::{
         generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
     };
@@ -494,7 +533,7 @@ async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Re
         workload,
         artifact,
         ..
-    } = sensor_log_fixture().await?;
+    } = fixture;
     let fresh = generate_sensor_token_with_cache_authority_and_workload_fence(
         ctx.user.as_ref().unwrap().id,
         &sensor.r#ref,
@@ -526,8 +565,18 @@ async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Re
             Path(artifact.r#ref.clone()),
         ))
     };
-    assert!(by_id().await.is_ok());
-    assert!(by_ref().await.is_ok());
+    use axum::response::IntoResponse;
+    assert!(ArtifactRepository::update_size_bytes(&ctx.pool, artifact.id, 10).await?);
+    for response in [
+        by_id().await?.into_response(),
+        by_ref().await?.into_response(),
+    ] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let body: Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["data"]["id"], artifact.id);
+        assert!(body["data"]["size_bytes"].is_null());
+    }
     let fence = workload.fence();
     let mut barrier = ctx.pool.begin().await?;
     let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -566,6 +615,20 @@ async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Re
         _ = &mut pending => panic!("metadata read finished before the validation wait"),
         result = timeout(Duration::from_secs(5), wait_for_validation) => result??,
     }
+    let mut sensor_write = ctx.pool.begin().await?;
+    let blocked = sqlx::query("SELECT id FROM sensor WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
+        .bind(sensor.id)
+        .execute(&mut *sensor_write)
+        .await
+        .expect_err("scope validation must retain the enabled sensor row");
+    sensor_write.rollback().await?;
+    assert_eq!(
+        blocked
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("55P03")
+    );
     sqlx::query(
         "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp())))
          FROM sensor_workload_assignment WHERE workload = $1",
@@ -592,12 +655,19 @@ async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Re
         by_ref().await.err().unwrap().status_code(),
         StatusCode::NOT_FOUND
     );
-    ctx.cleanup().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers::Result<()> {
+    let fixture = sensor_log_fixture().await?;
+    let outcome = AssertUnwindSafe(manager_staged_delivery_case(&fixture))
+        .catch_unwind()
+        .await;
+    finish_sensor_fixture(fixture.ctx, outcome).await
+}
+
+async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Result<()> {
     use attune_common::auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence;
     use attune_common::models::ArtifactBodyState;
     use attune_common::repositories::{
@@ -617,7 +687,7 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
         workload,
         manager,
         ..
-    } = sensor_log_fixture().await?;
+    } = fixture;
     let own_token = generate_sensor_token_with_cache_authority_and_workload_fence(
         ctx.user.as_ref().unwrap().id,
         &sensor.r#ref,
@@ -708,6 +778,13 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
         }
         request.body(Body::from(bytes.as_slice()))
     };
+    assert_eq!(
+        app.clone()
+            .oneshot(upload(path, &credential, false)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     for (path, token, expected) in [
         (path, &own_token, StatusCode::UNAUTHORIZED),
         (path, &ordinary_worker, StatusCode::FORBIDDEN),
@@ -851,22 +928,33 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
     )
     .await?;
     let replacement =
-        admit_sensor_fixture_workload(&ctx, sensor.id, workload.worker_id, manager.instance_id())
+        admit_sensor_fixture_workload(ctx, sensor.id, workload.worker_id, manager.instance_id())
             .await?;
     assert_ne!(replacement.generation, workload.generation);
     let recovery_credential = manager.sensor_file_delivery(&SensorFileDelivery {
         sensor_id: sensor.id,
-        sensor_ref: sensor.r#ref,
+        sensor_ref: sensor.r#ref.clone(),
         fence: replacement.fence(),
         version: staged[1].0,
     })?;
     assert_eq!(
-        app.oneshot(upload(other_path, &recovery_credential, false)?)
+        app.clone()
+            .oneshot(upload(other_path, &recovery_credential, true)?)
             .await?
             .status(),
-        StatusCode::CREATED
+        StatusCode::ACCEPTED
     );
-    ctx.cleanup().await?;
+    assert_eq!(
+        app.oneshot(
+            Request::post(format!("/api/v1/internal/artifacts/complete/{other_path}"))
+                .header("authorization", format!("Bearer {recovery_credential}"))
+                .header(STAGED_UPLOAD_HEADER, "1")
+                .body(Body::empty())?,
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
     Ok(())
 }
 

@@ -9,12 +9,13 @@ use attune_common::{
     repositories::{artifact::ArtifactRepository, runtime_target::RuntimeTarget},
 };
 use sqlx::PgConnection;
+use std::time::Instant;
 
 pub(crate) struct FileMutationProof {
     pub log_delivery: Option<attune_common::repositories::log_delivery::LogDeliveryFence>,
     pub workflow_log: Option<attune_common::repositories::workflow_log_outbox::WorkflowLogEffect>,
     pub credential_deadline: i64,
-    pub sensor_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    pub sensor_deadline: Option<Instant>,
     pub process: Option<ValidatedRuntimeAuthority>,
     pub process_delivery: Option<DeliveryEffectFence>,
     pub worker: Option<(DeliveryContext, DeliveryPermit, DeliveryEffectFence)>,
@@ -65,7 +66,7 @@ impl FileMutationProof {
         }
         if self
             .sensor_deadline
-            .is_some_and(|deadline| deadline <= chrono::Utc::now())
+            .is_some_and(|deadline| deadline <= Instant::now())
         {
             return Err(ApiError::Forbidden(
                 "Sensor workload expired before file delivery".into(),
@@ -178,7 +179,7 @@ mod freshness_tests {
             log_delivery: None,
             workflow_log: None,
             credential_deadline: i64::MAX,
-            sensor_deadline: Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
+            sensor_deadline: Some(std::time::Instant::now()),
             process: None,
             process_delivery: None,
             worker: None,

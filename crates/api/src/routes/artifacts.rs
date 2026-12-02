@@ -308,11 +308,12 @@ pub async fn get_artifact(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Artifact with ID {id} not found")))?;
     if header.classification == ArtifactClassification::RuntimeLog
-        && user.claims.token_type == TokenType::Access
+        && matches!(
+            user.claims.token_type,
+            TokenType::Access | TokenType::Sensor
+        )
     {
-        crate::artifact_reads::ArtifactReads::new(&state, &user)
-            .await?
-            .authorize_metadata_header(id, header.classification)
+        authorize_runtime_log_metadata(&state, &user, &header)
             .await
             .map_err(|error| {
                 crate::artifact_reads::mask_detail_denial(
@@ -389,11 +390,12 @@ pub async fn get_artifact_by_ref(
     }
 
     if header.classification == ArtifactClassification::RuntimeLog
-        && user.claims.token_type == TokenType::Access
+        && matches!(
+            user.claims.token_type,
+            TokenType::Access | TokenType::Sensor
+        )
     {
-        crate::artifact_reads::ArtifactReads::new(&state, &user)
-            .await?
-            .authorize_metadata_header(header.id, header.classification)
+        authorize_runtime_log_metadata(&state, &user, &header)
             .await
             .map_err(|error| {
                 crate::artifact_reads::mask_detail_denial(
@@ -3539,9 +3541,9 @@ async fn reserve_sensor_file_by_ref(
         .ensure_parent_dirs(path)
         .await
         .map_err(|error| ApiError::InternalServerError(error.to_string()))?;
-    let deadline = SensorWorkloadRepository::retained_deadline(&mut tx, fence).await?;
+    let deadline = SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?;
     let now = chrono::Utc::now();
-    if deadline <= now || user.claims.exp <= now.timestamp() {
+    if deadline <= std::time::Instant::now() || user.claims.exp <= now.timestamp() {
         return Err(ApiError::Forbidden("Sensor file authority expired".into()));
     }
     tx.commit().await?;
@@ -3863,25 +3865,7 @@ async fn authorize_artifact_action(
         ));
     }
     if user.claims.token_type == TokenType::Sensor && action == Action::Read {
-        use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
-
-        // The extractor checks the lease at request admission. Recheck after
-        // metadata lookup so a released or reassigned workload cannot read it.
-        authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner)?;
-        let denied = || ApiError::Forbidden("Artifact sensor workload is unavailable".into());
-        let fence = user.sensor_workload_fence().map_err(|_| denied())?;
-        let pack_ref = user.claims.sensor_pack_ref().map_err(|_| denied())?;
-        if !SensorWorkloadRepository::is_current_fence_for_sensor_scope(
-            &state.db,
-            fence,
-            &artifact.owner,
-            pack_ref,
-        )
-        .await?
-        {
-            return Err(denied());
-        }
-        return authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner);
+        return authorize_sensor_artifact_read(state, user, artifact.scope, &artifact.owner).await;
     }
     require_identity_artifact_credential(user)?;
 
@@ -4091,6 +4075,42 @@ fn require_identity_artifact_credential(user: &AuthenticatedUser) -> ApiResult<(
             "This artifact operation requires an identity or execution credential".into(),
         )),
     }
+}
+
+async fn authorize_runtime_log_metadata(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    header: &attune_common::repositories::artifact::ArtifactMetadataRow,
+) -> ApiResult<()> {
+    if user.claims.token_type == TokenType::Sensor {
+        authorize_sensor_artifact_read(state, user, header.scope, &header.owner).await
+    } else {
+        crate::artifact_reads::ArtifactReads::new(state, user)
+            .await?
+            .authorize_metadata_header(header.id, header.classification)
+            .await
+    }
+}
+
+async fn authorize_sensor_artifact_read(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    scope: OwnerType,
+    owner: &str,
+) -> ApiResult<()> {
+    use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
+    authorize_sensor_artifact_owner(user, scope, owner)?;
+    let denied = || ApiError::Forbidden("Artifact sensor workload is unavailable".into());
+    let fence = user.sensor_workload_fence().map_err(|_| denied())?;
+    let pack_ref = user.claims.sensor_pack_ref().map_err(|_| denied())?;
+    if !SensorWorkloadRepository::is_current_fence_for_sensor_scope(
+        &state.db, fence, owner, pack_ref,
+    )
+    .await?
+    {
+        return Err(denied());
+    }
+    authorize_sensor_artifact_owner(user, scope, owner)
 }
 
 fn authorize_sensor_artifact_owner(

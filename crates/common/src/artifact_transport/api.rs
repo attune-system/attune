@@ -476,11 +476,12 @@ impl ApiTransport {
                             .ok_or_else(|| {
                                 Error::Io("Invalid staged upload reservation lifetime".into())
                             })?;
-                        deadline = started
+                        let renewed = started
                             .checked_add(Duration::from_secs(seconds))
                             .ok_or_else(|| {
                                 Error::Io("Invalid staged upload reservation lifetime".into())
                             })?;
+                        deadline = deadline.max(renewed);
                     }
                     delay = STAGED_UPLOAD_RENEW_INTERVAL;
                 }
@@ -1677,7 +1678,7 @@ mod tests {
             idle,
         )
         .unwrap();
-        let upload = tokio::spawn(async move {
+        let mut upload = tokio::spawn(async move {
             transport
                 .write_file_from_path("staged.txt", &source, None)
                 .await
@@ -1706,6 +1707,13 @@ mod tests {
         assert_eq!(&bytes, b"file");
         tokio::time::pause();
         tokio::time::advance(idle * 2).await;
+        // Keep the peer response gated until the runtime can drive expired
+        // timers. A biased upload select cannot prefer a ready response here.
+        tokio::select! {
+            biased;
+            result = &mut upload => panic!("upload ended before confirmation: {result:?}"),
+            _ = sleep(Duration::from_millis(1)) => {}
+        }
         tokio::time::resume();
         connection
             .get_mut()

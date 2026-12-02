@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use sqlx::{Executor, PgConnection, PgPool, Postgres, Transaction};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use uuid::Uuid;
 
 use crate::{
@@ -397,7 +397,7 @@ impl SensorWorkloadRepository {
                AND sensor.pack_ref = $6
                AND sensor.effective_enabled
                AND sensor.retired_at IS NULL
-             FOR SHARE OF assignment",
+             FOR SHARE OF assignment, sensor",
         )
         .bind(fence.workload_id)
         .bind(fence.worker_id)
@@ -425,18 +425,9 @@ impl SensorWorkloadRepository {
         .await?;
         let deadline =
             session_deadline.map_or(lease_deadline, |session| session.min(lease_deadline));
-        // Count the whole sampling round trip and commit against the time
-        // remaining according to PostgreSQL. The application clock can differ.
-        let sampling_started = Instant::now();
-        let database_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
-            .await?;
+        let deadline = sample_freshness_deadline(&mut tx, deadline).await?;
         tx.commit().await?;
-        Ok(sensor_deadline_is_fresh(
-            deadline,
-            database_now,
-            sampling_started.elapsed(),
-        ))
+        Ok(Instant::now() < deadline)
     }
 
     pub async fn pack_release_for_current_fence(
@@ -609,6 +600,16 @@ impl SensorWorkloadRepository {
         Ok(session.map_or(deadline, |session| deadline.min(session)))
     }
 
+    /// Retain the assignment and express its limit on the caller's monotonic
+    /// clock so subsequent I/O and commit waits need no wall-clock comparison.
+    pub async fn retained_freshness_deadline(
+        conn: &mut PgConnection,
+        fence: SensorWorkloadFence,
+    ) -> Result<Instant> {
+        let deadline = Self::retained_deadline(conn, fence).await?;
+        sample_freshness_deadline(conn, deadline).await
+    }
+
     /// Repeat after any target wait while retaining lock_current_fence_workload's
     /// assignment and generation protection. No lease deadline is historical authority.
     pub async fn recheck_locked_fence(
@@ -720,14 +721,32 @@ impl SensorWorkloadRepository {
     }
 }
 
-fn sensor_deadline_is_fresh(
+async fn sample_freshness_deadline(
+    conn: &mut PgConnection,
+    deadline: DateTime<Utc>,
+) -> Result<Instant> {
+    // Starting before the query charges its whole round trip to the lease.
+    let sampling_started = Instant::now();
+    let database_now = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(conn)
+        .await?;
+    Ok(conservative_deadline(
+        sampling_started,
+        deadline,
+        database_now,
+    ))
+}
+
+fn conservative_deadline(
+    sampling_started: Instant,
     deadline: DateTime<Utc>,
     database_now: DateTime<Utc>,
-    elapsed: Duration,
-) -> bool {
+) -> Instant {
     (deadline - database_now)
         .to_std()
-        .is_ok_and(|remaining| elapsed < remaining)
+        .ok()
+        .and_then(|remaining| sampling_started.checked_add(remaining))
+        .unwrap_or(sampling_started)
 }
 
 fn validate_lease_seconds(lease_seconds: i64) -> Result<()> {
@@ -741,29 +760,27 @@ fn validate_lease_seconds(lease_seconds: i64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{sensor_deadline_is_fresh, validate_lease_seconds, MAX_LEASE_SECONDS};
+    use super::{conservative_deadline, validate_lease_seconds, MAX_LEASE_SECONDS};
     use chrono::{DateTime, TimeDelta};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn sensor_deadline_accounts_for_time_spent_waiting() {
         let database_now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let deadline = database_now + TimeDelta::milliseconds(900);
-        assert!(sensor_deadline_is_fresh(
-            deadline,
-            database_now,
-            Duration::from_millis(899)
-        ));
-        assert!(!sensor_deadline_is_fresh(
-            deadline,
-            database_now,
-            Duration::from_millis(900)
-        ));
-        assert!(!sensor_deadline_is_fresh(
-            database_now - TimeDelta::milliseconds(1),
-            database_now,
-            Duration::ZERO
-        ));
+        let start = Instant::now();
+        assert_eq!(
+            conservative_deadline(start, deadline, database_now),
+            start + Duration::from_millis(900)
+        );
+        assert_eq!(
+            conservative_deadline(
+                start,
+                database_now - TimeDelta::milliseconds(1),
+                database_now
+            ),
+            start
+        );
     }
 
     #[test]

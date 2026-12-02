@@ -264,9 +264,7 @@ pub(crate) async fn upload_file(
     body: Body,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let stage_only = headers.contains_key(STAGED_UPLOAD_HEADER);
-    if stage_only {
-        require_sensor_file_delivery(&user)?;
-    }
+    require_staged_delivery_mode(&user, stage_only)?;
     authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
 
     let artifacts_dir = &state.config.artifacts_dir;
@@ -627,9 +625,7 @@ async fn complete_file(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let staged = headers.contains_key(STAGED_UPLOAD_HEADER);
-    if staged {
-        require_sensor_file_delivery(&user)?;
-    }
+    require_staged_delivery_mode(&user, staged)?;
     authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
     let mut version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
         .await
@@ -742,6 +738,22 @@ async fn complete_file(
     Ok((StatusCode::OK, headers))
 }
 
+fn require_staged_delivery_mode(
+    user: &AuthenticatedUser,
+    staged: bool,
+) -> Result<(), (StatusCode, String)> {
+    let dedicated = sensor_file_delivery::credential(&user.claims)
+        .map_err(map_transport_error)?
+        .is_some();
+    if dedicated != staged {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Sensor file delivery credentials require staged upload and completion".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn require_sensor_file_delivery(user: &AuthenticatedUser) -> Result<(), (StatusCode, String)> {
     sensor_file_delivery::credential(&user.claims)
         .map_err(map_transport_error)?
@@ -836,6 +848,12 @@ async fn authorize_direct_artifact_upload(
 ) -> Result<Json<DirectUploadResponse>, (StatusCode, String)> {
     require_direct_upload_manager(&user)?;
     authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
+    if sensor_file_delivery::credential(&user.claims)
+        .map_err(map_transport_error)?
+        .is_some()
+    {
+        return Ok(Json(DirectUploadResponse::ProxyRequired));
+    }
     if request.size_bytes > state.config.artifacts.max_upload_size {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1180,6 +1198,7 @@ async fn complete_direct_artifact_upload(
     Json(request): Json<DirectUploadCompletionRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     require_direct_upload_manager(&user)?;
+    require_staged_delivery_mode(&user, false)?;
     complete_artifact_upload(
         &state,
         &user,
@@ -5390,7 +5409,7 @@ async fn authorize_version_mutation_source(
         SensorWorkloadRepository::lock_local_file_delivery(tx, &delivery)
             .await
             .map_err(map_transport_error)?;
-        let deadline = SensorWorkloadRepository::retained_deadline(tx, delivery.fence)
+        let deadline = SensorWorkloadRepository::retained_freshness_deadline(tx, delivery.fence)
             .await
             .map_err(map_transport_error)?;
         return Ok(crate::recorded_files::FileMutationProof {
@@ -5611,7 +5630,7 @@ async fn authorize_version_mutation_source(
                 .await
                 .map_err(map_transport_error)?;
         }
-        let end = SensorWorkloadRepository::retained_deadline(tx, fence)
+        let end = SensorWorkloadRepository::retained_freshness_deadline(tx, fence)
             .await
             .map_err(map_transport_error)?;
         sensor_deadline = Some(end);
