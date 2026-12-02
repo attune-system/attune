@@ -6523,6 +6523,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn restart_identity_survives_failed_preparation_after_the_child_is_removed() {
+        use attune_common::repositories::{
+            runtime::UpdateWorkerInput, trigger::UpdateSensorInput, Update,
+        };
+
         let fixture = shutdown_fixture(2, 1).await;
         let manager = &fixture.manager;
         let (sensor_id, fence) = fixture.assignments[0];
@@ -6583,7 +6587,53 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        manager.stop_sensor(sensor_id).await.unwrap();
+        // Demand can return while the cancelled restart still needs cleanup.
+        let sensor = SensorRepository::update(
+            pool,
+            sensor_id,
+            UpdateSensorInput {
+                config: Some(serde_json::json!({
+                    "inquiry_callback_adapters": {
+                        "test.callback": {
+                            "provider": "test",
+                            "subject_kind": "user",
+                            "request": {
+                                "delivery_id_pointer": "/id",
+                                "tenant_pointer": "/tenant",
+                                "external_subject_pointer": "/user",
+                                "response_handle_pointer": "/handle"
+                            }
+                        }
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(sensor.has_transport_demand());
+        WorkerRepository::update(
+            pool,
+            fixture.worker_id,
+            UpdateWorkerInput {
+                capabilities: Some(serde_json::json!({"runtimes": ["shutdown-fixture"]})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let mut connection = pool.acquire().await.unwrap();
+            assert!(SensorAdmissionRepository::worker_is_eligible(
+                &mut connection,
+                sensor_id,
+                fixture.worker_id
+            )
+            .await
+            .unwrap());
+        }
+        manager.reconcile_sensor_lifecycles().await.unwrap();
+        assert!(!manager.sensor_instance_running(sensor_id).await);
         assert!(!manager
             .inner
             .pending_restarts
