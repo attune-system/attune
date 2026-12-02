@@ -225,10 +225,11 @@ pub async fn get_queue(
     Path(queue_ref): Path<String>,
     Query(query): Query<WorkQueueQueryParams>,
 ) -> ApiResult<impl IntoResponse> {
-    let queue = WorkQueueRepository::find_by_ref(&state.db, &queue_ref)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Work queue '{}' not found", queue_ref)))?;
+    let queue_not_found = || ApiError::NotFound(format!("Work queue '{}' not found", queue_ref));
     if recorded::active(&user)? {
+        let queue = WorkQueueRepository::find_by_ref(&state.db, &queue_ref)
+            .await?
+            .ok_or_else(queue_not_found)?;
         let mut tx = state.db.begin().await?;
         let effect_fence =
             recorded::fence(&mut tx, &user, &queue, None, false, RbacAction::Read).await?;
@@ -243,6 +244,10 @@ pub async fn get_queue(
         return Ok((StatusCode::OK, Json(ApiResponse::new(response))));
     }
 
+    let (queue, manual_dispatch_pending) =
+        WorkQueueRepository::find_by_ref_with_manual_dispatch(&state.db, &queue_ref)
+            .await?
+            .ok_or_else(queue_not_found)?;
     authorize_queue_action(&state, &user, RbacAction::Read, &queue)
         .await
         .map_err(|_| ApiError::NotFound(format!("Work queue '{}' not found", queue_ref)))?;
@@ -257,8 +262,12 @@ pub async fn get_queue(
     let resolved_dispatch_tuning = resolve_queue_dispatch_tuning(&state, &user, &queue).await?;
     let mut response =
         WorkQueueResponse::from_with_resolved_tuning(queue, resolved_dispatch_tuning);
-    let mut tx = state.db.begin().await?;
-    populate_manual_dispatch_status(&mut tx, &mut response).await?;
+    response.manual_dispatch_pending = manual_dispatch_pending;
+    if response.manual_dispatch_pending && !response.is_adhoc {
+        let mut tx = state.db.begin().await?;
+        response.manual_dispatch_waiting_for_rollout =
+            !RecordedConsumerObservations::aggregate_is_ready(&mut tx).await?;
+    }
     Ok((StatusCode::OK, Json(ApiResponse::new(response))))
 }
 
@@ -742,7 +751,7 @@ async fn populate_manual_dispatch_status(
             .is_some();
     response.manual_dispatch_waiting_for_rollout = response.manual_dispatch_pending
         && !response.is_adhoc
-        && !RecordedConsumerObservations::ready_for_dispatch(tx).await?;
+        && !RecordedConsumerObservations::aggregate_is_ready(tx).await?;
     Ok(())
 }
 

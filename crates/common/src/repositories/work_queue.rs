@@ -208,6 +208,37 @@ impl List for WorkQueueRepository {
 }
 
 impl WorkQueueRepository {
+    /// Queue details and the optional step come from the same statement snapshot.
+    pub async fn find_by_ref_with_manual_dispatch(
+        pool: &PgPool,
+        reference: &str,
+    ) -> Result<Option<(WorkQueue, bool)>> {
+        #[derive(sqlx::FromRow)]
+        struct QueueDetail {
+            #[sqlx(flatten)]
+            queue: WorkQueue,
+            manual_dispatch_pending: bool,
+        }
+
+        let mut connection = pool.acquire().await?;
+        let pending = if Self::manual_dispatch_access(&mut connection, &["SELECT"]).await? {
+            "NOT effective_enabled AND EXISTS (
+                SELECT 1 FROM work_queue_manual_dispatch WHERE queue = work_queue.id
+            )"
+        } else {
+            "FALSE"
+        };
+        let query = format!(
+            "SELECT {WORK_QUEUE_SELECT_COLUMNS}, ({pending}) AS manual_dispatch_pending
+             FROM work_queue WHERE ref = $1 AND retired_at IS NULL"
+        );
+        let detail: Option<QueueDetail> = sqlx::query_as(&query)
+            .bind(reference)
+            .fetch_optional(&mut *connection)
+            .await?;
+        Ok(detail.map(|detail| (detail.queue, detail.manual_dispatch_pending)))
+    }
+
     /// Manual stepping is an optional capability for restricted service logins.
     pub async fn manual_dispatch_access(
         connection: &mut PgConnection,

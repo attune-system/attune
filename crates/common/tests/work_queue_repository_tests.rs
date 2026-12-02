@@ -1342,15 +1342,45 @@ async fn manual_step_excludes_items_from_an_older_enqueue_transaction() {
         .await
         .unwrap();
     let mut later_enqueue = db.begin().await.unwrap();
-    let enqueue_started_at: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
-        .fetch_one(&mut *later_enqueue)
-        .await
-        .unwrap();
+    let (enqueue_pid, enqueue_started_at): (i32, chrono::DateTime<Utc>) =
+        sqlx::query_as("SELECT pg_backend_pid(), NOW()")
+            .fetch_one(&mut *later_enqueue)
+            .await
+            .unwrap();
 
     let mut step = db.begin().await.unwrap();
     WorkQueueRepository::find_by_id_for_update(&mut step, queue.id)
         .await
         .unwrap()
+        .unwrap();
+    let step_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *step)
+        .await
+        .unwrap();
+    let later_input = input(100);
+    let enqueue = tokio::spawn(async move {
+        let item = WorkQueueItemRepository::create(&mut *later_enqueue, later_input).await?;
+        later_enqueue.commit().await?;
+        Ok::<_, attune_common::Error>(item)
+    });
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(step_pid)
+                .bind(enqueue_pid)
+                .fetch_one(&mut *step)
+                .await
+                .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let last_allocated: i64 = sqlx::query_scalar("SELECT last_value FROM work_queue_item_id_seq")
+        .fetch_one(&mut *step)
+        .await
         .unwrap();
     let through_item = WorkQueueItemRepository::latest_ready_item_id(&mut step, queue.id)
         .await
@@ -1363,11 +1393,14 @@ async fn manual_step_excludes_items_from_an_older_enqueue_transaction() {
             .unwrap()
     );
     step.commit().await.unwrap();
-    let late = WorkQueueItemRepository::create(&mut *later_enqueue, input(100))
-        .await
-        .unwrap();
+    let late = enqueue.await.unwrap().unwrap();
+    blocked.expect("enqueue should wait for the manual step's queue lock");
+    assert_eq!(
+        last_allocated, head.id,
+        "the queue lock must precede ID allocation"
+    );
+    assert!(late.id > through_item);
     assert_eq!(late.created, enqueue_started_at);
-    later_enqueue.commit().await.unwrap();
 
     let mut tx = db.begin().await.unwrap();
     let leased = WorkQueueItemRepository::lease_next_manual_batch(

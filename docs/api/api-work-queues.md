@@ -51,8 +51,9 @@ the queue's normal priority, batching, concurrency, and delay rules, including
 the 256-item dispatch limit. Items added after the request wait for a later
 step or for automatic processing.
 `GET /api/v1/queues/{ref}` reports `manual_dispatch_pending` while the step is
-waiting and `manual_dispatch_waiting_for_rollout` when pack-managed dispatch
-is waiting for coordinated runtime readiness. A step returns `409 Conflict`
+waiting. `manual_dispatch_waiting_for_rollout` reports missing aggregate rollout
+evidence for a pending pack-managed step. Dispatch also requires a compatible
+executor with a current boot identity. A step returns `409 Conflict`
 if processing is enabled, no items are ready, or another step is pending.
 Re-enabling processing clears a pending step. If the executor finds no
 eligible items, it clears the step.

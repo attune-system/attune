@@ -439,7 +439,7 @@ impl RecordedConsumerObservations {
 
     /// Queue detail can report a blocked step even on installations where
     /// coordinated rollout evidence has not been provisioned.
-    pub async fn ready_for_dispatch(transaction: &mut Transaction<'_, Postgres>) -> Result<bool> {
+    pub async fn aggregate_is_ready(transaction: &mut Transaction<'_, Postgres>) -> Result<bool> {
         let can_read: bool = sqlx::query_scalar(
             "SELECT COALESCE(has_function_privilege(
                 to_regprocedure('current_recorded_consumer_evidence(uuid)'), 'EXECUTE'), FALSE)",
