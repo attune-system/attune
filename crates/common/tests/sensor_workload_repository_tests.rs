@@ -1851,7 +1851,7 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
 
     // Current Key authority and provenance still match, but the caller can no
     // longer decrypt the bootstrap ciphertext with the current key.
-    let rotated_key = "abcdef0123456789abcdef0123456789";
+    let rotated_key = Uuid::new_v4().simple().to_string();
     let mut rotate = pool.begin().await.unwrap();
     attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut rotate)
         .await
@@ -1860,12 +1860,12 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
         .bind(
             attune_common::crypto::keystore::encrypt_json(
                 &json!("private-rule-fixture"),
-                rotated_key,
+                &rotated_key,
                 input_key.id,
             )
             .unwrap(),
         )
-        .bind(attune_common::crypto::hash_encryption_key(rotated_key))
+        .bind(attune_common::crypto::hash_encryption_key(&rotated_key))
         .bind(input_key.id)
         .execute(&mut *rotate)
         .await
@@ -1875,7 +1875,7 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
         id,
         &binding,
         &rule,
-        Some(rotated_key),
+        Some(&rotated_key),
     )
     .await
     .unwrap();
