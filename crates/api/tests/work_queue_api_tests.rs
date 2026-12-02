@@ -1685,8 +1685,7 @@ async fn trace_report_enforces_per_queue_dispatch_visibility() {
     )
     .await;
 
-    // One execution carries the trace tag and is the source for the dispatch.
-    let trace_tag = format!("manual.exec.{}", suffix);
+    let trace_tag = format!("queue.exec.{}", suffix);
     let execution =
         create_trace_execution(&ctx, &private_queue.dispatch_action_ref, &trace_tag).await;
     let dispatch = create_trace_dispatch(&ctx, &private_queue, execution.id).await;
@@ -1707,28 +1706,41 @@ async fn trace_report_enforces_per_queue_dispatch_visibility() {
     .await
     .expect("viewer user");
 
-    let viewer_response = ctx
+    let execution_only = register_scoped_user(
+        &ctx,
+        &format!("trace_exec_viewer_{suffix}"),
+        json!([{ "resource": "executions", "actions": ["read"] }]),
+    )
+    .await
+    .expect("execution-only reader");
+
+    for token in [&viewer_token, &execution_only] {
+        let response = ctx
+            .get(&format!("/api/v1/traces/{trace_tag}"), Some(token))
+            .await
+            .expect("viewer trace report")
+            .assert_status(StatusCode::OK);
+        let body: serde_json::Value = response.json().await.expect("viewer body");
+        assert_eq!(body["data"]["executions"][0]["id"], execution.id);
+        assert!(trace_dispatch_ids(&body).is_empty());
+        assert!(trace_queue_item_ids(&body).is_empty());
+        assert!(trace_origins(&body).is_empty(), "origin is hidden");
+    }
+
+    let manual_tag = format!("manual.exec.{suffix}");
+    create_trace_execution(&ctx, &private_queue.dispatch_action_ref, &manual_tag).await;
+    let manual_body: serde_json::Value = ctx
         .get(
-            &format!("/api/v1/traces/{}", trace_tag),
-            Some(&viewer_token),
+            &format!("/api/v1/traces/{manual_tag}"),
+            Some(&execution_only),
         )
         .await
-        .expect("viewer trace report");
-    assert_eq!(viewer_response.status(), StatusCode::OK);
-    let viewer_body: serde_json::Value = viewer_response.json().await.expect("viewer body");
-    assert!(
-        trace_dispatch_ids(&viewer_body).is_empty(),
-        "private queue dispatch must be excluded for caller without queue visibility"
-    );
-    let viewer_origins = trace_origins(&viewer_body);
-    assert!(
-        !viewer_origins.contains(&"work_queue_item".to_string()),
-        "work_queue_item origin must not be reported when all queue entities are filtered out"
-    );
-    assert!(
-        viewer_origins.contains(&"manual_execution".to_string()),
-        "execution with no visible queue entities should report manual_execution origin"
-    );
+        .expect("manual trace report")
+        .assert_status(StatusCode::OK)
+        .json()
+        .await
+        .expect("manual trace body");
+    assert_eq!(trace_origins(&manual_body), ["manual_execution"]);
 
     // A caller with queue management access on the private queue sees the dispatch.
     let manager_token = register_scoped_user(

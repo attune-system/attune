@@ -94,6 +94,7 @@ pub struct WorkQueueVisibility {
     pub pack_ref: Option<String>,
     pub managing_pack_id: Option<Id>,
     pub reference_visibility: ActionReferenceVisibility,
+    pub reference_allowed_pack_refs: Vec<String>,
 }
 
 impl Repository for WorkQueueRepository {
@@ -702,6 +703,36 @@ impl Delete for WorkQueueRepository {
 }
 
 impl WorkQueueRepository {
+    fn visibility_columns() -> String {
+        let managing_pack = super::iam_ownership::component_pack("q");
+        format!(
+            "q.id, q.ref AS reference, q.pack_ref, {managing_pack} AS managing_pack_id, \
+             q.reference_visibility, q.reference_allowed_pack_refs"
+        )
+    }
+
+    pub async fn list_visibility_targets<'e, E>(
+        executor: E,
+        ids: &[Id],
+    ) -> Result<Vec<WorkQueueVisibility>>
+    where
+        E: Executor<'e, Database = Postgres>,
+    {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let query = format!(
+            "SELECT {} FROM work_queue q WHERE q.id = ANY($1) AND q.retired_at IS NULL",
+            Self::visibility_columns()
+        );
+        sqlx::query_as(&query)
+            .bind(ids)
+            .fetch_all(executor)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn find_visibility_target(
         connection: &mut PgConnection,
         target: QueueVisibilityTarget,
@@ -747,10 +778,9 @@ impl WorkQueueRepository {
         if lock_rows {
             crate::runtime_authority::positive_id(id)?;
         }
-        let managing_pack = super::iam_ownership::component_pack("q");
         let query = format!(
-            "SELECT q.id, q.ref AS reference, q.pack_ref, {managing_pack} AS managing_pack_id, \
-             q.reference_visibility FROM work_queue q WHERE q.id = $1 AND q.retired_at IS NULL{lock}"
+            "SELECT {} FROM work_queue q WHERE q.id = $1 AND q.retired_at IS NULL{lock}",
+            Self::visibility_columns()
         );
         Ok(sqlx::query_as(&query)
             .bind(id)
@@ -2462,6 +2492,23 @@ impl Delete for WorkQueueDispatchRepository {
 }
 
 impl WorkQueueDispatchRepository {
+    pub async fn any_for_executions<'e, E>(executor: E, execution_ids: &[Id]) -> Result<bool>
+    where
+        E: Executor<'e, Database = Postgres>,
+    {
+        if execution_ids.is_empty() {
+            return Ok(false);
+        }
+
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM work_queue_dispatch WHERE execution = ANY($1))",
+        )
+        .bind(execution_ids)
+        .fetch_one(executor)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Broker acknowledgement and lease recovery can race a fast completion.
     /// Only the caller that advances the lease owns the dispatched transition.
     pub async fn mark_dispatched_if_leased<'e, E>(executor: E, id: Id) -> Result<bool>

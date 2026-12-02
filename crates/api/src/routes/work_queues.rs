@@ -20,10 +20,12 @@ use sqlx::PgConnection;
 use validator::Validate;
 
 use attune_common::{
-    action_visibility::{ensure_action_reference_allowed, queue_reference_allowed},
+    action_visibility::{
+        ensure_action_reference_allowed, queue_reference_allowed, reference_allowed,
+    },
     models::{
-        key::Key, Pack, WorkQueue, WorkQueueBatchMode, WorkQueueConfig, WorkQueueItem,
-        WorkQueueTunableValue,
+        key::Key, ActionReferenceVisibility, Pack, WorkQueue, WorkQueueBatchMode, WorkQueueConfig,
+        WorkQueueItem, WorkQueueTunableValue,
     },
     rbac::{Action as RbacAction, AuthorizationContext, ExecutionScopeConstraint, Grant, Resource},
     repositories::{
@@ -36,6 +38,7 @@ use attune_common::{
             CreateWorkQueueInput, CreateWorkQueueItemInput, UpdateWorkQueueInput,
             UpdateWorkQueueItemInput, WorkQueueItemJsonPathSelector, WorkQueueItemRepository,
             WorkQueueItemSearchFilters, WorkQueueRepository, WorkQueueSearchFilters,
+            WorkQueueVisibility,
         },
         Delete, FindById, FindByRef, Patch,
     },
@@ -44,7 +47,10 @@ use attune_common::{
 
 use crate::{
     auth::{jwt::TokenType, middleware::AuthenticatedUser, middleware::RequireAuth},
-    authz::{execution_standard_pack_refs, AuthorizationCheck, AuthorizationService},
+    authz::{
+        execution_standard_pack_refs, AuthorizationCheck, AuthorizationService,
+        AuthorizationSnapshot,
+    },
     dto::{
         common::{PaginatedResponse, PaginationParams},
         runtime::NullableStringPatch,
@@ -2505,7 +2511,7 @@ async fn preflight_item(
     authorize_legacy_queue_item(state, user, action, queue).await
 }
 
-pub(crate) async fn authorize_legacy_queue_item(
+async fn authorize_legacy_queue_item(
     state: &Arc<AppState>,
     user: &AuthenticatedUser,
     action: RbacAction,
@@ -2529,9 +2535,7 @@ pub(crate) async fn authorize_queue_item_action(
     let authz = state.authorization_service();
     let grants = authz.effective_grants(user).await?;
     let context = item_queue_authorization_context(state, user, queue).await?;
-    if AuthorizationService::is_allowed(&grants, Resource::QueueItems, action, &context)
-        || AuthorizationService::is_allowed(&grants, Resource::Queues, action, &context)
-    {
+    if queue_item_operation_allowed(&grants, action, &context) {
         return Ok(());
     }
 
@@ -2545,6 +2549,50 @@ pub(crate) async fn authorize_queue_item_action(
             },
         )
         .await
+}
+
+fn queue_item_operation_allowed(
+    grants: &[Grant],
+    action: RbacAction,
+    context: &AuthorizationContext,
+) -> bool {
+    AuthorizationService::is_allowed(grants, Resource::QueueItems, action, context)
+        || AuthorizationService::is_allowed(grants, Resource::Queues, action, context)
+}
+
+/// Match the item endpoint's grant and visibility checks against request-local
+/// authority. A filtered trace row does not emit a denial audit event.
+pub(crate) fn queue_item_readable_from_snapshot(
+    queue: &WorkQueueVisibility,
+    grants: &[Grant],
+    snapshot: &AuthorizationSnapshot,
+    caller_packs: &[String],
+) -> bool {
+    let mut context = AuthorizationContext::new(snapshot.identity_id);
+    context.target_id = Some(queue.id);
+    context.target_ref = Some(queue.reference.clone());
+    context.pack_ref = queue.pack_ref.clone();
+    context.managing_pack_id = queue.managing_pack_id;
+    let action = RbacAction::Read;
+    let visible = queue_item_reference_visible(
+        queue.pack_ref.as_deref(),
+        queue.reference_visibility,
+        &queue.reference_allowed_pack_refs,
+        caller_packs,
+    ) || constrained_queue_item_grant_allowed(grants, action, &context)
+        || has_queue_management_grant(&snapshot.grants, &context);
+    visible
+        && (queue_item_operation_allowed(grants, action, &context) || {
+            context
+                .identity_attributes
+                .clone_from(&snapshot.identity_attributes);
+            AuthorizationService::is_allowed(
+                &snapshot.grants,
+                Resource::QueueItems,
+                action,
+                &context,
+            )
+        })
 }
 
 async fn filter_visible_queues_for_discovery(
@@ -2582,12 +2630,32 @@ async fn queue_item_visible(
     action: RbacAction,
     queue: &attune_common::models::WorkQueue,
 ) -> Result<bool, ApiError> {
-    Ok(queue_reference_allowed(queue, None)
-        || execution_caller_pack_refs(user)
-            .iter()
-            .any(|pack_ref| queue_reference_allowed(queue, Some(pack_ref)))
-        || constrained_queue_item_grant_allowed(state, user, action, queue).await?
-        || has_queue_management_access(state, user, queue).await?)
+    if queue_item_reference_visible(
+        queue.pack_ref.as_deref(),
+        queue.reference_visibility,
+        &queue.reference_allowed_pack_refs,
+        &execution_caller_pack_refs(user),
+    ) {
+        return Ok(true);
+    }
+    let grants = state.authorization_service().effective_grants(user).await?;
+    let context = item_queue_authorization_context(state, user, queue).await?;
+    Ok(
+        constrained_queue_item_grant_allowed(&grants, action, &context)
+            || has_queue_management_access(state, user, queue).await?,
+    )
+}
+
+fn queue_item_reference_visible(
+    owner_pack: Option<&str>,
+    visibility: ActionReferenceVisibility,
+    allowed_packs: &[String],
+    caller_packs: &[String],
+) -> bool {
+    reference_allowed(owner_pack, visibility, allowed_packs, None)
+        || caller_packs.iter().any(|pack_ref| {
+            reference_allowed(owner_pack, visibility, allowed_packs, Some(pack_ref))
+        })
 }
 
 pub(crate) async fn ensure_queue_item_visibility(
@@ -2611,25 +2679,21 @@ pub(crate) async fn ensure_queue_item_visibility(
     )))
 }
 
-async fn constrained_queue_item_grant_allowed(
-    state: &Arc<AppState>,
-    user: &AuthenticatedUser,
+fn constrained_queue_item_grant_allowed(
+    grants: &[Grant],
     action: RbacAction,
-    queue: &attune_common::models::WorkQueue,
-) -> Result<bool, ApiError> {
-    let authz = state.authorization_service();
-    let grants = authz.effective_grants(user).await?;
-    let ctx = item_queue_authorization_context(state, user, queue).await?;
-
-    Ok(grants.iter().any(|grant| {
+    ctx: &AuthorizationContext,
+) -> bool {
+    grants.iter().any(|grant| {
         grant.resource == Resource::QueueItems
             && grant.actions.contains(&action)
-            && grant
-                .constraints
-                .as_ref()
-                .is_some_and(|constraints| queue_constraints_match(constraints, queue))
-            && grant.allows(Resource::QueueItems, action, &ctx)
-    }))
+            && grant.constraints.as_ref().is_some_and(|constraints| {
+                constraints.ids.is_some()
+                    || constraints.refs.is_some()
+                    || constraints.pack_refs.is_some()
+            })
+            && grant.allows(Resource::QueueItems, action, ctx)
+    })
 }
 
 async fn has_queue_management_access(
@@ -2641,29 +2705,13 @@ async fn has_queue_management_access(
     let grants = authz.resolved_grants(user).await?;
     let ctx = item_queue_authorization_context(state, user, queue).await?;
 
-    Ok([RbacAction::Update, RbacAction::Delete]
-        .into_iter()
-        .any(|action| AuthorizationService::is_allowed(&grants, Resource::Queues, action, &ctx)))
+    Ok(has_queue_management_grant(&grants, &ctx))
 }
 
-fn queue_constraints_match(
-    constraints: &attune_common::rbac::GrantConstraints,
-    queue: &attune_common::models::WorkQueue,
-) -> bool {
-    constraints
-        .ids
-        .as_ref()
-        .is_some_and(|ids| ids.contains(&queue.id))
-        || constraints
-            .refs
-            .as_ref()
-            .is_some_and(|refs| refs.contains(&queue.r#ref))
-        || constraints.pack_refs.as_ref().is_some_and(|pack_refs| {
-            queue
-                .pack_ref
-                .as_ref()
-                .is_some_and(|pack_ref| pack_refs.contains(pack_ref))
-        })
+fn has_queue_management_grant(grants: &[Grant], ctx: &AuthorizationContext) -> bool {
+    [RbacAction::Update, RbacAction::Delete]
+        .into_iter()
+        .any(|action| AuthorizationService::is_allowed(grants, Resource::Queues, action, ctx))
 }
 
 async fn authorize_queue_create(
@@ -2792,7 +2840,7 @@ async fn item_queue_authorization_context(
     Ok(context)
 }
 
-fn execution_caller_pack_refs(user: &AuthenticatedUser) -> Vec<String> {
+pub(crate) fn execution_caller_pack_refs(user: &AuthenticatedUser) -> Vec<String> {
     if user.claims.token_type != TokenType::Execution {
         return Vec::new();
     }
