@@ -409,6 +409,51 @@ impl Drop for RuntimeEnvironmentLock {
 /// Holds a shared reservation while a legacy environment is in use.
 pub struct RuntimeEnvironmentReader {
     _locks: Vec<RuntimeEnvironmentLock>,
+    root: PathBuf,
+    state: PathBuf,
+}
+
+impl RuntimeEnvironmentReader {
+    pub fn reserve_execution(self) -> Result<RuntimeEnvironmentExecution> {
+        let active = self.state.join("active");
+        confined_environment_path_exists(&self.root, &active)?;
+        crate::utils::create_shared_dir_all_sync(&active).map_err(io_error)?;
+        let marker = active.join(uuid::Uuid::new_v4().to_string());
+        create_environment_setup_fence(&self.root, &marker)?;
+        Ok(RuntimeEnvironmentExecution {
+            reader: self,
+            marker,
+            clear_on_drop: true,
+        })
+    }
+}
+
+/// Keep an action's destination fenced if the process owner cannot confirm shutdown.
+pub struct RuntimeEnvironmentExecution {
+    reader: RuntimeEnvironmentReader,
+    marker: PathBuf,
+    clear_on_drop: bool,
+}
+
+impl RuntimeEnvironmentExecution {
+    pub fn started(&mut self) {
+        self.clear_on_drop = false;
+    }
+
+    pub fn confirm_shutdown(mut self) -> Result<()> {
+        self.clear_on_drop = false;
+        remove_environment_setup_fence(&self.reader.root, &self.marker)
+    }
+}
+
+impl Drop for RuntimeEnvironmentExecution {
+    fn drop(&mut self) {
+        if self.clear_on_drop {
+            if let Err(error) = remove_environment_setup_fence(&self.reader.root, &self.marker) {
+                tracing::warn!(%error, "Failed to remove an unused runtime action marker");
+            }
+        }
+    }
 }
 
 /// Holds an exclusive reservation through setup and through any deferred cleanup.
@@ -449,8 +494,15 @@ pub fn try_read_runtime_environment(
     root: &Path,
     path: &Path,
 ) -> Result<Option<RuntimeEnvironmentReader>> {
-    Ok(try_environment_locks(root, path, false)?
-        .map(|(_, _, locks)| RuntimeEnvironmentReader { _locks: locks }))
+    Ok(
+        try_environment_locks(root, path, false)?.map(|(root, state, locks)| {
+            RuntimeEnvironmentReader {
+                _locks: locks,
+                root,
+                state,
+            }
+        }),
+    )
 }
 
 pub(crate) fn lock_legacy_namespace_for_removal(
@@ -461,7 +513,7 @@ pub(crate) fn lock_legacy_namespace_for_removal(
     let state = root.join(".legacy-setup/children").join(pack_ref);
     let lock = try_runtime_lock_file(root, &state.join("namespace.lock"), true)?
         .ok_or_else(|| Error::InvalidState("Runtime environment namespace is in use".into()))?;
-    require_no_pending_descendants(root, &state)?;
+    require_no_pending_descendants(root, &state, true)?;
     Ok(lock)
 }
 
@@ -507,8 +559,11 @@ fn try_environment_locks(
             };
             locks.push(lock);
         }
+        if write {
+            require_no_active_actions(&root, &state)?;
+        }
     }
-    require_no_pending_descendants(&root, &state)?;
+    require_no_pending_descendants(&root, &state, write)?;
     Ok(Some((root, state, locks)))
 }
 
@@ -535,7 +590,7 @@ fn try_subtree_access(
 }
 
 /// The caller excludes subtree writers before scanning.
-fn require_no_pending_descendants(root: &Path, state: &Path) -> Result<()> {
+fn require_no_pending_descendants(root: &Path, state: &Path, removing: bool) -> Result<()> {
     let mut remaining = vec![state.join("children")];
     while let Some(children) = remaining.pop() {
         if !confined_environment_path_exists(root, &children)? {
@@ -554,8 +609,28 @@ fn require_no_pending_descendants(root: &Path, state: &Path) -> Result<()> {
                     "A descendant runtime environment requires confirmed setup cleanup".into(),
                 ));
             }
+            if removing {
+                require_no_active_actions(root, &state)?;
+            }
             remaining.push(state.join("children"));
         }
+    }
+    Ok(())
+}
+
+fn require_no_active_actions(root: &Path, state: &Path) -> Result<()> {
+    let active = state.join("active");
+    if confined_environment_path_exists(root, &active)?
+        && std::fs::read_dir(active)
+            .map_err(io_error)?
+            .next()
+            .transpose()
+            .map_err(io_error)?
+            .is_some()
+    {
+        return Err(Error::InvalidState(
+            "Runtime environment requires confirmed action shutdown".into(),
+        ));
     }
     Ok(())
 }
@@ -775,6 +850,51 @@ mod tests {
             .is_some());
         drop(writer);
         assert!(try_read_runtime_environment(root, &parent)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn action_markers_survive_unconfirmed_shutdown_and_block_overlapping_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let parent = root.join("example/python");
+        let action_path = parent.join("bin");
+        let sibling = parent.join("lib");
+        let reserve = || {
+            try_read_runtime_environment(root, &action_path)
+                .unwrap()
+                .unwrap()
+                .reserve_execution()
+                .unwrap()
+        };
+
+        // A failed spawn or a process with confirmed shutdown leaves no fence.
+        drop(reserve());
+        let mut action = reserve();
+        action.started();
+        action.confirm_shutdown().unwrap();
+        assert!(try_write_runtime_environment(root, &action_path)
+            .unwrap()
+            .is_some());
+
+        let mut action = reserve();
+        action.started();
+        drop(action);
+        for path in [&parent, &action_path, &action_path.join("nested")] {
+            assert!(
+                matches!(try_write_runtime_environment(root, path), Err(Error::InvalidState(ref message))
+                if message.contains("confirmed action shutdown"))
+            );
+        }
+        let removal =
+            crate::runtime_cache::stage_pack_runtime_environment_removal(root, "example", &[]);
+        assert!(matches!(removal, Err(Error::InvalidState(ref message))
+            if message.contains("confirmed action shutdown")));
+        assert!(try_read_runtime_environment(root, &action_path)
+            .unwrap()
+            .is_some());
+        assert!(try_write_runtime_environment(root, &sibling)
             .unwrap()
             .is_some());
     }

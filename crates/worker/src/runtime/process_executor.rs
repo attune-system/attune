@@ -24,6 +24,8 @@ use attune_common::output_policy::{
     OutputPolicy, OutputVisibility, ResolvedOutputPolicy, StdoutPolicy,
 };
 use attune_common::runtime_log_mirror::{RuntimeLogMirror, RuntimeLogSource, RuntimeLogStream};
+use attune_common::runtime_paths::{RuntimeEnvironmentExecution, RuntimeEnvironmentReader};
+use attune_common::runtime_setup_process::SetupProcessTree;
 #[cfg(windows)]
 use attune_common::runtime_windows_process::WindowsProcessTree;
 use std::collections::HashMap;
@@ -32,7 +34,7 @@ use std::io;
 use std::path::Path;
 use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::time::{timeout, Duration, Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn, Instrument};
@@ -414,6 +416,7 @@ pub async fn execute_streaming_cancellable(
         stderr_log_writer,
         false,
         None,
+        None,
     )
     .await
 }
@@ -458,6 +461,7 @@ pub async fn execute_streaming_recipe(
         stdout_log_writer,
         stderr_log_writer,
         true,
+        None,
         Some(deadline),
     )
     .await
@@ -480,6 +484,7 @@ pub(super) async fn execute_streaming_with_ownership(
     stdout_log_writer: Option<BoundedLogFileWriter>,
     stderr_log_writer: Option<BoundedLogFileWriter>,
     require_group_exit: bool,
+    environment_reader: Option<RuntimeEnvironmentReader>,
     deadline_override: Option<TokioInstant>,
 ) -> RuntimeResult<ExecutionResult> {
     let start = Instant::now();
@@ -508,7 +513,13 @@ pub(super) async fn execute_streaming_with_ownership(
         .max()
         .unwrap_or(1_000);
 
-    configure_child_process(&mut cmd)?;
+    if environment_reader.is_none() {
+        configure_child_process(&mut cmd)?;
+    }
+    let mut environment_use = environment_reader
+        .map(RuntimeEnvironmentReader::reserve_execution)
+        .transpose()
+        .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
 
     // Spawn process with piped I/O. Native executables can briefly return
     // ETXTBSY after installation, so keep the existing bounded retry here.
@@ -536,7 +547,12 @@ pub(super) async fn execute_streaming_with_ownership(
         result
     };
     let mut attempt = 0;
-    let mut child = loop {
+    let StreamingAction {
+        mut process,
+        stdin,
+        stdout,
+        stderr,
+    } = loop {
         if cancel_token
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
@@ -547,7 +563,7 @@ pub(super) async fn execute_streaming_with_ownership(
             return Ok(interrupted(ExecutionInterrupt::TimedOut));
         }
         attempt += 1;
-        match cmd.spawn() {
+        match StreamingAction::spawn(&mut cmd, &mut environment_use) {
             Ok(process) => break process,
             Err(error) if error.raw_os_error() == Some(26) && attempt < ETXTBSY_RETRY_ATTEMPTS => {
                 if let Err(reason) = await_execution(
@@ -565,20 +581,14 @@ pub(super) async fn execute_streaming_with_ownership(
     };
 
     #[cfg(unix)]
-    let mut process_group_guard = KillProcessGroupOnDrop(child.id());
-
-    // A Job Object makes Windows cancellation/timeout apply to the action's
-    // entire process tree, not just its interpreter wrapper.
-    #[cfg(windows)]
-    let process_tree = WindowsProcessTree::assign(&child)?;
+    let mut process_group_guard = KillProcessGroupOnDrop(match &process {
+        ActionProcess::Direct { child, .. } => child.id(),
+        ActionProcess::Reserved { .. } => None,
+    });
 
     // Create bounded writers
     let stdout_writer = BoundedLogWriter::new_stdout(max_stdout_bytes);
     let stderr_writer = BoundedLogWriter::new_stderr(max_stderr_bytes);
-
-    // Take stdout and stderr streams
-    let stdout = child.stdout.take().expect("stdout not captured");
-    let stderr = child.stderr.take().expect("stderr not captured");
 
     // Create buffered readers
     let stdout_reader = BufReader::new(stdout);
@@ -622,7 +632,7 @@ pub(super) async fn execute_streaming_with_ownership(
 
     // Stdin delivery is part of the action's execution budget. Output capture
     // starts first so a child that writes before reading stdin cannot deadlock.
-    let stdin_result = if let Some(stdin) = child.stdin.take() {
+    let stdin_result = if let Some(stdin) = stdin {
         await_execution(
             write_parameters_to_stdin(stdin, parameters_stdin),
             cancel_token.as_ref(),
@@ -638,15 +648,12 @@ pub(super) async fn execute_streaming_with_ownership(
     // The result is a tuple: (exit_status, was_cancelled, was_timed_out)
     let wait = match stdin_result {
         Ok(stdin_write_error) => {
-            match await_execution(child.wait(), cancel_token.as_ref(), execution_deadline).await {
+            match await_execution(process.wait(), cancel_token.as_ref(), execution_deadline).await {
                 Ok(result) => (result, false, false, stdin_write_error),
                 Err(ExecutionInterrupt::Cancelled) => {
                     output_cancel.cancel();
-                    #[cfg(windows)]
-                    process_tree.terminate();
-                    terminate_process(&mut child, "cancel");
                     (
-                        wait_for_terminated_child(&mut child).await,
+                        process.terminate_and_wait("cancel").await,
                         true,
                         false,
                         stdin_write_error,
@@ -658,11 +665,8 @@ pub(super) async fn execute_streaming_with_ownership(
                         "Process timed out after {} seconds, terminating",
                         timeout_secs.unwrap()
                     );
-                    #[cfg(windows)]
-                    process_tree.terminate();
-                    terminate_process(&mut child, "timeout");
                     (
-                        wait_for_terminated_child(&mut child).await,
+                        process.terminate_and_wait("timeout").await,
                         false,
                         true,
                         stdin_write_error,
@@ -679,11 +683,8 @@ pub(super) async fn execute_streaming_with_ownership(
                     (false, true, "timeout")
                 }
             };
-            #[cfg(windows)]
-            process_tree.terminate();
-            terminate_process(&mut child, reason);
             (
-                wait_for_terminated_child(&mut child).await,
+                process.terminate_and_wait(reason).await,
                 was_cancelled,
                 was_timed_out,
                 None,
@@ -992,6 +993,116 @@ fn mirror_delayed_action_output(source: RuntimeLogSource, stream: RuntimeLogStre
     }
 }
 
+struct StreamingAction {
+    process: ActionProcess,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+}
+
+impl StreamingAction {
+    fn spawn(
+        command: &mut Command,
+        environment_use: &mut Option<RuntimeEnvironmentExecution>,
+    ) -> io::Result<Self> {
+        if environment_use.is_some() {
+            let mut tree = SetupProcessTree::spawn_streaming(command)?;
+            let mut environment_use = environment_use.take().expect("action reservation");
+            environment_use.started();
+            let (stdin, stdout, stderr) = tree.take_stdio();
+            let cancellation = CancellationToken::new();
+            let token = cancellation.clone();
+            let owner = spawn_runtime_task(async move {
+                let (status, stopped) = tree.finish_action(&token).await;
+                if stopped {
+                    let cleanup = environment_use.confirm_shutdown().map_err(io::Error::other);
+                    status.and_then(|status| cleanup.map(|()| status))
+                } else {
+                    warn!("Retained runtime environment fence after unconfirmed action shutdown");
+                    status.and(Err(io::Error::other(
+                        "Action process-tree shutdown could not be confirmed",
+                    )))
+                }
+            });
+            return Ok(Self {
+                process: ActionProcess::Reserved {
+                    owner,
+                    cancellation,
+                },
+                stdin,
+                stdout,
+                stderr,
+            });
+        }
+
+        let mut child = command.spawn()?;
+        #[cfg(windows)]
+        let tree = WindowsProcessTree::assign(&child)?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("stdout not captured");
+        let stderr = child.stderr.take().expect("stderr not captured");
+        Ok(Self {
+            process: ActionProcess::Direct {
+                child: Box::new(child),
+                #[cfg(windows)]
+                tree,
+            },
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+enum ActionProcess {
+    Direct {
+        child: Box<Child>,
+        #[cfg(windows)]
+        tree: WindowsProcessTree,
+    },
+    Reserved {
+        owner: tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>,
+        cancellation: CancellationToken,
+    },
+}
+
+impl ActionProcess {
+    async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Direct { child, .. } => child.wait().await,
+            Self::Reserved { owner, .. } => owner.await.map_err(io::Error::other)?,
+        }
+    }
+
+    async fn terminate_and_wait(&mut self, reason: &str) -> io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Direct {
+                child,
+                #[cfg(windows)]
+                tree,
+            } => {
+                #[cfg(windows)]
+                tree.terminate();
+                terminate_process(child, reason);
+                wait_for_terminated_child(child).await
+            }
+            Self::Reserved { cancellation, .. } => {
+                cancellation.cancel();
+                self.wait().await
+            }
+        }
+    }
+}
+
+impl Drop for ActionProcess {
+    fn drop(&mut self) {
+        if let Self::Reserved { cancellation, .. } = self {
+            // The tracked owner retains the reader and its marker through teardown.
+            cancellation.cancel();
+        }
+    }
+}
+
 /// Parse stdout content according to the specified output format.
 pub(crate) fn configure_child_process(cmd: &mut Command) -> io::Result<()> {
     #[cfg(unix)]
@@ -1048,7 +1159,7 @@ pub(crate) async fn run_command_output_owned(
     command: Command,
     cleanup_receipt: Option<&mut Option<SetupProcessCompletion>>,
 ) -> io::Result<std::process::Output> {
-    let tree = attune_common::runtime_setup_process::SetupProcessTree::spawn(command)?;
+    let tree = SetupProcessTree::spawn(command)?;
     let (finished, receipt) = tokio::sync::oneshot::channel();
     if let Some(cleanup_receipt) = cleanup_receipt {
         *cleanup_receipt = Some(receipt);

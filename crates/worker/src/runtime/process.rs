@@ -132,12 +132,36 @@ impl<'a> PendingEnvironment<'a> {
         })
     }
 
+    fn staged(
+        root: &'a Path,
+        path: &'a Path,
+        reservation: Option<Arc<RuntimeEnvironmentWriter>>,
+    ) -> RuntimeResult<Self> {
+        if let Some(reservation) = &reservation {
+            reservation
+                .mark_pending()
+                .map_err(|error| RuntimeError::SetupError(error.to_string()))?;
+        }
+        Ok(Self {
+            root,
+            path,
+            reservation,
+            in_place: false,
+            remove_path: true,
+            settled: false,
+            cleanup_receipt: None,
+        })
+    }
+
     async fn complete(mut self, result: RuntimeResult<()>) -> RuntimeResult<()> {
         if result.is_ok() && self.in_place {
             return self.finish();
         }
-        let _ = self.start_cleanup().await;
-        result
+        let cleanup = self
+            .start_cleanup()
+            .await
+            .map_err(|error| RuntimeError::CleanupError(error.to_string()));
+        result.and(cleanup.flatten())
     }
 
     fn finish(&mut self) -> RuntimeResult<()> {
@@ -150,36 +174,41 @@ impl<'a> PendingEnvironment<'a> {
         Ok(())
     }
 
-    fn start_cleanup(&mut self) -> tokio::task::JoinHandle<()> {
+    fn start_cleanup(&mut self) -> tokio::task::JoinHandle<RuntimeResult<()>> {
         self.settled = true;
         let root = self.root.to_path_buf();
         let path = self.path.to_path_buf();
         let reservation = self.reservation.take();
-        let in_place = self.in_place;
         let remove_path = self.remove_path;
         let receipt = self.cleanup_receipt.take();
         process_executor::spawn_runtime_task(async move {
             if let Some(receipt) = receipt {
                 if !receipt.await.unwrap_or(false) {
                     warn!(path = %path.display(), "Retained incomplete runtime environment because setup shutdown was not confirmed");
-                    return;
+                    return Err(RuntimeError::CleanupError(
+                        "Runtime setup shutdown could not be confirmed".into(),
+                    ));
                 }
             }
             let result = tokio::task::spawn_blocking(move || -> attune_common::Result<()> {
                 if remove_path {
                     remove_environment_directory(&root, &path)?;
                 }
-                if let Some(reservation) = reservation.filter(|_| in_place) {
+                if let Some(reservation) = reservation {
                     reservation.clear_pending()?;
                 }
                 Ok(())
             })
             .await;
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => warn!(%error, "Failed to clean incomplete runtime environment"),
-                Err(error) => warn!(%error, "Runtime environment cleanup task failed"),
+            let result = result
+                .map_err(|error| RuntimeError::CleanupError(error.to_string()))
+                .and_then(|result| {
+                    result.map_err(|error| RuntimeError::CleanupError(error.to_string()))
+                });
+            if let Err(error) = &result {
+                warn!(%error, "Failed to clean incomplete runtime environment");
             }
+            result
         })
     }
 }
@@ -707,15 +736,8 @@ impl ProcessRuntime {
         })?;
         std::fs::create_dir_all(parent)?;
         let temporary = parent.join(format!(".runtime.{}.tmp", uuid::Uuid::new_v4()));
-        let mut pending = PendingEnvironment {
-            root: &self.runtime_envs_dir,
-            path: &temporary,
-            reservation,
-            in_place: false,
-            remove_path: true,
-            settled: false,
-            cleanup_receipt: None,
-        };
+        let mut pending =
+            PendingEnvironment::staged(&self.runtime_envs_dir, &temporary, reservation)?;
         let result = async {
             self.setup_pack_environment_in_place(pack_dir, &temporary, &mut pending)
                 .await?;
@@ -1566,7 +1588,7 @@ impl Runtime for ProcessRuntime {
                 context.action_ref,
             )))
         };
-        let (effective_config, selected_runtime_version, env_dir, interpreter, _environment_reader) = tokio::select! {
+        let (effective_config, selected_runtime_version, env_dir, interpreter, environment_reader) = tokio::select! {
             biased;
             _ = action_cancelled(context.cancel_token.as_ref()) => {
                 return Ok(interrupted_legacy_execution(started, context.timeout, false));
@@ -1791,6 +1813,7 @@ impl Runtime for ProcessRuntime {
             context.stdout_log_writer,
             context.stderr_log_writer,
             false,
+            environment_reader,
             deadline,
         )
         .await;
@@ -2650,6 +2673,107 @@ mod tests {
             dependencies: None,
             env_vars: HashMap::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn staged_legacy_environment_retains_fence_if_shutdown_is_unconfirmed() {
+        for confirmed in [true, false] {
+            let root = TempDir::new().unwrap();
+            let destination = root.path().join("example/python");
+            let staging = root.path().join("example/.runtime.fixture.tmp");
+            let writer = try_write_runtime_environment(root.path(), &destination)
+                .unwrap()
+                .unwrap();
+            let mut pending =
+                PendingEnvironment::staged(root.path(), &staging, Some(Arc::new(writer))).unwrap();
+            std::fs::create_dir_all(&staging).unwrap();
+            let (receipt, stopped) = tokio::sync::oneshot::channel();
+            pending.cleanup_receipt = Some(stopped);
+            receipt.send(confirmed).unwrap();
+
+            assert_eq!(pending.complete(Ok(())).await.is_ok(), confirmed);
+            assert_eq!(staging.exists(), !confirmed);
+            let removal = attune_common::runtime_cache::stage_pack_runtime_environment_removal(
+                root.path(),
+                "example",
+                &[],
+            );
+            if confirmed {
+                assert!(removal.is_ok());
+            } else {
+                assert!(
+                    matches!(removal, Err(attune_common::Error::InvalidState(ref message))
+                    if message.contains("confirmed setup cleanup"))
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_action_stops_same_group_helpers_before_releasing_environment() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::Duration;
+
+        let root = TempDir::new().unwrap();
+        let pack = root.path().join("example");
+        std::fs::create_dir(&pack).unwrap();
+        let runtime_root = root.path().join("envs");
+        let destination = runtime_root.join("example/shell");
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::copy("/bin/sh", destination.join("bin/sh")).unwrap();
+        let runtime = ProcessRuntime::new(
+            "shell".into(),
+            make_atomic_test_config("exit 9"),
+            root.path().into(),
+            runtime_root.clone(),
+        );
+        let inline = r#"
+printf '%s' "$$" > setup-group
+polls=0
+while [ ! -f release ]; do
+    polls=$((polls + 1))
+    [ "$polls" -lt 200 ] || exit 20
+    sleep 0.05
+done
+printf done
+"#;
+        let mut context = ExecutionContext::test_context("example.run".into(), Some(inline.into()));
+        context.timeout = Some(10);
+        let helper = async {
+            let group = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(value) = std::fs::read_to_string(pack.join("setup-group")) {
+                        if let Ok(group) = value.parse::<i32>() {
+                            break group;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+            let mut helper = Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(group)
+                .kill_on_drop(true)
+                .spawn()?;
+            assert!(try_write_runtime_environment(&runtime_root, &destination)
+                .unwrap()
+                .is_none());
+            std::fs::write(pack.join("release"), b"")?;
+            tokio::time::timeout(Duration::from_secs(5), helper.wait())
+                .await
+                .map_err(std::io::Error::other)?
+        };
+        let (action, helper) = tokio::join!(runtime.execute(context), helper);
+        assert_eq!(helper.unwrap().signal(), Some(libc::SIGKILL));
+        let action = action.unwrap();
+        assert_eq!(action.exit_code, 0);
+        assert_eq!(action.stdout, "done");
+        assert!(try_write_runtime_environment(&runtime_root, &destination)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

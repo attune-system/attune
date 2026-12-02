@@ -147,7 +147,9 @@ finish, so a retry or pack removal cannot take over a live installer.
 Legacy installers and workers use the same exclusive filesystem reservation
 for each mutable destination under `runtime_envs_dir/.legacy-setup/`. An action
 using that destination acquires a shared reservation from final interpreter
-selection through launch and execution. A setup that still owns the destination
+selection through process-tree shutdown. Once the action leader exits, the
+worker stops any remaining members of its process group or Windows job.
+A setup that still owns the destination
 causes background setup to defer. A legacy action waits for an active writer
 within its execution deadline and cancellation token. Python pack tests also
 check the local dependency checksum for the manifest in the pinned pack release
@@ -165,11 +167,16 @@ An optional installer may report a normal nonzero exit and let setup continue
 after its process tree finishes and its pipes close. Signal termination and
 forced teardown fail setup even when cleanup succeeds.
 
-In-place setup records a pending marker that survives a process crash. The owner
+Legacy setup records a pending marker that survives a process crash, including
+setup in a staging directory. The owner
 clears the marker after setup completes or after confirmed shutdown and cleanup.
 If setup cannot confirm shutdown, stop all setup processes and remove the
 incomplete directory before clearing its pending marker. For example,
 `demo/python` uses `.legacy-setup/children/demo/children/python/pending`.
+Legacy actions record individual markers in the neighboring `active` directory.
+The worker clears an action's marker after it confirms process-tree shutdown.
+If an action is abandoned, confirm that the process tree has stopped before
+clearing its marker. A retained action marker blocks overlapping setup and removal.
 During an upgrade or rollback, stop workers using the older layout before
 sharing the runtime root with workers using reservations.
 

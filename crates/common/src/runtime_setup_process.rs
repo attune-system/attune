@@ -38,22 +38,24 @@ pub struct SetupProcessTree {
 
 impl SetupProcessTree {
     pub fn spawn(mut command: Command) -> io::Result<Self> {
-        // On Unix this owner controls signaling and reaping.
         command
-            .kill_on_drop(!cfg!(unix))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        Self::spawn_streaming(&mut command)
+    }
 
+    /// Start a command whose caller configured the standard I/O streams.
+    pub fn spawn_streaming(command: &mut Command) -> io::Result<Self> {
+        // On Unix this owner controls signaling and reaping.
+        command.kill_on_drop(!cfg!(unix));
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(not(windows))]
         let child = command.spawn()?;
         #[cfg(windows)]
         let (child, job) =
-            crate::runtime_windows_process::WindowsProcessTree::spawn_suspended_setup(
-                &mut command,
-            )?;
+            crate::runtime_windows_process::WindowsProcessTree::spawn_suspended_setup(command)?;
 
         Ok(Self {
             #[cfg(unix)]
@@ -82,6 +84,16 @@ impl SetupProcessTree {
         self.job.terminate();
     }
 
+    fn resume(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        crate::runtime_windows_process::resume_suspended_setup_thread(
+            self.child
+                .id()
+                .ok_or_else(|| io::Error::other("No suspended setup process ID"))?,
+        )?;
+        Ok(())
+    }
+
     async fn wait_for_leader(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -108,6 +120,71 @@ impl SetupProcessTree {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Setup leader did not exit"))?
     }
 
+    async fn confirm_tree_stopped(&self, #[cfg(unix)] group: Option<libc::pid_t>) -> bool {
+        #[cfg(unix)]
+        {
+            timeout(
+                SHUTDOWN_BUDGET,
+                wait_until_stopped(|| unix_group_is_gone(group)),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok())
+        }
+        #[cfg(windows)]
+        return self.job.stop_setup().await.is_ok();
+        #[cfg(not(any(unix, windows)))]
+        false
+    }
+
+    pub fn take_stdio(
+        &mut self,
+    ) -> (
+        Option<tokio::process::ChildStdin>,
+        tokio::process::ChildStdout,
+        tokio::process::ChildStderr,
+    ) {
+        (
+            self.child.stdin.take(),
+            self.child.stdout.take().expect("stdout not captured"),
+            self.child.stderr.take().expect("stderr not captured"),
+        )
+    }
+
+    /// Stop the owned tree when the action ends. Keep output capture with the
+    /// caller and report shutdown separately from the leader's exit status.
+    pub async fn finish_action(
+        mut self,
+        cancellation: &CancellationToken,
+    ) -> (io::Result<ExitStatus>, bool) {
+        #[cfg(unix)]
+        let group = self.group;
+        let observed = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                #[cfg(unix)]
+                if let Some(group) = group.filter(|group| unix_leader_exited(*group).is_ok()) {
+                    unsafe { libc::kill(-group, libc::SIGTERM) };
+                    let _ = timeout(Duration::from_secs(10), self.wait_for_leader()).await;
+                }
+                Ok(())
+            }
+            result = async {
+                self.resume()?;
+                self.wait_for_leader().await
+            } => result,
+        };
+        self.terminate();
+        let status = self.reap_leader().await;
+        let stopped = self
+            .confirm_tree_stopped(
+                #[cfg(unix)]
+                group,
+            )
+            .await;
+        let confirmed = status.is_ok() && stopped;
+        (observed.and(status), confirmed)
+    }
+
     pub async fn collect(
         mut self,
         cancellation: &CancellationToken,
@@ -127,12 +204,7 @@ impl SetupProcessTree {
         let mut capture_finished = false;
         let mut drained = false;
         let leader = async {
-            #[cfg(windows)]
-            crate::runtime_windows_process::resume_suspended_setup_thread(
-                self.child
-                    .id()
-                    .ok_or_else(|| io::Error::other("No suspended setup process ID"))?,
-            )?;
+            self.resume()?;
             tokio::select! {
                 status = self.wait_for_leader() => status,
                 result = &mut capture => {
@@ -179,21 +251,12 @@ impl SetupProcessTree {
             self.terminate();
         }
         let status = self.reap_leader().await;
-        #[cfg(unix)]
-        let stopped = timeout(
-            SHUTDOWN_BUDGET,
-            wait_until_stopped(|| unix_group_is_gone(group)),
-        )
-        .await
-        .is_ok_and(|result| result.is_ok());
-        #[cfg(windows)]
-        let stopped = if completion.is_ok() {
-            true
-        } else {
-            self.job.stop_setup().await.is_ok()
-        };
-        #[cfg(not(any(unix, windows)))]
-        let stopped = false;
+        let stopped = self
+            .confirm_tree_stopped(
+                #[cfg(unix)]
+                group,
+            )
+            .await;
 
         if !capture_finished {
             drained = timeout(SHUTDOWN_BUDGET, capture.as_mut())
@@ -309,14 +372,19 @@ fn unix_group_has_no_peers(group: Option<libc::pid_t>) -> io::Result<bool> {
 fn unix_group_has_no_peers(group: Option<libc::pid_t>) -> io::Result<bool> {
     let group = group.ok_or_else(|| io::Error::other("No setup process group"))?;
     let mut pids = [0 as libc::pid_t; 2];
-    let count = unsafe {
-        libc::proc_listpgrppids(
+    let (count, errno) = unsafe {
+        *libc::__error() = 0;
+        let count = libc::proc_listpgrppids(
             group,
             pids.as_mut_ptr().cast(),
             size_of_val(&pids) as libc::c_int,
-        )
+        );
+        (count, *libc::__error())
     };
-    let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
+    if count < 0 || (count == 0 && errno != 0) {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    let count = usize::try_from(count).map_err(io::Error::other)?;
     let pids = pids
         .get(..count)
         .ok_or_else(|| io::Error::other("Invalid process group size"))?;
