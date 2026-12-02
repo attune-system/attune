@@ -3902,6 +3902,8 @@ pub(crate) async fn check_file(
     let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut selected_log = None;
+    let mut metadata = None;
     if let Some(version) = version {
         let log = authorize_internal_log_read(&state, &user, &version)
             .await
@@ -3919,52 +3921,40 @@ pub(crate) async fn check_file(
             if log.is_some() && !stream.sealed {
                 return Err(StatusCode::CONFLICT);
             }
-            if let Some(artifact) = &log {
-                crate::routes::artifacts::authorize_selected_artifact_version(
-                    &state, &user, artifact, &version,
-                )
-                .await
-                .map_err(|error| map_api_error(error).0)?;
-            }
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_LENGTH,
-                stream.total_bytes.to_string().parse().unwrap(),
-            );
-            headers.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
-            return Ok((StatusCode::OK, headers).into_response());
-        }
-        if version.body_state == Some(ArtifactBodyState::Ready) {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_LENGTH,
-                version.size_bytes.unwrap_or(0).to_string().parse().unwrap(),
-            );
-            headers.insert(
-                header::CONTENT_TYPE,
-                mime_from_extension(&file_path).parse().unwrap(),
-            );
-            return Ok((StatusCode::OK, headers).into_response());
-        }
-        if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
+            metadata = Some((stream.total_bytes, "text/plain"));
+        } else if version.body_state == Some(ArtifactBodyState::Ready) {
+            metadata = Some((
+                version.size_bytes.unwrap_or(0),
+                mime_from_extension(&file_path),
+            ));
+        } else if log.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
             return Err(StatusCode::CONFLICT);
         }
+        selected_log = log.map(|artifact| (artifact, version));
     }
 
-    match VolumeTransport::new(&state.config.artifacts_dir)
-        .file_size(&file_path)
-        .await
-    {
-        Ok(Some(size)) => {
-            let mut headers = HeaderMap::new();
-            headers.insert("Content-Length", size.to_string().parse().unwrap());
-            let content_type = mime_from_extension(&file_path);
-            headers.insert("Content-Type", content_type.parse().unwrap());
-            Ok((StatusCode::OK, headers).into_response())
+    let (size, content_type) = match metadata {
+        Some((size, content_type)) => (size.to_string(), content_type),
+        None => {
+            let size = VolumeTransport::new(&state.config.artifacts_dir)
+                .file_size(&file_path)
+                .await
+                .map_err(|error| map_transport_error(error).0)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            (size.to_string(), mime_from_extension(&file_path))
         }
-        Ok(None) => Err(StatusCode::NOT_FOUND),
-        Err(error) => Err(map_transport_error(error).0),
+    };
+    if let Some((artifact, version)) = selected_log {
+        crate::routes::artifacts::authorize_selected_artifact_version(
+            &state, &user, &artifact, &version,
+        )
+        .await
+        .map_err(|error| map_api_error(error).0)?;
     }
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_LENGTH, size.parse().unwrap());
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    Ok((StatusCode::OK, headers).into_response())
 }
 
 /// Delete a file. Returns 204 on success, 404 if not found.

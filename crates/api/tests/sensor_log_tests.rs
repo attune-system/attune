@@ -355,6 +355,167 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
 }
 
 #[tokio::test]
+async fn sensor_log_head_checks_ready_version_authority_after_metadata_lookup(
+) -> helpers::Result<()> {
+    use attune_common::{
+        auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence,
+        blob_store::ObjectKey,
+        repositories::{
+            artifact::ArtifactVersionRepository, sensor_schema::SensorSchemaRepository, Delete,
+        },
+    };
+    use axum::{
+        body::{Body, Bytes},
+        http::Request,
+    };
+    use futures::StreamExt;
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let SensorLogFixture {
+        ctx,
+        pack,
+        sensor,
+        workload,
+        binding,
+        artifact,
+    } = sensor_log_fixture().await?;
+    let mut tx = ctx.pool.begin().await?;
+    let version = ArtifactVersionRepository::create_file_backed_with_conn(
+        &mut tx,
+        artifact.id,
+        &artifact.r#ref,
+        "text/plain".into(),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    SensorSchemaRepository::attach_log_version(&mut tx, version.id, binding).await?;
+    let contents = b"fixture log";
+    let digest = Sha256::digest(contents).into();
+    let object_key = ObjectKey::new(version.object_key.as_deref().unwrap())?;
+    let stored = ctx
+        .state
+        .blob_store
+        .put(
+            &object_key,
+            futures::stream::once(async { Ok(Bytes::from_static(contents)) }).boxed(),
+            digest,
+        )
+        .await?;
+    assert!(ArtifactVersionRepository::mark_body_ready_in_transaction(
+        &mut tx,
+        version.id,
+        stored.provider_version.as_stored(),
+        contents.len() as i64,
+        &hex::encode(stored.sha256),
+    )
+    .await?
+    .is_some());
+    tx.commit().await?;
+    let sensor_token = generate_sensor_token_with_cache_authority_and_workload_fence(
+        ctx.user.as_ref().unwrap().id,
+        &sensor.r#ref,
+        vec![],
+        Some(&pack.r#ref),
+        &[],
+        &[],
+        workload.fence(),
+        &ctx.state.jwt_config,
+        Some(120),
+    )?;
+    let permission = PermissionSetRepository::create(
+        &ctx.pool,
+        CreatePermissionSetInput {
+            r#ref: "fixture.ready_log_reader".into(),
+            pack: None,
+            pack_ref: None,
+            label: None,
+            description: None,
+            grants: json!([
+                {"resource":"triggers","actions":["update","decrypt"],"constraints":{"refs":[sensor.r#ref]}},
+                {"resource":"packs","actions":["read"],"constraints":{"refs":[pack.r#ref]}},
+                {"resource":"artifacts","actions":["read"],"constraints":{"refs":[artifact.r#ref]}}
+            ]),
+        },
+    )
+    .await?;
+    let assignment = PermissionAssignmentRepository::create(
+        &ctx.pool,
+        CreatePermissionAssignmentInput {
+            identity: ctx.user.as_ref().unwrap().id,
+            permset: permission.id,
+        },
+    )
+    .await?;
+    let request = |token: &str| {
+        Request::head(format!(
+            "/api/v1/internal/files/{}",
+            version.file_path.as_deref().unwrap()
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+    };
+    let app = attune_api::server::Server::new(ctx.state.clone()).router();
+    assert_eq!(
+        app.clone().oneshot(request(&sensor_token)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let token = helpers::delegated_source::token(
+        &ctx,
+        assignment.identity,
+        std::slice::from_ref(&permission.r#ref),
+    )
+    .await?;
+    let allowed = app.clone().oneshot(request(&token)?).await?;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(
+        allowed.headers()["content-length"].to_str()?,
+        contents.len().to_string()
+    );
+
+    let mut lock = ctx.pool.begin().await?;
+    sqlx::query("LOCK TABLE log_stream IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await?;
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE $1 = ANY(pg_blocking_pids(pid))
+                       AND query LIKE '%FROM log_stream WHERE artifact_version%')",
+                )
+                .bind(blocker)
+                .fetch_one(&ctx.pool)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert!(PermissionAssignmentRepository::delete(&mut *lock, assignment.id).await?);
+        lock.commit().await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let request = request(&token)?;
+    let (denied, ()) = tokio::try_join!(async { Ok(app.oneshot(request).await?) }, revoke)?;
+    assert!(matches!(
+        denied.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
+    ));
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn sensor_tail_collects_multiple_versions_and_requires_current_decrypt() -> helpers::Result<()>
 {
     use attune_common::repositories::{

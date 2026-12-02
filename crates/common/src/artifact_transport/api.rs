@@ -58,6 +58,18 @@ pub struct ApiTransport {
     artifacts_dir: String,
     client: Client,
     proxy_only_logs: bool,
+    sensor_allow_http: Option<bool>,
+}
+
+fn validate_sensor_upload_url(url: &str, allow_http: bool) -> Result<()> {
+    let url = reqwest::Url::parse(url)
+        .map_err(|_| Error::configuration("Invalid sensor artifact URL"))?;
+    if url.scheme() == "https" || (allow_http && url.scheme() == "http") {
+        return Ok(());
+    }
+    Err(Error::configuration(
+        "Sensor artifact delivery requires HTTPS or an explicit sensor.allow_insecure_artifact_http override",
+    ))
 }
 
 impl ApiTransport {
@@ -100,7 +112,7 @@ impl ApiTransport {
         Ok(())
     }
     pub fn new(api_url: &str, auth_token: &str, artifacts_dir: &str) -> Result<Self> {
-        Self::new_static(api_url, auth_token, artifacts_dir, false)
+        Self::new_static(api_url, auth_token, artifacts_dir, None)
     }
 
     pub fn new_for_sensor(
@@ -109,25 +121,24 @@ impl ApiTransport {
         artifacts_dir: &str,
         allow_insecure_http: bool,
     ) -> Result<Self> {
-        let url = reqwest::Url::parse(api_url)
-            .map_err(|_| Error::configuration("Invalid sensor artifact API URL"))?;
-        if !(url.scheme() == "https" || (url.scheme() == "http" && allow_insecure_http)) {
-            return Err(Error::configuration(
-                "Sensor artifact delivery requires HTTPS or an explicit sensor.allow_insecure_artifact_http override",
-            ));
-        }
-        Self::new_static(api_url, auth_token, artifacts_dir, true)
+        validate_sensor_upload_url(api_url, allow_insecure_http)?;
+        Self::new_static(
+            api_url,
+            auth_token,
+            artifacts_dir,
+            Some(allow_insecure_http),
+        )
     }
 
     fn new_static(
         api_url: &str,
         auth_token: &str,
         artifacts_dir: &str,
-        reject_redirects: bool,
+        sensor_allow_http: Option<bool>,
     ) -> Result<Self> {
         let client = crate::http_client::build_http_client(|| {
             let client = Client::builder().timeout(std::time::Duration::from_secs(300));
-            if reject_redirects {
+            if sensor_allow_http.is_some() {
                 client.redirect(reqwest::redirect::Policy::none())
             } else {
                 client
@@ -143,6 +154,7 @@ impl ApiTransport {
             artifacts_dir: artifacts_dir.to_string(),
             client,
             proxy_only_logs: false,
+            sensor_allow_http,
         })
     }
 
@@ -153,6 +165,7 @@ impl ApiTransport {
             artifacts_dir: local_dir.to_owned(),
             client,
             proxy_only_logs: true,
+            sensor_allow_http: None,
         }
     }
 
@@ -174,6 +187,7 @@ impl ApiTransport {
             artifacts_dir: artifacts_dir.to_string(),
             client,
             proxy_only_logs: false,
+            sensor_allow_http: None,
         })
     }
 
@@ -273,22 +287,34 @@ impl ApiTransport {
             .map_err(|error| Error::Io(format!("API streamed upload failed: {error}")))
     }
 
+    fn direct_upload_request(
+        &self,
+        url: &str,
+        headers: &std::collections::BTreeMap<String, String>,
+    ) -> Result<reqwest::RequestBuilder> {
+        if let Some(allow_http) = self.sensor_allow_http {
+            validate_sensor_upload_url(url, allow_http)?;
+        }
+        let mut request = self.client.put(url);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        Ok(request)
+    }
+
     async fn send_direct_file(
         &self,
         url: &str,
         headers: &std::collections::BTreeMap<String, String>,
         source_path: &Path,
     ) -> Result<reqwest::Response> {
+        let request = self.direct_upload_request(url, headers)?;
         let file = tokio::fs::File::open(source_path).await.map_err(|error| {
             Error::Io(format!(
                 "Failed to open local artifact '{}': {error}",
                 source_path.display()
             ))
         })?;
-        let mut request = self.client.put(url);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
         request
             .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
                 file,
@@ -631,10 +657,7 @@ impl ArtifactFileTransport for ApiTransport {
                         "Unsupported direct log upload method: {method}"
                     )));
                 }
-                let mut upload = self.client.put(url);
-                for (name, value) in headers {
-                    upload = upload.header(name, value);
-                }
+                let upload = self.direct_upload_request(&url, &headers)?;
                 let response = upload.body(content.to_vec()).send().await.map_err(|_| {
                     Error::retryable_transport(
                         "Direct log segment upload request failed".to_string(),
@@ -871,6 +894,34 @@ mod tests {
         assert!(make("http://localhost:8181", true).is_ok());
         assert!(make("https://localhost:8181", false).is_ok());
         assert!(make("file:///tmp/fixture", true).is_err());
+    }
+
+    #[test]
+    fn sensor_presigned_upload_requests_follow_the_same_tls_policy() {
+        let strict =
+            ApiTransport::new_for_sensor("https://api.example", "fixture", "/tmp", false).unwrap();
+        let allow_http =
+            ApiTransport::new_for_sensor("https://api.example", "fixture", "/tmp", true).unwrap();
+        let headers = std::collections::BTreeMap::from([("x-test-grant".into(), "bound".into())]);
+        assert!(strict
+            .direct_upload_request("http://blob.example/object", &headers)
+            .is_err());
+        assert!(allow_http
+            .direct_upload_request("file:///tmp/object", &headers)
+            .is_err());
+        let request = strict
+            .direct_upload_request("https://blob.example/object", &headers)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.headers()["x-test-grant"], "bound");
+        assert!(!request.headers().contains_key("authorization"));
+        let request = allow_http
+            .direct_upload_request("http://blob.example/object", &headers)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.url().scheme(), "http");
     }
 
     #[test]
