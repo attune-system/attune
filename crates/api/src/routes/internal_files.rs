@@ -44,7 +44,9 @@ use attune_common::repositories::{
     ExecutionRepository, FindById, FindByRef, ObjectMaintenanceRepository, PackReleaseRepository,
     SensorRepository, SensorWorkloadRepository,
 };
-use attune_common::sensor_file_delivery::{self, STAGED_UPLOAD_HEADER};
+use attune_common::sensor_file_delivery::{
+    self, STAGED_RESERVATION_REMAINING_HEADER, STAGED_UPLOAD_HEADER,
+};
 
 use crate::{
     auth::{jwt::TokenType, middleware::AuthenticatedUser, middleware::RequireAuth},
@@ -756,7 +758,7 @@ async fn renew_staged_sensor_upload(
     State(state): State<Arc<AppState>>,
     RequireAuth(user): RequireAuth,
     Path(file_path): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<(StatusCode, HeaderMap), (StatusCode, String)> {
     require_sensor_file_delivery(&user)?;
     authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
     let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
@@ -787,6 +789,7 @@ async fn renew_staged_sensor_upload(
             "Staged artifact is unavailable".into(),
         ));
     }
+    let mut settle_until = None;
     if locked.body_state == Some(ArtifactBodyState::Pending) {
         // A renewal can arrive while the initial PUT is still being admitted.
         if let Some(grant) =
@@ -806,6 +809,7 @@ async fn renew_staged_sensor_upload(
             ArtifactUploadGrantRepository::extend_settlement(&mut tx, grant.id, deadline)
                 .await
                 .map_err(map_repository_error)?;
+            settle_until = Some(grant.settle_until.max(deadline));
         }
     }
     effect
@@ -813,7 +817,15 @@ async fn renew_staged_sensor_upload(
         .await
         .map_err(map_api_error)?;
     effect.commit(tx).await.map_err(map_api_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    let mut headers = HeaderMap::new();
+    if let Some(settle_until) = settle_until {
+        let remaining = (settle_until - chrono::Utc::now()).num_seconds().max(0);
+        headers.insert(
+            STAGED_RESERVATION_REMAINING_HEADER,
+            remaining.to_string().parse().expect("valid header seconds"),
+        );
+    }
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 async fn authorize_direct_artifact_upload(

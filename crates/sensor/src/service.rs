@@ -474,13 +474,9 @@ impl SensorService {
 
         let sensor_manager = self.inner.sensor_manager.clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(shutdown_timeout);
-        match tokio::time::timeout_at(deadline, sensor_manager.stop(deadline)).await {
-            Ok(Ok(_)) => info!("All sensor processes stopped"),
-            Ok(Err(e)) => error!("Error stopping sensor processes: {}", e),
-            Err(_) => warn!(
-                "Shutdown timeout reached ({} seconds) - some sensor processes may have been interrupted",
-                shutdown_timeout
-            ),
+        match sensor_manager.stop(deadline).await {
+            Ok(()) => info!("All sensor processes stopped"),
+            Err(e) => error!("Error stopping sensor processes: {}", e),
         }
 
         // 4. Stop rule lifecycle listener

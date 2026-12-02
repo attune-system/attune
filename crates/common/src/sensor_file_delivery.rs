@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub const SCOPE: &str = "sensor_file_delivery";
 pub const STAGED_UPLOAD_HEADER: &str = "x-attune-sensor-staged-upload";
+/// Whole seconds remaining on a committed, extendable staging reservation.
+pub const STAGED_RESERVATION_REMAINING_HEADER: &str = "x-attune-staged-reservation-seconds";
 pub const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 pub const STAGED_UPLOAD_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const AUDIENCE: &str = "attune:sensor-file-delivery";

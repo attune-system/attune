@@ -21,10 +21,12 @@ use crate::auth::WorkerTokenProvider;
 use crate::blob_store::{hash_file, hash_file_with_progress};
 use crate::error::{Error, Result};
 use crate::sensor_file_delivery::{
-    SensorFileDelivery, STAGED_UPLOAD_HEADER, STAGED_UPLOAD_RENEW_INTERVAL,
+    SensorFileDelivery, STAGED_RESERVATION_REMAINING_HEADER, STAGED_UPLOAD_HEADER,
+    STAGED_UPLOAD_RENEW_INTERVAL, TOKEN_TTL,
 };
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const STAGED_UPLOAD_RENEW_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 enum AuthTokenSource {
@@ -65,6 +67,7 @@ pub struct ApiTransport {
     auth_token_source: AuthTokenSource,
     artifacts_dir: String,
     client: Client,
+    provider_client: Option<Client>,
     proxy_only_logs: bool,
     file_recovery: Option<(Client, Duration)>,
 }
@@ -101,7 +104,7 @@ impl ApiTransport {
             let message = format!(
                 "API log seal failed for version {artifact_version}: HTTP {status} - {body}"
             );
-            if is_retryable_log_segment_status(status) {
+            if is_transient_http_status(status) {
                 return Err(Error::retryable_transport(message));
             }
             return Err(Error::Io(message));
@@ -164,20 +167,31 @@ impl ApiTransport {
         artifacts_dir: &str,
         redirect: fn() -> reqwest::redirect::Policy,
     ) -> Result<Self> {
-        let client = crate::http_client::build_api_http_client(api_url, || {
+        let builder = || {
             Client::builder()
                 .timeout(DEFAULT_REQUEST_TIMEOUT)
                 .redirect(redirect())
-        })
-        .map_err(|error| {
-            Error::configuration(format!("Failed to build artifact HTTP client: {error}"))
-        })?;
+        };
+        let build_error =
+            |error| Error::configuration(format!("Failed to build artifact HTTP client: {error}"));
+        let client =
+            crate::http_client::build_api_http_client(api_url, builder).map_err(build_error)?;
+        let provider_client =
+            if !matches!(auth_token_source, AuthTokenSource::SensorFileDelivery(..))
+                && reqwest::Url::parse(api_url)
+                    .is_ok_and(|url| crate::http_client::api_url_is_loopback(&url))
+            {
+                Some(crate::http_client::build_http_client(builder).map_err(build_error)?)
+            } else {
+                None
+            };
 
         Ok(Self {
             base_url: api_url.trim_end_matches('/').to_string(),
             auth_token_source,
             artifacts_dir: artifacts_dir.to_string(),
             client,
+            provider_client,
             proxy_only_logs: false,
             file_recovery: None,
         })
@@ -189,6 +203,7 @@ impl ApiTransport {
             auth_token_source: AuthTokenSource::Static(token.to_owned()),
             artifacts_dir: local_dir.to_owned(),
             client,
+            provider_client: None,
             proxy_only_logs: true,
             file_recovery: None,
         }
@@ -199,21 +214,16 @@ impl ApiTransport {
         token_provider: Arc<WorkerTokenProvider>,
         artifacts_dir: &str,
     ) -> Result<Self> {
-        let client = crate::http_client::build_api_http_client(api_url, || {
-            Client::builder().timeout(DEFAULT_REQUEST_TIMEOUT)
-        })
-        .map_err(|error| {
-            Error::configuration(format!("Failed to build artifact HTTP client: {error}"))
-        })?;
+        Self::new_static(
+            api_url,
+            AuthTokenSource::WorkerProvider(token_provider),
+            artifacts_dir,
+            reqwest::redirect::Policy::default,
+        )
+    }
 
-        Ok(Self {
-            base_url: api_url.trim_end_matches('/').to_string(),
-            auth_token_source: AuthTokenSource::WorkerProvider(token_provider),
-            artifacts_dir: artifacts_dir.to_string(),
-            client,
-            proxy_only_logs: false,
-            file_recovery: None,
-        })
+    fn provider_upload_client(&self) -> &Client {
+        self.provider_client.as_ref().unwrap_or(&self.client)
     }
 
     /// Update the auth token (e.g., after token refresh).
@@ -347,7 +357,7 @@ impl ApiTransport {
                 source_path.display()
             ))
         })?;
-        let mut request = self.client.put(url);
+        let mut request = self.provider_upload_client().put(url);
         for (name, value) in headers {
             request = request.header(name, value);
         }
@@ -370,13 +380,16 @@ impl ApiTransport {
         content_type: &str,
     ) -> Result<()> {
         let url = self.file_url(file_path)?;
+        // Minting rounds down to whole seconds. Until the API confirms its
+        // reservation, use a conservative bound from the initial credential.
+        let earliest_expiry = tokio::time::Instant::now() + TOKEN_TTL - Duration::from_secs(1);
         let token = self.auth_token_source.token()?;
         let upload = self.send_file(&url, &token, source_path, size, digest, content_type);
         let mut response = if self.file_recovery.is_some() {
             tokio::select! {
                 biased;
                 response = upload => response?,
-                renewal = self.renew_staged_upload(file_path) => return renewal,
+                renewal = self.renew_staged_upload(file_path, earliest_expiry) => return renewal,
             }
         } else {
             upload.await?
@@ -405,26 +418,60 @@ impl ApiTransport {
         Ok(())
     }
 
-    async fn renew_staged_upload(&self, file_path: &str) -> Result<()> {
+    async fn renew_staged_upload(
+        &self,
+        file_path: &str,
+        mut deadline: tokio::time::Instant,
+    ) -> Result<()> {
         let url = self.file_url(file_path)?.replacen(
             "/internal/files/",
             "/internal/artifacts/renew-staged/",
             1,
         );
+        let mut delay = STAGED_UPLOAD_RENEW_INTERVAL;
         loop {
-            tokio::time::sleep(STAGED_UPLOAD_RENEW_INTERVAL).await;
-            let response = self
+            tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
+                .await
+                .map_err(|_| Error::Io("Staged upload reservation expired".into()))?;
+            let started = tokio::time::Instant::now();
+            if started >= deadline {
+                return Err(Error::Io("Staged upload reservation expired".into()));
+            }
+            let request = self
                 .client
                 .post(&url)
                 .bearer_auth(self.auth_token_source.token()?)
-                .send()
+                .send();
+            let response = tokio::time::timeout_at(deadline, request)
                 .await
-                .map_err(|error| Error::Io(format!("Staged upload renewal failed: {error}")))?;
-            if response.status() != reqwest::StatusCode::NO_CONTENT {
-                return Err(Error::Io(format!(
-                    "Staged upload renewal failed with HTTP {}",
-                    response.status()
-                )));
+                .map_err(|_| Error::Io("Staged upload reservation expired".into()))?;
+            match response {
+                Ok(response) if response.status() == reqwest::StatusCode::NO_CONTENT => {
+                    if let Some(seconds) =
+                        response.headers().get(STAGED_RESERVATION_REMAINING_HEADER)
+                    {
+                        let seconds = seconds
+                            .to_str()
+                            .ok()
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .ok_or_else(|| {
+                                Error::Io("Invalid staged upload reservation lifetime".into())
+                            })?;
+                        deadline = started
+                            .checked_add(Duration::from_secs(seconds))
+                            .ok_or_else(|| {
+                                Error::Io("Invalid staged upload reservation lifetime".into())
+                            })?;
+                    }
+                    delay = STAGED_UPLOAD_RENEW_INTERVAL;
+                }
+                Ok(response) if !is_transient_http_status(response.status()) => {
+                    return Err(Error::Io(format!(
+                        "Staged upload renewal failed with HTTP {}",
+                        response.status()
+                    )));
+                }
+                _ => delay = STAGED_UPLOAD_RENEW_RETRY,
             }
         }
     }
@@ -487,7 +534,7 @@ where
     Ok(response)
 }
 
-fn is_retryable_log_segment_status(status: reqwest::StatusCode) -> bool {
+fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::REQUEST_TIMEOUT
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
@@ -513,7 +560,7 @@ async fn check_log_segment_response(
     let message = format!(
         "Log segment failed for version {artifact_version} sequence {sequence}: HTTP {status} - {body}"
     );
-    if is_retryable_log_segment_status(status) {
+    if is_transient_http_status(status) {
         return Err(Error::retryable_transport(message));
     }
     if status == reqwest::StatusCode::CONFLICT {
@@ -742,7 +789,7 @@ impl ArtifactFileTransport for ApiTransport {
                         "Unsupported direct log upload method: {method}"
                     )));
                 }
-                let mut upload = self.client.put(url);
+                let mut upload = self.provider_upload_client().put(url);
                 for (name, value) in headers {
                     upload = upload.header(name, value);
                 }
@@ -1001,22 +1048,18 @@ mod tests {
 
     #[test]
     fn segment_retry_statuses_exclude_conflict_auth_and_validation() {
-        assert!(is_retryable_log_segment_status(
+        assert!(is_transient_http_status(
             reqwest::StatusCode::REQUEST_TIMEOUT
         ));
-        assert!(is_retryable_log_segment_status(
+        assert!(is_transient_http_status(
             reqwest::StatusCode::TOO_MANY_REQUESTS
         ));
-        assert!(is_retryable_log_segment_status(
+        assert!(is_transient_http_status(
             reqwest::StatusCode::SERVICE_UNAVAILABLE
         ));
-        assert!(!is_retryable_log_segment_status(
-            reqwest::StatusCode::CONFLICT
-        ));
-        assert!(!is_retryable_log_segment_status(
-            reqwest::StatusCode::UNAUTHORIZED
-        ));
-        assert!(!is_retryable_log_segment_status(
+        assert!(!is_transient_http_status(reqwest::StatusCode::CONFLICT));
+        assert!(!is_transient_http_status(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!is_transient_http_status(
             reqwest::StatusCode::UNPROCESSABLE_ENTITY
         ));
     }
@@ -1318,7 +1361,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streamed_file_upload_uses_direct_grant_and_settles_provider_version() {
+    async fn streamed_file_upload_uses_proxy_for_the_provider_and_settles_version() {
+        const API_URL: &str = "ATTUNE_ARTIFACT_PROXY_TEST_API";
+        if let Ok(api_url) = std::env::var(API_URL) {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("artifact.bin");
+            tokio::fs::write(&path, b"direct artifact").await.unwrap();
+            let transport = ApiTransport::new(&api_url, "worker-token", "/tmp").unwrap();
+            assert_eq!(
+                transport
+                    .write_file_from_path("pack/output/v1.bin", &path, None)
+                    .await
+                    .unwrap(),
+                15
+            );
+            return;
+        }
+
         async fn read_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
             let mut request = Vec::new();
             let mut buffer = [0_u8; 1024];
@@ -1348,6 +1407,8 @@ mod tests {
             .await
             .expect("bind server");
         let address = listener.local_addr().unwrap();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
         let grant_token = uuid::Uuid::new_v4();
         let direct_url = format!("http://{address}/provider/object");
         let grant_body = serde_json::to_string(&DirectUploadResponse::Upload {
@@ -1363,7 +1424,10 @@ mod tests {
         })
         .unwrap();
         let server = tokio::spawn(async move {
-            let (mut grant_stream, _) = listener.accept().await.unwrap();
+            let (mut grant_stream, _) = tokio::select! {
+                accepted = listener.accept() => accepted.unwrap(),
+                _ = proxy.accept() => panic!("loopback API grant request reached the proxy"),
+            };
             let grant_request = read_request(&mut grant_stream).await;
             grant_stream
                 .write_all(
@@ -1376,7 +1440,10 @@ mod tests {
                 .await
                 .unwrap();
 
-            let (mut upload_stream, _) = listener.accept().await.unwrap();
+            let (mut upload_stream, _) = tokio::select! {
+                accepted = proxy.accept() => accepted.unwrap(),
+                _ = listener.accept() => panic!("provider upload bypassed the configured proxy"),
+            };
             let upload_request = read_request(&mut upload_stream).await;
             upload_stream
                 .write_all(
@@ -1385,7 +1452,10 @@ mod tests {
                 .await
                 .unwrap();
 
-            let (mut completion_stream, _) = listener.accept().await.unwrap();
+            let (mut completion_stream, _) = tokio::select! {
+                accepted = listener.accept() => accepted.unwrap(),
+                _ = proxy.accept() => panic!("loopback API completion request reached the proxy"),
+            };
             let completion_request = read_request(&mut completion_stream).await;
             completion_stream
                 .write_all(
@@ -1396,27 +1466,37 @@ mod tests {
             (grant_request, upload_request, completion_request)
         });
 
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("artifact.bin");
-        tokio::fs::write(&path, b"direct artifact").await.unwrap();
-        let transport =
-            ApiTransport::new(&format!("http://{address}"), "worker-token", "/tmp").unwrap();
-        assert_eq!(
-            transport
-                .write_file_from_path("pack/output/v1.bin", &path, None)
-                .await
-                .unwrap(),
-            15
+        // Reqwest reads these process-wide settings. Keep other tests isolated.
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .env_clear()
+            .env(API_URL, format!("http://{address}"))
+            .env("HTTP_PROXY", proxy_url)
+            .kill_on_drop(true)
+            .args([
+                "--exact",
+                "artifact_transport::api::tests::streamed_file_upload_uses_proxy_for_the_provider_and_settles_version",
+            ]);
+        let (output, requests) = timeout(Duration::from_secs(10), async {
+            tokio::join!(child.output(), server)
+        })
+        .await
+        .unwrap();
+        let output = output.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
 
-        let (grant, upload, completion) = server.await.unwrap();
+        let (grant, upload, completion) = requests.unwrap();
         let grant = String::from_utf8_lossy(&grant).to_ascii_lowercase();
         assert!(
             grant.starts_with("post /api/v1/internal/artifacts/direct-upload/pack/output/v1.bin ")
         );
         assert!(grant.contains("authorization: bearer worker-token"));
         let upload_headers = String::from_utf8_lossy(&upload).to_ascii_lowercase();
-        assert!(upload_headers.starts_with("put /provider/object "));
+        assert!(upload_headers.starts_with(&format!("put http://{address}/provider/object ")));
         assert!(upload_headers.contains("x-test-grant: bound"));
         assert!(!upload_headers.contains("authorization:"));
         assert!(upload.ends_with(b"direct artifact"));

@@ -34,9 +34,11 @@ sensor drains are limited to 30 seconds. After disablement, publication also
 requires time remaining on the existing lease.
 Background staged-file recovery streams through the API. While an upload is in
 flight, the manager refreshes the storage reservation with an exact-version
-credential every minute. An upload can span credential renewals while the
-workload remains current. The API keeps verified bytes private until the manager
-completes the upload with fresh authority. The manager retains the local file
+credential every minute. It retries transient renewal failures within the
+confirmed reservation lifetime and stops the upload if renewal is rejected.
+An upload can span credential renewals while the workload remains current.
+The API keeps verified bytes private until the manager completes the upload
+with fresh authority. The manager retains the local file
 until completion succeeds and stops hashing or uploading after five minutes
 without progress. A retry can reuse an already verified object.
 The database-connected sensor API client requires HTTPS for non-loopback URLs.
@@ -45,6 +47,8 @@ Private networks that deliberately use HTTP can set
 The included Compose sensor services opt in for their internal HTTP endpoints.
 The sensor's default API URL connects directly to the loopback interface.
 Set `ATTUNE_API_URL` when the API binds only to a non-loopback address.
+Direct uploads to object storage honor the configured HTTP proxy independently
+of loopback API requests.
 Upgrade API replicas and database-connected sensor managers together for staged
 file delivery. A dedicated JWT audience confines the new credential to
 supporting API endpoints. Older replicas reject it and leave staged files

@@ -559,13 +559,13 @@ async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers:
         .bind(settled.id)
         .execute(&ctx.pool)
         .await?;
-    assert_eq!(
-        app.clone()
-            .oneshot(renew(path, &credential)?)
-            .await?
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    let renewed = app.clone().oneshot(renew(path, &credential)?).await?;
+    assert_eq!(renewed.status(), StatusCode::NO_CONTENT);
+    let remaining: u64 = renewed.headers()
+        [attune_common::sensor_file_delivery::STAGED_RESERVATION_REMAINING_HEADER]
+        .to_str()?
+        .parse()?;
+    assert!((1..=attune_common::sensor_file_delivery::TOKEN_TTL.as_secs()).contains(&remaining));
     let refreshed = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
         .await?
         .unwrap();
