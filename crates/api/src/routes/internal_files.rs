@@ -889,7 +889,7 @@ async fn authorize_direct_artifact_upload(
         )
         .await
         .map_err(map_blob_error)?;
-    let Some(authorization) = authorization else {
+    let Some(authorization) = authorization.filter(|grant| grant.uses_https()) else {
         return Ok(Json(DirectUploadResponse::ProxyRequired));
     };
 
@@ -1370,7 +1370,7 @@ async fn authorize_direct_log_segment_upload(
         )
         .await
         .map_err(map_blob_error)?;
-    let Some(authorization) = authorization else {
+    let Some(authorization) = authorization.filter(|grant| grant.uses_https()) else {
         return Ok(Json(DirectUploadResponse::ProxyRequired));
     };
 
@@ -5552,6 +5552,7 @@ mod tests {
     struct DirectUploadTestStore {
         inner: FilesystemBlobStore,
         pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        https: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Debug for DirectUploadTestStore {
@@ -5591,7 +5592,12 @@ mod tests {
             _spec: &DirectUploadSpec,
         ) -> Result<Option<DirectUploadAuthorization>, BlobStoreError> {
             Ok(Some(DirectUploadAuthorization {
-                url: "http://storage.test/upload".to_string(),
+                url: if self.https.load(std::sync::atomic::Ordering::Relaxed) {
+                    "https://storage.test/upload"
+                } else {
+                    "http://127.0.0.1/upload"
+                }
+                .to_string(),
                 required_headers: std::collections::BTreeMap::from([(
                     "if-none-match".to_string(),
                     "*".to_string(),
@@ -6196,6 +6202,7 @@ mod tests {
         };
         let store = Arc::new(DirectUploadTestStore {
             pause: None,
+            https: std::sync::atomic::AtomicBool::new(false),
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
         });
         let state = Arc::new(AppState::new_with_audit_and_blob_store(
@@ -6265,6 +6272,29 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(denied.0, StatusCode::FORBIDDEN);
+
+        let Json(proxy) = authorize_direct_artifact_upload(
+            State(state.clone()),
+            RequireAuth(worker.clone()),
+            Path(file_path.clone()),
+            Json(DirectUploadRequest {
+                size_bytes: content.len() as u64,
+                sha256: digest_hex.clone(),
+                content_type: "application/octet-stream".to_string(),
+            }),
+        )
+        .await
+        .expect("proxy response for HTTP provider");
+        assert!(matches!(proxy, DirectUploadResponse::ProxyRequired));
+        assert!(
+            ArtifactUploadGrantRepository::find_by_artifact_version(&state.db, version.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .https
+            .store(true, std::sync::atomic::Ordering::Relaxed);
 
         let Json(grant_response) = authorize_direct_artifact_upload(
             State(state.clone()),
@@ -6855,6 +6885,7 @@ mod tests {
         let store = Arc::new(DirectUploadTestStore {
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
             pause: Some((entered.clone(), release.clone())),
+            https: std::sync::atomic::AtomicBool::new(true),
         });
         let mut state = AppState::new(database.pool().clone(), config);
         state.blob_store = store;

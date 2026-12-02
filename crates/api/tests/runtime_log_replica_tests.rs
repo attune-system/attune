@@ -839,7 +839,7 @@ fn metric(metrics: &str, name: &str) -> u64 {
 
 #[tokio::test]
 #[ignore = "integration test - requires PostgreSQL and versioned S3 storage"]
-async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay() -> Result<()> {
+async fn ordinary_artifact_upload_uses_direct_s3_only_over_https() -> Result<()> {
     let harness = Harness::start(&[false]).await?;
     let execution = harness.create_execution("replica.direct_upload").await?;
     let artifact_ref = format!("direct_upload_{}", uuid::Uuid::new_v4().simple());
@@ -893,8 +893,8 @@ async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay
     );
     assert_eq!(
         harness.counts.puts.load(Ordering::Relaxed),
-        0,
-        "the API BlobStore::put path must not receive artifact bytes"
+        u64::from(reqwest::Url::parse(&S3TestConfig::from_env()?.endpoint)?.scheme() != "https"),
+        "only an HTTPS S3 endpoint can receive direct artifact uploads"
     );
     let ready = ArtifactVersionRepository::find_by_id(harness.database.pool(), version.id)
         .await?
@@ -954,7 +954,7 @@ async fn ordinary_artifact_upload_goes_from_manager_to_s3_without_api_body_relay
 
 #[tokio::test]
 #[ignore = "integration test - requires PostgreSQL and versioned S3 storage"]
-async fn log_segment_upload_goes_from_manager_to_s3_without_api_body_relay() -> Result<()> {
+async fn log_segment_upload_uses_direct_s3_only_over_https() -> Result<()> {
     let harness = Harness::start(&[false]).await?;
     let fixture = harness.fixture(LogStreamBackend::ObjectSegments).await?;
     let transport = ApiTransport::new(
@@ -970,8 +970,8 @@ async fn log_segment_upload_goes_from_manager_to_s3_without_api_body_relay() -> 
 
     assert_eq!(
         harness.counts.puts.load(Ordering::Relaxed),
-        0,
-        "the API BlobStore::put path must not receive log bytes"
+        u64::from(reqwest::Url::parse(&S3TestConfig::from_env()?.endpoint)?.scheme() != "https"),
+        "only an HTTPS S3 endpoint can receive direct log uploads"
     );
     let segments =
         LogStreamRepository::segments(harness.database.pool(), fixture.stream_id).await?;
