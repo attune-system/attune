@@ -192,9 +192,10 @@ to drain staged general artifacts. Each credential binds an allocated version
 to the registered process incarnation and its current sensor workload
 generation. A manager can finish a staged version after disablement within the
 remaining lease. The manager stops periodic renewal when a sensor is disabled
-or otherwise ineligible. The credential authorizes internal upload and
-completion only. The sensor child credential still requires an enabled,
-nonretired sensor, and protected logs retain their dedicated disclosure rules.
+or otherwise ineligible. The credential authorizes internal upload, exact-version
+reservation renewal, and completion. The sensor child credential still requires
+an enabled, nonretired sensor. Protected logs retain their dedicated disclosure
+rules.
 The manager uses the database timestamp from the pre-launch binding lookup to
 select prior staged versions after startup. A background task retries them with
 backoff while the assignment is current. The manager renews the pending object

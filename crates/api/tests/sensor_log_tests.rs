@@ -467,6 +467,69 @@ async fn sensor_artifacts_bind_file_delivery_and_log_reads_to_the_owning_workloa
 }
 
 #[tokio::test]
+async fn sensor_artifact_metadata_requires_the_current_workload() -> helpers::Result<()> {
+    use attune_common::auth::jwt::{
+        generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
+    };
+
+    let SensorLogFixture {
+        ctx,
+        pack,
+        sensor,
+        workload,
+        artifact,
+        ..
+    } = sensor_log_fixture().await?;
+    let fresh = generate_sensor_token_with_cache_authority_and_workload_fence(
+        ctx.user.as_ref().unwrap().id,
+        &sensor.r#ref,
+        vec![],
+        Some(&pack.r#ref),
+        &[],
+        &[],
+        workload.fence(),
+        &ctx.state.jwt_config,
+        Some(120),
+    )?;
+    let admitted = attune_api::auth::middleware::AuthenticatedUser {
+        claims: validate_token(&fresh, &ctx.state.jwt_config)?,
+    };
+    use attune_api::auth::middleware::RequireAuth;
+    use attune_api::routes::artifacts::{get_artifact, get_artifact_by_ref};
+    use axum::extract::{Path, State};
+    let by_id = || {
+        Box::pin(get_artifact(
+            RequireAuth(admitted.clone()),
+            State(ctx.state.clone()),
+            Path(artifact.id),
+        ))
+    };
+    let by_ref = || {
+        Box::pin(get_artifact_by_ref(
+            RequireAuth(admitted.clone()),
+            State(ctx.state.clone()),
+            Path(artifact.r#ref.clone()),
+        ))
+    };
+    assert!(by_id().await.is_ok());
+    assert!(by_ref().await.is_ok());
+    assert!(
+        attune_common::repositories::SensorWorkloadRepository::release(&ctx.pool, workload.fence())
+            .await?
+    );
+    assert_eq!(
+        by_id().await.err().unwrap().status_code(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        by_ref().await.err().unwrap().status_code(),
+        StatusCode::NOT_FOUND
+    );
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn registered_manager_drains_exact_sensor_file_after_disable() -> helpers::Result<()> {
     use attune_common::auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence;
     use attune_common::models::ArtifactBodyState;

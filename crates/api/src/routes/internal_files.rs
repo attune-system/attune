@@ -6781,12 +6781,13 @@ mod tests {
     async fn delegated_log_owner(
         pool: &sqlx::PgPool,
     ) -> attune_common::Result<(i64, i64, i64, i64, String)> {
-        delegated_log_owner_with_covering(pool, None).await
+        delegated_log_owner_with_permissions(pool, None, false).await
     }
 
-    async fn delegated_log_owner_with_covering(
+    async fn delegated_log_owner_with_permissions(
         pool: &sqlx::PgPool,
         covering_role: Option<bool>,
+        standard_access: bool,
     ) -> attune_common::Result<(i64, i64, i64, i64, String)> {
         use attune_common::{
             models::{ExecutionStatus, WorkerStatus, WorkerType},
@@ -6815,7 +6816,7 @@ mod tests {
             },
         )
         .await?;
-        let selected_refs = if let Some(via_role) = covering_role {
+        let mut selected_refs = if let Some(via_role) = covering_role {
             use attune_common::repositories::identity::{
                 CreateIdentityRoleAssignmentInput, CreatePermissionAssignmentInput,
                 CreatePermissionSetInput, CreatePermissionSetRoleAssignmentInput,
@@ -6881,6 +6882,9 @@ mod tests {
         } else {
             Vec::new()
         };
+        if standard_access {
+            selected_refs.push("standard".into());
+        }
         let pack = PackRepository::create(
             &mut *tx,
             CreatePackInput {
@@ -7109,10 +7113,13 @@ mod tests {
         let mut state = AppState::new(database.pool().clone(), config);
         state.blob_store = store;
         let state = Arc::new(state);
-        let (identity, execution, worker, _, action) =
-            delegated_log_owner_with_covering(&state.db, (mode >= 6).then_some(mode == 7))
-                .await
-                .unwrap();
+        let (identity, execution, worker, _, action) = delegated_log_owner_with_permissions(
+            &state.db,
+            (mode >= 6).then_some(mode == 7),
+            false,
+        )
+        .await
+        .unwrap();
         let artifact = ArtifactRepository::create(
             &state.db,
             CreateArtifactInput {
@@ -7802,7 +7809,7 @@ mod tests {
         };
         let state = Arc::new(AppState::new(database.pool().clone(), config));
         let (worker_identity, execution, assigned_worker, foreign_worker, action_ref) =
-            delegated_log_owner(&state.db)
+            delegated_log_owner_with_permissions(&state.db, None, true)
                 .await
                 .expect("delegated log owner");
         attune_common::auth::install_crypto_provider();
@@ -7825,7 +7832,7 @@ mod tests {
             CreateArtifactInput {
                 r#ref: format!("{action_ref}.stdout.log"),
                 scope: OwnerType::Action,
-                owner: action_ref,
+                owner: action_ref.clone(),
                 r#type: ArtifactType::FileText,
                 visibility: ArtifactVisibility::Private,
                 classification: ArtifactClassification::RuntimeLog,
@@ -7936,6 +7943,98 @@ mod tests {
             bytes.extend_from_slice(&chunk.expect("chunk"));
         }
         assert_eq!(bytes, b"3456");
+        let bytes = b"0123456789";
+        let digest = sha256(bytes);
+        let object = ArtifactVersionRepository::create_file_backed(
+            &state.db,
+            artifact.id,
+            &artifact.r#ref,
+            "text/plain".to_string(),
+            Some(execution),
+            None,
+            Some("worker".to_string()),
+        )
+        .await
+        .expect("object version");
+        let key = ObjectKey::new(object.object_key.as_deref().unwrap()).unwrap();
+        let stored = state
+            .blob_store
+            .put(
+                &key,
+                body_from_bytes(axum::body::Bytes::from_static(bytes)),
+                digest,
+            )
+            .await
+            .expect("write object output");
+        let mut tx = state.db.begin().await.unwrap();
+        assert!(ArtifactVersionRepository::mark_body_ready_in_transaction(
+            &mut tx,
+            object.id,
+            stored.provider_version.as_stored(),
+            bytes.len() as i64,
+            &hex_digest(&digest),
+        )
+        .await
+        .unwrap()
+        .is_some());
+        assert!(
+            ArtifactVersionRepository::mark_log_ready(&mut *tx, object.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        tx.commit().await.unwrap();
+
+        use attune_common::auth::jwt::{generate_delegated_execution_token, validate_token};
+        let attempt =
+            attune_common::repositories::delegated_execution::DelegatedExecutionRepository::current_attempt(
+                &mut *state.db.acquire().await.unwrap(),
+                execution,
+            )
+            .await
+            .unwrap();
+        let token = generate_delegated_execution_token(
+            worker_identity,
+            execution,
+            &action_ref,
+            &state.jwt_config,
+            120,
+            &["standard".into()],
+            std::slice::from_ref(&action_ref),
+            attempt,
+        )
+        .unwrap();
+        let reader = AuthenticatedUser {
+            claims: validate_token(&token, &state.jwt_config).unwrap(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=10-".parse().unwrap());
+        for path in [file_path, object.file_path.as_deref().unwrap()] {
+            let response = Box::pin(download_file(
+                State(state.clone()),
+                RequireAuth(reader.clone()),
+                Path(path.to_owned()),
+                headers.clone(),
+            ))
+            .await
+            .expect("read log with current authority");
+            assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+            assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */10");
+
+            let mut expired = reader.clone();
+            expired.claims.exp = Utc::now().timestamp() - 1;
+            let response = Box::pin(download_file(
+                State(state.clone()),
+                RequireAuth(expired),
+                Path(path.to_owned()),
+                headers.clone(),
+            ))
+            .await
+            .expect_err("expired authority must not disclose range size")
+            .into_response();
+            assert!(!response.headers().contains_key(header::CONTENT_RANGE));
+        }
+
         let unsatisfiable = range_not_satisfiable(10, "Range starts after EOF");
         assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(unsatisfiable.headers()[header::CONTENT_RANGE], "bytes */10");

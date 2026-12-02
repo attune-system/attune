@@ -3860,6 +3860,24 @@ async fn authorize_artifact_action(
         ));
     }
     if user.claims.token_type == TokenType::Sensor && action == Action::Read {
+        use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
+
+        // The extractor checks the lease at request admission. Recheck after
+        // metadata lookup so a released or reassigned workload cannot read it.
+        authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner)?;
+        let denied = || ApiError::Forbidden("Artifact sensor workload is unavailable".into());
+        let fence = user.sensor_workload_fence().map_err(|_| denied())?;
+        let pack_ref = user.claims.sensor_pack_ref().map_err(|_| denied())?;
+        if !SensorWorkloadRepository::is_current_fence_for_sensor_scope(
+            &state.db,
+            fence,
+            &artifact.owner,
+            pack_ref,
+        )
+        .await?
+        {
+            return Err(denied());
+        }
         return authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner);
     }
     require_identity_artifact_credential(user)?;

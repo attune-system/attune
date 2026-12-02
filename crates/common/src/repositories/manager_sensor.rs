@@ -348,6 +348,7 @@ impl ManagerSensorRepository {
                     worker: fence.worker_id,
                     stopped_at: None,
                     active_rule_count: Some(active_rule_count),
+                    workload_fence: None,
                 },
             )
             .await?;

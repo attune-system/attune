@@ -1,4 +1,4 @@
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 
 use crate::{
     models::{Id, OwnedSensorWorkload, SensorWorkloadAssignment},
@@ -127,7 +127,10 @@ impl SensorWorkloadAdmissionRepository {
         sensor_id: Id,
         input: SensorWorkloadLeaseInput,
     ) -> Result<RenewEligibleSensorWorkloadOutcome> {
-        let mut tx = pool.begin().await?;
+        // A cancelled renewal may still be blocked on a PostgreSQL row lock.
+        // Dispose the connection unless transaction completion is acknowledged.
+        let mut session = crate::db::SessionLease::acquire(pool).await?;
+        let mut tx = session.begin().await?;
         super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
         SensorAdmissionRepository::lock_workload_checks(&mut tx).await?;
         if !SensorAdmissionRepository::worker_is_eligible_for_active_workload(
@@ -138,6 +141,7 @@ impl SensorWorkloadAdmissionRepository {
         .await?
         {
             tx.commit().await?;
+            session.release_clean();
             return Ok(RenewEligibleSensorWorkloadOutcome::Ineligible);
         }
 
@@ -146,6 +150,7 @@ impl SensorWorkloadAdmissionRepository {
             .map(RenewEligibleSensorWorkloadOutcome::Renewed)
             .unwrap_or(RenewEligibleSensorWorkloadOutcome::OwnershipLost);
         tx.commit().await?;
+        session.release_clean();
         Ok(outcome)
     }
 }

@@ -32,8 +32,9 @@ failures with backoff under its current lease. On service shutdown, the manager
 stops children before draining their files within a shared deadline. Individual
 sensor drains are limited to 30 seconds. After disablement, publication also
 requires time remaining on the existing lease.
-An unexpected-exit batch shares a 30-second drain budget. A sensor's workload
-is released when its drain ends, independently of its diagnostic download.
+An unexpected-exit batch shares a 30-second drain budget. The stderr excerpt
+can use up to five seconds within that same window while the workload is
+still held. The fenced release has a separate five-second bound.
 During shutdown, confirmed stops that arrive after the drain cutoff can use
 the remaining deadline to update process state and release their workload.
 An unconfirmed stop leaves the existing fence in place until its lease expires.

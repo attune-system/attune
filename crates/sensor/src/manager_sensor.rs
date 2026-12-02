@@ -540,7 +540,9 @@ async fn launch_sensor(
             result
         };
         if child.id().is_some() {
-            terminate_sensor_child(&mut child, &sensor.r#ref).await;
+            if let Err(error) = terminate_sensor_child(&mut child, &sensor.r#ref).await {
+                warn!(%error, sensor = sensor.id, "Failed to reap managed sensor");
+            }
         }
         let joined = async {
             while let Some(result) = output.join_next().await {

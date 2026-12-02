@@ -314,7 +314,10 @@ impl SensorWorkloadRepository {
     }
 
     pub async fn release(pool: &PgPool, fence: SensorWorkloadFence) -> Result<bool> {
-        Self::release_with_conn(pool, fence).await
+        let mut session = crate::db::SessionLease::acquire(pool).await?;
+        let released = Self::release_with_conn(&mut *session, fence).await?;
+        session.release_clean();
+        Ok(released)
     }
 
     pub(super) async fn release_with_conn<'e>(

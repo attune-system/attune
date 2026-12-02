@@ -302,12 +302,6 @@ impl ApiTransport {
         sha256: &str,
         content_type: &str,
     ) -> Result<reqwest::Response> {
-        let file = tokio::fs::File::open(source_path).await.map_err(|error| {
-            Error::Io(format!(
-                "Failed to open local artifact '{}': {error}",
-                source_path.display()
-            ))
-        })?;
         let (client, idle_timeout) = self
             .file_recovery
             .as_ref()
@@ -320,24 +314,33 @@ impl ApiTransport {
             )
         });
         let stream_progress = progress.clone();
-        let mut remaining = size;
-        if let Some((_, body_sent, _)) = progress.as_ref().filter(|_| size == 0) {
-            body_sent.cancel();
-        }
-        let reader = ReaderStream::with_capacity(file, 64 * 1024).inspect(move |chunk| {
-            if let (Some((progress, body_sent, _)), Ok(bytes)) = (&stream_progress, chunk) {
-                if !bytes.is_empty() {
-                    progress.notify_one();
-                    // HTTP can stop polling the stream at Content-Length
-                    // without asking for an explicit EOF.
-                    remaining = remaining.saturating_sub(bytes.len() as u64);
-                    if remaining == 0 {
-                        body_sent.cancel();
-                    }
+        let request = async {
+            let file = tokio::fs::File::open(source_path).await.map_err(|error| {
+                Error::Io(format!(
+                    "Failed to open local artifact '{}': {error}",
+                    source_path.display()
+                ))
+            })?;
+            let mut remaining = size;
+            if let Some((progress, body_sent, _)) = &stream_progress {
+                progress.notify_one();
+                if size == 0 {
+                    body_sent.cancel();
                 }
             }
-        });
-        let request = async {
+            let reader = ReaderStream::with_capacity(file, 64 * 1024).inspect(move |chunk| {
+                if let (Some((progress, body_sent, _)), Ok(bytes)) = (&stream_progress, chunk) {
+                    if !bytes.is_empty() {
+                        progress.notify_one();
+                        // HTTP can stop polling the stream at Content-Length
+                        // without asking for an explicit EOF.
+                        remaining = remaining.saturating_sub(bytes.len() as u64);
+                        if remaining == 0 {
+                            body_sent.cancel();
+                        }
+                    }
+                }
+            });
             let mut request = client
                 .put(url)
                 .bearer_auth(token)

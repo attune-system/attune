@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use sqlx::{Executor, Postgres};
 
-use crate::models::{Id, JsonDict, SensorProcess, SensorProcessStatus};
+use crate::models::{Id, JsonDict, SensorProcess, SensorProcessStatus, SensorWorkloadFence};
 use crate::{Error, Result};
 
 use super::{FindById, List, Repository};
@@ -45,6 +45,7 @@ pub struct MarkSensorProcessStoppedInput {
     pub worker: Id,
     pub stopped_at: Option<DateTime<Utc>>,
     pub active_rule_count: Option<i32>,
+    pub workload_fence: Option<SensorWorkloadFence>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +191,7 @@ impl SensorProcessRepository {
                  active_rule_count = COALESCE($3, active_rule_count),
                  updated = NOW()
              WHERE sensor = $4 AND worker = $5
+               AND ($6::jsonb IS NULL OR meta->'workload_fence' = $6)
              RETURNING {SELECT_COLUMNS}"
         ))
         .bind(SensorProcessStatus::Stopped)
@@ -197,6 +199,7 @@ impl SensorProcessRepository {
         .bind(input.active_rule_count)
         .bind(input.sensor)
         .bind(input.worker)
+        .bind(input.workload_fence.map(sqlx::types::Json))
         .fetch_optional(executor)
         .await?;
 
