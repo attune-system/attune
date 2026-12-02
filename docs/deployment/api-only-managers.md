@@ -180,7 +180,9 @@ sensor definition or installed release. The manager stops the process and joins
 its writers before releasing its generation. A replacement gets a higher
 generation. If teardown cannot be confirmed, the manager retains the child
 and checks that both the child and its group have exited before starting a
-replacement. A stale process cannot ingest events or write the replacement's
+replacement. Once it confirms teardown, it retries the terminal report for
+that exact generation within the remaining workload lease, even if launch
+demand has disappeared. A stale process cannot ingest events or write the replacement's
 logs. Sensor log rotation and provenance use existing private sensor artifacts.
 Session expiry or withdrawal revokes API authority immediately. The workload
 remains assigned until its independent lease expires or the owner has already released it.

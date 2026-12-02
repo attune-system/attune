@@ -1762,6 +1762,18 @@ impl SensorManager {
     }
 
     async fn start_sensor_locked(&self, sensor: Sensor, reset_failure_count: bool) -> Result<()> {
+        // The monitor owns a reaped child's disposition until it records the
+        // exit or hands it to teardown reconciliation.
+        if self
+            .inner
+            .sensors
+            .read()
+            .await
+            .get(&sensor.id)
+            .is_some_and(|instance| instance.exit_pending)
+        {
+            return Ok(());
+        }
         if self
             .inner
             .pending_restarts
@@ -1791,9 +1803,18 @@ impl SensorManager {
         }
         self.confirm_pending_sensor_teardown(sensor.id).await?;
 
-        // The monitor may have reaped the leader before its exit handler runs.
-        // Resolve that instance under the lifecycle lock before admitting another.
-        let previous = self.inner.sensors.write().await.remove(&sensor.id);
+        // The monitor can reap a child while this start is checking its
+        // workload, so check ownership again under the map's write lock.
+        let previous = {
+            let mut sensors = self.inner.sensors.write().await;
+            if sensors
+                .get(&sensor.id)
+                .is_some_and(|instance| instance.exit_pending)
+            {
+                return Ok(());
+            }
+            sensors.remove(&sensor.id)
+        };
         if let Some(previous) = previous {
             let previous = self.stop_removed_sensor(previous).await?;
             self.finish_targeted_sensor_stop(previous).await?;
@@ -1973,16 +1994,14 @@ impl SensorManager {
         let workload = instance.workload.clone();
         let rotation = instance.token_rotation.clone();
         let renewal = instance.workload_renewal.clone();
-        if self.inner.artifact_transport.transport_mode() != "volume" {
-            let manager = self.clone();
-            let sensor = instance.sensor.clone();
-            let workload = workload.clone();
-            instance.staged_file_recovery = Some(tokio::spawn(async move {
-                manager
-                    .recover_staged_sensor_files(&sensor, &workload, recovery_cutoff)
-                    .await;
-            }));
-        }
+        let manager = self.clone();
+        let recovery_sensor = instance.sensor.clone();
+        let recovery_workload = workload.clone();
+        instance.staged_file_recovery = Some(tokio::spawn(async move {
+            manager
+                .recover_staged_sensor_files(&recovery_sensor, &recovery_workload, recovery_cutoff)
+                .await;
+        }));
         self.inner.sensors.write().await.insert(sensor.id, instance);
         drop(running);
         self.schedule_sensor_token_rotation(
@@ -3208,9 +3227,6 @@ impl SensorManager {
         created_before: Option<DateTime<Utc>>,
         draining: bool,
     ) -> Result<bool> {
-        if self.inner.artifact_transport.transport_mode() == "volume" {
-            return Ok(false);
-        }
         let versions = timeout(SENSOR_FILE_LOOKUP_TIMEOUT, async {
             if !SensorWorkloadRepository::is_current_fence(&self.inner.db, workload.fence()).await?
             {
@@ -4751,6 +4767,7 @@ impl SensorManager {
                                 instance.cancel_staged_recovery(&self.inner.stopped_sensor_cleanup);
                                 instance.cancel_token_rotation();
                                 instance.child_process = None;
+                                instance.exit_pending = true;
                                 exited.push(ExitedSensorProcess {
                                     sensor: instance.sensor.clone(),
                                     instance_identity: instance.token_rotation.clone(),
@@ -5183,6 +5200,10 @@ impl SensorManager {
     /// Get count of active sensors
     pub async fn active_count(&self) -> usize {
         let sensors = self.inner.sensors.read().await;
+        Self::count_active_sensors(&sensors).await
+    }
+
+    async fn count_active_sensors(sensors: &HashMap<Id, SensorInstance>) -> usize {
         let mut active = 0;
 
         for instance in sensors.values() {
@@ -5208,7 +5229,15 @@ impl SensorManager {
         }
 
         drop(sensors);
-        failed + self.inner.pending_restarts.lock().await.len()
+        failed
+            + self
+                .inner
+                .pending_restarts
+                .lock()
+                .await
+                .values()
+                .filter(|restart| !restart.cancelled)
+                .count()
     }
 
     /// Get total count of sensors
@@ -5217,7 +5246,11 @@ impl SensorManager {
     }
 
     async fn monitored_sensor_ids(&self) -> Vec<Id> {
-        let mut ids: Vec<Id> = self.inner.sensors.read().await.keys().copied().collect();
+        let ids = self.inner.sensors.read().await.keys().copied().collect();
+        self.include_pending_sensors(ids).await
+    }
+
+    async fn include_pending_sensors(&self, mut ids: Vec<Id>) -> Vec<Id> {
         ids.extend(self.inner.pending_restarts.lock().await.keys().copied());
         ids.extend(self.inner.unconfirmed_teardown.lock().await.keys().copied());
         ids.sort_unstable();
@@ -5227,8 +5260,14 @@ impl SensorManager {
 
     /// Get sensor activity metrics suitable for worker heartbeat/capability reporting.
     pub async fn activity_metrics(&self) -> Result<SensorActivityMetrics> {
-        let monitored_sensor_ids = self.monitored_sensor_ids().await;
-        let running_sensors = self.active_count().await as u64;
+        let (registered, running_sensors) = {
+            let sensors = self.inner.sensors.read().await;
+            (
+                sensors.keys().copied().collect(),
+                Self::count_active_sensors(&sensors).await as u64,
+            )
+        };
+        let monitored_sensor_ids = self.include_pending_sensors(registered).await;
 
         if monitored_sensor_ids.is_empty() {
             return Ok(SensorActivityMetrics {
@@ -5281,6 +5320,7 @@ struct SensorInstance {
     sensor_ref: String,
     status: Arc<RwLock<SensorStatus>>,
     child_process: Option<Child>,
+    exit_pending: bool,
     process_group: Arc<SensorProcessGroup>,
     stderr_handle: Option<SensorLogTask>,
     staged_file_recovery: Option<JoinHandle<()>>,
@@ -5320,6 +5360,7 @@ impl SensorInstance {
             })),
             process_group: Arc::new(SensorProcessGroup::new(child_process.id())),
             child_process: Some(child_process),
+            exit_pending: false,
             stderr_handle,
             staged_file_recovery: None,
             staged_recovery_stopped: None,
@@ -6199,6 +6240,18 @@ mod tests {
 
     #[cfg(unix)]
     async fn shutdown_fixture(max_connections: u32, sensor_count: usize) -> ShutdownFixture {
+        shutdown_fixture_with_manager(max_connections, sensor_count, |pool, base_dir| {
+            test_file_manager(pool, "http://127.0.0.1:1".into(), base_dir, None)
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn shutdown_fixture_with_manager(
+        max_connections: u32,
+        sensor_count: usize,
+        build_manager: impl FnOnce(PgPool, &str) -> SensorManager,
+    ) -> ShutdownFixture {
         use attune_common::models::{WorkerRole, WorkerType};
         use attune_common::repositories::{
             component_lifecycle::PackProjectionIds,
@@ -6261,7 +6314,7 @@ mod tests {
         .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let base_dir = directory.path().to_str().unwrap();
-        let manager = test_file_manager(pool.clone(), "http://127.0.0.1:1".into(), base_dir, None);
+        let manager = build_manager(pool.clone(), base_dir);
         let worker = WorkerRepository::register_incarnation(
             pool,
             CreateWorkerInput {
@@ -6701,6 +6754,167 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn volume_sensor_drain_publishes_a_pending_version() {
+        use attune_common::auth::{crypto_provider, JwtConfig};
+        use attune_common::models::{
+            ArtifactClassification, ArtifactType, ArtifactVisibility, OwnerType,
+            RetentionPolicyType,
+        };
+        use attune_common::repositories::{
+            artifact::{ArtifactRepository, CreateArtifactInput},
+            Create,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crypto_provider::install();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let jwt = JwtConfig::default();
+        let provider = Arc::new(WorkerTokenProvider::new(1, "fixture", jwt.clone()));
+        let fixture = shutdown_fixture_with_manager(2, 1, |pool, dir| {
+            let mut manager = test_file_manager(pool, url, dir, Some(provider));
+            Arc::get_mut(&mut manager.inner).unwrap().artifact_transport =
+                Arc::new(VolumeTransport::new(dir));
+            manager
+        })
+        .await;
+        let (id, fence) = fixture.assignments[0];
+        let (sensor, workload) = {
+            let instances = fixture.manager.inner.sensors.read().await;
+            (
+                instances[&id].sensor.clone(),
+                instances[&id].workload.clone(),
+            )
+        };
+        let pool = fixture.database.pool();
+        let artifact = ArtifactRepository::create(
+            pool,
+            CreateArtifactInput {
+                r#ref: "volume-drain-fixture".into(),
+                scope: OwnerType::Sensor,
+                owner: sensor.r#ref.clone(),
+                r#type: ArtifactType::FileText,
+                visibility: ArtifactVisibility::Private,
+                classification: ArtifactClassification::General,
+                retention_policy: RetentionPolicyType::Versions,
+                retention_limit: 2,
+                name: None,
+                description: None,
+                content_type: None,
+                data: None,
+            },
+        )
+        .await
+        .unwrap();
+        let version = ArtifactVersionRepository::create_file_backed(
+            pool,
+            artifact.id,
+            &artifact.r#ref,
+            "text/plain".into(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let path = version.file_path.unwrap();
+        let base_dir = fixture.manager.inner.artifact_transport.base_dir();
+        let source = std::path::Path::new(base_dir).join(&path);
+        fs::create_dir_all(source.parent().unwrap()).await.unwrap();
+        const BODY: &[u8] = b"completed volume file";
+        fs::write(&source, BODY).await.unwrap();
+        let mut server = tokio::spawn(async move {
+            for (method, route, status) in [
+                ("PUT", "files", "202 Accepted"),
+                ("POST", "artifacts/complete", "200 OK"),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    line,
+                    format!("{method} /api/v1/internal/{route}/{path} HTTP/1.1\r\n")
+                );
+                let mut authorized = false;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(token) = line.strip_prefix("authorization: Bearer ") {
+                        let claims =
+                            attune_common::sensor_file_delivery::validate_token(token.trim(), &jwt)
+                                .unwrap();
+                        let delivery = attune_common::sensor_file_delivery::credential(&claims)
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(delivery.fence, fence);
+                        assert_eq!(delivery.version, version.id);
+                        authorized = true;
+                    }
+                }
+                assert!(authorized);
+                if method == "PUT" {
+                    let mut uploaded = [0; BODY.len()];
+                    stream.read_exact(&mut uploaded).await.unwrap();
+                    assert_eq!(&uploaded, BODY);
+                }
+                let response = format!("HTTP/1.1 {status}\r\nx-attune-size: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", BODY.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        fixture
+            .manager
+            .drain_sensor_files_once(&sensor, &workload, None, deadline)
+            .await;
+        let served = timeout_at(deadline, &mut server).await;
+        if served.is_err() {
+            server.abort();
+            let _ = server.await;
+        }
+        let removed = !source.exists();
+        let shutdown = fixture
+            .manager
+            .stop(Instant::now() + Duration::from_secs(5))
+            .await;
+        fixture.database.cleanup().await.unwrap();
+        served.unwrap().unwrap();
+        assert!(removed);
+        shutdown.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_preserves_an_exit_queued_by_the_monitor() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let (id, fence) = fixture.assignments[0];
+        let manager = &fixture.manager;
+        *manager.inner.running.write().await = true;
+        let mut sensor = {
+            let mut sensors = manager.inner.sensors.write().await;
+            let instance = sensors.get_mut(&id).unwrap();
+            instance.child_process.take().unwrap().kill().await.unwrap();
+            instance.exit_pending = true;
+            instance.sensor.clone()
+        };
+        sensor.pack_ref = None;
+        let start = manager.start_sensor(sensor, true).await;
+        let pending = manager.inner.sensors.read().await.contains_key(&id);
+        let held = SensorWorkloadRepository::is_current_fence(fixture.database.pool(), fence).await;
+        let shutdown = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+
+        start.unwrap();
+        assert!(pending);
+        assert!(held.unwrap());
+        shutdown.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn reconciliation_retries_a_failed_no_demand_stop_write() {
         let fixture = shutdown_fixture(2, 1).await;
         let manager = &fixture.manager;
@@ -6776,6 +6990,8 @@ mod tests {
                 .unwrap()
                 .cancelled
         );
+        assert_eq!(manager.failed_count().await, 0);
+        assert_eq!(manager.total_count().await, 1);
         sqlx::query("DROP TRIGGER reject_fixture_stop ON sensor_process")
             .execute(pool)
             .await

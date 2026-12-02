@@ -842,6 +842,7 @@ async fn renew_staged_sensor_upload(
         .await
         .map_err(map_api_error)?;
     effect.commit(tx).await.map_err(map_api_error)?;
+    effect.ensure_fresh().map_err(map_api_error)?;
     let mut headers = HeaderMap::new();
     if let Some((started, lifetime)) = settlement {
         let remaining = lifetime
@@ -1115,13 +1116,14 @@ async fn authorize_direct_artifact_upload(
                     ));
                 }
             } else if grant.state != ArtifactUploadGrantState::Issued
-                || grant.expires_at <= now
-                || grant.settle_until <= now
+                || grant.settle_until <= chrono::Utc::now()
             {
                 return Err((
                     StatusCode::CONFLICT,
                     "Artifact upload grant changed while being issued".to_string(),
                 ));
+            } else if grant.expires_at <= chrono::Utc::now() {
+                return Ok(Json(DirectUploadResponse::ProxyRequired));
             }
         }
         None => {
@@ -1159,6 +1161,9 @@ async fn authorize_direct_artifact_upload(
 
     // The committed grant and handoff of its signed URL are separate effects.
     effect.ensure_fresh().map_err(map_api_error)?;
+    if expires_at <= chrono::Utc::now() {
+        return Ok(Json(DirectUploadResponse::ProxyRequired));
+    }
     Ok(Json(DirectUploadResponse::Upload {
         grant_token,
         method: "PUT".to_string(),
@@ -8221,17 +8226,26 @@ mod tests {
             assert!(!response.headers().contains_key(header::CONTENT_RANGE));
         }
 
-        let unsatisfiable = range_not_satisfiable(10, "Range starts after EOF");
-        assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-        assert_eq!(unsatisfiable.headers()[header::CONTENT_RANGE], "bytes */10");
-        let mut expired = user(TokenType::Execution, None);
+        let unsatisfiable = || range_not_satisfiable(10, "Range starts after EOF");
+        let allowed = crate::routes::artifacts::guard_selected_log_download(
+            &state,
+            &reader,
+            &artifact,
+            &ready,
+            unsatisfiable(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(allowed.headers()[header::CONTENT_RANGE], "bytes */10");
+        let mut expired = reader.clone();
         expired.claims.exp = Utc::now().timestamp() - 1;
         let denied = crate::routes::artifacts::guard_selected_log_download(
             &state,
             &expired,
             &artifact,
             &ready,
-            unsatisfiable,
+            unsatisfiable(),
         )
         .await
         .unwrap_err();

@@ -42,6 +42,9 @@ credential to append and seal its log segments. For general staged files, the
 registered manager uses a separate delivery credential bound to the exact
 file version and current workload generation. Verify drain after disablement
 through the manager's file delivery and the published version's ready state.
+The drain and startup recovery publish completed staging in both shared-volume
+and API transport modes. Files stay pending while the sensor writes them to
+the local path.
 The manager uses the database timestamp from the pre-launch binding lookup to
 select older staging after starting the child. It retries lookup and delivery
 failures with backoff under its current lease. On service shutdown, the manager
