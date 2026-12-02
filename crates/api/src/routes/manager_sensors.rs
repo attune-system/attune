@@ -141,12 +141,15 @@ pub(crate) async fn start(
     )
     .await?;
     SensorWorkloadRepository::recheck_locked_fence(&mut tx, sensor, fence).await?;
+    let lease_expires_at =
+        SensorWorkloadRepository::retained_assignment_deadline(&mut tx, fence).await?;
     ManagerRuntimeRepository::check_deadline(&mut tx, &manager, auth.bearer_expires_at()).await?;
     tx.commit().await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(SensorLaunch {
             fence,
+            lease_expires_at,
             executable,
             config,
             triggers,

@@ -317,6 +317,10 @@ impl SensorService {
     /// Spawns background tasks (heartbeat, rule listener, sensor manager) and returns.
     /// The caller is responsible for blocking on shutdown signals and calling `stop()`.
     pub async fn start(&self) -> Result<()> {
+        self.start_with_shutdown(CancellationToken::new()).await
+    }
+
+    pub(crate) async fn start_with_shutdown(&self, shutdown: CancellationToken) -> Result<()> {
         info!("Starting Sensor Service");
 
         // Register sensor worker
@@ -333,6 +337,9 @@ impl SensorService {
             reg.set_detected_runtimes(detected);
             reg.set_agent_mode(true);
         }
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
         let worker_id = self
             .inner
             .sensor_worker_registration
@@ -340,6 +347,9 @@ impl SensorService {
             .await
             .register(&self.inner.config)
             .await?;
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
         info!("Sensor worker registered with ID: {}", worker_id);
         self.inner.sensor_manager.set_worker_id(worker_id);
 
@@ -355,7 +365,7 @@ impl SensorService {
         let sensor_manager = self.inner.sensor_manager.clone();
         let registration = self.inner.sensor_worker_registration.clone();
         let heartbeat_interval = self.inner.heartbeat_interval;
-        let cancellation = CancellationToken::new();
+        let cancellation = shutdown.child_token();
         let task_cancellation = cancellation.clone();
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(heartbeat_interval));
@@ -411,7 +421,12 @@ impl SensorService {
         });
 
         info!("Starting sensor manager...");
-        if let Err(error) = self.inner.sensor_manager.start().await {
+        if let Err(error) = self
+            .inner
+            .sensor_manager
+            .start_with_shutdown(shutdown.clone())
+            .await
+        {
             let task = self.inner.heartbeat_task.lock().await.take();
             if let Some(task) = task {
                 stop_heartbeat_task(task, HEARTBEAT_STOP_TIMEOUT).await;
@@ -421,7 +436,10 @@ impl SensorService {
         }
         info!("Sensor manager started");
 
-        if let Err(e) = self.sync_worker_metrics().await {
+        if let Some(Err(e)) = shutdown
+            .run_until_cancelled(self.sync_worker_metrics())
+            .await
+        {
             warn!("Failed to sync initial sensor worker metrics: {}", e);
         }
 
@@ -432,35 +450,30 @@ impl SensorService {
 
     /// Stop the sensor service gracefully
     ///
-    /// Shutdown order (mirrors worker service pattern):
-    /// 1. Deregister worker (mark inactive to stop being scheduled for new work)
-    /// 2. Stop heartbeat
-    /// 3. Stop sensor processes with timeout
-    /// 4. Stop rule lifecycle listener
-    /// 5. Close MQ and DB connections
+    /// Stop children and withdraw the worker concurrently, then close the
+    /// listener and service connections.
     pub async fn stop(&self) -> Result<()> {
         info!("Stopping Sensor Service - initiating graceful shutdown");
 
-        // 1. Deregister sensor worker first to stop receiving new work
-        info!("Marking sensor worker as inactive to stop receiving new work");
-        if let Err(e) = self
-            .inner
-            .sensor_worker_registration
-            .read()
-            .await
-            .deregister()
-            .await
-        {
-            error!("Failed to deregister sensor worker: {}", e);
-        }
-
-        // 2. Stop heartbeat
-        info!("Stopping heartbeat updates");
-        if let Some(task) = self.inner.heartbeat_task.lock().await.take() {
-            stop_heartbeat_task(task, HEARTBEAT_STOP_TIMEOUT).await;
-        }
-
-        // 3. Stop sensor processes with timeout
+        let withdraw = async {
+            let heartbeat = self.inner.heartbeat_task.lock().await.take();
+            if let Some(task) = heartbeat {
+                stop_heartbeat_task(task, HEARTBEAT_STOP_TIMEOUT).await;
+            }
+            let deregister = async {
+                self.inner
+                    .sensor_worker_registration
+                    .read()
+                    .await
+                    .deregister()
+                    .await
+            };
+            match tokio::time::timeout(HEARTBEAT_STOP_TIMEOUT, deregister).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => error!(%error, "Failed to deregister sensor worker"),
+                Err(_) => error!("Sensor worker deregistration timed out"),
+            }
+        };
         let shutdown_timeout = self
             .inner
             .config
@@ -476,7 +489,7 @@ impl SensorService {
 
         let sensor_manager = self.inner.sensor_manager.clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(shutdown_timeout);
-        let manager_result = sensor_manager.stop(deadline).await;
+        let (manager_result, ()) = tokio::join!(sensor_manager.stop(deadline), withdraw);
         if let Err(error) = &manager_result {
             error!(%error, "Sensor manager shutdown was incomplete");
         }

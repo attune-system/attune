@@ -2,6 +2,7 @@ use crate::service::SensorService;
 use anyhow::Result;
 use attune_common::agent_runtime_detection::DetectedRuntime;
 use attune_common::config::{Config, SensorConfig};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 #[cfg(unix)]
@@ -56,35 +57,52 @@ pub async fn run_sensor_service(
 
     info!("Sensor Service initialized successfully");
     info!("Starting Sensor Service components...");
-    service.start().await?;
-    info!("{}", ready_message);
 
     #[cfg(unix)]
-    {
+    let shutdown_signal = {
         let mut sigint = signal(SignalKind::interrupt())?;
         let mut sigterm = signal(SignalKind::terminate())?;
 
-        tokio::select! {
-            _ = sigint.recv() => {
-                info!("Received SIGINT signal");
-            }
-            _ = sigterm.recv() => {
-                info!("Received SIGTERM signal");
+        async move {
+            tokio::select! {
+                _ = sigint.recv() => info!("Received SIGINT signal"),
+                _ = sigterm.recv() => info!("Received SIGTERM signal"),
             }
         }
-    }
+    };
 
     #[cfg(windows)]
-    {
-        use tokio::signal::windows;
-        let mut sigint = windows::ctrl_c()?;
-        sigint.recv().await;
-        info!("Received Ctrl+C / shutdown signal");
-    }
+    let shutdown_signal = {
+        let mut sigint = tokio::signal::windows::ctrl_c()?;
+        async move {
+            sigint.recv().await;
+            info!("Received Ctrl+C / shutdown signal");
+        }
+    };
 
+    let shutdown = CancellationToken::new();
+    let startup = service.start_with_shutdown(shutdown.clone());
+    tokio::pin!(startup, shutdown_signal);
+    let started = tokio::select! {
+        biased;
+        _ = &mut shutdown_signal => {
+            shutdown.cancel();
+            // Keep startup alive until its process and workload ownership have
+            // been settled or handed off to the manager.
+            startup.await
+        }
+        result = &mut startup => {
+            if result.is_ok() {
+                info!("{}", ready_message);
+                shutdown_signal.await;
+            }
+            result
+        }
+    };
+    shutdown.cancel();
     info!("Shutting down gracefully...");
-
-    service.stop().await
+    let stopped = service.stop().await;
+    started.and(stopped)
 }
 
 /// Mask sensitive parts of connection strings for logging.

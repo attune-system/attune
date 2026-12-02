@@ -174,7 +174,8 @@ work and allows bounded completion of active executions and encrypted custody.
 
 The sensor manager reconciles eligible workloads through the API. Startup
 commits the generation, pinned schema, restored bootstrap authority, and
-idempotency receipt together. The scoped sensor token can ingest only admitted
+idempotency receipt together. Its response includes the admitted workload lease
+deadline. The scoped sensor token can ingest only admitted
 trigger events. Lease renewal rechecks placement, demand, and changes to the
 sensor definition or installed release. The manager stops the process and joins
 its writers before releasing its generation. A replacement gets a higher

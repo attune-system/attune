@@ -1088,11 +1088,15 @@ impl SensorManager {
 
     /// Start the sensor manager
     pub async fn start(&self) -> Result<()> {
+        self.start_with_shutdown(CancellationToken::new()).await
+    }
+
+    pub(crate) async fn start_with_shutdown(&self, shutdown: CancellationToken) -> Result<()> {
         info!("Starting sensor manager");
 
-        let shutdown = {
+        {
             let _manager = self.inner.manager_lifecycle.lock().await;
-            if *self.inner.running.read().await {
+            if shutdown.is_cancelled() || *self.inner.running.read().await {
                 return Ok(());
             }
             // Quiesce prior producers before reusing the shared cleanup result.
@@ -1103,15 +1107,19 @@ impl SensorManager {
             }
             cleanup.failed.store(false, Ordering::Release);
             cleanup.tasks.reopen();
-            let shutdown = CancellationToken::new();
             *self.inner.shutdown.lock().await = shutdown.clone();
             self.inner.shutdown_handoffs.lock().await.cleanup = None;
             *self.inner.running.write().await = true;
-            shutdown
-        };
+        }
 
         // Load and start enabled sensors with rule or transport demand.
-        let sensors = match self.load_enabled_sensors().await {
+        let Some(loaded) = shutdown
+            .run_until_cancelled(self.load_enabled_sensors())
+            .await
+        else {
+            return Ok(());
+        };
+        let sensors = match loaded {
             Ok(sensors) => sensors,
             Err(error) => {
                 let _manager = self.inner.manager_lifecycle.lock().await;
@@ -1125,15 +1133,17 @@ impl SensorManager {
         info!("Loaded {} enabled sensor(s)", sensors.len());
 
         for sensor in sensors {
-            if shutdown.is_cancelled() {
+            let Some(demand) = shutdown
+                .run_until_cancelled(self.sensor_should_run(&sensor))
+                .await
+            else {
                 return Ok(());
-            }
-            match self.sensor_should_run(&sensor).await {
+            };
+            match demand {
                 Ok(true) => {
-                    let count = self.sensor_active_rule_count(sensor.id).await.unwrap_or(0);
                     info!(
-                        "Starting sensor {} - has {} active rule(s) or transport demand",
-                        sensor.r#ref, count
+                        "Starting sensor {} - has active rule or transport demand",
+                        sensor.r#ref
                     );
                     if let Err(e) = self
                         .start_sensor_in_lifecycle(sensor, true, &shutdown)
@@ -3932,10 +3942,15 @@ impl SensorManager {
             return Ok(());
         }
 
-        // Identity check and removal happen under the same map write lock. A
-        // stale rotation can therefore never remove a replacement instance.
+        // Identity and exit ownership are checked under the removal lock.
         let old_instance = {
             let mut sensors = self.inner.sensors.write().await;
+            if sensors
+                .get(&sensor_id)
+                .is_some_and(|instance| instance.exit_pending)
+            {
+                return Ok(());
+            }
             remove_if_identity(&mut sensors, sensor_id, rotation, |instance| {
                 &instance.token_rotation
             })
@@ -6013,11 +6028,18 @@ mod tests {
         let server = tokio::spawn(async move {
             let requests = [("PUT", "/api/v1/internal/files/staged.txt", "202 Accepted")]
                 .into_iter()
-                .chain([(
-                    "POST",
-                    "/api/v1/internal/artifacts/renew-staged/staged.txt",
-                    "503 Service Unavailable",
-                )])
+                .chain([
+                    (
+                        "POST",
+                        "/api/v1/internal/artifacts/renew-staged/staged.txt",
+                        "409 Conflict",
+                    ),
+                    (
+                        "POST",
+                        "/api/v1/internal/artifacts/renew-staged/staged.txt",
+                        "503 Service Unavailable",
+                    ),
+                ])
                 .chain(std::iter::repeat_n(
                     (
                         "POST",
@@ -6084,7 +6106,12 @@ mod tests {
                 } else {
                     String::new()
                 };
-                let response = format!("HTTP/1.1 {status}\r\n{reservation}x-attune-size: {size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let response_body = if status == "409 Conflict" {
+                    attune_common::artifact_transport::PROXY_UPLOAD_SETTLEMENT_EXPIRED
+                } else {
+                    ""
+                };
+                let response = format!("HTTP/1.1 {status}\r\n{reservation}x-attune-size: {size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
                 if method == "PUT" {
                     assert_eq!(content_length, Some(size));
                     let mut body = vec![0; CHUNK_BYTES];
@@ -6160,7 +6187,9 @@ mod tests {
                     if let Ok(response) = timeout(Duration::from_millis(20), renewals.recv()).await
                     {
                         renewed = response;
-                        break;
+                        if renewed == Some(true) {
+                            break;
+                        }
                     }
                 }
             }

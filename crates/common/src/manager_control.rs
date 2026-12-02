@@ -289,6 +289,7 @@ pub enum LogResume {
 #[derive(Deserialize, Serialize)]
 pub struct SensorLaunch {
     pub fence: crate::models::SensorWorkloadFence,
+    pub lease_expires_at: DateTime<Utc>,
     pub executable: crate::models::SensorExecutableSnapshot,
     pub config: serde_json::Value,
     pub triggers: serde_json::Value,

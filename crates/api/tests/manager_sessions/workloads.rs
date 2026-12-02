@@ -727,6 +727,14 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             control.start_sensor(&sensor, fixture.sensor.id, request),
         )?;
         assert_eq!(first.fence, replay.fence);
+        assert_eq!(first.lease_expires_at, replay.lease_expires_at);
+        assert_eq!(
+            first.lease_expires_at,
+            attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
+                &mut *pool.acquire().await?,
+                first.fence,
+            ).await?,
+        );
         for _ in 0..3 {
             assert!(control
                 .renew_sensor(&sensor, first.fence)

@@ -122,7 +122,7 @@ impl ApiTransport {
             api_url,
             AuthTokenSource::Static(auth_token.to_owned()),
             artifacts_dir,
-            reqwest::redirect::Policy::default,
+            false,
         )
     }
 
@@ -137,7 +137,7 @@ impl ApiTransport {
             api_url,
             AuthTokenSource::Static(auth_token.to_owned()),
             artifacts_dir,
-            reqwest::redirect::Policy::none,
+            true,
         )
     }
 
@@ -157,9 +157,9 @@ impl ApiTransport {
             api_url,
             AuthTokenSource::SensorFileDelivery(provider, delivery),
             artifacts_dir,
-            reqwest::redirect::Policy::none,
+            true,
         )?;
-        let upload_client = crate::http_client::build_api_http_client(api_url, || {
+        let upload_client = crate::http_client::build_sensor_api_http_client(api_url, || {
             Client::builder()
                 .connect_timeout(DEFAULT_REQUEST_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
@@ -175,8 +175,13 @@ impl ApiTransport {
         api_url: &str,
         auth_token_source: AuthTokenSource,
         artifacts_dir: &str,
-        redirect: fn() -> reqwest::redirect::Policy,
+        sensor: bool,
     ) -> Result<Self> {
+        let redirect = if sensor {
+            reqwest::redirect::Policy::none
+        } else {
+            reqwest::redirect::Policy::default
+        };
         let builder = || {
             Client::builder()
                 .timeout(DEFAULT_REQUEST_TIMEOUT)
@@ -184,8 +189,12 @@ impl ApiTransport {
         };
         let build_error =
             |error| Error::configuration(format!("Failed to build artifact HTTP client: {error}"));
-        let client =
-            crate::http_client::build_api_http_client(api_url, builder).map_err(build_error)?;
+        let client = if sensor {
+            crate::http_client::build_sensor_api_http_client(api_url, builder)
+        } else {
+            crate::http_client::build_api_http_client(api_url, builder)
+        }
+        .map_err(build_error)?;
         Ok(Self {
             base_url: api_url.trim_end_matches('/').to_string(),
             auth_token_source,
@@ -218,7 +227,7 @@ impl ApiTransport {
             api_url,
             AuthTokenSource::WorkerProvider(token_provider),
             artifacts_dir,
-            reqwest::redirect::Policy::default,
+            false,
         )
     }
 
@@ -509,9 +518,21 @@ impl ApiTransport {
                     delay = STAGED_UPLOAD_RENEW_INTERVAL;
                 }
                 Ok(response) if !is_transient_http_status(response.status()) => {
+                    let status = response.status();
+                    // The replacement PUT may still be buffered upstream.
+                    // Keep its watchdog and deadline while the old grant settles.
+                    if status == reqwest::StatusCode::CONFLICT {
+                        let body = tokio::time::timeout_at(deadline, response.text())
+                            .await
+                            .map_err(|_| Error::Io("Staged upload reservation expired".into()))?
+                            .unwrap_or_default();
+                        if proxy_settlement_expired(status, &body) {
+                            delay = STAGED_UPLOAD_RENEW_RETRY;
+                            continue;
+                        }
+                    }
                     return Err(Error::Io(format!(
-                        "Staged upload renewal failed with HTTP {}",
-                        response.status()
+                        "Staged upload renewal failed with HTTP {status}"
                     )));
                 }
                 _ => delay = STAGED_UPLOAD_RENEW_RETRY,

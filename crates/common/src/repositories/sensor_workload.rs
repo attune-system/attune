@@ -615,7 +615,22 @@ impl SensorWorkloadRepository {
         conn: &mut PgConnection,
         fence: SensorWorkloadFence,
     ) -> Result<DateTime<Utc>> {
-        let deadline: DateTime<Utc> = sqlx::query_scalar(
+        let deadline = Self::retained_assignment_deadline(conn, fence).await?;
+        let session = super::manager_sensor::ManagerSensorRepository::retain_owner(
+            conn,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        Ok(session.map_or(deadline, |session| deadline.min(session)))
+    }
+
+    /// The admitted assignment deadline, independent of manager session renewal.
+    pub async fn retained_assignment_deadline(
+        conn: &mut PgConnection,
+        fence: SensorWorkloadFence,
+    ) -> Result<DateTime<Utc>> {
+        sqlx::query_scalar(
             "SELECT lease_expires_at FROM sensor_workload_assignment
              WHERE workload=$1 AND generation=$2 AND worker=$3 AND worker_instance=$4
                AND lease_expires_at>clock_timestamp() FOR SHARE",
@@ -626,14 +641,7 @@ impl SensorWorkloadRepository {
         .bind(fence.worker_instance)
         .fetch_optional(&mut *conn)
         .await?
-        .ok_or_else(|| Error::PermissionDenied("Sensor lease unavailable".into()))?;
-        let session = super::manager_sensor::ManagerSensorRepository::retain_owner(
-            conn,
-            fence.workload_id,
-            fence.generation,
-        )
-        .await?;
-        Ok(session.map_or(deadline, |session| deadline.min(session)))
+        .ok_or_else(|| Error::PermissionDenied("Sensor lease unavailable".into()))
     }
 
     /// Retain the assignment and express its limit on the caller's monotonic

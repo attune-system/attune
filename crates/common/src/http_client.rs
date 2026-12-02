@@ -63,6 +63,19 @@ pub fn build_api_http_client(
     })
 }
 
+pub(crate) fn build_sensor_api_http_client(
+    api_url: &str,
+    builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, reqwest::Error> {
+    // Callers validate the exact plaintext origin before constructing a
+    // sensor client. Keep its credentials off inherited forward proxies.
+    if reqwest::Url::parse(api_url).is_ok_and(|url| url.scheme() == "http") {
+        build_http_client(|| builder().no_proxy())
+    } else {
+        build_api_http_client(api_url, builder)
+    }
+}
+
 /// Keep platform trust, including private CAs. Only an empty platform trust
 /// store permits a retry with the bundled Mozilla roots. Recreate the same
 /// builder so the retry retains the caller's timeout and other HTTP settings.
@@ -110,18 +123,39 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_api_client_bypasses_a_configured_proxy() {
+        assert_api_client_bypasses_proxy(false).await;
+    }
+
+    #[tokio::test]
+    async fn approved_http_sensor_origin_bypasses_a_configured_proxy() {
+        assert_api_client_bypasses_proxy(true).await;
+    }
+
+    async fn assert_api_client_bypasses_proxy(sensor: bool) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
         let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", api.local_addr().unwrap());
+        let api_addr = api.local_addr().unwrap();
+        let url = if sensor {
+            format!("http://sensor.fixture.invalid:{}", api_addr.port())
+        } else {
+            format!("http://{api_addr}")
+        };
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
-        let client = build_api_http_client(&url, || {
+        let builder = || {
             reqwest::Client::builder()
+                .resolve("sensor.fixture.invalid", api_addr)
                 .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
                 .timeout(std::time::Duration::from_secs(2))
-        })
+        };
+        let client = if sensor {
+            validate_sensor_api_url(&url, Some(&url)).unwrap();
+            build_sensor_api_http_client(&url, builder)
+        } else {
+            build_api_http_client(&url, builder)
+        }
         .unwrap();
         let server = tokio::spawn(async move {
             tokio::select! {
@@ -136,7 +170,7 @@ mod tests {
                     }
                     connection.get_mut().write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
                 }
-                _ = proxy.accept() => panic!("loopback request reached the proxy"),
+                _ = proxy.accept() => panic!("direct API request reached the proxy"),
             }
         });
         let response = client.get(url).bearer_auth("fixture").send().await.unwrap();

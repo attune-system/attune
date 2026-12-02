@@ -652,88 +652,76 @@ async fn complete_file(
         ));
     }
 
-    if staged && version.body_state == Some(ArtifactBodyState::Pending) {
-        let grant = ArtifactUploadGrantRepository::find_by_artifact_version(&state.db, version.id)
+    if version.body_state == Some(ArtifactBodyState::Pending) {
+        if staged {
+            let grant =
+                ArtifactUploadGrantRepository::find_by_artifact_version(&state.db, version.id)
+                    .await
+                    .map_err(map_repository_error)?
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::CONFLICT,
+                            "Staged artifact upload is unavailable".into(),
+                        )
+                    })?;
+            complete_artifact_upload(&state, &user, grant.token, None).await?;
+        } else {
+            let relative = ValidatedRelativePath::new(&file_path).map_err(map_transport_error)?;
+            let staged_path = attune_common::artifact_transport::resolve_checked_path(
+                std::path::Path::new(&state.config.artifacts_dir),
+                &relative,
+            )
+            .await
+            .map_err(map_transport_error)?;
+            publish_file_authorized(&state, &user, &version, &staged_path).await?;
+        }
+        version = ArtifactVersionRepository::find_by_id(&state.db, version.id)
             .await
             .map_err(map_repository_error)?
             .ok_or_else(|| {
                 (
                     StatusCode::CONFLICT,
-                    "Staged artifact upload is unavailable".into(),
+                    "Artifact version disappeared during upload".into(),
                 )
             })?;
-        complete_artifact_upload(&state, &user, grant.token, None).await?;
-        version = ArtifactVersionRepository::find_by_id(&state.db, version.id)
-            .await
-            .map_err(map_repository_error)?
-            .ok_or_else(|| (StatusCode::CONFLICT, "Staged artifact disappeared".into()))?;
     }
 
-    if version.body_state == Some(ArtifactBodyState::Ready) {
-        let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
-        let effect = authorize_version_mutation(&state, &mut tx, &user, &version).await?;
-        let delivery_size = attune_common::repositories::file_origin::FileOriginRepository::body(
-            &mut *tx, version.id,
-        )
-        .await
-        .map_err(map_transport_error)?
-        .map_or(version.size_bytes.unwrap_or(0), |body| body.plaintext_bytes);
-        check_delivery_bounds(
-            &mut tx,
-            &user,
-            version.id,
-            None,
-            DeliveryOperation::Complete {
-                bytes: delivery_size,
-            },
-        )
-        .await?;
-        effect
-            .ensure_fresh_on(&mut tx)
-            .await
-            .map_err(map_api_error)?;
-        clean_completed_staging_file(&state, &file_path, version.id).await;
-        effect.commit(tx).await.map_err(map_api_error)?;
-        // Publication belongs to its earlier commit. A stale retry receives
-        // no size acknowledgement and can retry under fresh authority.
-        effect.ensure_fresh().map_err(map_api_error)?;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-attune-size",
-            version.size_bytes.unwrap_or(0).to_string().parse().unwrap(),
-        );
-        return Ok((StatusCode::OK, headers));
-    }
-    if version.body_state != Some(ArtifactBodyState::Pending) {
+    if version.body_state != Some(ArtifactBodyState::Ready) {
         return Err((
             StatusCode::CONFLICT,
-            "Artifact body is not pending".to_string(),
+            "Artifact body is not ready".to_string(),
         ));
     }
 
-    let relative = ValidatedRelativePath::new(&file_path).map_err(map_transport_error)?;
-    let staged_path = attune_common::artifact_transport::resolve_checked_path(
-        std::path::Path::new(&state.config.artifacts_dir),
-        &relative,
+    let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
+    let effect = authorize_version_mutation(&state, &mut tx, &user, &version).await?;
+    let size = version.size_bytes.unwrap_or(0);
+    let delivery_size =
+        attune_common::repositories::file_origin::FileOriginRepository::body(&mut *tx, version.id)
+            .await
+            .map_err(map_transport_error)?
+            .map_or(size, |body| body.plaintext_bytes);
+    check_delivery_bounds(
+        &mut tx,
+        &user,
+        version.id,
+        None,
+        DeliveryOperation::Complete {
+            bytes: delivery_size,
+        },
     )
-    .await
-    .map_err(map_transport_error)?;
-    publish_file_authorized(&state, &user, &version, &staged_path).await?;
-    clean_completed_staging_file(&state, &file_path, version.id).await;
-    let ready = ArtifactVersionRepository::find_by_id(&state.db, version.id)
+    .await?;
+    effect
+        .ensure_fresh_on(&mut tx)
         .await
-        .map_err(map_repository_error)?
-        .ok_or_else(|| {
-            (
-                StatusCode::CONFLICT,
-                "Artifact version disappeared during upload".to_string(),
-            )
-        })?;
+        .map_err(map_api_error)?;
+    clean_completed_staging_file(&state, &file_path, version.id).await;
+    effect.commit(tx).await.map_err(map_api_error)?;
+    // A successful publication and disclosure of its size have separate
+    // freshness requirements, including on the first completion request.
+    effect.ensure_fresh().map_err(map_api_error)?;
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-attune-size",
-        ready.size_bytes.unwrap_or(0).to_string().parse().unwrap(),
-    );
+    headers.insert("x-attune-size", size.to_string().parse().unwrap());
     Ok((StatusCode::OK, headers))
 }
 
@@ -831,7 +819,8 @@ async fn renew_staged_sensor_upload(
                     .ok_or_else(|| {
                         (
                             StatusCode::CONFLICT,
-                            "Staged upload reservation is unavailable".into(),
+                            attune_common::artifact_transport::PROXY_UPLOAD_SETTLEMENT_EXPIRED
+                                .into(),
                         )
                     })?;
             settlement = Some((started, settle_until - database_now));
@@ -1365,30 +1354,7 @@ async fn complete_artifact_upload(
             "Artifact body changed before upload completion".to_string(),
         ));
     }
-    // The original provider lookup precedes the database locks. Reclamation
-    // may have removed those bytes while a retry reissued the same grant.
-    // Confirm the exact provider version within the reclamation fence, with
-    // bounded I/O while the transaction owns the version and grant rows.
-    let current_size = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        state
-            .blob_store
-            .head_version_size(&key, &stored.provider_version),
-    )
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Upload confirmation timed out".into(),
-        )
-    })?
-    .map_err(map_blob_error)?;
-    if current_size != Some(stored.size) {
-        return Err((
-            StatusCode::CONFLICT,
-            "Uploaded object version is unavailable".into(),
-        ));
-    }
+    require_stored_upload_version(state, &key, &stored).await?;
     ObjectMaintenanceRepository::record_uploaded(
         &mut *transaction,
         &locked_grant.object_key,
@@ -3514,6 +3480,9 @@ async fn publish_stream_owned(
     }
     let digest_hex = hex_digest(&digest);
     let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
+    attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::lock_capture(&mut transaction)
+        .await
+        .map_err(map_transport_error)?;
     let effect = authorize_version_mutation(state, &mut transaction, user, version).await?;
     if LogStreamRepository::find_by_artifact_version_with_conn(&mut transaction, version.id)
         .await
@@ -3603,6 +3572,7 @@ async fn publish_stream_owned(
             return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
         }
     }
+    require_stored_upload_version(state, &key, &stored).await?;
     ObjectMaintenanceRepository::record_uploaded(
         &mut *transaction,
         key.as_str(),
@@ -4084,6 +4054,36 @@ fn decode_hex_digest_blob(value: &str) -> Result<[u8; 32], BlobStoreError> {
 
 fn hex_digest(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+// Run this check while holding the reclamation, artifact, version and grant
+// fences. A completed PUT can lose its native pin before metadata publication.
+async fn require_stored_upload_version(
+    state: &AppState,
+    key: &ObjectKey,
+    stored: &attune_common::blob_store::StoredObject,
+) -> Result<(), (StatusCode, String)> {
+    let current_size = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state
+            .blob_store
+            .head_version_size(key, &stored.provider_version),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Upload confirmation timed out".into(),
+        )
+    })?
+    .map_err(map_blob_error)?;
+    if current_size != Some(stored.size) {
+        return Err((
+            StatusCode::CONFLICT,
+            "Uploaded object version is unavailable".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn stored_object_matches(
@@ -6730,6 +6730,24 @@ mod tests {
                 }
             );
         }
+        let proxy_error = publish_stream(
+            &state,
+            &worker,
+            &version,
+            body_from_bytes(content.clone().into()),
+            content.len() as u64,
+            digest,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            proxy_error,
+            (
+                StatusCode::CONFLICT,
+                "Uploaded object version is unavailable".into()
+            ),
+        );
         assert_eq!(
             ArtifactVersionRepository::find_by_id(&state.db, version.id)
                 .await

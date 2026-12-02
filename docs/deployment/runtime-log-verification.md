@@ -102,6 +102,8 @@ storage acknowledgement while the reservation remains valid. A retry can reuse
 an already verified object.
 The sensor's default API URL connects directly to the loopback interface.
 Set `ATTUNE_API_URL` when the API binds only to a non-loopback address.
+Approved plaintext sensor artifact origins also connect directly, independently
+of any forward proxy configured for HTTPS.
 Direct HTTPS uploads to object storage honor the configured HTTP proxy
 independently of loopback API requests.
 Upgrade all API replicas before upgrading database-connected sensor managers for

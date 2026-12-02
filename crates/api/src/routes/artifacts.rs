@@ -1552,6 +1552,18 @@ pub async fn download_version(
     if let Some(response) = protected_file_response(&state, &user, &ver, &request_headers).await? {
         return Ok(response);
     }
+    if protected_log_marker(&ver) {
+        require_published_file(&ver)?;
+        return download_human_encrypted_log(state, user, artifact, ver).await;
+    }
+    // The plaintext/sensor path rejects encrypted markers. Dispatch those to
+    // the authenticated decoder first, never to the raw storage fallback.
+    authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
+    if let Some(response) =
+        pending_sensor_log_response(&state, &artifact, &ver, &request_headers).await?
+    {
+        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+    }
     require_published_file(&ver)?;
 
     if artifact.classification != ArtifactClassification::RuntimeLog {
@@ -1570,12 +1582,6 @@ pub async fn download_version(
         );
     }
 
-    if protected_log_marker(&ver) {
-        return download_human_encrypted_log(state, user, artifact, ver).await;
-    }
-    // The plaintext/sensor path rejects encrypted markers. Dispatch those to
-    // the authenticated decoder first, never to the raw storage fallback.
-    authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
     if ver.body_state == Some(ArtifactBodyState::Ready) {
         let response = serve_object_body(&state, &ver, &artifact.r#ref, &request_headers).await?;
         return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
@@ -1685,6 +1691,16 @@ pub async fn download_latest(
     if let Some(response) = protected_file_response(&state, &user, &ver, &request_headers).await? {
         return Ok(response);
     }
+    if protected_log_marker(&ver) {
+        require_published_file(&ver)?;
+        return download_human_encrypted_log(state, user, artifact, ver).await;
+    }
+    authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
+    if let Some(response) =
+        pending_sensor_log_response(&state, &artifact, &ver, &request_headers).await?
+    {
+        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+    }
     require_published_file(&ver)?;
 
     if artifact.classification != ArtifactClassification::RuntimeLog {
@@ -1703,10 +1719,6 @@ pub async fn download_latest(
         );
     }
 
-    if protected_log_marker(&ver) {
-        return download_human_encrypted_log(state, user, artifact, ver).await;
-    }
-    authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
     if ver.body_state == Some(ArtifactBodyState::Ready) {
         let response = serve_object_body(&state, &ver, &artifact.r#ref, &request_headers).await?;
         return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
@@ -4382,6 +4394,73 @@ async fn serve_file_from_disk(
     Ok((range_status(range), headers, Body::from_stream(body)).into_response())
 }
 
+/// A pending sensor log exposes its attached stream, never uncommitted
+/// staging bytes. Callers have authorized the selected stream before entry.
+async fn pending_sensor_log_response(
+    state: &AppState,
+    artifact: &attune_common::models::Artifact,
+    version: &attune_common::models::ArtifactVersion,
+    headers: &HeaderMap,
+) -> ApiResult<Option<axum::response::Response>> {
+    use crate::routes::internal_files::{map_log_stream_read_error, stream_log_stream};
+    use attune_common::{blob_store::ByteRange, models::LogStreamBackend};
+
+    let Some(file_path) = version.file_path.as_deref() else {
+        return Ok(None);
+    };
+    if version.body_state != Some(ArtifactBodyState::Pending)
+        || artifact.classification != ArtifactClassification::RuntimeLog
+        || version.execution.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(stream) = LogStreamRepository::find_by_artifact_version(&state.db, version.id).await?
+    else {
+        return Ok(None);
+    };
+    if stream.backend == LogStreamBackend::SharedFile {
+        let response = match serve_file_from_disk(
+            &state.config.artifacts_dir,
+            file_path,
+            &artifact.r#ref,
+            version.version,
+            version.content_type.as_deref(),
+            headers,
+        )
+        .await
+        {
+            Err(ApiError::NotFound(_)) => serve_empty_sensor_log(&artifact.r#ref, headers)?,
+            result => result?,
+        };
+        return Ok(Some(response));
+    }
+    let size = u64::try_from(stream.total_bytes)
+        .map_err(|_| ApiError::InternalServerError("Invalid log size".into()))?;
+    let range = match resolve_range(headers, size) {
+        Ok(range) => range,
+        Err(message) => return Ok(Some(range_not_satisfiable(size, message))),
+    };
+    let reader: attune_common::blob_store::BlobReader = if range.len() == 0 {
+        Box::pin(futures::stream::empty())
+    } else {
+        let snapshot = ByteRange {
+            start: range.start,
+            end: range.end,
+        };
+        stream_log_stream(state, stream.id, Some(snapshot))
+            .await
+            .map_err(|error| {
+                let (status, message) = map_log_stream_read_error(error);
+                if status == StatusCode::NOT_FOUND {
+                    ApiError::NotFound(message)
+                } else {
+                    ApiError::InternalServerError(message)
+                }
+            })?
+    };
+    artifact_object_response(version, &artifact.r#ref, range, size, reader).map(Some)
+}
+
 async fn serve_object_body(
     state: &AppState,
     version: &attune_common::models::artifact_version::ArtifactVersion,
@@ -4405,6 +4484,16 @@ async fn serve_object_body(
             StatusCode::CONFLICT => ApiError::Conflict(message),
             _ => ApiError::InternalServerError(message),
         })?;
+    artifact_object_response(version, artifact_ref, range, size, reader)
+}
+
+fn artifact_object_response(
+    version: &attune_common::models::ArtifactVersion,
+    artifact_ref: &str,
+    range: crate::http_range::ResolvedRange,
+    size: u64,
+    reader: attune_common::blob_store::BlobReader,
+) -> ApiResult<axum::response::Response> {
     let content_type = version
         .content_type
         .clone()

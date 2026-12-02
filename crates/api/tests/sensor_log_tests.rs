@@ -250,6 +250,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
             CreatePermissionAssignmentInput, CreatePermissionSetInput,
             PermissionAssignmentRepository, PermissionSetRepository,
         },
+        log_stream::LogStreamRepository,
         sensor_schema::SensorSchemaRepository,
     };
     let SensorLogFixture {
@@ -376,6 +377,61 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     assert_eq!(own_log.status(), StatusCode::NOT_FOUND);
     let other_log = ctx.get(&download, Some(&other_token)).await?;
     assert_eq!(other_log.status(), StatusCode::UNAUTHORIZED);
+
+    let mut tx = ctx.pool.begin().await?;
+    let live = ArtifactVersionRepository::create_file_backed_with_conn(
+        &mut tx,
+        artifact.id,
+        &artifact.r#ref,
+        "text/plain".into(),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    SensorSchemaRepository::attach_log_version(&mut tx, live.id, *binding).await?;
+    let stream = LogStreamRepository::create_with_backend_with_conn(
+        &mut tx,
+        live.id,
+        attune_common::models::LogStreamBackend::ObjectSegments,
+        1024,
+        1000,
+    )
+    .await?;
+    let key = ObjectKey::new(format!("logs/{}/segments/0", stream.id))?;
+    let segment = ctx
+        .state
+        .blob_store
+        .put(
+            &key,
+            body_from_bytes(axum::body::Bytes::from_static(CONTENT.as_bytes())),
+            sha256(CONTENT.as_bytes()),
+        )
+        .await?;
+    LogStreamRepository::commit_segment(
+        &mut tx,
+        &stream,
+        0,
+        segment.size as i64,
+        &hex::encode(segment.sha256),
+        key.as_str(),
+        segment.provider_version.as_stored(),
+    )
+    .await?;
+    tx.commit().await?;
+    for path in [
+        format!(
+            "/api/v1/artifacts/{}/versions/{}/download",
+            artifact.id, live.version
+        ),
+        format!("/api/v1/artifacts/{}/download", artifact.id),
+    ] {
+        let allowed = ctx.get(&path, ctx.token()).await?;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(allowed.text().await?, CONTENT);
+        let denied = ctx.get(&path, Some(&other_token)).await?;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
 
     let endpoint = "/api/v1/artifacts/ref/sensor_file_fixture/versions/file";
     let denied = ctx
