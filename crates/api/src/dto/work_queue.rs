@@ -213,6 +213,8 @@ pub struct WorkQueueResponse {
     pub description: Option<String>,
     #[schema(example = true)]
     pub enabled: bool,
+    /// Whether a manual step is waiting to create a dispatch.
+    pub manual_dispatch_pending: bool,
     #[schema(example = true)]
     pub accepting_new_items: bool,
     #[schema(example = 42, nullable = true)]
@@ -549,6 +551,7 @@ impl From<WorkQueue> for WorkQueueResponse {
             label: queue.label,
             description: queue.description,
             enabled: queue.enabled,
+            manual_dispatch_pending: false,
             accepting_new_items: queue.accepting_new_items,
             dispatch_action: queue.dispatch_action,
             dispatch_action_ref: queue.dispatch_action_ref,

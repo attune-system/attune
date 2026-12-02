@@ -32,6 +32,7 @@ function queue(separate?: boolean): WorkQueueResponse {
     label: "Inbox",
     dispatch_action_ref: "ops.process",
     enabled: true,
+    manual_dispatch_pending: false,
     accepting_new_items: true,
     is_adhoc: true,
     default_priority: 0,

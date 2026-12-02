@@ -208,6 +208,52 @@ impl List for WorkQueueRepository {
 }
 
 impl WorkQueueRepository {
+    /// The caller holds the queue row lock through the request.
+    pub async fn request_manual_dispatch(connection: &mut PgConnection, queue: Id) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO work_queue_manual_dispatch (queue)
+             SELECT q.id FROM work_queue q WHERE q.id = $1
+               AND NOT q.effective_enabled AND NOT q.omission_disabled AND q.retired_at IS NULL
+             ON CONFLICT (queue) DO NOTHING",
+        )
+        .bind(queue)
+        .execute(connection)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn manual_dispatch_requested_at<'e, E>(
+        executor: E,
+        queue: Id,
+    ) -> Result<Option<DateTime<Utc>>>
+    where
+        E: Executor<'e, Database = Postgres>,
+    {
+        Ok(sqlx::query_scalar(
+            "SELECT requested_at FROM work_queue_manual_dispatch WHERE queue = $1",
+        )
+        .bind(queue)
+        .fetch_optional(executor)
+        .await?)
+    }
+
+    pub async fn pending_manual_dispatches(pool: &PgPool) -> Result<Vec<Id>> {
+        Ok(sqlx::query_scalar(
+            "SELECT queue FROM work_queue_manual_dispatch ORDER BY requested_at, queue",
+        )
+        .fetch_all(pool)
+        .await?)
+    }
+
+    /// The caller holds the queue row lock through dispatch creation.
+    pub async fn consume_manual_dispatch(connection: &mut PgConnection, queue: Id) -> Result<()> {
+        sqlx::query("DELETE FROM work_queue_manual_dispatch WHERE queue = $1")
+            .bind(queue)
+            .execute(connection)
+            .await?;
+        Ok(())
+    }
+
     pub async fn find_by_id_for_update(
         connection: &mut PgConnection,
         queue_id: Id,
@@ -1193,6 +1239,24 @@ impl Create for WorkQueueItemRepository {
 }
 
 impl WorkQueueItemRepository {
+    pub async fn has_ready_items(
+        connection: &mut PgConnection,
+        queue: Id,
+        ready_before: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM work_queue_item
+                WHERE queue = $1 AND status IN ('queued', 'retry')
+                  AND ($2::TIMESTAMPTZ IS NULL OR created <= $2)
+            )",
+        )
+        .bind(queue)
+        .bind(ready_before)
+        .fetch_one(connection)
+        .await?)
+    }
+
     /// Advisory readiness snapshot for a bounded queue poll. This takes no item
     /// locks and grants no dispatch authority. Leasing must recheck eligibility;
     /// concurrent enqueues/retries can be picked up by the next poll.
@@ -2057,7 +2121,15 @@ impl WorkQueueItemRepository {
     where
         E: Executor<'e, Database = Postgres> + 'e,
     {
-        Self::lease_batch(executor, input, None).await
+        Self::lease_batch(executor, input, None, None).await
+    }
+
+    pub async fn lease_next_manual_batch(
+        connection: &mut PgConnection,
+        input: LeaseWorkQueueItemsInput,
+        requested_at: DateTime<Utc>,
+    ) -> Result<Vec<WorkQueueItem>> {
+        Self::lease_batch(connection, input, None, Some(requested_at)).await
     }
 
     /// Select a managed queue's next item before resolving its admitted
@@ -2065,13 +2137,16 @@ impl WorkQueueItemRepository {
     pub async fn lock_next_dispatch_item(
         connection: &mut sqlx::PgConnection,
         queue: Id,
+        ready_before: Option<DateTime<Utc>>,
     ) -> Result<Option<WorkQueueItem>> {
         Ok(sqlx::query_as(&format!(
             "SELECT {WORK_QUEUE_ITEM_SELECT_COLUMNS} FROM work_queue_item \
              WHERE queue = $1 AND status IN ('queued', 'retry') \
+               AND ($2::TIMESTAMPTZ IS NULL OR created <= $2) \
              ORDER BY priority DESC, created ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED"
         ))
         .bind(queue)
+        .bind(ready_before)
         .fetch_optional(connection)
         .await?)
     }
@@ -2081,17 +2156,19 @@ impl WorkQueueItemRepository {
         connection: &mut sqlx::PgConnection,
         mut input: LeaseWorkQueueItemsInput,
         anchor: Id,
+        ready_before: Option<DateTime<Utc>>,
     ) -> Result<Vec<WorkQueueItem>> {
         input.limit = input
             .limit
             .min(super::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS as i64);
-        Self::lease_batch(connection, input, Some(anchor)).await
+        Self::lease_batch(connection, input, Some(anchor), ready_before).await
     }
 
     async fn lease_batch<'e, E>(
         executor: E,
         input: LeaseWorkQueueItemsInput,
         anchor: Option<Id>,
+        ready_before: Option<DateTime<Utc>>,
     ) -> Result<Vec<WorkQueueItem>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -2130,6 +2207,8 @@ impl WorkQueueItemRepository {
                        pack_release,
                        pack_release_digest,
                        executable_snapshot,
+                       (SELECT template_digest FROM work_queue_item_ad_hoc_dispatch
+                        WHERE item = work_queue_item.id) AS ad_hoc_template,
                        (SELECT jsonb_build_object('policy',fixed.policy_revision,'config',fixed.configuration_revision,
                            'template',fixed.binding->'template_digest','schema',fixed.binding->'item_schema_digest',
                            'keys',fixed.binding->'key_versions') FROM work_queue_item_configuration_input fixed WHERE fixed.item=work_queue_item.id) AS fixed_configuration,
@@ -2138,6 +2217,7 @@ impl WorkQueueItemRepository {
                 WHERE queue = $1
                   AND status = ANY($2::work_queue_item_status_enum[])
                   AND ($11::BIGINT IS NULL OR id = $11)
+                  AND ($12::TIMESTAMPTZ IS NULL OR created <= $12)
                 ORDER BY priority DESC, created ASC, id ASC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -2151,10 +2231,14 @@ impl WorkQueueItemRepository {
                 WHERE item.queue = $1
                   AND item.status = ANY($2::work_queue_item_status_enum[])
                   AND item.id <> anchor.id
+                  AND ($12::TIMESTAMPTZ IS NULL OR item.created <= $12)
                   AND (NOT $10 OR item.historical_requester_identity IS NOT DISTINCT FROM anchor.historical_requester_identity)
                   AND item.pack_release IS NOT DISTINCT FROM anchor.pack_release
                   AND item.pack_release_digest IS NOT DISTINCT FROM anchor.pack_release_digest
                   AND item.executable_snapshot IS NOT DISTINCT FROM anchor.executable_snapshot
+                  AND (SELECT template_digest FROM work_queue_item_ad_hoc_dispatch
+                       WHERE work_queue_item_ad_hoc_dispatch.item = item.id)
+                      IS NOT DISTINCT FROM anchor.ad_hoc_template
                   AND (SELECT jsonb_build_object('policy',fixed.policy_revision,'config',fixed.configuration_revision,
                            'template',fixed.binding->'template_digest','schema',fixed.binding->'item_schema_digest',
                            'keys',fixed.binding->'key_versions') FROM work_queue_item_configuration_input fixed WHERE fixed.item=item.id)
@@ -2215,6 +2299,7 @@ impl WorkQueueItemRepository {
             .bind(across_priorities)
             .bind(input.separate_requesters)
             .bind(anchor)
+            .bind(ready_before)
             .fetch_all(executor)
             .await
             .map_err(Into::into)

@@ -38,6 +38,23 @@ retained successful execution request audit record. The trace still includes
 authorized records when that evidence is pending, expired, or unavailable
 within the lookup deadline.
 
+## Step a disabled queue
+
+Turn off **Processing enabled** in the queue detail page and select **Dispatch
+next item** or **Dispatch next batch**. The same scoped `queues:update`
+permission controls the switch and the step. The step also works when the queue
+is closed to new items.
+
+`POST /api/v1/queues/{ref}/step` takes no body and returns `202 Accepted` when
+the executor has a step to process. The executor creates one execution using
+the queue's normal priority, batching, concurrency, and delay rules. Items
+added after the request wait for a later step or for automatic processing.
+`GET /api/v1/queues/{ref}` reports `manual_dispatch_pending` while the step is
+waiting. A step returns `409 Conflict` if processing is enabled, no items are
+ready, or another step is pending. Re-enabling processing clears a pending
+step. If the eligible backlog is removed before dispatch, the step expires
+without creating an execution.
+
 ## Batch requester grouping
 
 With `batch_mode: batch`, eligible items aggregate across requesters by default.

@@ -521,13 +521,13 @@ async fn work_queue_item_repository_leases_releases_and_reclaims_items() {
     let lease_token = Uuid::new_v4();
     let lease_expires_at = Utc::now() + Duration::minutes(5);
     let mut held = pool.begin().await.expect("lock first dispatch item");
-    let original = WorkQueueItemRepository::lock_next_dispatch_item(&mut held, queue.id)
+    let original = WorkQueueItemRepository::lock_next_dispatch_item(&mut held, queue.id, None)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(original.id, high.id);
     let mut alternate = pool.begin().await.expect("lock another dispatch item");
-    let anchor = WorkQueueItemRepository::lock_next_dispatch_item(&mut alternate, queue.id)
+    let anchor = WorkQueueItemRepository::lock_next_dispatch_item(&mut alternate, queue.id, None)
         .await
         .unwrap()
         .unwrap();
@@ -545,6 +545,7 @@ async fn work_queue_item_repository_leases_releases_and_reclaims_items() {
             lease_expires_at,
         },
         anchor.id,
+        None,
     )
     .await
     .unwrap();
@@ -678,7 +679,7 @@ async fn anchored_queue_leasing_drains_backlog_within_the_accepted_batch_limit()
     let mut leased_ids = Vec::new();
     for expected_count in [MAX_ACCEPTED_BATCH_ITEMS, 5] {
         let mut tx = db.begin().await.unwrap();
-        let anchor = WorkQueueItemRepository::lock_next_dispatch_item(&mut tx, queue.id)
+        let anchor = WorkQueueItemRepository::lock_next_dispatch_item(&mut tx, queue.id, None)
             .await
             .unwrap()
             .unwrap();
@@ -695,6 +696,7 @@ async fn anchored_queue_leasing_drains_backlog_within_the_accepted_batch_limit()
                 lease_expires_at: Utc::now() + Duration::minutes(5),
             },
             anchor.id,
+            None,
         )
         .await
         .unwrap();

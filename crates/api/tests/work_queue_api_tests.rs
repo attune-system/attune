@@ -1,6 +1,10 @@
-use axum::http::StatusCode;
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
 use helpers::{create_test_pack, Result, TestContext};
 use serde_json::json;
+use tower::ServiceExt;
 
 use attune_common::{
     models::{
@@ -1425,11 +1429,268 @@ async fn queue_api_allows_pack_queue_labels_and_flags_but_blocks_deletion() {
         policy_id
     );
 
+    let step_url = format!("/api/v1/queues/{}/step", queue.r#ref);
+    assert_eq!(
+        ctx.app
+            .clone()
+            .oneshot(
+                Request::post(step_url.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let other_manager = register_scoped_user(
+        &ctx,
+        "other_queue_manager",
+        json!([{"resource":"queues","actions":["update"],"constraints":{"pack_refs":["other_pack"]}}]),
+    )
+    .await
+    .expect("manager for another pack");
+    assert_eq!(
+        ctx.post(&step_url, json!(null), Some(&other_manager))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let scoped_manager = register_scoped_user(
+        &ctx,
+        "own_queue_manager",
+        json!([{"resource":"queues","actions":["update"],"constraints":{"pack_refs":[pack.r#ref]}}]),
+    )
+    .await
+    .expect("manager for this pack");
+    let scoped_token = Some(scoped_manager.as_str());
+    let (first, second) = tokio::join!(
+        ctx.post(&step_url, json!(null), scoped_token),
+        ctx.post(&step_url, json!(null), scoped_token)
+    );
+    let statuses = [first.unwrap().status(), second.unwrap().status()];
+    assert!(statuses.contains(&StatusCode::ACCEPTED), "{statuses:?}");
+    assert!(statuses.contains(&StatusCode::CONFLICT), "{statuses:?}");
+
+    let queue_url = format!("/api/v1/queues/{}", queue.r#ref);
+    let stepped: serde_json::Value = ctx
+        .get(&queue_url, token)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stepped["data"]["manual_dispatch_pending"], true);
+    assert_eq!(stepped["data"]["enabled"], false);
+    assert_eq!(
+        ctx.put(&queue_url, json!({"enabled": true}), scoped_token)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        ctx.post(&step_url, json!(null), scoped_token)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        ctx.put(&queue_url, json!({"enabled": false}), scoped_token)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(
+        WorkQueueRepository::manual_dispatch_requested_at(&ctx.pool, queue.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let still_pending = WorkQueueItemRepository::find_by_id(&ctx.pool, item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_pending.status, retained.status);
+    WorkQueueItemRepository::update(
+        &ctx.pool,
+        item_id,
+        UpdateWorkQueueItemInput {
+            status: Some(attune_common::models::WorkQueueItemStatus::Cancelled),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ctx.post(&step_url, json!(null), scoped_token)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
     let delete = ctx
         .delete(&format!("/api/v1/queues/{}", queue.r#ref), token)
         .await
         .expect("delete pack queue");
     assert_eq!(delete.status(), StatusCode::FORBIDDEN);
+    ctx.cleanup().await.expect("clean up queue test");
+}
+
+#[tokio::test]
+#[ignore = "requires a run-owned RabbitMQ vhost via ATTUNE_TEST_MANUAL_QUEUE_BROKER_URL"]
+async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
+    use std::{sync::Arc, time::Duration};
+
+    use attune_common::{
+        models::WorkQueueItemStatus,
+        mq::{Connection, MessageQueueConfig, Publisher, PublisherConfig},
+        repositories::work_queue::WorkQueueDispatchSearchFilters,
+    };
+    use attune_executor::queue_dispatcher::WorkQueueDispatcher;
+
+    let broker_url = std::env::var("ATTUNE_TEST_MANUAL_QUEUE_BROKER_URL")?;
+    let ctx = TestContext::new().await?.with_auth().await?;
+    let admin = register_queue_admin(&ctx).await;
+    let token = Some(admin.as_str());
+    let (_pack, action) =
+        create_pack_with_action(&ctx, "step_fixture", "step_fixture.dispatch").await;
+    let mut queues = Vec::new();
+    for (mode, expected_count) in [("single", 1), ("batch", 2)] {
+        let queue_ref = format!("step_fixture.{mode}");
+        let queue_url = format!("/api/v1/queues/{queue_ref}");
+        let create = ctx
+            .post(
+                "/api/v1/queues",
+                json!({
+                    "ref": queue_ref,
+                    "label": queue_ref,
+                    "dispatch_action_ref": action.r#ref,
+                    "enabled": true,
+                    "batch_mode": mode,
+                    "config": { "dispatch": {
+                        "concurrency": {"source": "literal", "value": 4},
+                        "batch_size": {"source": "literal", "value": 2}
+                    }}
+                }),
+                token,
+            )
+            .await?;
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let enqueue = async |priority: i32| -> Result<i64> {
+            let response = ctx
+                .post(
+                    &format!("{queue_url}/items"),
+                    json!({"priority": priority, "payload": {"priority": priority}}),
+                    token,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let body: serde_json::Value = response.json().await?;
+            Ok(body["data"]["id"].as_i64().unwrap())
+        };
+        let low = enqueue(1).await?;
+        assert_eq!(
+            ctx.put(&queue_url, json!({"enabled": false}), token)
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        let high = enqueue(3).await?;
+        let medium = enqueue(2).await?;
+        let step = ctx
+            .post(&format!("{queue_url}/step"), json!(null), token)
+            .await?;
+        assert_eq!(step.status(), StatusCode::ACCEPTED);
+        let late = enqueue(4).await?;
+        let queue = WorkQueueRepository::find_by_ref(&ctx.pool, &queue_ref)
+            .await?
+            .unwrap();
+        queues.push((queue.id, expected_count, [high, medium, low, late]));
+    }
+
+    let connection = Connection::connect(&broker_url).await?;
+    connection
+        .setup_common_infrastructure(&MessageQueueConfig::default())
+        .await?;
+    let publisher = Arc::new(
+        Publisher::new(
+            &connection,
+            PublisherConfig {
+                confirm_publish: true,
+                timeout_secs: 5,
+                exchange: "attune.executions".into(),
+            },
+        )
+        .await?,
+    );
+    // Competing polls exercise the shared request/dispatch transaction.
+    let dispatchers = [0, 1].map(|_| {
+        let dispatcher = WorkQueueDispatcher::new(
+            ctx.pool.clone(),
+            publisher.clone(),
+            ctx.state.config.security.encryption_key.clone(),
+            None,
+        );
+        tokio::spawn(async move { dispatcher.start().await })
+    });
+    let result = async {
+        for (queue_id, expected_count, items) in queues {
+            let dispatched = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let result = WorkQueueDispatchRepository::search(
+                        &ctx.pool,
+                        &WorkQueueDispatchSearchFilters {
+                            queue: Some(queue_id),
+                            limit: 10,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    if result
+                        .rows
+                        .first()
+                        .is_some_and(|row| row.status == WorkQueueDispatchStatus::Dispatched)
+                    {
+                        return Ok::<_, attune_common::Error>(result.rows);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await??;
+            assert_eq!(dispatched.len(), 1);
+            assert_eq!(dispatched[0].leased_item_count, expected_count);
+            assert!(
+                WorkQueueRepository::manual_dispatch_requested_at(&ctx.pool, queue_id)
+                    .await?
+                    .is_none()
+            );
+            for (index, id) in items.into_iter().enumerate() {
+                let item = WorkQueueItemRepository::find_by_id(&ctx.pool, id)
+                    .await?
+                    .unwrap();
+                if index < expected_count as usize {
+                    assert_eq!(item.leased_execution, Some(dispatched[0].execution));
+                } else {
+                    assert_eq!(item.status, WorkQueueItemStatus::Queued);
+                }
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    for dispatcher in dispatchers {
+        dispatcher.abort();
+        assert!(dispatcher.await.unwrap_err().is_cancelled());
+    }
+    connection.close().await?;
+    ctx.cleanup().await?;
+    result?;
+    Ok(())
 }
 
 async fn current_queue_fixture_policy(ctx: &TestContext, pack: i64) -> Result<i64> {

@@ -235,6 +235,7 @@ use attune_common::audit::{AuditCategory, AuditOutcome};
         crate::routes::work_queues::get_queue,
         crate::routes::work_queues::create_queue,
         crate::routes::work_queues::update_queue,
+        crate::routes::work_queues::step_queue,
         crate::routes::work_queues::delete_queue,
         crate::routes::work_queues::list_queue_items,
         crate::routes::work_queues::get_queue_item,

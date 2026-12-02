@@ -23,6 +23,10 @@ export type WorkQueueResponse = {
   is_adhoc: boolean;
   item_schema: Record<string, any>;
   label: string;
+  /**
+   * Whether a manual step is waiting to create a dispatch.
+   */
+  manual_dispatch_pending: boolean;
   pack?: null | i64;
   pack_ref?: string | null;
   permission_set_refs?: Array<string> | null;

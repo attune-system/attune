@@ -1,4 +1,5 @@
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -12,6 +13,9 @@ let currentUser: {
   effective_permissions: Array<{ resource: string; actions: string[] }>;
 };
 let queueIsAdhoc = true;
+let queueEnabled = true;
+let queueBatchMode = WorkQueueBatchMode.SINGLE;
+let manualDispatchPending = false;
 let actionResult: { data?: { data: Record<string, unknown> }; error?: Error };
 
 const updateQueue = {
@@ -19,6 +23,7 @@ const updateQueue = {
   variables: undefined,
   mutateAsync: vi.fn(),
 };
+const stepQueue = { isPending: false, mutateAsync: vi.fn() };
 
 vi.mock("@/contexts/AuthContext", () => ({
   useAuth: () => ({ user: currentUser }),
@@ -42,7 +47,8 @@ vi.mock("@/hooks/useQueues", () => ({
         is_adhoc: queueIsAdhoc,
         label: "Operations inbox",
         description: "Incoming operational work",
-        enabled: true,
+        enabled: queueEnabled,
+        manual_dispatch_pending: manualDispatchPending,
         accepting_new_items: true,
         dispatch_action_ref: "ops.process_item",
         trace_tag_template: null,
@@ -53,7 +59,7 @@ vi.mock("@/hooks/useQueues", () => ({
         default_priority: 0,
         allow_pending_update: false,
         update_strategy: WorkQueueUpdateStrategy.IMMUTABLE,
-        batch_mode: WorkQueueBatchMode.SINGLE,
+        batch_mode: queueBatchMode,
         item_schema: {},
         action_params: {},
         config: {},
@@ -79,6 +85,7 @@ vi.mock("@/hooks/useQueues", () => ({
     error: null,
   }),
   useUpdateQueue: () => updateQueue,
+  useStepQueue: () => stepQueue,
   useDeleteQueue: () => ({ isPending: false, mutateAsync: vi.fn() }),
   useDeleteQueueItem: () => ({ isPending: false, mutateAsync: vi.fn() }),
   usePreviewQueueItemsBySelector: () => ({
@@ -105,8 +112,12 @@ describe("QueueDetailPage", () => {
   beforeEach(() => {
     currentUser = { effective_permissions: [] };
     queueIsAdhoc = true;
+    queueEnabled = true;
+    queueBatchMode = WorkQueueBatchMode.SINGLE;
+    manualDispatchPending = false;
     actionResult = {};
     updateQueue.mutateAsync.mockReset();
+    stepQueue.mutateAsync.mockReset();
   });
 
   it("shows the dispatch action ref, metadata, and detail link when readable", () => {
@@ -175,11 +186,45 @@ describe("QueueDetailPage", () => {
   });
 
   it("hides edit and disables operational controls without queues:update", () => {
+    queueEnabled = false;
     renderPage();
 
     expect(screen.queryByRole("link", { name: "Edit Queue" })).toBeNull();
     expect(
       screen.getByRole("switch", { name: "Processing enabled" }),
     ).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "Dispatch next item" }),
+    ).toBeNull();
+  });
+
+  it("requests a single dispatch for a disabled pack-managed queue", async () => {
+    currentUser.effective_permissions = [
+      { resource: "queues", actions: ["update"] },
+    ];
+    queueEnabled = false;
+    queueIsAdhoc = false;
+    renderPage();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Dispatch next item" }),
+    );
+    expect(stepQueue.mutateAsync).toHaveBeenCalledExactlyOnceWith("ops.inbox");
+    expect(updateQueue.mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("shows a waiting state while a batch step is pending", () => {
+    currentUser.effective_permissions = [
+      { resource: "queues", actions: ["update"] },
+    ];
+    queueEnabled = false;
+    queueBatchMode = WorkQueueBatchMode.BATCH;
+    manualDispatchPending = true;
+    renderPage();
+
+    expect(
+      screen.getByRole("button", { name: "Dispatch next batch" }),
+    ).toBeDisabled();
+    expect(screen.getByText("Waiting to dispatch")).toBeInTheDocument();
   });
 });

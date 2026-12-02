@@ -31,9 +31,12 @@ use attune_common::{
     repositories::{
         action::ActionRepository,
         execution::ExecutionRepository,
+        iam_ownership::IamOwnershipRepository,
         identity::IdentityRepository,
         key::KeyRepository,
         pack::PackRepository,
+        runtime_target::ComponentTarget,
+        schema_type::SchemaTypeRepository,
         work_queue::{
             CreateWorkQueueInput, CreateWorkQueueItemInput, UpdateWorkQueueInput,
             UpdateWorkQueueItemInput, WorkQueueItemJsonPathSelector, WorkQueueItemRepository,
@@ -230,10 +233,12 @@ pub async fn get_queue(
         let queue = WorkQueueRepository::find_by_id_for_share(&mut tx, queue.id)
             .await?
             .ok_or_else(|| ApiError::NotFound("Queue unavailable".into()))?;
-        return Ok((
-            StatusCode::OK,
-            Json(ApiResponse::new(recorded::queue_response(queue))),
-        ));
+        let mut response = recorded::queue_response(queue);
+        response.manual_dispatch_pending =
+            WorkQueueRepository::manual_dispatch_requested_at(&mut *tx, response.id)
+                .await?
+                .is_some();
+        return Ok((StatusCode::OK, Json(ApiResponse::new(response))));
     }
 
     authorize_queue_action(&state, &user, RbacAction::Read, &queue)
@@ -248,13 +253,13 @@ pub async fn get_queue(
         )));
     }
     let resolved_dispatch_tuning = resolve_queue_dispatch_tuning(&state, &user, &queue).await?;
-
-    Ok((
-        StatusCode::OK,
-        Json(ApiResponse::new(
-            WorkQueueResponse::from_with_resolved_tuning(queue, resolved_dispatch_tuning),
-        )),
-    ))
+    let mut response =
+        WorkQueueResponse::from_with_resolved_tuning(queue, resolved_dispatch_tuning);
+    response.manual_dispatch_pending =
+        WorkQueueRepository::manual_dispatch_requested_at(&state.db, response.id)
+            .await?
+            .is_some();
+    Ok((StatusCode::OK, Json(ApiResponse::new(response))))
 }
 
 #[utoipa::path(
@@ -408,18 +413,7 @@ pub async fn update_queue(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Work queue '{}' not found", queue_ref)))?;
 
-    let authorized_managing_pack =
-        attune_common::repositories::iam_ownership::IamOwnershipRepository::component_pack(
-            &state.db,
-            attune_common::repositories::runtime_target::ComponentTarget::Queue,
-            queue.id,
-        )
-        .await?;
-    if !recorded::active(&user)? {
-        let mut context = queue_authorization_context_for_token(&user, &queue)?;
-        context.managing_pack_id = authorized_managing_pack;
-        authorize_queue_context_action(&state, &user, RbacAction::Update, context).await?;
-    }
+    let authorized_managing_pack = authorize_queue_update(&state, &user, &queue).await?;
     let mut transaction = state.db.begin().await?;
     attune_common::repositories::schema_type::SchemaTypeRepository::lock_reclamation(
         &mut transaction,
@@ -598,23 +592,8 @@ pub async fn update_queue(
     )?;
 
     let current = attune_common::repositories::managed_component_readmission::ManagedComponentReadmission::lock_queue(&mut transaction, queue.id).await?;
-    let current_managing_pack =
-        attune_common::repositories::iam_ownership::IamOwnershipRepository::component_pack(
-            &mut *transaction,
-            attune_common::repositories::runtime_target::ComponentTarget::Queue,
-            current.id,
-        )
+    ensure_queue_update_target(&mut transaction, &queue, &current, authorized_managing_pack)
         .await?;
-    if current.id != queue.id
-        || current.pack != queue.pack
-        || current.is_adhoc != queue.is_adhoc
-        || current.updated != queue.updated
-        || current_managing_pack != authorized_managing_pack
-    {
-        return Err(ApiError::Conflict(
-            "Queue changed during authorization; retry the edit".into(),
-        ));
-    }
     let ownership_changed = match &pack_patch {
         Some(Patch::Set(pack)) => queue.pack != Some(*pack),
         Some(Patch::Clear) => queue.pack.is_some(),
@@ -669,18 +648,80 @@ pub async fn update_queue(
     if let Some(fence) = effect_fence {
         fence.ensure_fresh_on(&mut transaction).await?;
     }
+    let mut response = if recorded::active(&user)? {
+        recorded::queue_response(queue)
+    } else {
+        WorkQueueResponse::from(queue)
+    };
+    response.manual_dispatch_pending =
+        WorkQueueRepository::manual_dispatch_requested_at(&mut *transaction, response.id)
+            .await?
+            .is_some();
     transaction.commit().await?;
 
     Ok((
         StatusCode::OK,
         Json(ApiResponse::with_message(
-            if recorded::active(&user)? {
-                recorded::queue_response(queue)
-            } else {
-                WorkQueueResponse::from(queue)
-            },
+            response,
             "Work queue updated successfully",
         )),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/queues/{ref}/step",
+    tag = "queues",
+    params(("ref" = String, Path, description = "Queue reference identifier")),
+    responses(
+        (status = 202, description = "One dispatch requested for the disabled queue", body = SuccessResponse),
+        (status = 403, description = "Insufficient queue update permissions"),
+        (status = 404, description = "Queue not found"),
+        (status = 409, description = "Queue is enabled, unavailable, has no ready items, or already has a pending step")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn step_queue(
+    State(state): State<Arc<AppState>>,
+    RequireAuth(user): RequireAuth,
+    Path(queue_ref): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let queue = WorkQueueRepository::find_by_ref(&state.db, &queue_ref)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Work queue '{}' not found", queue_ref)))?;
+    let authorized_managing_pack = authorize_queue_update(&state, &user, &queue).await?;
+
+    let mut tx = state.db.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    let effect_fence =
+        recorded::fence(&mut tx, &user, &queue, None, false, RbacAction::Update).await?;
+    let current = WorkQueueRepository::find_by_id_for_update(&mut tx, queue.id)
+        .await?
+        .filter(|queue| queue.retired_at.is_none())
+        .ok_or_else(|| ApiError::NotFound("Queue unavailable".into()))?;
+    ensure_queue_update_target(&mut tx, &queue, &current, authorized_managing_pack).await?;
+
+    if current.enabled {
+        return Err(ApiError::Conflict(
+            "Disable processing before stepping this queue".into(),
+        ));
+    }
+    if !WorkQueueItemRepository::has_ready_items(&mut tx, queue.id, None).await? {
+        return Err(ApiError::Conflict("This queue has no ready items".into()));
+    }
+    if !WorkQueueRepository::request_manual_dispatch(&mut tx, queue.id).await? {
+        return Err(ApiError::Conflict(
+            "This queue already has a pending step or is unavailable for manual dispatch".into(),
+        ));
+    }
+    if let Some(fence) = effect_fence {
+        fence.ensure_fresh_on(&mut tx).await?;
+    }
+    tx.commit().await?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SuccessResponse::new("Manual queue dispatch requested")),
     ))
 }
 
@@ -1500,6 +1541,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/queues/{ref}",
             get(get_queue).put(update_queue).delete(delete_queue),
         )
+        .route("/queues/{ref}/step", axum::routing::post(step_queue))
         .route("/packs/{pack_ref}/queues", get(list_queues_by_pack))
         .route(
             "/queues/{ref}/items",
@@ -2767,6 +2809,43 @@ async fn authorize_queue_context_action(
             },
         )
         .await
+}
+
+async fn authorize_queue_update(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    queue: &WorkQueue,
+) -> ApiResult<Option<i64>> {
+    let managing_pack =
+        IamOwnershipRepository::component_pack(&state.db, ComponentTarget::Queue, queue.id).await?;
+    if !recorded::active(user)? {
+        let mut context = queue_authorization_context_for_token(user, queue)?;
+        context.managing_pack_id = managing_pack;
+        authorize_queue_context_action(state, user, RbacAction::Update, context).await?;
+    }
+    Ok(managing_pack)
+}
+
+async fn ensure_queue_update_target(
+    connection: &mut PgConnection,
+    queue: &WorkQueue,
+    current: &WorkQueue,
+    authorized_managing_pack: Option<i64>,
+) -> ApiResult<()> {
+    let current_managing_pack =
+        IamOwnershipRepository::component_pack(connection, ComponentTarget::Queue, current.id)
+            .await?;
+    if current.id != queue.id
+        || current.pack != queue.pack
+        || current.is_adhoc != queue.is_adhoc
+        || current.updated != queue.updated
+        || current_managing_pack != authorized_managing_pack
+    {
+        return Err(ApiError::Conflict(
+            "Queue changed during authorization; retry the request".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn filter_queue_read_access(
