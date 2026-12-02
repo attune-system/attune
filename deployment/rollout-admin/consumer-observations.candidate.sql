@@ -216,39 +216,42 @@ BEGIN
 
     IF expected IS NULL THEN RETURN NULL; END IF;
 
-    cutoff := clock_timestamp();
-    SELECT COALESCE(jsonb_agg(jsonb_build_object(
-        'instance', b.instance, 'boot', b.boot,
-        'role', b.role, 'snapshot', expected->'snapshot',
-        'gate_mask', b.required_mask, 'observed', o.observed,
-        'expires', LEAST(o.observed, COALESCE(registration.last_heartbeat, o.observed)) + INTERVAL '30 seconds'
-    ) ORDER BY b.instance), '[]'::JSONB), COALESCE(jsonb_agg(jsonb_build_object(
-        'worker_id', registration.id, 'instance', b.instance, 'boot', b.boot
-    ) ORDER BY b.instance) FILTER (WHERE registration.id IS NOT NULL), '[]'::JSONB)
-    INTO observations, worker_targets
-    FROM recorded_consumer_observation AS o
-    JOIN recorded_consumer_binding AS b USING (rollout, instance)
-    JOIN pg_roles AS principal ON principal.oid = b.reporter_oid AND principal.rolname = b.reporter
-    LEFT JOIN worker AS registration ON registration.id = o.worker_id
-    WHERE o.rollout = active.generation AND o.observed > cutoff - INTERVAL '30 seconds'
-        AND principal.rolcanlogin AND NOT principal.rolsuper AND NOT principal.rolcreaterole
-        AND NOT principal.rolcreatedb AND NOT principal.rolreplication AND NOT principal.rolbypassrls
-        AND NOT EXISTS (
-            SELECT 1 FROM pg_auth_members WHERE member = principal.oid OR roleid = principal.oid
-        )
-        AND CASE WHEN b.role = 'worker' THEN
-            recorded_worker_registration_matches(
-                registration, expected->'snapshot', b.instance, b.boot, cutoff
+    -- The statement snapshot precedes this clock sample. Sampling in a
+    -- separate PL/pgSQL statement could make a newly visible heartbeat or
+    -- observation appear to come from the future.
+    WITH sample AS MATERIALIZED (SELECT clock_timestamp() AS sampled_at)
+    SELECT sample.sampled_at, evidence.observations, evidence.worker_targets, evidence.caller
+    INTO cutoff, observations, worker_targets, caller
+    FROM sample
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(jsonb_agg(jsonb_build_object(
+            'instance', b.instance, 'boot', b.boot,
+            'role', b.role, 'snapshot', expected->'snapshot',
+            'gate_mask', b.required_mask, 'observed', o.observed,
+            'expires', LEAST(o.observed, COALESCE(registration.last_heartbeat, o.observed)) + INTERVAL '30 seconds'
+        ) ORDER BY b.instance), '[]'::JSONB) AS observations,
+        COALESCE(jsonb_agg(jsonb_build_object(
+            'worker_id', registration.id, 'instance', b.instance, 'boot', b.boot
+        ) ORDER BY b.instance) FILTER (WHERE registration.id IS NOT NULL), '[]'::JSONB) AS worker_targets,
+        (jsonb_agg(jsonb_build_object('instance', b.instance, 'boot', b.boot, 'role', b.role,
+            'required_mask', b.required_mask))
+            FILTER (WHERE b.reporter = session_user AND o.process_claim = claim))->0 AS caller
+        FROM recorded_consumer_observation AS o
+        JOIN recorded_consumer_binding AS b USING (rollout, instance)
+        JOIN pg_roles AS principal ON principal.oid = b.reporter_oid AND principal.rolname = b.reporter
+        LEFT JOIN worker AS registration ON registration.id = o.worker_id
+        WHERE o.rollout = active.generation AND o.observed > sample.sampled_at - INTERVAL '30 seconds'
+            AND principal.rolcanlogin AND NOT principal.rolsuper AND NOT principal.rolcreaterole
+            AND NOT principal.rolcreatedb AND NOT principal.rolreplication AND NOT principal.rolbypassrls
+            AND NOT EXISTS (
+                SELECT 1 FROM pg_auth_members WHERE member = principal.oid OR roleid = principal.oid
             )
-        ELSE o.worker_id IS NULL END;
-
-    SELECT jsonb_build_object('instance', b.instance, 'boot', b.boot, 'role', b.role,
-        'required_mask', b.required_mask) INTO caller
-    FROM recorded_consumer_binding AS b
-    JOIN pg_roles AS principal ON principal.oid = b.reporter_oid AND principal.rolname = b.reporter
-    JOIN recorded_consumer_observation AS o USING (rollout, instance)
-    WHERE b.rollout = active.generation AND b.reporter = session_user
-        AND o.process_claim = claim AND o.observed > cutoff - INTERVAL '30 seconds';
+            AND CASE WHEN b.role = 'worker' THEN
+                recorded_worker_registration_matches(
+                    registration, expected->'snapshot', b.instance, b.boot, sample.sampled_at
+                )
+            ELSE o.worker_id IS NULL END
+    ) AS evidence;
 
     RETURN jsonb_build_object('expected', expected, 'observations', observations, 'now', cutoff,
         'revision', active.revision, 'caller', caller, 'worker_targets', worker_targets);

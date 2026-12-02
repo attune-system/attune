@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     extract::{Path, State},
@@ -11,10 +12,12 @@ use axum::{
     Json, Router,
 };
 
+use attune_common::audit::AuditRepository;
 use attune_common::rbac::{Action as RbacAction, AuthorizationContext, Grant, Resource};
 use attune_common::repositories::{
     event::{EnforcementRepository, EventRepository},
     execution::{ExecutionRepository, ExecutionWithRefs},
+    iam_ownership::IamOwnershipRepository,
     identity::IdentityRepository,
     work_queue::{WorkQueueDispatchRepository, WorkQueueItemRepository, WorkQueueRepository},
     FindById,
@@ -25,7 +28,7 @@ use crate::auth::{
     jwt::TokenType,
     middleware::{AuthenticatedUser, RequireAuth},
 };
-use crate::authz::AuthorizationService;
+use crate::authz::{AuthorizationService, AuthorizationSnapshot};
 use crate::dto::{
     event::EventSummary,
     execution::ExecutionSummary,
@@ -35,6 +38,8 @@ use crate::dto::{
 };
 use crate::middleware::{ApiError, ApiResult};
 use crate::state::AppState;
+
+const MANUAL_ORIGIN_LOOKUP_BUDGET: Duration = Duration::from_millis(250);
 
 #[utoipa::path(
     get,
@@ -297,86 +302,68 @@ pub async fn get_trace_report(
         }
     }
 
-    let mut queue_visibility_cache: HashMap<i64, bool> = HashMap::new();
+    let visible_execution_id_list = visible_execution_ids.iter().copied().collect::<Vec<_>>();
+    let can_read_queue_items = has_resource_read_grant(&grants, Resource::QueueItems)
+        || has_resource_read_grant(&grants, Resource::Queues);
+    let (queue_dispatches, queue_items) = if can_read_queue_items {
+        let dispatches =
+            WorkQueueDispatchRepository::list_by_executions(&state.db, &visible_execution_id_list)
+                .await?;
+        let mut items =
+            WorkQueueItemRepository::list_by_related_executions(&state.db, &execution_ids).await?;
 
-    let mut queue_dispatches = Vec::new();
-    for dispatch in
-        WorkQueueDispatchRepository::list_by_executions(&state.db, &execution_ids).await?
-    {
-        if !visible_execution_ids.contains(&dispatch.execution) {
-            continue;
+        // Include the origin item even before a dispatch or execution exists.
+        if let Some((prefix, id)) = parse_default_trace_id(&normalized) {
+            if !items.iter().any(|item| item.id == id) {
+                if let Some(item) = WorkQueueItemRepository::find_by_id(&state.db, id).await? {
+                    if item.queue_ref == prefix {
+                        items.push(item);
+                    }
+                }
+            }
         }
-        if queue_visible_for_trace(&state, &user, dispatch.queue, &mut queue_visibility_cache)
-            .await?
-        {
-            queue_dispatches.push(TraceWorkQueueDispatchSummary::from(dispatch));
-        }
-    }
-
-    let mut queue_items = Vec::new();
-    let mut seen_queue_item_ids = HashSet::new();
-
-    for item in
-        WorkQueueItemRepository::list_by_related_executions(&state.db, &execution_ids).await?
-    {
-        if !seen_queue_item_ids.insert(item.id) {
-            continue;
-        }
-        if queue_visible_for_trace(&state, &user, item.queue, &mut queue_visibility_cache).await? {
+        let queue_ids = dispatches
+            .iter()
+            .map(|dispatch| dispatch.queue)
+            .chain(items.iter().map(|item| item.queue))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let visible_queues = visible_queues_for_trace(
+            &state,
+            &user,
+            identity_id,
+            &identity_attributes,
+            &grants,
+            &queue_ids,
+        )
+        .await?;
+        let queue_dispatches = dispatches
+            .into_iter()
+            .filter(|dispatch| visible_queues.contains(&dispatch.queue))
+            .map(TraceWorkQueueDispatchSummary::from)
+            .collect::<Vec<_>>();
+        let mut queue_items = Vec::new();
+        for item in items {
+            if !visible_queues.contains(&item.queue) {
+                continue;
+            }
             let mut response = WorkQueueItemResponse::from(item);
-            if response
+            response.requested_by_execution = response
                 .requested_by_execution
-                .is_some_and(|id| !visible_execution_ids.contains(&id))
-            {
-                response.requested_by_execution = None;
-            }
-            if response
+                .filter(|id| visible_execution_ids.contains(id));
+            response.leased_execution = response
                 .leased_execution
-                .is_some_and(|id| !visible_execution_ids.contains(&id))
-            {
-                response.leased_execution = None;
-            }
-            if response
+                .filter(|id| visible_execution_ids.contains(id));
+            response.requested_by_enforcement = response
                 .requested_by_enforcement
-                .is_some_and(|id| !visible_enforcement_ids.contains(&id))
-            {
-                response.requested_by_enforcement = None;
-            }
+                .filter(|id| visible_enforcement_ids.contains(id));
             queue_items.push(response);
         }
-    }
-
-    // Include origin queue item even when no dispatch/execution was created yet.
-    if let Some((prefix, id)) = parse_default_trace_id(&normalized) {
-        if let Some(item) = WorkQueueItemRepository::find_by_id(&state.db, id).await? {
-            if item.queue_ref == prefix
-                && seen_queue_item_ids.insert(item.id)
-                && queue_visible_for_trace(&state, &user, item.queue, &mut queue_visibility_cache)
-                    .await?
-            {
-                let mut response = WorkQueueItemResponse::from(item);
-                if response
-                    .requested_by_execution
-                    .is_some_and(|id| !visible_execution_ids.contains(&id))
-                {
-                    response.requested_by_execution = None;
-                }
-                if response
-                    .leased_execution
-                    .is_some_and(|id| !visible_execution_ids.contains(&id))
-                {
-                    response.leased_execution = None;
-                }
-                if response
-                    .requested_by_enforcement
-                    .is_some_and(|id| !visible_enforcement_ids.contains(&id))
-                {
-                    response.requested_by_enforcement = None;
-                }
-                queue_items.push(response);
-            }
-        }
-    }
+        (queue_dispatches, queue_items)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let mut origins = Vec::new();
     if !visible_events.is_empty() {
@@ -385,12 +372,25 @@ pub async fn get_trace_report(
     if !queue_items.is_empty() || !queue_dispatches.is_empty() {
         origins.push("work_queue_item".to_string());
     }
-    if !visible_execution_rows.is_empty()
-        && visible_enforcements.is_empty()
-        && queue_dispatches.is_empty()
-        && queue_items.is_empty()
-    {
-        origins.push("manual_execution".to_string());
+    if visible_enforcements.is_empty() && queue_dispatches.is_empty() && queue_items.is_empty() {
+        // Positive evidence avoids inferring origins from hidden queue rows.
+        if let Some(first) = visible_execution_rows.first() {
+            match tokio::time::timeout(
+                MANUAL_ORIGIN_LOOKUP_BUDGET,
+                AuditRepository::has_manual_execution_request(
+                    &state.db,
+                    &visible_execution_id_list,
+                    first.created,
+                    MANUAL_ORIGIN_LOOKUP_BUDGET,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(true)) => origins.push("manual_execution".to_string()),
+                Ok(Ok(false)) | Err(_) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "Could not determine manual trace origin"),
+            }
+        }
     }
 
     let mut execution_summaries = Vec::with_capacity(visible_execution_rows.len());
@@ -444,37 +444,51 @@ pub async fn get_trace_report(
     Ok((StatusCode::OK, Json(ApiResponse::new(response))))
 }
 
-/// Apply the same per-queue visibility rules used by queue-item endpoints so
-/// trace reports never leak items or dispatches from queues the caller cannot
-/// see. The decision only depends on the queue + caller, so results are cached
-/// per queue.
-async fn queue_visible_for_trace(
-    state: &Arc<AppState>,
+/// Resolve the trace's distinct queue targets and grant scopes in batches.
+async fn visible_queues_for_trace(
+    state: &AppState,
     user: &AuthenticatedUser,
-    queue_id: i64,
-    cache: &mut HashMap<i64, bool>,
-) -> ApiResult<bool> {
-    if let Some(visible) = cache.get(&queue_id) {
-        return Ok(*visible);
+    identity_id: i64,
+    identity_attributes: &HashMap<String, serde_json::Value>,
+    grants: &[Grant],
+    queue_ids: &[i64],
+) -> ApiResult<HashSet<i64>> {
+    if queue_ids.is_empty() {
+        return Ok(HashSet::new());
     }
-
-    let visible = match WorkQueueRepository::find_by_id(&state.db, queue_id).await? {
-        Some(queue) => match crate::routes::work_queues::authorize_legacy_queue_item(
-            state,
-            user,
-            RbacAction::Read,
-            &queue,
-        )
-        .await
-        {
-            Ok(()) => true,
-            Err(ApiError::Forbidden(_)) => false,
-            Err(error) => return Err(error),
-        },
-        None => false,
+    let grants = grants
+        .iter()
+        .filter(|grant| matches!(grant.resource, Resource::Queues | Resource::QueueItems))
+        .cloned()
+        .collect::<Vec<_>>();
+    let resolved_grants = IamOwnershipRepository::resolve_pack_owner_grants(
+        &state.db,
+        identity_id,
+        grants.clone(),
+        user.claims.token_type == TokenType::Access,
+    )
+    .await?;
+    let snapshot = AuthorizationSnapshot {
+        identity_id,
+        identity_attributes: identity_attributes.clone(),
+        grants: resolved_grants,
     };
-    cache.insert(queue_id, visible);
-    Ok(visible)
+    let caller_packs = super::work_queues::execution_caller_pack_refs(user);
+    Ok(
+        WorkQueueRepository::list_visibility_targets(&state.db, queue_ids)
+            .await?
+            .into_iter()
+            .filter(|target| {
+                super::work_queues::queue_item_readable_from_snapshot(
+                    target,
+                    &grants,
+                    &snapshot,
+                    &caller_packs,
+                )
+            })
+            .map(|target| target.id)
+            .collect(),
+    )
 }
 
 fn has_resource_read_grant(grants: &[Grant], resource: Resource) -> bool {

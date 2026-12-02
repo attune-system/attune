@@ -407,17 +407,19 @@ async fn launch_sensor(
         result = pack_result => result?,
     };
     let runtime = executable.runtime;
-    let config = launch
-        .version
-        .as_ref()
-        .map(|version| version.parsed_execution_config())
-        .unwrap_or_else(|| runtime.parsed_execution_config());
     let environment = local.environment.clone().with_object_preparation(
         launch
             .prepared
             .as_ref()
             .is_some_and(|ready| ready.scope.is_object_backed()),
     );
+    let config = match &launch.version {
+        Some(version) => tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            result = crate::sensor_worker_registration::sensor_version_config(version, &environment) => result?,
+        },
+        None => runtime.parsed_execution_config(),
+    };
     let script = if config.lifecycle.is_some() {
         pack.join("sensors")
             .join(ValidatedRelativePath::new(&sensor.entrypoint)?.as_path())

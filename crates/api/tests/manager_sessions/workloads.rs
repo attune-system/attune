@@ -13,7 +13,7 @@ use attune_common::{
         log_delivery::{DeliverySegment, PrepareLogDelivery},
         pack_release::{CreatePackReleaseInput, PackReleaseRepository},
         rule::{CreateRuleInput, RuleRepository},
-        trigger::{CreateTriggerInput, TriggerRepository},
+        trigger::{CreateTriggerInput, SensorRepository, TriggerRepository, UpdateSensorInput},
         Create, FindById, WorkerRepository,
     },
     runtime_log_completion::FrameTotals,
@@ -727,6 +727,13 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             control.start_sensor(&sensor, fixture.sensor.id, request),
         )?;
         assert_eq!(first.fence, replay.fence);
+        for _ in 0..3 {
+            assert!(control
+                .renew_sensor(&sensor, first.fence)
+                .await?
+                .expires
+                .is_some());
+        }
         assert!(control
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())
             .await
@@ -756,6 +763,22 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
                 .status(),
             StatusCode::FORBIDDEN
         );
+        let mut tx = pool.begin().await?;
+        SensorRepository::update(
+            &mut *tx,
+            fixture.sensor.id,
+            UpdateSensorInput {
+                label: Some("Updated sensor definition".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        assert!(control
+            .renew_sensor(&sensor, first.fence)
+            .await?
+            .expires
+            .is_none());
         control.release_sensor(&sensor, first.fence).await?;
         assert!(control
             .start_sensor(&sensor, fixture.sensor.id, request)
@@ -765,6 +788,15 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())
             .await?;
         assert!(next.fence.generation > first.fence.generation);
+        assert!(control
+            .renew_sensor(&sensor, next.fence)
+            .await?
+            .expires
+            .is_some());
+        assert!(matches!(
+            event(first.token, fixture.trigger.clone()).await?.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ));
         control.withdraw(&sensor).await?;
         assert!(matches!(
             event(next.token, fixture.trigger.clone()).await?.status(),

@@ -203,10 +203,10 @@ snapshots effective. API grant refreshes revalidate the source attempt, and
 bounded disclosure receipts retain it through commit. Streaming execution
 transports and notifier frames recheck it after connection authentication.
 
-Recorded runtime authority remains disabled until coordinated readiness is
-established. Recorded origins, managed rule sponsorship and managed queue
-sponsorship remain separate and fail closed before dispatch. Missing or revoked
-admission never enables human delegation. The coordinated migration requires old
+An active rollout with fresh consumer observations is required for managed rule
+and queue admission. Recorded origins, rule sponsorship and queue sponsorship
+remain separate. Missing or revoked admission never enables human delegation.
+The coordinated migration requires old
 unrecorded active work to drain first, retains recorded bindings, and marks
 historical rows without proof unavailable for new execution authority. It does
 not retrospectively authorize delegation or rewrite recorded approvals. See

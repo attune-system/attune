@@ -55,14 +55,21 @@ verifies the digest over either transport.
 
 The wrapper verifies downloaded files before installing them at
 `$ATTUNE_AGENT_DIR/attune-agent-sha256-<digest>` and rechecks the digest on
-reuse. Set a new digest when changing the binary served by the API. Reserve
+reuse. If verification fails, the wrapper downloads a fresh copy and replaces
+the cached file only after the replacement passes verification. Set a new
+digest when changing the binary served by the API. Reserve
 `$ATTUNE_AGENT_DIR/attune-agent` for an operator-provided binary, ideally
-on a read-only mount. When upgrading a network-bootstrap worker with a
-persistent agent directory, remove any old download stored at that reserved
-path before starting the new wrapper. For mount-only use, leave
-`ATTUNE_AGENT_TOKEN` and `ATTUNE_AGENT_URL` unset. If you configure either
-variable, the wrapper requires a digest even when a binary already exists at
-the reserved path. Any configured digest is checked against the mounted binary.
+on a read-only mount. With a digest configured, the wrapper skips a binary at
+that path if it has a different digest and uses the verified cache or downloads
+the pinned version. This lets a network-bootstrap worker upgrade with an older
+download still present at that path.
+
+For mount-only use without a digest, leave `ATTUNE_AGENT_TOKEN` and
+`ATTUNE_AGENT_URL` unset or put the agent on a separate read-only mount. The
+wrapper uses `awk` and Linux `/proc` mount information to recognize a read-only
+file or volume mount when download settings are present. With those settings
+present, a writable mount requires a digest because older wrappers saved
+downloads at the same path used for an operator-provided binary.
 
 ## How It Works
 

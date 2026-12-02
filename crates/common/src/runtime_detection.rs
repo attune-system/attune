@@ -90,13 +90,26 @@ pub fn require_legacy_sensor_runtime(
     }
 
     let execution_config = serde_json::to_value(config)?;
-    let platform_config = platform_runtime_definition(reference, version)
-        .and_then(|value| value.get("execution_config"))
-        .and_then(|value| {
-            serde_json::from_value::<crate::models::runtime::RuntimeExecutionConfig>(value.clone())
-                .ok()
-        })
-        .and_then(|value| serde_json::to_value(value).ok());
+    let platform_config = platform_runtime_definition(reference, version).and_then(|definition| {
+        let mut platform_config: crate::models::runtime::RuntimeExecutionConfig =
+            serde_json::from_value(definition.get("execution_config")?.clone()).ok()?;
+        // Sensor version selection can use the generic Node executable after
+        // local verification. Keep the rest of the canonical launch config exact.
+        if reference == "core.nodejs"
+            && version.is_some()
+            && config.interpreter.binary == "node"
+            && definition
+                .pointer("/distributions/verification/commands")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|commands| commands.iter().any(|command| command["binary"] == "node"))
+        {
+            platform_config
+                .interpreter
+                .binary
+                .clone_from(&config.interpreter.binary);
+        }
+        serde_json::to_value(platform_config).ok()
+    });
     if platform_config.as_ref() == Some(&execution_config) {
         return Ok(());
     }
@@ -769,6 +782,33 @@ mod tests {
         changed.interpreter.args.push("changed".into());
         assert!(
             require_legacy_sensor_runtime("fixture.python", None, &changed, &admitted).is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_sensor_admits_canonical_node_version_fallback() {
+        use crate::models::runtime::RuntimeExecutionConfig;
+
+        let environment = ChildProcessEnvironment::from_parent([], &[]).unwrap();
+        let builtin = platform_runtime_definition("core.nodejs", Some("22")).unwrap();
+        let mut config: RuntimeExecutionConfig =
+            serde_json::from_value(builtin["execution_config"].clone()).unwrap();
+        assert!(
+            require_legacy_sensor_runtime("core.nodejs", Some("22"), &config, &environment).is_ok()
+        );
+
+        config.interpreter.binary = "node".into();
+        assert!(
+            require_legacy_sensor_runtime("core.nodejs", Some("22"), &config, &environment).is_ok()
+        );
+        assert!(
+            require_legacy_sensor_runtime("fixture.nodejs", Some("22"), &config, &environment)
+                .is_err()
+        );
+        config.interpreter.args.push("extra-argument".into());
+        assert!(
+            require_legacy_sensor_runtime("core.nodejs", Some("22"), &config, &environment)
+                .is_err()
         );
     }
 

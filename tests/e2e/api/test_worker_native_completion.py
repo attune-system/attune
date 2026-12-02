@@ -5,6 +5,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from textwrap import dedent
 
 import pytest
 import yaml
@@ -418,8 +419,15 @@ print(json.dumps({"queue_ack": {"version": 1, "items": [
             member.logout()
 
 
-def test_managed_queue_native_workflow_acknowledges_item(client, tmp_path):
+@pytest.fixture
+def attempt_counter():
+    with _attempt_counter() as counter:
+        yield counter
+
+
+def test_managed_queue_native_workflow_acknowledges_item(client, tmp_path, attempt_counter):
     ref, path = _pack(tmp_path)
+    url, attempts = attempt_counter
     action = ref + ".acknowledge"
     _write(path / "actions/acknowledge.yaml", {
         "ref": action, "label": "Acknowledge in the workflow executor",
@@ -430,13 +438,24 @@ def test_managed_queue_native_workflow_acknowledges_item(client, tmp_path):
     })
     _write(path / "actions/validate.yaml", {
         "ref": ref + ".validate", "label": "Validate the item",
-        "runner_type": "shell", "entry_point": "validate.sh",
+        "runner_type": "python", "entry_point": "validate.py", "output_format": "json",
         "default_execution_permission_set_refs": [],
+        "parameters": {"url": {"type": "string", "required": True}},
     })
-    (path / "actions/validate.sh").write_text("#!/bin/sh\nexit 0\n")
+    (path / "actions/validate.py").write_text(dedent('''
+        import json, sys
+        from urllib.request import Request, urlopen
+        with urlopen(Request(json.load(sys.stdin)["url"], data=b"", method="POST"), timeout=10) as response:
+            attempt = int(response.read())
+        print(json.dumps({"attempt": attempt}))
+        sys.exit(7 if attempt == 1 else 0)
+    '''))
     _write(path / "actions/workflows/acknowledge.workflow.yaml", {
         "version": "1.0.0",
-        "tasks": [{"name": "validate", "action": ref + ".validate", "next": []}],
+        "tasks": [{
+            "name": "validate", "action": ref + ".validate", "input": {"url": url},
+            "retry": {"count": 1, "delay": 1, "backoff": "constant"}, "next": [],
+        }],
         "output_map": {"queue_ack": "{{ parameters.ack }}"},
     })
     _write(path / "queues/work.yaml", {
@@ -470,6 +489,10 @@ def test_managed_queue_native_workflow_acknowledges_item(client, tmp_path):
         execution = client.get_execution(executions[0]["id"])
         assert execution["worker"] is None
         assert execution["result"]["queue_ack"]["items"][0]["id"] == identifier
+        assert attempts == [1, 2]
+        children = sorted(client.list_executions(parent=execution["id"], limit=10),
+                          key=lambda row: row["id"])
+        assert [child["status"] for child in children] == ["failed", "completed"]
 
         def workflow_log_ready():
             response = client.get(f"/api/v1/executions/{execution['id']}/artifacts", params={"type": "file_text"})

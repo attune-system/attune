@@ -13,7 +13,7 @@ use attune_common::{
         execution::{CreateExecutionInput, ExecutionRepository},
         identity::{
             CreatePermissionAssignmentInput, CreatePermissionSetInput, IdentityRepository,
-            PermissionAssignmentRepository, PermissionSetRepository,
+            PermissionAssignmentRepository, PermissionSetRepository, UpdateIdentityInput,
         },
         work_queue::{
             CreateWorkQueueDispatchInput, CreateWorkQueueInput, CreateWorkQueueItemInput,
@@ -1592,6 +1592,56 @@ async fn trace_report_enforces_per_queue_item_visibility() {
         vec![private_item.id],
         "queue manager should see the private queue item in the trace report"
     );
+
+    let item_path = format!(
+        "/api/v1/queues/{}/items/{}",
+        private_queue.r#ref, private_item.id
+    );
+    for (team, status, visible_ids) in [
+        ("ops", StatusCode::OK, vec![private_item.id]),
+        ("other", StatusCode::FORBIDDEN, vec![]),
+    ] {
+        let login = format!("trace_{team}_{suffix}");
+        let token = register_scoped_user(
+            &ctx,
+            &login,
+            json!([
+                {"resource":"queue_items", "actions":["read"], "constraints":{
+                    "refs":[private_queue.r#ref], "attributes":{"team":"ops"}
+                }}
+            ]),
+        )
+        .await
+        .expect("attribute-scoped reader");
+        let identity = IdentityRepository::find_by_login(&ctx.pool, &login)
+            .await
+            .expect("read identity")
+            .expect("reader exists");
+        IdentityRepository::update(
+            &ctx.pool,
+            identity.id,
+            UpdateIdentityInput {
+                attributes: Some(json!({"team": team})),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("set reader attributes");
+        attune_api::authz::AuthorizationService::invalidate_identity_authz_cache(identity.id).await;
+        ctx.get(&item_path, Some(&token))
+            .await
+            .expect("read queue item")
+            .assert_status(status);
+        let body = ctx
+            .get(&format!("/api/v1/traces/{private_trace}"), Some(&token))
+            .await
+            .expect("read trace")
+            .assert_status(StatusCode::OK)
+            .json()
+            .await
+            .expect("trace body");
+        assert_eq!(trace_queue_item_ids(&body), visible_ids);
+    }
 }
 
 async fn create_trace_execution(
@@ -1685,8 +1735,7 @@ async fn trace_report_enforces_per_queue_dispatch_visibility() {
     )
     .await;
 
-    // One execution carries the trace tag and is the source for the dispatch.
-    let trace_tag = format!("manual.exec.{}", suffix);
+    let trace_tag = format!("queue.exec.{}", suffix);
     let execution =
         create_trace_execution(&ctx, &private_queue.dispatch_action_ref, &trace_tag).await;
     let dispatch = create_trace_dispatch(&ctx, &private_queue, execution.id).await;
@@ -1707,28 +1756,130 @@ async fn trace_report_enforces_per_queue_dispatch_visibility() {
     .await
     .expect("viewer user");
 
-    let viewer_response = ctx
+    let execution_only = register_scoped_user(
+        &ctx,
+        &format!("trace_exec_viewer_{suffix}"),
+        json!([{ "resource": "executions", "actions": ["read"] }]),
+    )
+    .await
+    .expect("execution-only reader");
+
+    for token in [&viewer_token, &execution_only] {
+        let response = ctx
+            .get(&format!("/api/v1/traces/{trace_tag}"), Some(token))
+            .await
+            .expect("viewer trace report")
+            .assert_status(StatusCode::OK);
+        let body: serde_json::Value = response.json().await.expect("viewer body");
+        assert_eq!(body["data"]["executions"][0]["id"], execution.id);
+        assert!(trace_dispatch_ids(&body).is_empty());
+        assert!(trace_queue_item_ids(&body).is_empty());
+        assert!(trace_origins(&body).is_empty(), "origin is hidden");
+    }
+
+    let unknown_tag = format!("unknown.exec.{suffix}");
+    create_trace_execution(&ctx, &private_queue.dispatch_action_ref, &unknown_tag).await;
+    let unknown_body = ctx
         .get(
-            &format!("/api/v1/traces/{}", trace_tag),
-            Some(&viewer_token),
+            &format!("/api/v1/traces/{unknown_tag}"),
+            Some(&execution_only),
         )
         .await
-        .expect("viewer trace report");
-    assert_eq!(viewer_response.status(), StatusCode::OK);
-    let viewer_body: serde_json::Value = viewer_response.json().await.expect("viewer body");
-    assert!(
-        trace_dispatch_ids(&viewer_body).is_empty(),
-        "private queue dispatch must be excluded for caller without queue visibility"
+        .expect("unattributed execution trace")
+        .assert_status(StatusCode::OK)
+        .json()
+        .await
+        .expect("unattributed trace body");
+    assert!(trace_origins(&unknown_body).is_empty());
+
+    let admin = register_queue_admin(&ctx).await;
+    let manual: serde_json::Value = ctx
+        .post(
+            "/api/v1/executions/execute",
+            json!({"action_ref":private_queue.dispatch_action_ref}),
+            Some(&admin),
+        )
+        .await
+        .expect("manual execution request")
+        .assert_status(StatusCode::CREATED)
+        .json()
+        .await
+        .expect("manual execution body");
+    let manual_tag = manual["data"]["trace_tag"]
+        .as_str()
+        .expect("manual trace tag");
+    ctx.flush_audit().await.expect("persist request provenance");
+    let manual_body: serde_json::Value = ctx
+        .get(
+            &format!("/api/v1/traces/{manual_tag}"),
+            Some(&execution_only),
+        )
+        .await
+        .expect("manual trace report")
+        .assert_status(StatusCode::OK)
+        .json()
+        .await
+        .expect("manual trace body");
+    assert_eq!(trace_origins(&manual_body), ["manual_execution"]);
+
+    // The test owns this database clone. Make the provenance query fail
+    // while leaving the execution available.
+    sqlx::query("ALTER TABLE audit_event RENAME TO fixture_unavailable_trace_audit")
+        .execute(&ctx.pool)
+        .await
+        .expect("make audit lookup unavailable");
+    let response_without_audit = ctx
+        .get(
+            &format!("/api/v1/traces/{manual_tag}"),
+            Some(&execution_only),
+        )
+        .await;
+    sqlx::query("ALTER TABLE fixture_unavailable_trace_audit RENAME TO audit_event")
+        .execute(&ctx.pool)
+        .await
+        .expect("restore audit table");
+    let body_without_audit: serde_json::Value = response_without_audit
+        .expect("trace without audit provenance")
+        .assert_status(StatusCode::OK)
+        .json()
+        .await
+        .expect("trace body without audit provenance");
+    assert_eq!(
+        body_without_audit["data"]["executions"],
+        manual_body["data"]["executions"]
     );
-    let viewer_origins = trace_origins(&viewer_body);
-    assert!(
-        !viewer_origins.contains(&"work_queue_item".to_string()),
-        "work_queue_item origin must not be reported when all queue entities are filtered out"
+    assert!(trace_origins(&body_without_audit).is_empty());
+
+    let mut audit_lock = ctx
+        .pool
+        .begin()
+        .await
+        .expect("begin audit lock transaction");
+    sqlx::query("LOCK TABLE audit_event IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *audit_lock)
+        .await
+        .expect("block the provenance query");
+    let response_with_blocked_audit = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ctx.get(
+            &format!("/api/v1/traces/{manual_tag}"),
+            Some(&execution_only),
+        ),
+    )
+    .await;
+    audit_lock.rollback().await.expect("release audit lock");
+    let blocked_audit_body: serde_json::Value = response_with_blocked_audit
+        .expect("trace returns while audit storage is locked")
+        .expect("trace response with blocked audit lookup")
+        .assert_status(StatusCode::OK)
+        .json()
+        .await
+        .expect("trace body with blocked audit lookup");
+    assert_eq!(
+        blocked_audit_body["data"]["executions"],
+        manual_body["data"]["executions"]
     );
-    assert!(
-        viewer_origins.contains(&"manual_execution".to_string()),
-        "execution with no visible queue entities should report manual_execution origin"
-    );
+    assert!(trace_origins(&blocked_audit_body).is_empty());
 
     // A caller with queue management access on the private queue sees the dispatch.
     let manager_token = register_scoped_user(

@@ -4110,8 +4110,11 @@ impl ExecutionScheduler {
         publisher: &'a Publisher,
         execution: &'a Execution,
         encryption_key: Option<&'a str>,
+        recorded_identity: Option<&'a RecordedConsumerIdentity>,
     ) -> futures::future::BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
+            use attune_common::execution_authority::consumer_contract::ConsumerRole;
+            use attune_common::repositories::execution_admission::ExecutionAdmissionRepository;
             use attune_common::repositories::native_retry_materialization::NativeRetryMaterializationRepository as RetryInputs;
 
             if !matches!(
@@ -4196,6 +4199,23 @@ impl ExecutionScheduler {
                     .await
             })
             .await?;
+            let retry_identity =
+                if ExecutionAdmissionRepository::is_recorded(&mut retry_transaction, execution.id)
+                    .await?
+                {
+                    let identity = recorded_identity.ok_or_else(|| {
+                        MqError::Timeout(
+                            "Recorded workflow retry requires coordinated runtime readiness".into(),
+                        )
+                    })?;
+                    identity
+                        .require_current(&mut retry_transaction, ConsumerRole::Executor)
+                        .await
+                        .map_err(|error| MqError::Timeout(error.to_string()))?;
+                    Some(identity)
+                } else {
+                    None
+                };
             let retry_execution = Box::pin(async {
                 prepared
                     .materialize(&mut retry_transaction, retry_metadata)
@@ -4203,6 +4223,12 @@ impl ExecutionScheduler {
             })
             .await?;
             prepared.ensure_fresh_on(&mut retry_transaction).await?;
+            if let Some(identity) = retry_identity {
+                identity
+                    .require_current(&mut retry_transaction, ConsumerRole::Executor)
+                    .await
+                    .map_err(|error| MqError::Timeout(error.to_string()))?;
+            }
             retry_transaction.commit().await?;
             let Some(retry_execution) = retry_execution else {
                 // Another completion already committed this task/index's successor.

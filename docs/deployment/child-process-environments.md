@@ -151,8 +151,10 @@ array or `null`. `interpreter` is the configured binary for a version's
 implicit `--version` check or `null` when commands are specified.
 
 Legacy sensors may launch release-local native entrypoints and use the exact
-execution configuration from the platform catalog. Custom legacy sensor
-interpreters and setup commands require separate admission in the same setting.
+execution configuration from the platform catalog. For catalog Node.js versions,
+the manager may use the catalog's `node` fallback when it verifies the selected
+version, while retaining the catalog's launch arguments and setup. Custom legacy
+sensor interpreters and setup commands require separate admission in the same setting.
 That digest covers the RFC 8785 canonical JSON object with `runtime_ref`,
 `version`, and `sensor_execution_config`. The last field is the parsed
 execution configuration serialized with its default fields. A rejected launch
