@@ -216,8 +216,11 @@ fn validated_pack_runtime_paths(
     }
     candidates.extend(recorded_paths.iter().cloned().map(|path| (path, false)));
     let cache_root = root.join("sha256");
-    if checked_path_exists(&root, &cache_root)? {
-        let entries = fs::read_dir(&cache_root).map_err(|error| Error::io(error.to_string()))?;
+    // This is opportunistic discovery. Explicit recorded paths are validated below.
+    let discovered = matches!(checked_path_exists(&root, &cache_root), Ok(true))
+        .then(|| fs::read_dir(&cache_root).ok())
+        .flatten();
+    if let Some(entries) = discovered {
         for entry in entries.flatten() {
             let path = entry.path();
             if is_cache_digest_directory(&path)
@@ -351,6 +354,29 @@ impl RuntimeCacheKey {
         })
     }
 
+    pub fn for_sensor(
+        release_digest: &str,
+        dependency_digest: &str,
+        runtime_name: &str,
+        runtime_version: &str,
+        worker_image_format: &str,
+        config: &crate::models::runtime::RuntimeExecutionConfig,
+    ) -> Result<Self> {
+        let mut key = Self::new(
+            release_digest,
+            dependency_digest,
+            runtime_name,
+            runtime_version,
+            worker_image_format,
+        )?;
+        let fingerprint =
+            serde_jcs::to_vec(&("sensor-config-v1", &key.digest, config)).map_err(|error| {
+                Error::validation(format!("Cannot fingerprint sensor runtime: {error}"))
+            })?;
+        key.digest = sha256_bytes(&fingerprint);
+        Ok(key)
+    }
+
     pub fn path(&self, base: &Path) -> PathBuf {
         base.join("sha256").join(&self.digest)
     }
@@ -361,6 +387,15 @@ impl RuntimeCacheKey {
 
     pub fn write_ready_marker(&self, path: &Path) -> std::io::Result<()> {
         write_runtime_marker(&path.join(READY_MARKER), &self.digest)
+    }
+
+    pub fn write_candidate_owner(path: &Path, pack_ref: &str) -> Result<()> {
+        crate::schema::RefValidator::validate_pack_ref(pack_ref)?;
+        write_runtime_marker(&path.join(PACK_REF_MARKER), pack_ref).map_err(|error| {
+            Error::io(format!(
+                "Failed to record runtime cache candidate owner: {error}"
+            ))
+        })
     }
 
     pub fn write_pack_ref_marker(&self, path: &Path, pack_ref: &str) -> Result<()> {
@@ -631,6 +666,61 @@ mod tests {
         ] {
             assert_ne!(base, changed);
         }
+    }
+
+    #[test]
+    fn sensor_cache_key_changes_with_setup_configuration() {
+        use crate::models::runtime::{DependencyConfig, RuntimeExecutionConfig};
+        let mut config = RuntimeExecutionConfig {
+            dependencies: Some(DependencyConfig {
+                manifest_file: "requirements.txt".into(),
+                install_command: vec!["pip".into(), "install".into()],
+            }),
+            ..Default::default()
+        };
+        let key = |config: &RuntimeExecutionConfig| {
+            RuntimeCacheKey::for_sensor(
+                &"a".repeat(64),
+                &"b".repeat(64),
+                "python",
+                "3.12",
+                "worker-v1",
+                config,
+            )
+            .unwrap()
+        };
+        let original = key(&config);
+        assert_eq!(original, key(&config.clone()));
+        config
+            .dependencies
+            .as_mut()
+            .unwrap()
+            .install_command
+            .push("--no-cache-dir".into());
+        assert_ne!(original, key(&config));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_digest_discovery_does_not_block_unrelated_pack_cleanup() {
+        let root = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        let entry = cache.path().join("a".repeat(64));
+        fs::create_dir(&entry).unwrap();
+        write_runtime_cache_owner(&entry, "example").unwrap();
+        std::os::unix::fs::symlink(cache.path(), root.path().join("sha256")).unwrap();
+        let legacy = root.path().join("example").join("python");
+        fs::create_dir_all(&legacy).unwrap();
+
+        let recorded = root.path().join("sha256").join("a".repeat(64));
+        assert!(purge_pack_runtime_environments(root.path(), "example", &[recorded]).is_err());
+        assert!(legacy.is_dir());
+        assert_eq!(
+            purge_pack_runtime_environments(root.path(), "example", &[]).unwrap(),
+            1
+        );
+        assert!(!legacy.exists());
+        assert!(entry.is_dir());
     }
 
     #[test]

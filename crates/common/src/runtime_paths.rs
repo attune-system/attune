@@ -58,6 +58,15 @@ pub fn pack_file(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
 /// Validate a persisted or generated environment path, including a destination
 /// that does not exist yet. Direct children may be shared namespace roots.
 pub fn validate_environment_path(root: &Path, destination: &Path) -> Result<()> {
+    if confined_environment_path_exists(root, destination)? && !destination.is_dir() {
+        return Err(Error::validation(
+            "Runtime environment destination must be a directory",
+        ));
+    }
+    Ok(())
+}
+
+fn confined_environment_path_exists(root: &Path, destination: &Path) -> Result<bool> {
     let root = std::path::absolute(root).map_err(|error| Error::io(error.to_string()))?;
     let destination =
         std::path::absolute(destination).map_err(|error| Error::io(error.to_string()))?;
@@ -81,15 +90,10 @@ pub fn validate_environment_path(root: &Path, destination: &Path) -> Result<()> 
             ));
         }
         Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(Error::io(error.to_string())),
     }
-    if checked_path_exists(&root, &destination)? && !destination.is_dir() {
-        return Err(Error::validation(
-            "Runtime environment destination must be a directory",
-        ));
-    }
-    Ok(())
+    checked_path_exists(&root, &destination)
 }
 
 /// Check an already lexically confined path without following any descendant
@@ -246,7 +250,10 @@ pub(crate) fn remove_runtime_directory(root: &Path, destination: &Path) -> Resul
         std::fs::remove_dir_all(anchored).map_err(io_error)?;
     }
     #[cfg(not(target_os = "linux"))]
-    std::fs::remove_dir_all(destination).map_err(io_error)?;
+    {
+        let _ = root;
+        std::fs::remove_dir_all(destination).map_err(io_error)?;
+    }
     Ok(())
 }
 
@@ -270,6 +277,43 @@ pub(crate) fn rename_runtime_directory(
         let _ = (root, name);
         std::fs::rename(source, destination).map_err(io_error)?;
     }
+    Ok(())
+}
+
+/// Reserve the legacy setup name without following links or replacing another attempt.
+pub fn create_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {
+    confined_environment_path_exists(root, fence)?;
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{openat, Mode, OFlags};
+        let (parent, leaf) = open_parent_beneath(root, fence, false)?;
+        openat(
+            &parent,
+            leaf,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io_error)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(fence)
+        .map_err(io_error)?;
+    Ok(())
+}
+
+pub fn remove_environment_setup_fence(root: &Path, fence: &Path) -> Result<()> {
+    confined_environment_path_exists(root, fence)?;
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{unlinkat, AtFlags};
+        let (parent, leaf) = open_parent_beneath(root, fence, false)?;
+        unlinkat(&parent, leaf, AtFlags::empty()).map_err(io_error)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::fs::remove_file(fence).map_err(io_error)?;
     Ok(())
 }
 
@@ -332,11 +376,13 @@ mod tests {
     async fn legacy_manifest_accepts_nested_files_and_distinguishes_missing_inputs() {
         let pack = tempfile::tempdir().unwrap();
         std::fs::create_dir(pack.path().join("deps")).unwrap();
-        let mut config = RuntimeExecutionConfig::default();
-        config.dependencies = Some(DependencyConfig {
-            manifest_file: "./deps/requirements.txt".into(),
-            install_command: vec!["installer".into(), "{manifest_path}".into()],
-        });
+        let config = RuntimeExecutionConfig {
+            dependencies: Some(DependencyConfig {
+                manifest_file: "./deps/requirements.txt".into(),
+                install_command: vec!["installer".into(), "{manifest_path}".into()],
+            }),
+            ..Default::default()
+        };
         assert!(config
             .dependency_manifest_checksum(pack.path())
             .await

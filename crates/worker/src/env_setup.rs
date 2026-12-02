@@ -1051,7 +1051,7 @@ async fn coordinate_environment_setup(
         );
 
         let install_result = process_runtime
-            .setup_pack_environment(pack_dir, env_dir)
+            .setup_pack_environment_for_pack(pack_dir, env_dir, pack_ref)
             .await
             .map_err(|error| error.to_string())
             .and_then(|()| mark_coordinated_cache_owner(env_dir, pack_ref));

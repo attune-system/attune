@@ -596,26 +596,53 @@ pub(super) async fn execute_streaming_with_ownership(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut last_spawn_error = None;
-    let mut child = None;
-    for attempt in 0..ETXTBSY_RETRY_ATTEMPTS {
+    let interrupted = |reason| {
+        let (message, timed_out) = match reason {
+            ExecutionInterrupt::Cancelled => ("Execution cancelled".to_string(), false),
+            ExecutionInterrupt::TimedOut => (
+                timeout_secs
+                    .map(|seconds| format!("Execution timed out after {seconds} seconds"))
+                    .unwrap_or_else(|| "Execution deadline exceeded".to_string()),
+                true,
+            ),
+        };
+        let mut result = ExecutionResult::failure(
+            -1,
+            String::new(),
+            message,
+            start.elapsed().as_millis() as u64,
+        );
+        result.timed_out = timed_out;
+        result
+    };
+    let mut attempt = 0;
+    let mut child = loop {
+        if cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Ok(interrupted(ExecutionInterrupt::Cancelled));
+        }
+        if execution_deadline.is_some_and(|deadline| deadline <= TokioInstant::now()) {
+            return Ok(interrupted(ExecutionInterrupt::TimedOut));
+        }
+        attempt += 1;
         match cmd.spawn() {
-            Ok(process) => {
-                child = Some(process);
-                break;
-            }
-            Err(error)
-                if error.raw_os_error() == Some(26) && attempt + 1 < ETXTBSY_RETRY_ATTEMPTS =>
-            {
-                last_spawn_error = Some(error);
-                tokio::time::sleep(Duration::from_millis(ETXTBSY_RETRY_DELAY_MS)).await;
+            Ok(process) => break process,
+            Err(error) if error.raw_os_error() == Some(26) && attempt < ETXTBSY_RETRY_ATTEMPTS => {
+                if let Err(reason) = await_execution(
+                    tokio::time::sleep(Duration::from_millis(ETXTBSY_RETRY_DELAY_MS)),
+                    cancel_token.as_ref(),
+                    execution_deadline,
+                )
+                .await
+                {
+                    return Ok(interrupted(reason));
+                }
             }
             Err(error) => return Err(error.into()),
         }
-    }
-    let mut child = child.ok_or_else(|| {
-        last_spawn_error.unwrap_or_else(|| io::Error::other("process spawn retry exhausted"))
-    })?;
+    };
 
     #[cfg(unix)]
     let mut process_group_guard = KillProcessGroupOnDrop(child.id());
@@ -1087,7 +1114,7 @@ struct CancelSetupOnDrop {
     #[cfg(unix)]
     group: std::sync::Arc<std::sync::atomic::AtomicU32>,
     #[cfg(windows)]
-    process_tree: std::sync::Arc<WindowsProcessTree>,
+    process_tree: Option<std::sync::Arc<WindowsProcessTree>>,
     armed: bool,
 }
 
@@ -1104,7 +1131,9 @@ impl Drop for CancelSetupOnDrop {
             }
         }
         #[cfg(windows)]
-        self.process_tree.terminate();
+        if let Some(tree) = &self.process_tree {
+            tree.terminate();
+        }
         self.cancelled.cancel();
     }
 }
@@ -1127,7 +1156,12 @@ pub(crate) async fn run_command_output_owned(
     #[cfg(unix)]
     let owned_group = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(group.unwrap_or(0)));
     #[cfg(windows)]
-    let process_tree = std::sync::Arc::new(WindowsProcessTree::assign(&child)?);
+    let process_tree = match WindowsProcessTree::assign(&child) {
+        Ok(tree) => Some(std::sync::Arc::new(tree)),
+        // Windows can reject assignment when a fast setup command has already exited.
+        Err(_) if child.try_wait()?.is_some() => None,
+        Err(error) => return Err(error),
+    };
     let (finished, receipt) = tokio::sync::oneshot::channel();
     if let Some(cleanup_receipt) = cleanup_receipt {
         *cleanup_receipt = Some(receipt);
@@ -1168,7 +1202,9 @@ pub(crate) async fn run_command_output_owned(
                 kill_process_group_or_process(pid, KILL_SIGNAL);
             }
             #[cfg(windows)]
-            process_tree.terminate();
+            if let Some(tree) = &process_tree {
+                tree.terminate();
+            }
             let _ = child.start_kill();
         }
         let reaped = result.is_ok()
@@ -2523,6 +2559,37 @@ mod tests {
         assert!(result.logs_incomplete);
         assert_eq!(transport.active.load(Ordering::SeqCst), 0);
         assert!(result.duration_ms < 1_000);
+    }
+
+    #[tokio::test]
+    async fn streaming_execution_does_not_spawn_after_cancellation_or_deadline() {
+        for (cancelled, timeout) in [(true, 5), (false, 0)] {
+            let token = CancellationToken::new();
+            if cancelled {
+                token.cancel();
+            }
+            let command = Command::new("/no-such-attune-test-command");
+            let result = execute_streaming_cancellable(
+                command,
+                &HashMap::new(),
+                None,
+                Some(timeout),
+                1024,
+                1024,
+                OutputFormat::Text,
+                ResolvedOutputPolicy::default(),
+                None,
+                Some(token),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a spawn would have failed with a missing executable error");
+            assert_eq!(result.timed_out, !cancelled);
+            assert!(result.error.is_some());
+        }
     }
 
     #[tokio::test]

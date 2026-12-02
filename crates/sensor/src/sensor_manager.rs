@@ -953,6 +953,7 @@ impl SensorManager {
         runtime_root: &std::path::Path,
         env_dir: &std::path::Path,
         cache_key: &RuntimeCacheKey,
+        pack_ref: &str,
     ) -> Result<()> {
         if exec_config
             .environment
@@ -1003,6 +1004,7 @@ impl SensorManager {
                     ));
                 }
             }
+            RuntimeCacheKey::write_candidate_owner(&temporary, pack_ref)?;
             cache_key.write_ready_marker(&temporary)?;
             cache_key.publish(&temporary, env_dir)?;
             Ok(())
@@ -1416,6 +1418,16 @@ impl SensorManager {
         let exec_config = version_config_override
             .clone()
             .unwrap_or_else(|| runtime.parsed_execution_config());
+        // Determine whether we need an interpreter or can execute directly.
+        // Determine native vs interpreted purely from the runtime's execution_config.
+        // A native runtime (e.g., core.native) has no interpreter configured —
+        // its binary field is empty. Interpreted runtimes (Python, Node, etc.)
+        // declare their interpreter binary explicitly in execution_config.
+        let interpreter_binary = &exec_config.interpreter.binary;
+        let is_native = interpreter_binary.is_empty()
+            || interpreter_binary == "native"
+            || interpreter_binary == "none";
+
         let sensor_script = if exec_config.lifecycle.is_some() {
             pack_dir.join("sensors").join(&sensor.entrypoint)
         } else {
@@ -1423,6 +1435,7 @@ impl SensorManager {
                 &runtime.r#ref,
                 selected_version.as_deref(),
                 &exec_config,
+                is_native,
                 &self.inner.child_environment,
             )?;
             resolve_sensor_script(&pack_dir, &sensor.entrypoint)?
@@ -1504,13 +1517,14 @@ impl SensorManager {
                 .dependency_manifest_checksum(&pack_dir)
                 .await?
                 .unwrap_or_else(|| sha256_bytes(&[]));
-            let cache_key = RuntimeCacheKey::new(
+            let cache_key = RuntimeCacheKey::for_sensor(
                 &pack_revision.digest,
                 &dependency_digest,
                 &rt_name,
                 selected_version.as_deref().unwrap_or("default"),
                 &std::env::var("ATTUNE_WORKER_IMAGE_FORMAT_VERSION")
                     .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+                &exec_config,
             )?;
             let runtime_root = std::path::Path::new(&self.inner.runtime_envs_dir);
             let env_dir = cache_key.path(runtime_root);
@@ -1522,6 +1536,7 @@ impl SensorManager {
                 runtime_root,
                 &env_dir,
                 &cache_key,
+                pack_ref,
             )
             .await
             {
@@ -1547,16 +1562,6 @@ impl SensorManager {
         } else {
             None
         };
-
-        // Determine whether we need an interpreter or can execute directly.
-        // Determine native vs interpreted purely from the runtime's execution_config.
-        // A native runtime (e.g., core.native) has no interpreter configured —
-        // its binary field is empty. Interpreted runtimes (Python, Node, etc.)
-        // declare their interpreter binary explicitly in execution_config.
-        let interpreter_binary = &exec_config.interpreter.binary;
-        let is_native = interpreter_binary.is_empty()
-            || interpreter_binary == "native"
-            || interpreter_binary == "none";
 
         info!(
             sensor_id = sensor.id,
@@ -3660,7 +3665,10 @@ impl SensorManager {
                 );
                 self.stop_sensor(sensor.id).await?;
                 if admission.eligible {
-                    self.start_sensor(sensor, true).await?;
+                    let sensor_id = sensor.id;
+                    if let Err(error) = self.start_sensor(sensor, true).await {
+                        error!(sensor_id, %error, "Failed to start sensor during reconciliation");
+                    }
                 }
                 continue;
             }
@@ -3686,7 +3694,10 @@ impl SensorManager {
                         "Starting sensor {} during lifecycle reconciliation",
                         sensor.r#ref
                     );
-                    self.start_sensor(sensor, true).await?;
+                    let sensor_id = sensor.id;
+                    if let Err(error) = self.start_sensor(sensor, true).await {
+                        error!(sensor_id, %error, "Failed to start sensor during reconciliation");
+                    }
                 }
                 (true, false) => {
                     info!(

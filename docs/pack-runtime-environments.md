@@ -127,6 +127,25 @@ Installer commands support template variable substitution:
 
 ---
 
+## Legacy installer execution
+
+A bare command uses an explicitly configured installer `env.PATH` if present.
+Lookup uses absolute entries. The selected executable must be in a directory
+already on the operator's PATH or within the pack or environment directory.
+
+For an installer executable selected from the pack or environment,
+`ATTUNE_INSTALLER_DIR` gives its containing directory. Use this variable for
+sibling inputs, for example `"$ATTUNE_INSTALLER_DIR/config.json"`. On Linux the
+script is opened by descriptor, so shell `$0` may refer to that descriptor.
+The installer's `cwd` remains independently configurable.
+
+Changing `runtime_envs_dir` rebuilds obsolete legacy environments under the new
+root. Removing their records leaves the old directories for operator cleanup.
+In-place worker setup leaves a `.setup-*.pending` file while the directory is
+unavailable for reuse. The worker clears it after successful setup or confirmed
+shutdown and cleanup. If a worker stops before it can confirm cleanup, stop the
+setup processes and remove the incomplete directory before removing its fence.
+
 ## Runtime-Specific Configuration
 
 ### Python

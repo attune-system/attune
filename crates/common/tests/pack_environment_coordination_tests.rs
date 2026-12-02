@@ -250,3 +250,125 @@ async fn coordinated_environment_becomes_outdated_when_manifest_checksum_changes
         .expect("runtime version should exist");
     assert_eq!(stored_version.version, "3.12.0");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_environment_rebuilds_after_root_change_and_keeps_the_old_directory() {
+    let (pool, temp, pack, runtime, _, worker, _) = setup_runtime_fixture().await;
+    let old_root = temp.path().join("old");
+    let new_root = temp.path().join("new");
+    let pack_path = temp.path().join("pack");
+    let old_path = old_root.join(&pack.r#ref).join("python");
+    std::fs::create_dir_all(&old_path).unwrap();
+    std::fs::create_dir(&pack_path).unwrap();
+    std::fs::write(old_path.join("keep"), "previous environment").unwrap();
+    sqlx::query("UPDATE runtime SET installers = $2 WHERE id = $1")
+        .bind(runtime.id)
+        .bind(json!({
+            "installers": [{
+                "name": "record-install",
+                "command": "sh",
+                "args": ["-c", "printf installed >> \"$1/count\"", "fixture", "{pack_path}"]
+            }]
+        }))
+        .execute(&*pool)
+        .await
+        .unwrap();
+    let previous = PackEnvironmentManager::with_base_path(pool.clone(), old_root);
+    let old = previous
+        .upsert_coordinated_environment(UpsertCoordinatedEnvironmentInput {
+            pack_id: pack.id,
+            pack_ref: &pack.r#ref,
+            runtime_id: runtime.id,
+            runtime_ref: &runtime.r#ref,
+            runtime_version: None,
+            env_path: &old_path,
+            manifest_checksum: None,
+        })
+        .await
+        .unwrap();
+    previous
+        .claim_coordinated_environment(&old.env_key, worker.id, 300)
+        .await
+        .unwrap()
+        .unwrap();
+    let current = PackEnvironmentManager::with_base_path(pool.clone(), new_root.clone());
+    let ensure =
+        || current.ensure_environment(pack.id, &pack.r#ref, runtime.id, &runtime.r#ref, &pack_path);
+    assert!(ensure().await.is_err());
+    assert!(current
+        .delete_environment(pack.id, runtime.id)
+        .await
+        .is_err());
+    assert!(previous
+        .mark_coordinated_environment_ready(&old.env_key, worker.id, None)
+        .await
+        .unwrap());
+    let (first, second) = tokio::join!(ensure(), ensure());
+    for record in [first.unwrap(), second.unwrap()] {
+        assert_eq!(record.status, PackEnvironmentStatus::Ready);
+        assert_eq!(
+            std::path::Path::new(&record.env_path),
+            new_root.join(&pack.r#ref).join("python")
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(pack_path.join("count")).unwrap(),
+        "installed"
+    );
+
+    // A manager with another configured root can remove the record without
+    // removing a directory it no longer owns.
+    previous
+        .delete_environment(pack.id, runtime.id)
+        .await
+        .unwrap();
+    assert!(previous
+        .get_environment(pack.id, runtime.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(new_root.join(&pack.r#ref).join("python").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(old_path.join("keep")).unwrap(),
+        "previous environment"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_install_returns_the_original_error_if_status_storage_fails() {
+    let (pool, temp, pack, runtime, _, _, _) = setup_runtime_fixture().await;
+    sqlx::query("UPDATE runtime SET installers = $2 WHERE id = $1")
+        .bind(runtime.id)
+        .bind(json!({
+            "installers": [{
+                "name": "fixture-failure",
+                "command": "sh",
+                "args": ["-c", "exit 17"]
+            }]
+        }))
+        .execute(&*pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE pack_environment ADD CHECK (status <> 'failed')")
+        .execute(&*pool)
+        .await
+        .unwrap();
+    let manager = PackEnvironmentManager::with_base_path(pool.clone(), temp.path().join("envs"));
+    let error = manager
+        .ensure_environment(
+            pack.id,
+            &pack.r#ref,
+            runtime.id,
+            &runtime.r#ref,
+            temp.path(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("fixture-failure") && error.contains("17"),
+        "{error}"
+    );
+}

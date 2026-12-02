@@ -79,9 +79,10 @@ pub fn require_legacy_sensor_runtime(
     reference: &str,
     version: Option<&str>,
     config: &crate::models::runtime::RuntimeExecutionConfig,
+    is_native: bool,
     environment: &ChildProcessEnvironment,
 ) -> Result<()> {
-    if config.interpreter.binary.is_empty()
+    if is_native
         && config.environment.is_none()
         && config.dependencies.is_none()
         && config.env_vars.is_empty()
@@ -746,24 +747,50 @@ mod tests {
         let config: RuntimeExecutionConfig =
             serde_json::from_value(builtin["execution_config"].clone()).unwrap();
         assert!(
-            require_legacy_sensor_runtime("core.python", Some("3.12"), &config, &empty).is_ok()
+            require_legacy_sensor_runtime("core.python", Some("3.12"), &config, false, &empty)
+                .is_ok()
         );
-        assert!(require_legacy_sensor_runtime("fixture.python", None, &config, &empty).is_err());
+        assert!(
+            require_legacy_sensor_runtime("fixture.python", None, &config, false, &empty).is_err()
+        );
         assert!(require_legacy_sensor_runtime(
             "fixture.native",
             None,
             &RuntimeExecutionConfig::default(),
+            true,
             &empty
         )
         .is_ok());
+        for binary in ["native", "none"] {
+            let direct = RuntimeExecutionConfig {
+                interpreter: crate::models::runtime::InterpreterConfig {
+                    binary: binary.into(),
+                    args: Vec::new(),
+                    file_extension: None,
+                },
+                ..RuntimeExecutionConfig::default()
+            };
+            assert!(
+                require_legacy_sensor_runtime("fixture.native", None, &direct, true, &empty)
+                    .is_ok()
+            );
+            assert!(
+                require_legacy_sensor_runtime("fixture.native", None, &direct, false, &empty)
+                    .is_err()
+            );
+        }
         let admitted = admitted_legacy_environment(json!({
             "runtime_ref": "fixture.python", "version": null, "sensor_execution_config": config,
         }));
-        assert!(require_legacy_sensor_runtime("fixture.python", None, &config, &admitted).is_ok());
+        assert!(
+            require_legacy_sensor_runtime("fixture.python", None, &config, false, &admitted)
+                .is_ok()
+        );
         let mut changed = config;
         changed.interpreter.args.push("changed".into());
         assert!(
-            require_legacy_sensor_runtime("fixture.python", None, &changed, &admitted).is_err()
+            require_legacy_sensor_runtime("fixture.python", None, &changed, false, &admitted)
+                .is_err()
         );
     }
 
