@@ -294,8 +294,16 @@ impl ApiTransport {
             .map_err(|_| invalid_url())?
             .pop_if_empty()
             .extend(["api", "v1"])
-            .extend(route.split('/'))
-            .extend(file_path.as_str().split('/'));
+            .extend(route.split('/'));
+        // The URL parser strips ASCII tabs and line breaks before encoding.
+        // Escape those bytes and literal percent signs before setting the path.
+        let file_path = file_path
+            .as_str()
+            .replace('%', "%25")
+            .replace('\t', "%09")
+            .replace('\n', "%0A")
+            .replace('\r', "%0D");
+        url.set_path(&format!("{}/{}", url.path(), file_path));
         Ok(url.into())
     }
 
@@ -2088,6 +2096,23 @@ mod tests {
                     format!("{base}/api/v1/{route}/daily%20report/fixture+1%23%25.txt")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn file_url_preserves_tabs_and_line_breaks() {
+        let base = "https://api.example/gateway%20prefix";
+        let transport = ApiTransport::new(base, "fixture", "/artifacts").unwrap();
+        for (path, encoded) in [
+            ("pack/daily\tlog/v1.txt", "pack/daily%09log/v1.txt"),
+            ("pack/dailylog/v1.txt", "pack/dailylog/v1.txt"),
+            ("pack/daily\r\nlog/v1.txt", "pack/daily%0D%0Alog/v1.txt"),
+            ("pack/daily%09 log/v1.txt", "pack/daily%2509%20log/v1.txt"),
+        ] {
+            assert_eq!(
+                transport.file_url(path).unwrap(),
+                format!("{base}/api/v1/internal/files/{encoded}")
+            );
         }
     }
 

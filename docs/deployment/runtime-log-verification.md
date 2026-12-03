@@ -72,7 +72,8 @@ has no remaining demand. A targeted stop gives the process-row write and
 workload release separate deadlines.
 During shutdown, confirmed stops that arrive after the drain cutoff skip the
 log wait and use the remaining time to update process state and release their
-workload.
+workload. A late handoff that arrives before the cutoff can still drain its
+staged files under its current workload fence.
 The manager runs output-task joins and runtime-directory cleanup alongside
 these operations and waits for local cleanup within the shutdown deadline.
 An unconfirmed stop retains the process and workload state. When reconciliation
@@ -80,6 +81,14 @@ confirms the leader is reaped and its process group is gone, it resumes the
 original stop or crash handling. A failed rule-demand lookup leaves the crash
 pending for retry. A failed release after confirmed teardown is retried with
 the same fence before a restart or when reconciling a sensor with no demand.
+Windows sensor teardown remains unconfirmed because the manager cannot verify
+descendant exit on that platform. It retains the runtime and reports incomplete
+shutdown when it cannot confirm teardown.
+
+An API-only sensor manager keeps the log writers with each interrupted
+generation. It waits for them to stop before sending the terminal report. At
+the shutdown deadline, an unfinished writer is aborted and its generation
+remains unsettled.
 Service shutdown keeps the worker registered during the drain and starts
 teardown of registered children even while an admission is still settling.
 Shutdown cancels blocked admission before it sends a commit. An in-flight
