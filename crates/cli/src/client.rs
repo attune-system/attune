@@ -767,8 +767,12 @@ impl ApiClient {
 
     /// GET an endpoint whose JSON body has no API response envelope.
     pub async fn get_bare<T: DeserializeOwned>(&mut self, path: &str) -> Result<T> {
+        self.execute_bare(Method::GET, path).await
+    }
+
+    async fn execute_bare<T: DeserializeOwned>(&mut self, method: Method, path: &str) -> Result<T> {
         let mut response = self
-            .build_request(Method::GET, path)
+            .build_request(method.clone(), path)
             .send()
             .await
             .context("Failed to send request to API")?;
@@ -777,7 +781,7 @@ impl ApiClient {
             && self.refresh_auth_token().await?
         {
             response = self
-                .build_request(Method::GET, path)
+                .build_request(method, path)
                 .send()
                 .await
                 .context("Failed to send request to API (retry)")?;
@@ -842,6 +846,11 @@ impl ApiClient {
         body: &B,
     ) -> Result<T> {
         self.execute_json(Method::POST, path, Some(body)).await
+    }
+
+    /// POST without a request body to an endpoint with a bare JSON response.
+    pub async fn post_without_body<T: DeserializeOwned>(&mut self, path: &str) -> Result<T> {
+        self.execute_bare(Method::POST, path).await
     }
 
     /// PUT request with JSON body
