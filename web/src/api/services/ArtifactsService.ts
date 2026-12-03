@@ -963,7 +963,9 @@ export class ArtifactsService {
    * 1. Streams committed immutable log segments when the version has an
    * object-segment log stream.
    * 2. For published objects, emits a UTF-8 text preview as `content` and
-   * `append` chunks, then `done` at EOF. Use the download endpoint for exact bytes.
+   * `append` chunks, then `done` at EOF. Recorded credentials can preview
+   * published files with a `text/` content type prefix or `application/json`.
+   * Use the download endpoint for other recorded files or for exact bytes.
    * 3. For eligible shared files, waits for the file and tails appended bytes.
    * 4. Attached shared logs end with `done` after sealing and draining their final
    * bytes. Other shared-file tails end after several idle checks once the linked

@@ -125,6 +125,20 @@ impl SensorService {
                 .and_then(|sensor| sensor.insecure_artifact_http_origin.as_deref()),
         )?;
 
+        use attune_common::artifact_transport::{
+            detect_transport_mode, ApiTransport, TransportMode,
+        };
+        let artifact_mode = match &config.artifacts.transport {
+            TransportMode::Auto => detect_transport_mode(&config.artifacts_dir),
+            mode => mode.clone(),
+        };
+        if artifact_mode == TransportMode::Api {
+            ApiTransport::validate_staged_recovery_endpoint(
+                &api_url,
+                insecure_artifact_http_origin.as_deref(),
+            )?;
+        }
+
         // Connect to database
         info!("Connecting to database...");
         let database = Database::new_named(
@@ -225,7 +239,7 @@ impl SensorService {
                     &config.artifacts_dir,
                     Some(&api_url),
                     Some(worker_token_provider.clone()),
-                    &config.artifacts.transport,
+                    &artifact_mode,
                 )?;
             info!(
                 "Artifact file transport initialized for sensor logs: mode={}",

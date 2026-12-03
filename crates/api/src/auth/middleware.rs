@@ -336,7 +336,17 @@ impl axum::extract::FromRequestParts<crate::state::SharedState> for RequireAuth<
             let fence = claims
                 .sensor_workload_fence()
                 .map_err(|_| AuthError::InvalidToken)?;
+            let bound_log_mutation = parts
+                .extensions
+                .get::<crate::recorded_files::SensorBoundLogMutation>()
+                .is_some();
             let current = match (claims.sensor_ref(), claims.sensor_pack_ref()) {
+                (Ok(sensor_ref), Ok(pack_ref)) if bound_log_mutation => {
+                    SensorWorkloadRepository::is_current_fence_for_sensor_log(
+                        &state.db, fence, sensor_ref, pack_ref,
+                    )
+                    .await
+                }
                 (Ok(sensor_ref), Ok(pack_ref)) => {
                     SensorWorkloadRepository::is_current_fence_for_sensor_scope(
                         &state.db, fence, sensor_ref, pack_ref,

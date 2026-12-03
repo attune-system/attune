@@ -194,7 +194,9 @@ generation. A manager can finish a staged version after disablement within the
 remaining lease. The manager stops periodic renewal when a sensor is disabled
 or otherwise ineligible. The credential authorizes internal upload, exact-version
 reservation renewal, and completion. The sensor child credential still requires
-an enabled, nonretired sensor. Protected logs retain their dedicated disclosure
+an enabled, nonretired sensor for ordinary API calls. An already-bound runtime
+log can append or seal while its exact workload generation still holds the
+lease after disablement. Protected logs retain their dedicated disclosure
 rules.
 The manager uses the database timestamp from the pre-launch binding lookup to
 select prior staged versions after startup. A background task retries them with

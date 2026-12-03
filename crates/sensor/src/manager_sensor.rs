@@ -44,7 +44,7 @@ use crate::sensor_manager::{
     configure_sensor_process, deliver_sensor_bootstrap, parse_sensor_token_expiry,
     resolve_sensor_script, sandbox_sensor_command, sensor_restart_backoff_delay,
     sensor_token_rotation_delay, terminate_sensor_child_with_grace, SensorManager,
-    SensorProcessGroup, StartupProcessGuard, StoppedSensorCleanup,
+    SensorProcessGroup, StoppedSensorCleanup,
 };
 
 type Session = watch::Receiver<Arc<ManagerSession>>;
@@ -56,6 +56,7 @@ const TERMINAL_RECEIPT_GRACE: Duration = Duration::from_secs(5);
 struct PendingTeardowns {
     sensors: Mutex<HashMap<Id, DeferredSensorTeardown>>,
     spawned: std::sync::Mutex<HashSet<(Id, i64)>>,
+    interrupted: std::sync::Mutex<Vec<(Id, DeferredSensorTeardown)>>,
     settlement_ready: Notify,
     runtime_cleanup: StoppedSensorCleanup,
     settlement_failed: AtomicBool,
@@ -123,6 +124,42 @@ impl UnconfirmedSensorTeardown {
     }
 }
 
+struct GenerationChild<'a> {
+    teardowns: &'a PendingTeardowns,
+    sensor: Id,
+    fence: SensorWorkloadFence,
+    lease: &'a watch::Receiver<Instant>,
+    process: Option<UnconfirmedSensorTeardown>,
+    confirmed: bool,
+}
+
+impl Drop for GenerationChild<'_> {
+    fn drop(&mut self) {
+        let Some(process) = self.process.take() else {
+            return;
+        };
+        // Cancellation transfers ownership. The next sweep still has to
+        // confirm teardown before sending a terminal report.
+        self.teardowns
+            .log_drain_failed
+            .store(true, Ordering::Release);
+        self.teardowns.interrupted.lock().unwrap().push((
+            self.sensor,
+            DeferredSensorTeardown {
+                settlement: SensorSettlement {
+                    fence: self.fence,
+                    report: process.report,
+                    lease_expires: *self.lease.borrow(),
+                    report_attempted: false,
+                },
+                process: Some(process),
+                initial_report: std::sync::Weak::new(),
+            },
+        ));
+        self.teardowns.settlement_ready.notify_one();
+    }
+}
+
 /// Keep the settlement in the map until it is acknowledged. A cancelled
 /// request may already have committed, so its next attempt uses the same report.
 async fn confirmed_sensor_settlement(
@@ -156,7 +193,17 @@ async fn reconcile_retained_teardowns<F>(
 ) where
     F: Future<Output = attune_common::Result<()>>,
 {
-    let sensors: Vec<_> = pending.sensors.lock().await.keys().copied().collect();
+    let sensors: Vec<_> = {
+        let mut sensors = pending.sensors.lock().await;
+        for (sensor, mut teardown) in std::mem::take(&mut *pending.interrupted.lock().unwrap()) {
+            if let Some(process) = &mut teardown.process {
+                process.group.force_stop(&mut process.child);
+            }
+            pending.transfer_spawned_teardown(teardown.settlement.fence);
+            sensors.insert(sensor, teardown);
+        }
+        sensors.keys().copied().collect()
+    };
     let mut confirmed = Vec::new();
     for sensor in sensors {
         if stop_normal_sweep.is_some_and(CancellationToken::is_cancelled) {
@@ -244,26 +291,36 @@ async fn settle_sensor<F>(
 }
 
 async fn queue_sensor_settlement<F>(
-    pending: &PendingTeardowns,
-    sensor: Id,
-    process: Option<UnconfirmedSensorTeardown>,
+    mut generation: GenerationChild<'_>,
     settlement: SensorSettlement,
     settle: impl FnOnce(SensorWorkloadFence, SensorProcessReport) -> F,
 ) where
     F: Future<Output = attune_common::Result<()>>,
 {
-    let first_report = process.is_none().then(|| Arc::new(()));
-    pending.sensors.lock().await.insert(
-        sensor,
-        DeferredSensorTeardown {
-            process,
-            settlement,
-            initial_report: first_report
-                .as_ref()
-                .map(Arc::downgrade)
-                .unwrap_or_default(),
-        },
-    );
+    let pending = generation.teardowns;
+    let sensor = generation.sensor;
+    let first_report = {
+        let mut sensors = pending.sensors.lock().await;
+        let mut process = generation.process.take();
+        if generation.confirmed {
+            if let Some(target) = process.take().and_then(|process| process.target) {
+                pending.schedule_runtime_cleanup(sensor, target);
+            }
+        }
+        let first_report = process.is_none().then(|| Arc::new(()));
+        sensors.insert(
+            sensor,
+            DeferredSensorTeardown {
+                process,
+                settlement,
+                initial_report: first_report
+                    .as_ref()
+                    .map(Arc::downgrade)
+                    .unwrap_or_default(),
+            },
+        );
+        first_report
+    };
     pending.transfer_spawned_teardown(settlement.fence);
     if let Some(first_report) = first_report {
         // A first report must start even when all sweep slots are occupied.
@@ -779,7 +836,14 @@ async fn run_generation(
             }
         }
     };
-    let mut pending = None;
+    let mut generation = GenerationChild {
+        teardowns: unconfirmed_teardown,
+        sensor,
+        fence,
+        lease: &lease_cutoff,
+        process: None,
+        confirmed: false,
+    };
     let result = {
         let process = launch_sensor(
             api,
@@ -792,7 +856,7 @@ async fn run_generation(
                 lease_cutoff: &lease_cutoff,
             },
             unconfirmed_teardown,
-            &mut pending,
+            &mut generation,
         );
         tokio::pin!(process, lease);
         tokio::select! {
@@ -804,15 +868,13 @@ async fn run_generation(
             result = &mut process => result,
         }
     };
-    let unconfirmed = pending.is_some();
-    let report = pending.as_ref().map_or_else(
+    let unconfirmed = generation.process.is_some() && !generation.confirmed;
+    let report = generation.process.as_ref().map_or_else(
         || terminal_process_report(&result),
         |process| process.report,
     );
     queue_sensor_settlement(
-        unconfirmed_teardown,
-        sensor,
-        pending,
+        generation,
         SensorSettlement {
             fence,
             report,
@@ -871,7 +933,7 @@ async fn launch_sensor(
     launch: SensorLaunch,
     lifetime: GenerationLifetime<'_>,
     teardowns: &PendingTeardowns,
-    pending: &mut Option<UnconfirmedSensorTeardown>,
+    generation: &mut GenerationChild<'_>,
 ) -> Result<()> {
     let GenerationLifetime {
         stop,
@@ -943,7 +1005,7 @@ async fn launch_sensor(
         },
         None => config,
     };
-    let target = if let Some(recipe) = &config.lifecycle {
+    let mut target = if let Some(recipe) = &config.lifecycle {
         Some(match &launch.prepared {
             Some(ready) => {
                 recipe
@@ -1031,13 +1093,17 @@ async fn launch_sensor(
         if stop.is_cancelled() || Instant::now() >= *lease_cutoff.borrow() - LEASE_TEARDOWN_RESERVE {
             return Ok(());
         }
-        let mut child = command.kill_on_drop(true).stdin(Stdio::piped())
+        let child = command.kill_on_drop(true).stdin(Stdio::piped())
             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        // This marker survives an abort while the generation owns the child.
-        // It is cleared only after publishing a teardown or settlement record.
         teardowns.mark_spawned(launch.fence);
-        let leader = child.id();
-        let mut group = StartupProcessGuard::new(leader);
+        let group = SensorProcessGroup::new(child.id());
+        let process = generation.process.insert(UnconfirmedSensorTeardown {
+            child,
+            group,
+            target: target.take(),
+            report: SensorProcessReport::Stopped,
+        });
+        let child = &mut process.child;
         let mut output = JoinSet::new();
         let result = async {
             let writer = |channel| {
@@ -1055,7 +1121,7 @@ async fn launch_sensor(
             ));
             let bootstrap_result = tokio::select! {
                 _ = stop.cancelled() => Ok(()),
-                result = deliver_sensor_bootstrap(&mut child, &bootstrap, Duration::from_secs(10)) => result,
+                result = deliver_sensor_bootstrap(child, &bootstrap, Duration::from_secs(10)) => result,
             };
             bootstrap_result?;
             if stop.is_cancelled() {
@@ -1080,29 +1146,21 @@ async fn launch_sensor(
                 exit = child.wait() => Err(anyhow!("Sensor process exited ({})", exit?)),
             }
         }.await;
+        process.report = terminal_process_report(&result);
         let teardown = async {
             let lease_expires = *lease_cutoff.borrow();
             let grace = managed_termination_grace(manager_stop, &teardowns.shutdown_deadline, lease_expires);
-            terminate_sensor_child_with_grace(&mut child, &sensor.r#ref, grace)
+            terminate_sensor_child_with_grace(child, &sensor.r#ref, grace)
                 .await
                 .context("Failed to reap managed sensor")?;
-            group.disarm();
-            #[cfg(unix)]
-            attune_common::runtime_lifecycle::stop_owned_process_group(leader).await?;
-            Ok::<(), anyhow::Error>(())
+            process.group.confirm_exit().await
         }.await;
         if let Err(error) = teardown {
-            drop(group);
             teardowns.log_drain_failed.store(true, Ordering::Release);
             output.shutdown().await;
-            *pending = Some(UnconfirmedSensorTeardown {
-                child,
-                group: SensorProcessGroup::new(leader),
-                target: None,
-                report: terminal_process_report(&result),
-            });
             return Err(error);
         }
+        generation.confirmed = true;
         let joined = async {
             while let Some(result) = output.join_next().await {
                 let result = result.map_err(anyhow::Error::from).and_then(|result| result);
@@ -1124,9 +1182,7 @@ async fn launch_sensor(
         }
         result
     }.await;
-    if let Some(teardown) = pending {
-        teardown.target = target;
-    } else if let Some(target) = target {
+    if let Some(target) = target {
         teardowns.schedule_runtime_cleanup(sensor.id, target);
     }
     result
@@ -1186,6 +1242,69 @@ mod tests {
         pending.transfer_spawned_teardown(fence);
         assert!(!pending.has_pending_teardown().await);
     }
+    #[tokio::test]
+    async fn final_sweep_reaps_and_reports_a_cancelled_generation() {
+        let pending = Arc::new(PendingTeardowns::default());
+        let fence = SensorWorkloadFence {
+            workload_id: 1,
+            generation: 1,
+            worker_id: 3,
+            worker_instance: Uuid::new_v4(),
+        };
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let task = {
+            let pending = pending.clone();
+            tokio::spawn(async move {
+                let lease = watch::channel(Instant::now() + Duration::from_secs(10)).1;
+                let child = tokio::process::Command::new("/bin/sleep")
+                    .arg("60")
+                    .process_group(0)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let group = SensorProcessGroup::new(child.id());
+                pending.mark_spawned(fence);
+                let _generation = GenerationChild {
+                    teardowns: &pending,
+                    sensor: 1,
+                    fence,
+                    lease: &lease,
+                    confirmed: false,
+                    process: Some(UnconfirmedSensorTeardown {
+                        child,
+                        group,
+                        target: None,
+                        report: SensorProcessReport::Failed { exit_code: Some(4) },
+                    }),
+                };
+                ready.send(()).unwrap();
+                std::future::pending::<()>().await;
+            })
+        };
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(pending.has_pending_teardown().await);
+
+        let reported = AtomicBool::new(false);
+        settle_teardowns_before_shutdown(
+            &pending,
+            |actual, report| {
+                assert_eq!(actual, fence);
+                assert!(matches!(
+                    report,
+                    SensorProcessReport::Failed { exit_code: Some(4) }
+                ));
+                reported.store(true, Ordering::Release);
+                std::future::ready(Ok(()))
+            },
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        assert!(reported.load(Ordering::Acquire));
+        assert!(!pending.has_pending_teardown().await);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn manager_shutdown_bounds_an_unresponsive_generation() {
         let stop = CancellationToken::new();
@@ -1509,7 +1628,17 @@ mod tests {
                 started.notified().await;
                 let cutoff = Instant::now() + Duration::from_millis(500);
                 let reported = AtomicBool::new(false);
-                queue_sensor_settlement(&pending, 2, None, settlement(2, cutoff), |fence, _| {
+                let lease = watch::channel(cutoff).1;
+                let completed = settlement(2, cutoff);
+                let generation = GenerationChild {
+                    teardowns: &pending,
+                    sensor: 2,
+                    fence: completed.fence,
+                    lease: &lease,
+                    process: None,
+                    confirmed: true,
+                };
+                queue_sensor_settlement(generation, completed, |fence, _| {
                     assert_eq!(fence.workload_id, 2);
                     assert!(Instant::now() < cutoff);
                     reported.store(true, Ordering::Release);

@@ -183,14 +183,21 @@ impl ArtifactUploadGrantRepository {
         pool: &PgPool,
         id: i64,
         provider_version: &str,
+        expires_at: DateTime<Utc>,
+        previous_version: Option<&str>,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE artifact_upload_grant SET staged_provider_version = $2
              WHERE id = $1 AND segment_sequence IS NULL
-               AND state = 'issued' AND settle_until > clock_timestamp()",
+               AND state = 'issued' AND settle_until > clock_timestamp()
+               AND expires_at = $3
+               AND (staged_provider_version IS NOT DISTINCT FROM $4
+                    OR staged_provider_version = $2)",
         )
         .bind(id)
         .bind(provider_version)
+        .bind(expires_at)
+        .bind(previous_version)
         .execute(pool)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -222,9 +229,9 @@ impl ArtifactUploadGrantRepository {
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE artifact_upload_grant \
-             SET state = 'issued', expires_at = $2, settle_until = $3 \
+             SET state = 'issued', expires_at = $2, settle_until = $3, staged_provider_version = NULL \
              WHERE id = $1 AND state IN ('issued', 'expired') \
-               AND settle_until <= clock_timestamp()",
+               AND settle_until <= clock_timestamp() AND $2 > expires_at",
         )
         .bind(id)
         .bind(expires_at)

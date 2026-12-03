@@ -414,6 +414,21 @@ impl SensorWorkloadRepository {
         )
     }
 
+    /// Check the live workload scope for a log append or seal. The route must
+    /// still verify that the log belongs to this generation before mutating it.
+    pub async fn is_current_fence_for_sensor_log(
+        pool: &PgPool,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+    ) -> Result<bool> {
+        Ok(
+            Self::scoped_fence_deadline(pool, fence, sensor_ref, pack_ref, false)
+                .await?
+                .is_some_and(|deadline| Instant::now() < deadline),
+        )
+    }
+
     /// Return the database lease on the local monotonic clock for a launch that
     /// still needs to acquire its process-start guard.
     pub async fn current_fence_deadline_for_sensor_scope(
@@ -421,6 +436,16 @@ impl SensorWorkloadRepository {
         fence: SensorWorkloadFence,
         sensor_ref: &str,
         pack_ref: &str,
+    ) -> Result<Option<Instant>> {
+        Self::scoped_fence_deadline(pool, fence, sensor_ref, pack_ref, true).await
+    }
+
+    async fn scoped_fence_deadline(
+        pool: &PgPool,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+        require_enabled: bool,
     ) -> Result<Option<Instant>> {
         let mut tx = pool.begin().await?;
         super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
@@ -436,7 +461,7 @@ impl SensorWorkloadRepository {
                AND assignment.lease_expires_at > clock_timestamp()
                AND sensor.ref = $5
                AND sensor.pack_ref = $6
-               AND sensor.effective_enabled
+               AND (NOT $7 OR sensor.effective_enabled)
                AND sensor.retired_at IS NULL
              FOR SHARE OF assignment, sensor",
         )
@@ -446,6 +471,7 @@ impl SensorWorkloadRepository {
         .bind(fence.generation)
         .bind(sensor_ref)
         .bind(pack_ref)
+        .bind(require_enabled)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(lease_deadline) = lease_deadline else {

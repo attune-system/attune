@@ -2601,6 +2601,9 @@ pub(crate) fn protected_file_response<'a>(
             }
             return Ok(None);
         };
+        if version.body_state == Some(ArtifactBodyState::Pending) {
+            return Err(ApiError::Conflict("Artifact file is not ready".into()));
+        }
         if version.body_state != Some(ArtifactBodyState::Ready) {
             return Err(ApiError::Forbidden("Protected file is not Ready".into()));
         }
@@ -3725,6 +3728,21 @@ pub(crate) async fn retain_sensor_file_workload(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user: &AuthenticatedUser,
 ) -> ApiResult<attune_common::models::SensorWorkloadFence> {
+    retain_sensor_artifact_workload(tx, user, false).await
+}
+
+pub(crate) async fn retain_sensor_log_workload(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &AuthenticatedUser,
+) -> ApiResult<attune_common::models::SensorWorkloadFence> {
+    retain_sensor_artifact_workload(tx, user, true).await
+}
+
+async fn retain_sensor_artifact_workload(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &AuthenticatedUser,
+    allow_disabled: bool,
+) -> ApiResult<attune_common::models::SensorWorkloadFence> {
     use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
     let denied = || ApiError::Forbidden("Sensor artifact source unavailable".into());
     let reference = user.claims.sensor_ref().map_err(|_| denied())?;
@@ -3734,7 +3752,7 @@ pub(crate) async fn retain_sensor_file_workload(
         .await?
         .filter(|sensor| {
             sensor.pack_ref.as_deref() == Some(pack_ref)
-                && sensor.enabled
+                && (sensor.enabled || allow_disabled)
                 && sensor.retired_at.is_none()
         })
         .ok_or_else(denied)?;
@@ -4892,7 +4910,9 @@ async fn checked_tail_path(
 /// 1. Streams committed immutable log segments when the version has an
 ///    object-segment log stream.
 /// 2. For published objects, emits a UTF-8 text preview as `content` and
-///    `append` chunks, then `done` at EOF. Use the download endpoint for exact bytes.
+///    `append` chunks, then `done` at EOF. Recorded credentials can preview
+///    published files with a `text/` content type prefix or `application/json`.
+///    Use the download endpoint for other recorded files or for exact bytes.
 /// 3. For eligible shared files, waits for the file and tails appended bytes.
 /// 4. Attached shared logs end with `done` after sealing and draining their final
 ///    bytes. Other shared-file tails end after several idle checks once the linked

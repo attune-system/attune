@@ -133,7 +133,7 @@ async fn acquire_binding(
         .map_err(map_transport_error)?
         .is_some()
     {
-        let effect = authorize_version_mutation_source(state, tx, user, version).await?;
+        let effect = authorize_version_mutation_source(state, tx, user, version, true).await?;
         let binding = effect
             .workflow_log
             .as_ref()
@@ -148,7 +148,7 @@ async fn acquire_binding(
     {
         // One source proof owns all custody locks in this transaction. Reuse its
         // producer binding; reacquiring it would repeat full grant/schema checks.
-        let effect = authorize_version_mutation_source(state, tx, user, version).await?;
+        let effect = authorize_version_mutation_source(state, tx, user, version, true).await?;
         let binding = effect.log_delivery.as_ref().ok_or_else(denied)?.producer();
         return Ok((Producer::Delegated { binding }, effect));
     }
@@ -274,7 +274,7 @@ async fn acquire_binding(
     } else {
         delegated
     };
-    let effect = authorize_version_mutation_source(state, tx, user, version).await?;
+    let effect = authorize_version_mutation_source(state, tx, user, version, true).await?;
     let producer = if let Some(authority) = &effect.process {
         {
             let context = attune_common::repositories::worker_delivery::WorkerDeliveryRepository::for_execution(tx, authority.credential_binding().execution_id)

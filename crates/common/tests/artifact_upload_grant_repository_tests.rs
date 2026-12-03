@@ -55,6 +55,70 @@ async fn pending_version(
 }
 
 #[tokio::test]
+async fn staged_receipts_preserve_the_active_reservation_and_observed_version() {
+    use futures::FutureExt;
+
+    let database = create_test_pool().await.expect("test database");
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let pool = database.pool();
+        let version = pending_version(pool).await;
+        let expires_at = Utc::now() + Duration::minutes(5);
+        let grant = ArtifactUploadGrantRepository::create(
+            pool,
+            CreateArtifactUploadGrantInput {
+                token: Uuid::new_v4(),
+                artifact_version: version.id,
+                segment_sequence: None,
+                object_key: version.object_key.unwrap(),
+                expected_size: 12,
+                expected_sha256: "c".repeat(64),
+                content_type: "application/octet-stream".into(),
+                expires_at,
+                settle_until: expires_at + Duration::minutes(5),
+            },
+        )
+        .await
+        .unwrap();
+        let record = |provider, expiry, previous| {
+            ArtifactUploadGrantRepository::record_staged_version(
+                pool, grant.id, provider, expiry, previous,
+            )
+        };
+        assert!(record("v:first", grant.expires_at, None).await.unwrap());
+        assert!(record("v:first", grant.expires_at, None).await.unwrap());
+        assert!(!record("v:second", grant.expires_at, None).await.unwrap());
+        assert!(!record(
+            "v:second",
+            grant.expires_at - Duration::seconds(1),
+            Some("v:first")
+        )
+        .await
+        .unwrap());
+        assert!(record("v:second", grant.expires_at, Some("v:first"))
+            .await
+            .unwrap());
+        let recorded = ArtifactUploadGrantRepository::find_by_token(pool, grant.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recorded.staged_provider_version.as_deref(),
+            Some("v:second")
+        );
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = database.cleanup().await;
+    if let Err(error) = &cleanup {
+        eprintln!("Staged receipt fixture cleanup failed: {error}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
+}
+
+#[tokio::test]
 async fn grant_creation_lock_and_completion_are_transactional_and_idempotent() {
     let database = create_test_pool().await.expect("test database");
     let pool = database.pool();

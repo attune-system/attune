@@ -55,8 +55,9 @@ The manager uses the database timestamp from the pre-launch binding lookup to
 select older staging after starting the child. It retries lookup and delivery
 failures with backoff under its current lease. On service shutdown, the manager
 stops children before draining their files within a shared deadline. Individual
-sensor drains are limited to 30 seconds. After disablement, publication also
-requires time remaining on the existing lease.
+sensor drains are limited to 30 seconds. After disablement, staged file
+publication and append or seal of already-bound runtime logs require time
+remaining on the existing workload lease.
 After confirming process teardown, the manager gives stdout and stderr up to
 five seconds within the drain window to reach EOF, flush, and seal. It retains
 the workload through that attempt. A timeout requests log-task abort. A missed

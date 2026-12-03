@@ -242,6 +242,10 @@ pub(crate) struct SensorFileDeliveryConsumer;
 #[derive(Clone, Copy)]
 pub(crate) struct LogDeliveryConsumer;
 
+/// These handlers verify an existing runtime log's exact sensor generation.
+#[derive(Clone, Copy)]
+pub(crate) struct SensorBoundLogMutation;
+
 /// Arbitrary version metadata is a second unstructured payload channel. Until
 /// it has a distinct encrypted/provenance-bound projection, admitted file APIs
 /// accept body bytes only, not caller-supplied JSON or creator labels to echo.

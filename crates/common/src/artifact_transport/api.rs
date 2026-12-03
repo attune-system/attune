@@ -142,6 +142,21 @@ impl ApiTransport {
         )
     }
 
+    pub fn validate_staged_recovery_endpoint(
+        api_url: &str,
+        insecure_http_origin: Option<&str>,
+    ) -> Result<()> {
+        crate::http_client::validate_sensor_api_url(api_url, insecure_http_origin)?;
+        let url = reqwest::Url::parse(api_url)
+            .map_err(|_| Error::configuration("Invalid staged sensor API URL"))?;
+        if url.scheme() != "https" && !crate::http_client::api_url_is_loopback(&url) {
+            return Err(Error::configuration(
+                "Staged sensor delivery requires HTTPS or a loopback API address",
+            ));
+        }
+        Ok(())
+    }
+
     /// Recovery streams through the API so it can continue past the direct
     /// upload grant's settlement window. Only the file PUT can outlive the
     /// usual HTTP deadline, and it must keep making progress.
@@ -153,14 +168,7 @@ impl ApiTransport {
         upload_idle_timeout: Duration,
         insecure_http_origin: Option<&str>,
     ) -> Result<Self> {
-        crate::http_client::validate_sensor_api_url(api_url, insecure_http_origin)?;
-        let url = reqwest::Url::parse(api_url)
-            .map_err(|_| Error::configuration("Invalid staged sensor API URL"))?;
-        if url.scheme() != "https" && !crate::http_client::api_url_is_loopback(&url) {
-            return Err(Error::configuration(
-                "Staged sensor delivery requires HTTPS or a loopback API address",
-            ));
-        }
+        Self::validate_staged_recovery_endpoint(api_url, insecure_http_origin)?;
         let mut transport = Self::new_static(
             api_url,
             AuthTokenSource::SensorFileDelivery(provider, delivery),
@@ -436,13 +444,29 @@ impl ApiTransport {
         content_type: &str,
     ) -> Result<()> {
         let url = self.file_url(file_path)?;
+        let url = &url;
+        self.send_proxy_upload(file_path, |token| async move {
+            self.send_file(url, &token, source_path, size, digest, content_type)
+                .await
+        })
+        .await
+    }
+
+    async fn send_proxy_upload<F>(
+        &self,
+        file_path: &str,
+        send: impl Fn(String) -> F + Send,
+    ) -> Result<()>
+    where
+        F: std::future::Future<Output = Result<reqwest::Response>> + Send,
+    {
         let mut retry_available = self.file_recovery.is_none();
         loop {
             // Minting rounds down to whole seconds. Until the API confirms its
             // reservation, use a conservative bound from the initial credential.
             let earliest_expiry = tokio::time::Instant::now() + TOKEN_TTL - Duration::from_secs(1);
             let token = self.auth_token_source.token()?;
-            let upload = self.send_file(&url, &token, source_path, size, digest, content_type);
+            let upload = send(token);
             let mut response = if self.file_recovery.is_some() {
                 tokio::select! {
                     biased;
@@ -456,9 +480,7 @@ impl ApiTransport {
                 && self.auth_token_source.can_force_refresh()
             {
                 let token = self.auth_token_source.force_refresh()?;
-                response = self
-                    .send_file(&url, &token, source_path, size, digest, content_type)
-                    .await?;
+                response = send(token).await?;
             }
             let status = response.status();
             if status.is_success()
@@ -613,13 +635,12 @@ async fn send_file_completion<F>(
     auth: &AuthTokenSource,
     build_request: F,
     error_context: &str,
-    retry_unavailable: bool,
 ) -> Result<reqwest::Response>
 where
     F: Fn(&Client, &str) -> reqwest::RequestBuilder,
 {
     let response = send_with_auth_retry(client, auth, &build_request, error_context).await?;
-    if retry_unavailable && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+    if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
         // Completion is idempotent for the exact version and may have committed.
         return send_with_auth_retry(client, auth, build_request, error_context).await;
     }
@@ -678,41 +699,71 @@ impl ArtifactFileTransport for ApiTransport {
         let url = self.file_url(file_path)?;
         let ct = content_type.unwrap_or("application/octet-stream");
         let digest = crate::runtime_cache::sha256_bytes(content);
+        if let Some((client, idle_timeout)) = &self.file_recovery {
+            let content = bytes::Bytes::copy_from_slice(content);
+            let (content, url, digest) = (&content, &url, &digest);
+            return self
+                .send_proxy_upload(file_path, |token| async move {
+                    let progress = Arc::new(tokio::sync::Notify::new());
+                    let body_sent = CancellationToken::new();
+                    if content.is_empty() {
+                        body_sent.cancel();
+                    }
+                    let body = futures::stream::once({
+                        let content = content.clone();
+                        let progress = progress.clone();
+                        let body_sent = body_sent.clone();
+                        async move {
+                            progress.notify_one();
+                            body_sent.cancel();
+                            Ok::<_, std::io::Error>(content)
+                        }
+                    });
+                    let send = async {
+                        client
+                            .put(url)
+                            .bearer_auth(token)
+                            .header("Content-Type", ct)
+                            .header("Content-Length", content.len())
+                            .header("x-attune-sha256", digest)
+                            .header(STAGED_UPLOAD_HEADER, "1")
+                            .body(reqwest::Body::wrap_stream(body))
+                            .send()
+                            .await
+                            .map_err(|error| {
+                                Error::Io(format!("API staged upload failed: {error}"))
+                            })
+                    };
+                    wait_for_staged_upload(send, &progress, &body_sent, *idle_timeout).await
+                })
+                .await;
+        }
         let request_error = format!("API write_file request failed for {file_path}");
-        let staged = self.file_recovery.is_some();
         let mut retry_available = true;
         loop {
             let response = send_with_auth_retry(
                 &self.client,
                 &self.auth_token_source,
                 |client, token| {
-                    let request = client
+                    client
                         .put(&url)
                         .bearer_auth(token)
                         .header("Content-Type", ct)
                         .header("Content-Length", content.len())
                         .header("x-attune-sha256", &digest)
-                        .body(content.to_vec());
-                    if staged {
-                        request.header(STAGED_UPLOAD_HEADER, "1")
-                    } else {
-                        request
-                    }
+                        .body(content.to_vec())
                 },
                 &request_error,
             )
             .await?;
             let status = response.status();
-            if (staged && status == reqwest::StatusCode::ACCEPTED)
-                || (!staged && status.is_success())
-            {
+            if status.is_success() {
                 return Ok(());
             }
             let body = response.text().await.ok();
             if retry_available
-                && ((!staged && status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
-                    || ((!staged || body.is_some())
-                        && retry_proxy_settlement(status, body.as_deref())))
+                && (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    || retry_proxy_settlement(status, body.as_deref()))
             {
                 retry_available = false;
                 continue;
@@ -829,7 +880,6 @@ impl ArtifactFileTransport for ApiTransport {
                             .json(&completion)
                     },
                     "Direct artifact upload completion request failed",
-                    true,
                 )
                 .await?;
                 if !response.status().is_success() {
@@ -1033,7 +1083,6 @@ impl ArtifactFileTransport for ApiTransport {
                 }
             },
             &request_error,
-            self.file_recovery.is_none(),
         )
         .await?;
         if !resp.status().is_success() {
@@ -1805,6 +1854,7 @@ mod tests {
             vec![
                 MockResponse::new(202, "").for_staged_upload(),
                 MockResponse::new(202, "").for_staged_upload(),
+                MockResponse::new(503, "Upload confirmation timed out").for_staged_upload(),
                 MockResponse::new(200, "")
                     .with_headers("x-attune-size: 4\r\n")
                     .for_staged_upload(),
@@ -1864,7 +1914,7 @@ mod tests {
         );
         server.await.unwrap();
         let headers = headers.lock().await;
-        assert_eq!(headers.len(), 3);
+        assert_eq!(headers.len(), 4);
         for header in headers.iter() {
             let claims = crate::sensor_file_delivery::validate_token(
                 header.strip_prefix("Bearer ").unwrap(),

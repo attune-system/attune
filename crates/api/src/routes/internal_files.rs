@@ -1601,7 +1601,7 @@ async fn authorize_direct_log_segment_upload(
     };
 
     let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
-    let effect = authorize_version_mutation(&state, &mut transaction, &user, &version).await?;
+    let effect = authorize_bound_log_mutation(&state, &mut transaction, &user, &version).await?;
     let locked_version =
         ArtifactVersionRepository::find_by_id_for_update(&mut transaction, artifact_version)
             .await
@@ -1818,7 +1818,7 @@ async fn complete_direct_log_segment_upload(
     }
 
     let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
-    let effect = authorize_version_mutation(&state, &mut transaction, &user, &version).await?;
+    let effect = authorize_bound_log_mutation(&state, &mut transaction, &user, &version).await?;
     let locked_version =
         ArtifactVersionRepository::find_by_id_for_update(&mut transaction, grant.artifact_version)
             .await
@@ -2080,7 +2080,7 @@ async fn commit_log_segment(
     };
 
     let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
-    let effect = authorize_version_mutation(&state, &mut transaction, &user, &version).await?;
+    let effect = authorize_bound_log_mutation(&state, &mut transaction, &user, &version).await?;
     effect
         .require_log_append(sequence, bytes.len() as i64, &digest_hex)
         .map_err(map_transport_error)?;
@@ -2224,7 +2224,7 @@ async fn reserve_proxy_log_upload(
         .await
         .map_err(map_repository_error)?
         .ok_or_else(|| (StatusCode::FORBIDDEN, "Artifact version unavailable".into()))?;
-    let effect = authorize_version_mutation(state, &mut transaction, user, &initial).await?;
+    let effect = authorize_bound_log_mutation(state, &mut transaction, user, &initial).await?;
     effect
         .require_log_append(sequence, size, sha256)
         .map_err(map_transport_error)?;
@@ -2503,7 +2503,7 @@ async fn seal_log_stream(
         let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
         trace.begun();
         trace.stage("version_authorization");
-        let effect = Box::pin(authorize_version_mutation(
+        let effect = Box::pin(authorize_bound_log_mutation(
             &state,
             &mut transaction,
             &user,
@@ -3530,19 +3530,34 @@ async fn publish_stream_owned(
         // An in-flight staged upload may outlast its first credential. The
         // active reservation can retain an exact storage observation. A
         // separate completion request must authorize publication.
-        if let Some(grant_id) = reservation.grant_id {
-            if !ArtifactUploadGrantRepository::record_staged_version(
+        if let Some(grant) = reservation.grant {
+            let recorded = ArtifactUploadGrantRepository::record_staged_version(
                 &state.db,
-                grant_id,
+                grant.id,
                 stored.provider_version.as_stored(),
+                grant.expires_at,
+                grant.staged_provider_version.as_deref(),
             )
             .await
-            .map_err(map_repository_error)?
-            {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "Staged artifact upload grant changed".into(),
-                ));
+            .map_err(map_repository_error)?;
+            if !recorded {
+                let published = ArtifactVersionRepository::find_by_id(&state.db, version.id)
+                    .await
+                    .map_err(map_repository_error)?
+                    .is_some_and(|ready| {
+                        ready.body_state == Some(ArtifactBodyState::Ready)
+                            && ready.object_key.as_deref() == Some(key.as_str())
+                            && ready.provider_version.as_deref()
+                                == Some(stored.provider_version.as_stored())
+                            && ready.size_bytes == Some(stored.size as i64)
+                            && ready.sha256.as_deref() == Some(hex_digest(&digest).as_str())
+                    });
+                if !published {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "Staged artifact upload grant changed".into(),
+                    ));
+                }
             }
         }
         return Ok(());
@@ -3710,7 +3725,7 @@ async fn publish_stream_owned(
 
 #[derive(Debug)]
 struct ProxyArtifactReservation {
-    grant_id: Option<i64>,
+    grant: Option<attune_common::models::artifact_upload_grant::ArtifactUploadGrant>,
     retention_put: Option<uuid::Uuid>,
 }
 
@@ -3798,7 +3813,7 @@ async fn reserve_proxy_artifact_upload(
         let retention_put=attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::begin_put(&mut transaction,version.id).await.map_err(map_transport_error)?;
         effect.commit(transaction).await.map_err(map_api_error)?;
         return Ok(ProxyArtifactReservation {
-            grant_id: None,
+            grant: None,
             retention_put,
         });
     }
@@ -3816,8 +3831,8 @@ async fn reserve_proxy_artifact_upload(
     )
     .await
     .map_err(map_repository_error)?;
-    let grant_id = match grant {
-        Some(grant)
+    let grant = match grant {
+        Some(mut grant)
             if grant.expected_size == size
                 && grant.expected_sha256 == sha256
                 && grant.content_type == content_type
@@ -3840,8 +3855,8 @@ async fn reserve_proxy_artifact_upload(
             };
             // A new PUT can explicitly restart a settled reservation for the
             // same bytes. The in-flight renewal endpoint can only extend it.
-            if !reservation_active
-                && !ArtifactUploadGrantRepository::renew(
+            if !reservation_active {
+                if !ArtifactUploadGrantRepository::renew(
                     &mut transaction,
                     grant.id,
                     expires_at,
@@ -3849,10 +3864,13 @@ async fn reserve_proxy_artifact_upload(
                 )
                 .await
                 .map_err(map_repository_error)?
-            {
-                return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
+                {
+                    return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
+                }
+                grant.expires_at = expires_at;
+                grant.staged_provider_version = None;
             }
-            grant.id
+            grant
         }
         Some(_) => {
             return Err((
@@ -3860,25 +3878,22 @@ async fn reserve_proxy_artifact_upload(
                 "Artifact body is reserved for different bytes".to_string(),
             ));
         }
-        None => {
-            ArtifactUploadGrantRepository::create(
-                &mut *transaction,
-                CreateArtifactUploadGrantInput {
-                    token: uuid::Uuid::new_v4(),
-                    artifact_version: version.id,
-                    segment_sequence: None,
-                    object_key: object_key.to_string(),
-                    expected_size: size,
-                    expected_sha256: sha256,
-                    content_type: content_type.to_string(),
-                    expires_at,
-                    settle_until,
-                },
-            )
-            .await
-            .map_err(map_repository_error)?
-            .id
-        }
+        None => ArtifactUploadGrantRepository::create(
+            &mut *transaction,
+            CreateArtifactUploadGrantInput {
+                token: uuid::Uuid::new_v4(),
+                artifact_version: version.id,
+                segment_sequence: None,
+                object_key: object_key.to_string(),
+                expected_size: size,
+                expected_sha256: sha256,
+                content_type: content_type.to_string(),
+                expires_at,
+                settle_until,
+            },
+        )
+        .await
+        .map_err(map_repository_error)?,
     };
     ObjectMaintenanceRepository::reserve_upload(&mut *transaction, object_key, "artifact")
         .await
@@ -3890,7 +3905,7 @@ async fn reserve_proxy_artifact_upload(
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
     Ok(ProxyArtifactReservation {
-        grant_id: Some(grant_id),
+        grant: Some(grant),
         retention_put,
     })
 }
@@ -4410,6 +4425,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     let delivery = axum::Extension(crate::recorded_files::WorkerDeliveryConsumer);
     let sensor_delivery = axum::Extension(crate::recorded_files::SensorFileDeliveryConsumer);
     let log_delivery = axum::Extension(crate::recorded_files::LogDeliveryConsumer);
+    let bound_sensor_log = axum::Extension(crate::recorded_files::SensorBoundLogMutation);
     let recorded =
         axum::Extension(crate::auth::middleware::RecordedRuntimeConsumer::ArtifactDataMutation);
     let recorded_read =
@@ -4458,21 +4474,27 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/internal/logs/{artifact_version}/segments/{sequence}",
             put(commit_log_segment)
                 .layer::<_, std::convert::Infallible>(delivery)
-                .layer(log_delivery),
+                .layer::<_, std::convert::Infallible>(log_delivery)
+                .layer(bound_sensor_log),
         )
         .route(
             "/internal/logs/{artifact_version}/segments/{sequence}/direct-upload",
-            post(authorize_direct_log_segment_upload).layer(delivery),
+            post(authorize_direct_log_segment_upload)
+                .layer::<_, std::convert::Infallible>(delivery)
+                .layer(bound_sensor_log),
         )
         .route(
             "/internal/log-upload-grants/{grant_token}/complete",
-            post(complete_direct_log_segment_upload).layer(delivery),
+            post(complete_direct_log_segment_upload)
+                .layer::<_, std::convert::Infallible>(delivery)
+                .layer(bound_sensor_log),
         )
         .route(
             "/internal/logs/{artifact_version}/seal",
             post(seal_log_stream)
                 .layer::<_, std::convert::Infallible>(delivery)
-                .layer(log_delivery),
+                .layer::<_, std::convert::Infallible>(log_delivery)
+                .layer(bound_sensor_log),
         )
         .route(
             "/internal/packs/{pack_ref}/archive",
@@ -5484,7 +5506,11 @@ async fn authorize_file_transfer(
                 )
             })?;
             let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
-            let effect = authorize_version_mutation(state, &mut tx, user, &version).await?;
+            let effect = if operation == FileOperation::LogMutation {
+                authorize_bound_log_mutation(state, &mut tx, user, &version).await?
+            } else {
+                authorize_version_mutation(state, &mut tx, user, &version).await?
+            };
             effect
                 .ensure_fresh_on(&mut tx)
                 .await
@@ -5558,7 +5584,18 @@ async fn authorize_version_mutation(
     user: &AuthenticatedUser,
     version: &attune_common::models::artifact_version::ArtifactVersion,
 ) -> Result<crate::recorded_files::FileMutationProof, (StatusCode, String)> {
-    let proof = authorize_version_mutation_source(state, tx, user, version).await?;
+    let proof = authorize_version_mutation_source(state, tx, user, version, false).await?;
+    authorize_version_mutation_target(tx, user, version, &proof).await?;
+    Ok(proof)
+}
+
+async fn authorize_bound_log_mutation(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &AuthenticatedUser,
+    version: &attune_common::models::artifact_version::ArtifactVersion,
+) -> Result<crate::recorded_files::FileMutationProof, (StatusCode, String)> {
+    let proof = authorize_version_mutation_source(state, tx, user, version, true).await?;
     authorize_version_mutation_target(tx, user, version, &proof).await?;
     Ok(proof)
 }
@@ -5568,6 +5605,7 @@ async fn authorize_version_mutation_source(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user: &AuthenticatedUser,
     version: &attune_common::models::artifact_version::ArtifactVersion,
+    bound_log_operation: bool,
 ) -> Result<crate::recorded_files::FileMutationProof, (StatusCode, String)> {
     if let Some(delivery) = attune_common::sensor_file_delivery::credential(&user.claims)
         .map_err(map_transport_error)?
@@ -5781,14 +5819,16 @@ async fn authorize_version_mutation_source(
         if version.execution.is_some() {
             return Err(deny());
         }
-        let fence = crate::routes::artifacts::retain_sensor_file_workload(tx, user)
+        let log_generation = SensorSchemaRepository::find_log_generation(&mut **tx, version.id)
             .await
-            .map_err(map_api_error)?;
-        if let Some((binding_id, _)) =
-            SensorSchemaRepository::find_log_generation(&mut **tx, version.id)
-                .await
-                .map_err(map_transport_error)?
-        {
+            .map_err(map_transport_error)?;
+        let fence = if bound_log_operation && log_generation.is_some() {
+            crate::routes::artifacts::retain_sensor_log_workload(tx, user).await
+        } else {
+            crate::routes::artifacts::retain_sensor_file_workload(tx, user).await
+        }
+        .map_err(map_api_error)?;
+        if let Some((binding_id, _)) = log_generation {
             let (current_id, _, _) =
                 SensorSchemaRepository::find(&mut **tx, fence.workload_id, fence.generation)
                     .await

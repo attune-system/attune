@@ -711,7 +711,7 @@ async fn shared_log_stays_open_until_sealed(
     use attune_common::models::LogStreamBackend;
     use attune_common::repositories::{
         artifact::ArtifactVersionRepository, log_stream::LogStreamRepository,
-        sensor_schema::SensorSchemaRepository,
+        sensor_schema::SensorSchemaRepository, trigger::UpdateSensorInput,
     };
     use axum::{body::Body, http::Request};
     use futures::StreamExt;
@@ -723,6 +723,7 @@ async fn shared_log_stays_open_until_sealed(
         ctx,
         artifact,
         binding,
+        sensor,
         ..
     } = fixture;
     let version = ArtifactVersionRepository::create_log_pending(
@@ -815,6 +816,22 @@ async fn shared_log_stays_open_until_sealed(
     file.write_all(b"\ntrailing log bytes").await?;
     file.shutdown().await?;
     drop(file);
+    SensorRepository::update(
+        &ctx.pool,
+        sensor.id,
+        UpdateSensorInput {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let disabled_read = ctx
+        .get(
+            &format!("/api/v1/artifacts/{}", artifact.id),
+            Some(sensor_token),
+        )
+        .await?;
+    assert_eq!(disabled_read.status(), StatusCode::UNAUTHORIZED);
     let response = app
         .oneshot(
             Request::post(format!("/api/v1/internal/logs/{}/seal", version.id))
