@@ -207,14 +207,9 @@ impl RotatingLogWriter {
     }
 
     async fn rotate(&mut self) -> anyhow::Result<()> {
-        self.seal_active().await?;
+        self.close(false).await?;
         self.allocate_new_version_file().await?;
         Ok(())
-    }
-
-    /// Flush and close the underlying file.
-    pub async fn close(&mut self) -> anyhow::Result<()> {
-        self.seal_active().await
     }
 
     async fn allocate_new_version_file(&mut self) -> anyhow::Result<()> {
@@ -314,11 +309,12 @@ impl RotatingLogWriter {
         Ok(())
     }
 
-    async fn seal_active(&mut self) -> anyhow::Result<()> {
+    /// Flush and seal the stream, recording interruptions as truncation.
+    pub async fn close(&mut self, truncated: bool) -> anyhow::Result<()> {
         let Some(writer) = self.writer.take() else {
             return Ok(());
         };
-        writer.seal(false).await?;
+        writer.seal(truncated).await?;
         self.active_version = None;
         Ok(())
     }
@@ -326,7 +322,7 @@ impl RotatingLogWriter {
 
 /// Spawn a task that reads a sensor's stdout and writes to a rotating log file.
 pub fn spawn_stdout_log_task(
-    mut stdout: ChildStdout,
+    stdout: ChildStdout,
     sensor_ref: String,
     transport: Arc<dyn ArtifactFileTransport>,
     log_config: SensorLogConfig,
@@ -335,9 +331,9 @@ pub fn spawn_stdout_log_task(
     mirror_source: Option<RuntimeLogSource>,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
-        let mut mirror = mirror_source
+        let mirror = mirror_source
             .map(|source| RuntimeLogMirror::new(source, RuntimeLogStream::Stdout, None));
-        let mut writer = RotatingLogWriter::new_versioned(
+        let writer = RotatingLogWriter::new_versioned(
             transport,
             &sensor_ref,
             "stdout",
@@ -345,50 +341,13 @@ pub fn spawn_stdout_log_task(
             pool,
             artifact_target,
         );
-        let mut buffer = vec![0_u8; 64 * 1024];
-        let mut failure = None;
-
-        loop {
-            let read = match stdout.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(error) => {
-                    warn!(%error, sensor_ref = %sensor_ref, "Failed to read sensor stdout");
-                    failure.get_or_insert(error.into());
-                    break;
-                }
-            };
-            let bytes = &buffer[..read];
-            if let Err(e) = writer.write_bytes(bytes).await {
-                warn!("Failed to write sensor {} stdout log: {}", sensor_ref, e);
-                failure.get_or_insert(e);
-            }
-            if let Some(active_mirror) = mirror.as_mut() {
-                if let Err(error) = active_mirror.push(bytes) {
-                    warn!(%error, sensor_ref = %sensor_ref, "Failed to mirror sensor stdout");
-                    mirror = None;
-                }
-            }
-        }
-
-        if let Some(mirror) = mirror.as_mut() {
-            if let Err(error) = mirror.finish() {
-                warn!(%error, sensor_ref = %sensor_ref, "Failed to finish mirrored sensor stdout");
-            }
-        }
-
-        let sealed = writer.close().await;
-        if let Err(error) = &sealed {
-            warn!("Failed to seal sensor {} stdout log: {}", sensor_ref, error);
-        }
-        info!("Sensor {} stdout stream closed", sensor_ref);
-        failure.map_or(sealed, Err)
+        drain_sensor_log(stdout, writer, mirror, &sensor_ref, "stdout").await
     })
 }
 
 /// Spawn a task that reads a sensor's stderr and writes to a rotating log file.
 pub fn spawn_stderr_log_task(
-    mut stderr: tokio::process::ChildStderr,
+    stderr: tokio::process::ChildStderr,
     sensor_ref: String,
     transport: Arc<dyn ArtifactFileTransport>,
     log_config: SensorLogConfig,
@@ -397,9 +356,9 @@ pub fn spawn_stderr_log_task(
     mirror_source: Option<RuntimeLogSource>,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
-        let mut mirror = mirror_source
+        let mirror = mirror_source
             .map(|source| RuntimeLogMirror::new(source, RuntimeLogStream::Stderr, None));
-        let mut writer = RotatingLogWriter::new_versioned(
+        let writer = RotatingLogWriter::new_versioned(
             transport,
             &sensor_ref,
             "stderr",
@@ -407,45 +366,52 @@ pub fn spawn_stderr_log_task(
             pool,
             artifact_target,
         );
-        let mut buffer = vec![0_u8; 64 * 1024];
-        let mut failure = None;
-
-        loop {
-            let read = match stderr.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(error) => {
-                    warn!(%error, sensor_ref = %sensor_ref, "Failed to read sensor stderr");
-                    failure.get_or_insert(error.into());
-                    break;
-                }
-            };
-            let bytes = &buffer[..read];
-            if let Err(e) = writer.write_bytes(bytes).await {
-                warn!("Failed to write sensor {} stderr log: {}", sensor_ref, e);
-                failure.get_or_insert(e);
-            }
-            if let Some(active_mirror) = mirror.as_mut() {
-                if let Err(error) = active_mirror.push(bytes) {
-                    warn!(%error, sensor_ref = %sensor_ref, "Failed to mirror sensor stderr");
-                    mirror = None;
-                }
-            }
-        }
-
-        if let Some(mirror) = mirror.as_mut() {
-            if let Err(error) = mirror.finish() {
-                warn!(%error, sensor_ref = %sensor_ref, "Failed to finish mirrored sensor stderr");
-            }
-        }
-
-        let sealed = writer.close().await;
-        if let Err(error) = &sealed {
-            warn!("Failed to seal sensor {} stderr log: {}", sensor_ref, error);
-        }
-        info!("Sensor {} stderr stream closed", sensor_ref);
-        failure.map_or(sealed, Err)
+        drain_sensor_log(stderr, writer, mirror, &sensor_ref, "stderr").await
     })
+}
+
+async fn drain_sensor_log(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    mut writer: RotatingLogWriter,
+    mut mirror: Option<RuntimeLogMirror>,
+    sensor_ref: &str,
+    stream: &str,
+) -> anyhow::Result<()> {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut failure = None;
+    loop {
+        let read = match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) => {
+                warn!(%error, sensor_ref, stream, "Failed to read sensor log");
+                failure.get_or_insert(error.into());
+                break;
+            }
+        };
+        let bytes = &buffer[..read];
+        if let Err(error) = writer.write_bytes(bytes).await {
+            warn!(%error, sensor_ref, stream, "Failed to write sensor log");
+            failure.get_or_insert(error);
+        }
+        if let Some(active_mirror) = mirror.as_mut() {
+            if let Err(error) = active_mirror.push(bytes) {
+                warn!(%error, sensor_ref, stream, "Failed to mirror sensor log");
+                mirror = None;
+            }
+        }
+    }
+    if let Some(mirror) = mirror.as_mut() {
+        if let Err(error) = mirror.finish() {
+            warn!(%error, sensor_ref, stream, "Failed to finish mirrored sensor log");
+        }
+    }
+    let sealed = writer.close(failure.is_some()).await;
+    if let Err(error) = &sealed {
+        warn!(%error, sensor_ref, stream, "Failed to seal sensor log");
+    }
+    info!(sensor_ref, stream, "Sensor log stream closed");
+    failure.map_or(sealed, Err)
 }
 
 /// Register sensor log artifacts in the database so they are discoverable

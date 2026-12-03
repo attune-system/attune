@@ -1609,7 +1609,9 @@ pub async fn download_version(
     }
     require_published_file(&ver)?;
 
-    if artifact.classification != ArtifactClassification::RuntimeLog {
+    if artifact.classification != ArtifactClassification::RuntimeLog
+        && user.claims.token_type != TokenType::Sensor
+    {
         emit_artifact_audit(
             &state,
             &user,
@@ -1746,7 +1748,9 @@ pub async fn download_latest(
     }
     require_published_file(&ver)?;
 
-    if artifact.classification != ArtifactClassification::RuntimeLog {
+    if artifact.classification != ArtifactClassification::RuntimeLog
+        && user.claims.token_type != TokenType::Sensor
+    {
         emit_artifact_audit(
             &state,
             &user,
@@ -2945,7 +2949,8 @@ pub(crate) fn guard_selected_artifact_download<'a>(
             || SensorSchemaRepository::find_log_generation(&state.db, selected.id)
                 .await?
                 .is_some();
-        if !runtime_log && user.claims.token_type != TokenType::Sensor {
+        let audit_sensor = user.claims.token_type == TokenType::Sensor;
+        if !runtime_log && !audit_sensor {
             if artifact.visibility == ArtifactVisibility::Private {
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
@@ -3041,7 +3046,7 @@ pub(crate) fn guard_selected_artifact_download<'a>(
         }
         let stream = crate::recorded_reads::guarded_chunks(body.into_data_stream(), authorize);
         let response = axum::response::Response::from_parts(parts, Body::from_stream(stream));
-        Ok(if runtime_log {
+        Ok(if runtime_log || audit_sensor {
             audit_log_download_eof(audit, response, stream_pin.is_some())
         } else {
             response

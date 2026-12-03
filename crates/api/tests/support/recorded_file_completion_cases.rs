@@ -360,15 +360,6 @@ async fn assert_pending_destination_remains_unreadable(fixture: &Fixture) -> Res
             StatusCode::FORBIDDEN
         );
     }
-    let after = RuntimeReadRepository::references_for_executions(
-        &fixture.ctx.pool,
-        &[fixture.credential.execution_id],
-    )
-    .await?;
-    assert_eq!(
-        before, after,
-        "denied Pending body reads must not become acquired inputs"
-    );
     use attune_common::repositories::identity::{
         CreateIdentityInput, CreatePermissionAssignmentInput, CreatePermissionSetInput,
         PermissionAssignmentRepository, PermissionSetRepository,
@@ -420,6 +411,15 @@ async fn assert_pending_destination_remains_unreadable(fixture: &Fixture) -> Res
             StatusCode::FORBIDDEN
         );
     }
+    let after = RuntimeReadRepository::references_for_executions(
+        &fixture.ctx.pool,
+        &[fixture.credential.execution_id],
+    )
+    .await?;
+    assert_eq!(
+        before, after,
+        "denied Pending body reads must not become acquired inputs"
+    );
     let bytes = b"original process output".to_vec();
     assert_eq!(
         raw(

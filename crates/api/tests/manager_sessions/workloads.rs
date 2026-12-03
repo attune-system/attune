@@ -734,17 +734,44 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
         assert_eq!(first.lease_expires_at, replay.lease_expires_at);
         assert!((1..=30_000).contains(&first.lease_remaining_ms));
         assert!((1..=30_000).contains(&replay.lease_remaining_ms));
+        let shortened_deadline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "UPDATE sensor_workload_assignment
+             SET lease_expires_at = clock_timestamp() + INTERVAL '10 seconds'
+             WHERE workload = $1 AND generation = $2
+             RETURNING lease_expires_at",
+        )
+        .bind(first.fence.workload_id)
+        .bind(first.fence.generation)
+        .fetch_one(pool)
+        .await?;
+        let database_now = || {
+            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT clock_timestamp()")
+                .fetch_one(pool)
+        };
+        let assert_remaining = |expires: chrono::DateTime<chrono::Utc>, before, after, reported| {
+            let bound = |sample: chrono::DateTime<chrono::Utc>| (expires - sample).num_milliseconds().max(0) as u64;
+            let bounds = bound(after)..=bound(before);
+            assert!(bounds.contains(&reported), "Lease budget {reported} outside {bounds:?}");
+        };
+        let before = database_now().await?;
+        let replay = control.start_sensor(&sensor, fixture.sensor.id, request).await?;
+        let after = database_now().await?;
+        assert_eq!(first.fence, replay.fence);
+        assert_eq!(shortened_deadline, replay.lease_expires_at);
+        assert_remaining(replay.lease_expires_at, before, after, replay.lease_remaining_ms);
         assert_eq!(
-            first.lease_expires_at,
+            shortened_deadline,
             attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
                 &mut *pool.acquire().await?,
                 first.fence,
             ).await?,
         );
         for _ in 0..3 {
+            let before = database_now().await?;
             let renewed = control.renew_sensor(&sensor, first.fence).await?;
-            assert!(renewed.expires.is_some());
-            assert!((1..=30_000).contains(&renewed.remaining_ms.unwrap()));
+            let after = database_now().await?;
+            assert_remaining(renewed.expires.context("Missing renewed deadline")?, before, after,
+              renewed.remaining_ms.context("Missing renewed budget")?);
         }
         assert!(control
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())

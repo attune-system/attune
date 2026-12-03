@@ -1947,7 +1947,7 @@ async fn complete_direct_log_segment_upload(
                 .await
                 .map_err(map_api_error)?;
             effect.commit(transaction).await.map_err(map_api_error)?;
-            effect.ensure_fresh().map_err(map_api_error)?;
+            require_fresh_log_acknowledgement(&effect)?;
             return Ok(StatusCode::OK);
         }
         return Err((
@@ -2013,7 +2013,7 @@ async fn complete_direct_log_segment_upload(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
-    effect.ensure_fresh().map_err(map_api_error)?;
+    require_fresh_log_acknowledgement(&effect)?;
     Ok(StatusCode::OK)
 }
 
@@ -2230,7 +2230,7 @@ async fn commit_log_segment(
                 .await
                 .map_err(map_api_error)?;
             effect.commit(transaction).await.map_err(map_api_error)?;
-            effect.ensure_fresh().map_err(map_api_error)?;
+            require_fresh_log_acknowledgement(&effect)?;
             return Ok(StatusCode::OK);
         }
         LogSegmentCommitDecision::Commit => {}
@@ -2268,7 +2268,7 @@ async fn commit_log_segment(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
-    effect.ensure_fresh().map_err(map_api_error)?;
+    require_fresh_log_acknowledgement(&effect)?;
     debug!(
         artifact_version = version.id,
         stream_id = stream.id,
@@ -2277,6 +2277,19 @@ async fn commit_log_segment(
         "Committed log segment"
     );
     Ok(StatusCode::CREATED)
+}
+
+fn require_fresh_log_acknowledgement(
+    effect: &crate::recorded_files::FileMutationProof,
+) -> Result<(), (StatusCode, String)> {
+    // The transaction has committed. If its acknowledgement missed the
+    // cutoff, ask the writer to retry the same sequence with current authority.
+    effect.ensure_fresh().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Log acknowledgement requires current authority".into(),
+        )
+    })
 }
 
 #[expect(
@@ -3637,27 +3650,33 @@ async fn publish_stream_owned(
             )
             .await
             .map_err(map_repository_error)?;
-            if !recorded {
-                let published = ArtifactVersionRepository::find_by_id(&state.db, version.id)
-                    .await
-                    .map_err(map_repository_error)?
-                    .is_some_and(|ready| {
-                        ready.body_state == Some(ArtifactBodyState::Ready)
-                            && ready.object_key.as_deref() == Some(key.as_str())
-                            && ready.provider_version.as_deref()
-                                == Some(stored.provider_version.as_stored())
-                            && ready.size_bytes == Some(stored.size as i64)
-                            && ready.sha256.as_deref() == Some(hex_digest(&digest).as_str())
-                    });
-                if !published {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "Staged artifact upload grant changed".into(),
-                    ));
-                }
+            if recorded {
+                return Ok(());
             }
         }
-        return Ok(());
+        // There is no pending receipt to record. Acknowledge the published
+        // version only after retaining fresh authority for the same bytes.
+        let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
+        let effect = authorize_version_mutation(state, &mut tx, user, version).await?;
+        let published = ArtifactVersionRepository::find_by_id_for_update(&mut tx, version.id)
+            .await
+            .map_err(map_repository_error)?
+            .is_some_and(|ready| {
+                ready.body_state == Some(ArtifactBodyState::Ready)
+                    && ready.object_key.as_deref() == Some(key.as_str())
+                    && ready.provider_version.as_deref()
+                        == Some(stored.provider_version.as_stored())
+                    && ready.size_bytes == Some(stored.size as i64)
+                    && ready.sha256.as_deref() == Some(hex_digest(&digest).as_str())
+            });
+        if !published {
+            return Err((
+                StatusCode::CONFLICT,
+                "Staged artifact upload grant changed".into(),
+            ));
+        }
+        effect.commit(tx).await.map_err(map_api_error)?;
+        return effect.ensure_fresh().map_err(map_api_error);
     }
 
     let digest_hex = hex_digest(&digest);
@@ -4284,12 +4303,12 @@ async fn lookup_staged_replay(
     size: u64,
     digest: [u8; 32],
 ) -> Result<Option<attune_common::blob_store::StoredObject>, BlobStoreError> {
-    if let Some(receipt) = receipt {
-        if let Some(object) = lookup_receipted_object(store, key, receipt, size, digest).await? {
-            return Ok(Some(object));
-        }
+    match receipt {
+        Some(receipt) => lookup_receipted_object(store, key, receipt, size, digest).await,
+        // Let the create-only PUT consume the body first. If an earlier PUT
+        // already stored the key, the conflict path verifies it after EOF.
+        None => Ok(None),
     }
-    store.head(key).await
 }
 
 async fn lookup_receipted_object(
@@ -6382,7 +6401,7 @@ mod tests {
         store.delete(&key, &stored.provider_version).await.unwrap();
         let replacement_bytes = b"changed bytes";
         let replacement_digest = sha256(replacement_bytes);
-        let replacement = store
+        store
             .put(
                 &key,
                 body_from_bytes(axum::body::Bytes::from_static(replacement_bytes)),
@@ -6400,6 +6419,7 @@ mod tests {
         .await
         .unwrap()
         .is_none());
+        store.reject_full_head = true;
         let replay = lookup_staged_replay(
             &store,
             &key,
@@ -6408,10 +6428,14 @@ mod tests {
             digest,
         )
         .await
-        .unwrap()
         .unwrap();
-        assert_eq!(replay.provider_version, replacement.provider_version);
-        assert!(!stored_object_matches(&replay, stored.size, digest));
+        assert!(replay.is_none());
+        assert!(
+            lookup_staged_replay(&store, &key, None, bytes.len() as u64, digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     fn assert_status_error<T>(result: Result<T, (StatusCode, String)>, expected: StatusCode) {

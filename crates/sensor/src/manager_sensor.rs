@@ -1360,7 +1360,7 @@ async fn forward_log(
             }
         }
     }
-    let sealed = writer.close().await;
+    let sealed = writer.close(failure.is_some()).await;
     failure.map_or(sealed, Err)
 }
 
@@ -2002,7 +2002,13 @@ mod tests {
         let ((), ()) = tokio::join!(
             reconcile_retained_teardowns(&pending, send, None, Some(&stop)),
             async {
-                started.notified().await;
+                if tokio::time::timeout(Duration::from_secs(1), started.notified())
+                    .await
+                    .is_err()
+                {
+                    stop.cancel();
+                    panic!("Deferred settlement sweep did not start the first terminal report");
+                }
                 let cutoff = Instant::now() + Duration::from_millis(500);
                 let reported = AtomicBool::new(false);
                 let lease = watch::channel(cutoff).1;

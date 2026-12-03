@@ -20,7 +20,7 @@ use super::{
     PROXY_UPLOAD_SETTLEMENT_EXPIRED,
 };
 use crate::auth::WorkerTokenProvider;
-use crate::blob_store::{hash_file, hash_file_with_progress};
+use crate::blob_store::{encode_digest, hash_file, hash_file_with_progress};
 use crate::error::{Error, Result};
 use crate::sensor_file_delivery::{
     SensorFileDelivery, STAGED_RESERVATION_REMAINING_HEADER, STAGED_UPLOAD_HEADER,
@@ -80,6 +80,50 @@ pub struct ApiTransport {
 }
 
 impl ApiTransport {
+    /// Confirm a published staged file without resending its body. The manager
+    /// may remove its local copy only after both byte checks succeed.
+    pub async fn complete_ready_staged_file(
+        &self,
+        file_path: &str,
+        size: u64,
+        sha256: &str,
+    ) -> Result<bool> {
+        if self.file_recovery.is_none() {
+            return Err(Error::Configuration("Staged transport is required".into()));
+        }
+        let Some(source) =
+            super::local_artifact_file_path(Path::new(&self.artifacts_dir), file_path).await?
+        else {
+            return Ok(false);
+        };
+        let (local_size, local_digest) = self.fingerprint_file(&source).await?;
+        if local_size != size || encode_digest(&local_digest) != sha256 {
+            return Err(Error::Io(
+                "Local staging does not match the published artifact".into(),
+            ));
+        }
+        if self.complete_file(file_path).await? != Some(size) {
+            return Err(Error::Io("Published artifact size changed".into()));
+        }
+        Ok(true)
+    }
+
+    async fn fingerprint_file(&self, source_path: &Path) -> Result<(u64, [u8; 32])> {
+        if let Some((_, idle_timeout)) = &self.file_recovery {
+            let progress = tokio::sync::Notify::new();
+            let hash = async {
+                hash_file_with_progress(source_path, || progress.notify_one())
+                    .await
+                    .map_err(|error| Error::Io(error.to_string()))
+            };
+            with_io_idle_timeout(hash, &progress, *idle_timeout).await
+        } else {
+            hash_file(source_path)
+                .await
+                .map_err(|error| Error::Io(error.to_string()))
+        }
+    }
+
     async fn seal_with_manifest(
         &self,
         artifact_version: i64,
@@ -650,7 +694,12 @@ where
     let staged = matches!(auth, AuthTokenSource::SensorFileDelivery(..));
     match send_with_auth_retry(client, auth, &build_request, error_context).await {
         Ok(response) if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {}
-        Ok(response) if staged && response.status() == reqwest::StatusCode::GATEWAY_TIMEOUT => {}
+        Ok(response)
+            if staged
+                && matches!(
+                    response.status(),
+                    reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::GATEWAY_TIMEOUT
+                ) => {}
         Err(Error::Io(_)) if staged => {}
         result => return result,
     }
@@ -721,14 +770,23 @@ impl ArtifactFileTransport for ApiTransport {
                     if content.is_empty() {
                         body_sent.cancel();
                     }
-                    let body = futures::stream::once({
-                        let content = content.clone();
+                    let body = futures::stream::unfold(content.clone(), {
                         let progress = progress.clone();
                         let body_sent = body_sent.clone();
-                        async move {
-                            progress.notify_one();
-                            body_sent.cancel();
-                            Ok::<_, std::io::Error>(content)
+                        move |mut remaining: bytes::Bytes| {
+                            let progress = progress.clone();
+                            let body_sent = body_sent.clone();
+                            async move {
+                                if remaining.is_empty() {
+                                    return None;
+                                }
+                                let chunk = remaining.split_to(remaining.len().min(64 * 1024));
+                                progress.notify_one();
+                                if remaining.is_empty() {
+                                    body_sent.cancel();
+                                }
+                                Some((Ok::<_, std::io::Error>(chunk), remaining))
+                            }
                         }
                     });
                     let send = async {
@@ -793,23 +851,8 @@ impl ArtifactFileTransport for ApiTransport {
         source_path: &Path,
         content_type: Option<&str>,
     ) -> Result<u64> {
-        let (size, digest) = if let Some((_, idle_timeout)) = &self.file_recovery {
-            let progress = tokio::sync::Notify::new();
-            let hash = async {
-                hash_file_with_progress(source_path, || progress.notify_one())
-                    .await
-                    .map_err(|error| Error::Io(error.to_string()))
-            };
-            with_io_idle_timeout(hash, &progress, *idle_timeout).await?
-        } else {
-            hash_file(source_path)
-                .await
-                .map_err(|error| Error::Io(error.to_string()))?
-        };
-        let digest = digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let (size, digest) = self.fingerprint_file(source_path).await?;
+        let digest = encode_digest(&digest);
         let content_type = content_type.unwrap_or("application/octet-stream");
         if self.file_recovery.is_some() {
             self.send_file_through_api(file_path, source_path, size, &digest, content_type)
@@ -1890,6 +1933,10 @@ mod tests {
                 MockResponse::new(200, "")
                     .with_headers("x-attune-size: 4\r\n")
                     .for_staged_upload(),
+                MockResponse::new(502, "bad gateway").for_staged_upload(),
+                MockResponse::new(200, "")
+                    .with_headers("x-attune-size: 4\r\n")
+                    .for_staged_upload(),
             ],
             Duration::from_secs(2),
         )
@@ -1952,9 +1999,18 @@ mod tests {
             transport.complete_file("staged.txt").await.unwrap(),
             Some(4)
         );
+        let digest = encode_digest(&crate::blob_store::sha256(b"file"));
+        assert!(transport
+            .complete_ready_staged_file("staged.txt", 4, &"0".repeat(64))
+            .await
+            .is_err());
+        assert!(transport
+            .complete_ready_staged_file("staged.txt", 4, &digest)
+            .await
+            .unwrap());
         server.await.unwrap();
         let headers = headers.lock().await;
-        assert_eq!(headers.len(), 8);
+        assert_eq!(headers.len(), 10);
         for header in headers.iter() {
             let claims = crate::sensor_file_delivery::validate_token(
                 header.strip_prefix("Bearer ").unwrap(),

@@ -853,7 +853,6 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     let pending_download = app.clone().oneshot(internal_read("GET", None)?).await?;
     assert_eq!(pending_download.status(), StatusCode::OK);
     opened.push(pending_download.into_body());
-    shared_log_stays_open_until_sealed(fixture, &own_token).await?;
     use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
     assert!(SensorWorkloadRepository::release(&ctx.pool, workload.fence()).await?);
     for body in opened {
@@ -870,10 +869,30 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     Ok(())
 }
 
-async fn shared_log_stays_open_until_sealed(
-    fixture: &SensorLogFixture,
-    sensor_token: &str,
-) -> helpers::Result<()> {
+#[tokio::test]
+async fn shared_log_stays_open_until_sealed() -> helpers::Result<()> {
+    use attune_common::auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence;
+    let fixture = sensor_log_fixture().await?;
+    let result = AssertUnwindSafe(async {
+        let token = generate_sensor_token_with_cache_authority_and_workload_fence(
+            fixture.ctx.user.as_ref().unwrap().id,
+            &fixture.sensor.r#ref,
+            vec![],
+            Some(&fixture.pack.r#ref),
+            &[],
+            &[],
+            fixture.workload.fence(),
+            &fixture.ctx.state.jwt_config,
+            Some(120),
+        )?;
+        shared_log_case(&fixture, &token).await
+    })
+    .catch_unwind()
+    .await;
+    finish_sensor_fixture(fixture.ctx, result).await
+}
+
+async fn shared_log_case(fixture: &SensorLogFixture, sensor_token: &str) -> helpers::Result<()> {
     use attune_common::models::LogStreamBackend;
     use attune_common::repositories::{
         artifact::ArtifactVersionRepository, log_stream::LogStreamRepository,
@@ -1116,14 +1135,14 @@ async fn sensor_allocation_commit_case(fixture: &SensorLogFixture) -> helpers::R
         .await?;
     let lease_expires_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
         "UPDATE sensor_workload_assignment
-         SET lease_expires_at = clock_timestamp() + interval '5 seconds'
+         SET lease_expires_at = clock_timestamp() + interval '15 seconds'
          WHERE workload = $1 RETURNING lease_expires_at",
     )
     .bind(workload.workload_id)
     .fetch_one(&ctx.pool)
     .await?;
     let unblock = async {
-        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM pg_locks
@@ -1186,9 +1205,7 @@ async fn sensor_metadata_case(
     use attune_common::auth::jwt::{
         generate_sensor_token_with_cache_authority_and_workload_fence, validate_token,
     };
-    use attune_common::repositories::sensor_workload::{
-        SensorWorkloadLeaseInput, SensorWorkloadRepository,
-    };
+    use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -1260,19 +1277,20 @@ async fn sensor_metadata_case(
     let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *barrier)
         .await?;
-    assert!(SensorWorkloadRepository::renew(
-        &ctx.pool,
-        SensorWorkloadLeaseInput {
-            fence,
-            lease_seconds: 3,
-        },
-    )
-    .await?
-    .is_some());
-    // Generation validation reads this table after checking the assignment.
+    // Take the fixture barrier before shortening the real lease. The
+    // observed read retains its assignment, so let its deadline elapse.
     sqlx::query("LOCK TABLE managed_sensor_runtime_state IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *barrier)
         .await?;
+    let shortened = sqlx::query(
+        "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp() + interval '12 seconds'
+         WHERE workload = $1 AND generation = $2",
+    )
+    .bind(fence.workload_id)
+    .bind(fence.generation)
+    .execute(&ctx.pool)
+    .await?;
+    assert_eq!(shortened.rows_affected(), 1);
     let mut pending = by_id();
     let wait_for_validation = async {
         loop {
@@ -1641,6 +1659,13 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         .unwrap();
     assert_eq!(ready.body_state, Some(ArtifactBodyState::Ready));
     assert_eq!(ready.provider_version, refreshed.staged_provider_version);
+    assert_eq!(
+        app.clone()
+            .oneshot(upload(path, &credential, true)?)
+            .await?
+            .status(),
+        StatusCode::ACCEPTED
+    );
     let residual = std::path::Path::new(&ctx.state.config.artifacts_dir).join(path);
     let mut pool_config = ctx.state.config.database.clone();
     pool_config.max_connections = 1;
