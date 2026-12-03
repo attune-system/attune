@@ -17,6 +17,7 @@ let queueEnabled = true;
 let queueBatchMode = WorkQueueBatchMode.SINGLE;
 let manualDispatchPending = false;
 let manualDispatchWaitingForRollout = false;
+let manualDispatchWaitingForExecutor = false;
 let actionResult: { data?: { data: Record<string, unknown> }; error?: Error };
 
 const updateQueue = {
@@ -51,6 +52,7 @@ vi.mock("@/hooks/useQueues", () => ({
         enabled: queueEnabled,
         manual_dispatch_pending: manualDispatchPending,
         manual_dispatch_waiting_for_rollout: manualDispatchWaitingForRollout,
+        manual_dispatch_waiting_for_executor: manualDispatchWaitingForExecutor,
         accepting_new_items: true,
         dispatch_action_ref: "ops.process_item",
         trace_tag_template: null,
@@ -118,6 +120,7 @@ describe("QueueDetailPage", () => {
     queueBatchMode = WorkQueueBatchMode.SINGLE;
     manualDispatchPending = false;
     manualDispatchWaitingForRollout = false;
+    manualDispatchWaitingForExecutor = false;
     actionResult = {};
     updateQueue.mutateAsync.mockReset();
     stepQueue.mutateAsync.mockReset();
@@ -231,18 +234,20 @@ describe("QueueDetailPage", () => {
     expect(screen.getByText("Waiting to dispatch")).toBeInTheDocument();
   });
 
-  it("explains when a pending step needs coordinated runtime readiness", () => {
+  it.each([
+    ["rollout", "Waiting for runtime services to be ready"],
+    ["executor", "Waiting for a compatible executor"],
+  ])("explains when a pending step is waiting for %s", (wait, message) => {
     currentUser.effective_permissions = [
       { resource: "queues", actions: ["update"] },
     ];
     queueIsAdhoc = false;
     queueEnabled = false;
     manualDispatchPending = true;
-    manualDispatchWaitingForRollout = true;
+    manualDispatchWaitingForRollout = wait === "rollout";
+    manualDispatchWaitingForExecutor = wait === "executor";
     renderPage();
 
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Waiting for runtime services to be ready",
-    );
+    expect(screen.getByRole("status")).toHaveTextContent(message);
   });
 });

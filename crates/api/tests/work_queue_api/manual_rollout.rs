@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 // This test supplies the observation SQL's output at its DB boundary. The
 // real consumer still checks the identity, membership and freshness.
-async fn install_observations(
+pub(super) async fn install_observations(
     ctx: &TestContext,
 ) -> Result<(RecordedConsumerIdentity, RecordedConsumerIdentity)> {
     let snapshot = ContractSnapshot {
@@ -136,7 +136,7 @@ async fn managed_step_waits_for_a_current_executor_boot() -> Result<()> {
         ctx.post(&format!("{queue_url}/step"), json!(null), Some(&admin))
             .await?
             .status(),
-        StatusCode::ACCEPTED
+        StatusCode::CONFLICT
     );
 
     let connection =
@@ -156,6 +156,29 @@ async fn managed_step_waits_for_a_current_executor_boot() -> Result<()> {
         .await?,
     );
     let (current, stale) = install_observations(&ctx).await?;
+    // Current aggregate evidence alone is insufficient, including during a
+    // rollout with an older executor that has no capability observation.
+    let rejected = ctx
+        .post(&format!("{queue_url}/step"), json!(null), Some(&admin))
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = rejected.json().await?;
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("No compatible executor"));
+    assert!(
+        WorkQueueRepository::manual_dispatch_item_limit(&ctx.pool, queue.id)
+            .await?
+            .is_none()
+    );
+    // Simulate a previously accepted request that has outlived its consumer.
+    let mut tx = ctx.pool.begin().await?;
+    WorkQueueRepository::find_by_id_for_update(&mut tx, queue.id)
+        .await?
+        .unwrap();
+    assert!(WorkQueueRepository::request_manual_dispatch(&mut tx, queue.id, item.id).await?);
+    tx.commit().await?;
     let run = |identity| {
         let dispatcher = WorkQueueDispatcher::new(
             ctx.pool.clone(),
@@ -168,7 +191,7 @@ async fn managed_step_waits_for_a_current_executor_boot() -> Result<()> {
     let stale_dispatcher = run(stale);
     let checked = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if sqlx::query_scalar::<_, bool>("SELECT is_called FROM manual_step_test_checks")
+            if sqlx::query_scalar::<_, bool>("SELECT last_value >= 2 FROM manual_step_test_checks")
                 .fetch_one(&ctx.pool)
                 .await?
             {
@@ -195,6 +218,15 @@ async fn managed_step_waits_for_a_current_executor_boot() -> Result<()> {
     stale_dispatcher.abort();
     assert!(stale_dispatcher.await.unwrap_err().is_cancelled());
     assert_eq!(checked??, (Some(item.id), WorkQueueItemStatus::Queued));
+    let waiting: serde_json::Value = ctx.get(&queue_url, Some(&admin)).await?.json().await?;
+    assert_eq!(
+        waiting["data"]["manual_dispatch_waiting_for_rollout"],
+        false
+    );
+    assert_eq!(
+        waiting["data"]["manual_dispatch_waiting_for_executor"],
+        true
+    );
 
     let current_dispatcher = run(current);
     let result = tokio::time::timeout(Duration::from_secs(15), async {

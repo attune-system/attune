@@ -28,6 +28,10 @@ export type WorkQueueResponse = {
    */
   manual_dispatch_pending: boolean;
   /**
+   * Whether a pending step is waiting for an executor that supports manual dispatch.
+   */
+  manual_dispatch_waiting_for_executor: boolean;
+  /**
    * Whether a pending pack-managed step is waiting for coordinated runtime readiness.
    */
   manual_dispatch_waiting_for_rollout: boolean;

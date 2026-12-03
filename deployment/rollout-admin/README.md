@@ -172,9 +172,11 @@ For an explicit deployment, use this sequence.
    `current_recorded_consumer_evidence(uuid)` to API and executor logins.
    For manual queue stepping, grant `SELECT` and `INSERT` on
    `work_queue_manual_dispatch` to the API login and `SELECT` and `DELETE` on
-   that table to the executor login. Complete the executor binary rollout
-   before exposing manual stepping through the API. A pending step requires
-   an executor version with manual-stepping support.
+   that table to the executor login. Grant `SELECT` on
+   `work_queue_manual_dispatch_consumer` to the API login and `SELECT`,
+   `INSERT`, `UPDATE` and `DELETE` on that table to the executor login.
+   Step capability reports expire after 30 seconds. These grants govern manual
+   stepping separately from ordinary recorded rollout readiness.
 3. Configure each service to use its dedicated login and supply its owner-0600
    identity file with the staged `snapshot`, `instance` and `boot`. Activate the
    receipt and start the services. Admission requires fresh observations for

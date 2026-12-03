@@ -623,6 +623,33 @@ async fn queue_sequence_privileges_gate_readiness_renewal_for_real_logins() {
             assert!(!WorkQueueRepository::manual_dispatch_access(&mut conn, &["SELECT"])
                 .await.unwrap());
             assert!(has_access(&mut conn).await);
+            sqlx::query(&format!(
+                "GRANT SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch TO {role}"
+            )).execute(&*fixture.db).await.unwrap();
+            assert!(WorkQueueRepository::can_advertise_manual_dispatch(&mut conn).await.unwrap());
+            let consumer = Uuid::new_v4();
+            WorkQueueRepository::advertise_manual_dispatch(&mut conn, consumer, None)
+                .await.unwrap();
+            let mut observer = fixture.db.acquire().await.unwrap();
+            assert!(WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                .await.unwrap());
+            sqlx::query(&format!(
+                "REVOKE SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch FROM {role}"
+            )).execute(&*fixture.db).await.unwrap();
+            assert!(!WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                .await.unwrap());
+            sqlx::query("UPDATE work_queue_manual_dispatch_consumer
+                 SET expires_at = clock_timestamp() WHERE consumer = $1")
+                .bind(consumer).execute(&mut *observer).await.unwrap();
+            sqlx::query(&format!(
+                "GRANT SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch TO {role}"
+            )).execute(&*fixture.db).await.unwrap();
+            assert!(!WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                .await.unwrap());
+            sqlx::query(&format!(
+                "REVOKE SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch FROM {role}"
+            )).execute(&*fixture.db).await.unwrap();
+            assert!(has_access(&mut conn).await);
             if check_api {
                 let queue: i64 = sqlx::query_scalar(
                     "INSERT INTO work_queue (ref, label, enabled, is_adhoc, dispatch_action_ref)

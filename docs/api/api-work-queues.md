@@ -52,9 +52,11 @@ the 256-item dispatch limit. Items added after the request wait for a later
 step or for automatic processing.
 `GET /api/v1/queues/{ref}` reports `manual_dispatch_pending` while the step is
 waiting. `manual_dispatch_waiting_for_rollout` reports missing aggregate rollout
-evidence for a pending pack-managed step. Dispatch also requires a compatible
-executor with a current boot identity. A step returns `409 Conflict`
-if processing is enabled, no items are ready, or another step is pending.
+evidence for a pending pack-managed step. `manual_dispatch_waiting_for_executor`
+reports the absence of a compatible executor with fresh capability evidence.
+Pack-managed dispatch also requires the executor's current boot identity.
+A step returns `409 Conflict` if processing is enabled, no items are ready,
+another step is pending, or the required rollout or executor is unavailable.
 Re-enabling processing clears a pending step. If the executor finds no
 eligible items, it clears the step.
 

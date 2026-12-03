@@ -42,9 +42,16 @@ struct WorkerTarget {
 pub struct RecordedRolloutReadiness {
     contract: ValidatedConsumerContractSnapshot,
     workers: BTreeMap<crate::models::Id, Uuid>,
+    rollout: Uuid,
+    executor_instances: Vec<Uuid>,
+    executor_boots: Vec<Uuid>,
 }
 
 impl RecordedRolloutReadiness {
+    pub(crate) fn executor_membership(&self) -> (Uuid, &[Uuid], &[Uuid]) {
+        (self.rollout, &self.executor_instances, &self.executor_boots)
+    }
+
     pub fn matches_worker(
         &self,
         worker: crate::models::Id,
@@ -53,6 +60,13 @@ impl RecordedRolloutReadiness {
     ) -> bool {
         now < self.contract.valid_until() && self.workers.get(&worker) == Some(&boot)
     }
+}
+
+/// The current executor membership proved on the effect transaction.
+pub struct RecordedExecutorBoot {
+    pub(crate) rollout: Uuid,
+    pub(crate) instance: Uuid,
+    pub(crate) boot: Uuid,
 }
 
 /// Operator-supplied identity for this process boot. The database pool's
@@ -68,6 +82,18 @@ pub struct RecordedConsumerIdentity {
 }
 
 impl RecordedConsumerIdentity {
+    pub async fn prove_executor_boot(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<RecordedExecutorBoot> {
+        self.require_current(tx, ConsumerRole::Executor).await?;
+        Ok(RecordedExecutorBoot {
+            rollout: self.snapshot.rollout_generation,
+            instance: self.instance,
+            boot: self.boot,
+        })
+    }
+
     pub fn from_environment() -> Result<Option<Self>> {
         let Some(path) = std::env::var_os("ATTUNE_RECORDED_CONSUMER_IDENTITY_FILE") else {
             return Ok(None);
@@ -439,7 +465,9 @@ impl RecordedConsumerObservations {
 
     /// Queue detail can report a blocked step even on installations where
     /// coordinated rollout evidence has not been provisioned.
-    pub async fn aggregate_is_ready(transaction: &mut Transaction<'_, Postgres>) -> Result<bool> {
+    pub async fn inspect_current(
+        transaction: &mut Transaction<'_, Postgres>,
+    ) -> Result<Option<RecordedRolloutReadiness>> {
         let can_read: bool = sqlx::query_scalar(
             "SELECT COALESCE(has_function_privilege(
                 to_regprocedure('current_recorded_consumer_evidence(uuid)'), 'EXECUTE'), FALSE)",
@@ -447,11 +475,11 @@ impl RecordedConsumerObservations {
         .fetch_one(&mut **transaction)
         .await?;
         if !can_read {
-            return Ok(false);
+            return Ok(None);
         }
         match Self::require_current(transaction).await {
-            Ok(_) => Ok(true),
-            Err(Error::PermissionDenied(_)) => Ok(false),
+            Ok(readiness) => Ok(Some(readiness)),
+            Err(Error::PermissionDenied(_)) => Ok(None),
             Err(other) => Err(other),
         }
     }
@@ -508,6 +536,19 @@ impl DatabaseEvidence {
                 "Recorded worker targets are incomplete".into(),
             ));
         }
-        Ok(RecordedRolloutReadiness { contract, workers })
+        let (executor_instances, executor_boots) = self
+            .expected
+            .members
+            .into_iter()
+            .filter(|member| member.role == ConsumerRole::Executor)
+            .map(|member| (member.instance, member.boot))
+            .unzip();
+        Ok(RecordedRolloutReadiness {
+            contract,
+            workers,
+            rollout: self.expected.snapshot.rollout_generation,
+            executor_instances,
+            executor_boots,
+        })
     }
 }

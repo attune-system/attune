@@ -21,6 +21,7 @@ use crate::schema::RefValidator;
 use crate::trace_tag::default_queue_item_trace_tag;
 use crate::{Error, Result};
 
+use super::recorded_consumer_observations::{RecordedExecutorBoot, RecordedRolloutReadiness};
 use super::{Create, Delete, FindById, FindByRef, List, Patch, Repository, Update};
 
 #[cfg(test)]
@@ -244,13 +245,112 @@ impl WorkQueueRepository {
         connection: &mut PgConnection,
         privileges: &[&str],
     ) -> Result<bool> {
+        Self::manual_table_access(connection, "work_queue_manual_dispatch", privileges).await
+    }
+
+    async fn manual_table_access(
+        connection: &mut PgConnection,
+        relation: &str,
+        privileges: &[&str],
+    ) -> Result<bool> {
         Ok(sqlx::query_scalar(
             "SELECT COALESCE(bool_and(has_table_privilege(
-                 to_regclass('work_queue_manual_dispatch'), privilege
+                 to_regclass($1), privilege
              )), FALSE)
-             FROM unnest($1::TEXT[]) AS required(privilege)",
+             FROM unnest($2::TEXT[]) AS required(privilege)",
         )
+        .bind(relation)
         .bind(privileges)
+        .fetch_one(connection)
+        .await?)
+    }
+
+    pub async fn can_advertise_manual_dispatch(connection: &mut PgConnection) -> Result<bool> {
+        Ok(
+            Self::manual_dispatch_access(connection, &["SELECT", "DELETE"]).await?
+                && Self::manual_table_access(
+                    connection,
+                    "work_queue_manual_dispatch_consumer",
+                    &["SELECT", "INSERT", "UPDATE", "DELETE"],
+                )
+                .await?,
+        )
+    }
+
+    pub async fn advertise_manual_dispatch(
+        connection: &mut PgConnection,
+        consumer: Uuid,
+        recorded: Option<RecordedExecutorBoot>,
+    ) -> Result<()> {
+        let (rollout, instance, boot) = recorded.map_or((None, None, None), |proof| {
+            (Some(proof.rollout), Some(proof.instance), Some(proof.boot))
+        });
+        sqlx::query(
+            "WITH renewed AS (
+                INSERT INTO work_queue_manual_dispatch_consumer
+                    (consumer, principal, rollout, instance, boot, expires_at)
+                VALUES ($1, current_user::regrole, $2, $3, $4, clock_timestamp() + INTERVAL '30 seconds')
+                ON CONFLICT (consumer) DO UPDATE
+                    SET principal = EXCLUDED.principal, rollout = EXCLUDED.rollout,
+                        instance = EXCLUDED.instance, boot = EXCLUDED.boot, expires_at = EXCLUDED.expires_at
+                RETURNING consumer
+            )
+            DELETE FROM work_queue_manual_dispatch_consumer
+            WHERE consumer IN (
+                SELECT consumer FROM work_queue_manual_dispatch_consumer
+                WHERE consumer <> (SELECT consumer FROM renewed) AND expires_at <= clock_timestamp()
+                FOR UPDATE SKIP LOCKED
+            )",
+        )
+        .bind(consumer)
+        .bind(rollout)
+        .bind(instance)
+        .bind(boot)
+        .execute(connection)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn manual_dispatch_executor_available(
+        connection: &mut PgConnection,
+        recorded: Option<&RecordedRolloutReadiness>,
+    ) -> Result<bool> {
+        if !Self::manual_table_access(
+            connection,
+            "work_queue_manual_dispatch_consumer",
+            &["SELECT"],
+        )
+        .await?
+        {
+            return Ok(false);
+        }
+        let (generation, instances, boots) =
+            recorded.map_or((None, [].as_slice(), [].as_slice()), |ready| {
+                let (generation, instances, boots) = ready.executor_membership();
+                (Some(generation), instances, boots)
+            });
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM work_queue_manual_dispatch_consumer consumer
+                JOIN pg_roles role ON role.oid = consumer.principal
+                WHERE consumer.expires_at > clock_timestamp()
+                  AND has_schema_privilege(role.oid, (
+                    SELECT relnamespace FROM pg_class
+                    WHERE oid = to_regclass('work_queue_manual_dispatch')
+                  ), 'USAGE')
+                  AND has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch'), 'SELECT')
+                  AND has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch'), 'DELETE')
+                  AND ($1::UUID IS NULL OR (
+                    consumer.rollout = $1 AND EXISTS (
+                        SELECT 1 FROM unnest($2::UUID[], $3::UUID[]) AS member(instance, boot)
+                        WHERE member.instance = consumer.instance AND member.boot = consumer.boot
+                    )
+                  ))
+            )",
+        )
+        .bind(generation)
+        .bind(instances)
+        .bind(boots)
         .fetch_one(connection)
         .await?)
     }

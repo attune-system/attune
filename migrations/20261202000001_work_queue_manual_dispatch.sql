@@ -5,6 +5,17 @@ CREATE TABLE work_queue_manual_dispatch (
     through_item BIGINT NOT NULL
 );
 
+-- Capability observations expire independently of ordinary rollout readiness.
+CREATE TABLE work_queue_manual_dispatch_consumer (
+    consumer UUID PRIMARY KEY,
+    principal OID NOT NULL,
+    rollout UUID,
+    instance UUID,
+    boot UUID,
+    expires_at TIMESTAMPTZ NOT NULL,
+    CHECK (num_nonnulls(rollout, instance, boot) IN (0, 3))
+);
+
 -- Existing queue writers can invalidate requests using their queue privileges.
 CREATE FUNCTION cancel_work_queue_manual_dispatch() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER AS $$

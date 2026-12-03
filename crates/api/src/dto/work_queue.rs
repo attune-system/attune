@@ -217,6 +217,8 @@ pub struct WorkQueueResponse {
     pub manual_dispatch_pending: bool,
     /// Whether a pending pack-managed step is waiting for coordinated runtime readiness.
     pub manual_dispatch_waiting_for_rollout: bool,
+    /// Whether a pending step is waiting for an executor that supports manual dispatch.
+    pub manual_dispatch_waiting_for_executor: bool,
     #[schema(example = true)]
     pub accepting_new_items: bool,
     #[schema(example = 42, nullable = true)]
@@ -555,6 +557,7 @@ impl From<WorkQueue> for WorkQueueResponse {
             enabled: queue.enabled,
             manual_dispatch_pending: false,
             manual_dispatch_waiting_for_rollout: false,
+            manual_dispatch_waiting_for_executor: false,
             accepting_new_items: queue.accepting_new_items,
             dispatch_action: queue.dispatch_action,
             dispatch_action_ref: queue.dispatch_action_ref,

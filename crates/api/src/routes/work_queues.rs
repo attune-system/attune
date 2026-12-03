@@ -263,10 +263,9 @@ pub async fn get_queue(
     let mut response =
         WorkQueueResponse::from_with_resolved_tuning(queue, resolved_dispatch_tuning);
     response.manual_dispatch_pending = manual_dispatch_pending;
-    if response.manual_dispatch_pending && !response.is_adhoc {
+    if response.manual_dispatch_pending {
         let mut tx = state.db.begin().await?;
-        response.manual_dispatch_waiting_for_rollout =
-            !RecordedConsumerObservations::aggregate_is_ready(&mut tx).await?;
+        populate_manual_dispatch_wait(&mut tx, &mut response).await?;
     }
     Ok((StatusCode::OK, Json(ApiResponse::new(response))))
 }
@@ -722,6 +721,17 @@ pub async fn step_queue(
     else {
         return Err(ApiError::Conflict("This queue has no ready items".into()));
     };
+    if let Some(wait) = manual_dispatch_wait(&mut tx, current.is_adhoc).await? {
+        let message = match wait {
+            ManualDispatchWait::Rollout => {
+                "Manual dispatch is waiting for coordinated runtime readiness"
+            }
+            ManualDispatchWait::Executor => {
+                "No compatible executor is available for manual dispatch"
+            }
+        };
+        return Err(ApiError::Conflict(message.into()));
+    }
     if !WorkQueueRepository::request_manual_dispatch(&mut tx, queue.id, through_item).await? {
         return Err(ApiError::Conflict(
             "This queue already has a pending step or is unavailable for manual dispatch".into(),
@@ -749,9 +759,44 @@ async fn populate_manual_dispatch_status(
         WorkQueueRepository::manual_dispatch_item_limit(&mut **tx, response.id)
             .await?
             .is_some();
-    response.manual_dispatch_waiting_for_rollout = response.manual_dispatch_pending
-        && !response.is_adhoc
-        && !RecordedConsumerObservations::aggregate_is_ready(tx).await?;
+    if response.manual_dispatch_pending {
+        populate_manual_dispatch_wait(tx, response).await?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ManualDispatchWait {
+    Rollout,
+    Executor,
+}
+
+async fn manual_dispatch_wait(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    is_adhoc: bool,
+) -> ApiResult<Option<ManualDispatchWait>> {
+    let recorded = if is_adhoc {
+        None
+    } else {
+        let Some(ready) = RecordedConsumerObservations::inspect_current(tx).await? else {
+            return Ok(Some(ManualDispatchWait::Rollout));
+        };
+        Some(ready)
+    };
+    let available =
+        WorkQueueRepository::manual_dispatch_executor_available(tx, recorded.as_ref()).await?;
+    Ok((!available).then_some(ManualDispatchWait::Executor))
+}
+
+async fn populate_manual_dispatch_wait(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    response: &mut WorkQueueResponse,
+) -> ApiResult<()> {
+    let wait = manual_dispatch_wait(tx, response.is_adhoc).await?;
+    response.manual_dispatch_waiting_for_rollout =
+        matches!(wait, Some(ManualDispatchWait::Rollout));
+    response.manual_dispatch_waiting_for_executor =
+        matches!(wait, Some(ManualDispatchWait::Executor));
     Ok(())
 }
 

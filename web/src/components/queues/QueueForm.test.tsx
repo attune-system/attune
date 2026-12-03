@@ -34,6 +34,7 @@ function queue(separate?: boolean): WorkQueueResponse {
     enabled: true,
     manual_dispatch_pending: false,
     manual_dispatch_waiting_for_rollout: false,
+    manual_dispatch_waiting_for_executor: false,
     accepting_new_items: true,
     is_adhoc: true,
     default_priority: 0,

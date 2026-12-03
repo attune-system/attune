@@ -1467,6 +1467,27 @@ async fn queue_api_allows_pack_queue_labels_and_flags_but_blocks_deletion() {
     .await
     .expect("manager for this pack");
     let scoped_token = Some(scoped_manager.as_str());
+    assert_eq!(
+        ctx.post(&step_url, json!(null), scoped_token)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let (executor, _) = manual_rollout::install_observations(&ctx).await.unwrap();
+    let mut observation = ctx.pool.begin().await.unwrap();
+    let boot = executor
+        .prove_executor_boot(&mut observation)
+        .await
+        .unwrap();
+    WorkQueueRepository::advertise_manual_dispatch(
+        &mut observation,
+        uuid::Uuid::new_v4(),
+        Some(boot),
+    )
+    .await
+    .unwrap();
+    observation.commit().await.unwrap();
     let (first, second) = tokio::join!(
         ctx.post(&step_url, json!(null), scoped_token),
         ctx.post(&step_url, json!(null), scoped_token)
@@ -1484,7 +1505,14 @@ async fn queue_api_allows_pack_queue_labels_and_flags_but_blocks_deletion() {
         .await
         .unwrap();
     assert_eq!(stepped["data"]["manual_dispatch_pending"], true);
-    assert_eq!(stepped["data"]["manual_dispatch_waiting_for_rollout"], true);
+    assert_eq!(
+        stepped["data"]["manual_dispatch_waiting_for_rollout"],
+        false
+    );
+    assert_eq!(
+        stepped["data"]["manual_dispatch_waiting_for_executor"],
+        false
+    );
     assert_eq!(stepped["data"]["enabled"], false);
     assert_eq!(
         ctx.put(&queue_url, json!({"enabled": true}), scoped_token)
@@ -1563,6 +1591,39 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
     let token = Some(admin.as_str());
     let (_pack, action) =
         create_pack_with_action(&ctx, "step_fixture", "step_fixture.dispatch").await;
+    let rejected = create_queue_with_visibility(
+        &ctx,
+        "step_recovery_fixture",
+        "rejected",
+        ActionReferenceVisibility::Public,
+        vec![],
+    )
+    .await;
+    let execution = ExecutionRepository::create(
+        &ctx.pool,
+        CreateExecutionInput {
+            action: rejected.dispatch_action,
+            action_ref: rejected.dispatch_action_ref.clone(),
+            status: ExecutionStatus::Requested,
+            ..Default::default()
+        },
+    )
+    .await?;
+    // Without a retained admission this managed lease cannot be published.
+    // Its retry must leave other queues free to dispatch.
+    let rejected_dispatch = WorkQueueDispatchRepository::create(
+        &ctx.pool,
+        CreateWorkQueueDispatchInput {
+            id: None,
+            queue: rejected.id,
+            queue_ref: rejected.r#ref,
+            execution: execution.id,
+            status: WorkQueueDispatchStatus::Leased,
+            leased_item_count: 1,
+        },
+    )
+    .await?;
+    let consumer = uuid::Uuid::new_v4();
     let mut queues = Vec::new();
     for (case, mode, batch_size, expected_count) in [
         ("single", "single", 2, 1),
@@ -1635,6 +1696,12 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
                     .map(|row| row["id"].as_i64().unwrap()),
             );
         }
+        WorkQueueRepository::advertise_manual_dispatch(
+            &mut *ctx.pool.acquire().await?,
+            consumer,
+            None,
+        )
+        .await?;
         let step = ctx
             .post(&format!("{queue_url}/step"), json!(null), token)
             .await?;
@@ -1721,6 +1788,13 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
         dispatcher.abort();
         assert!(dispatcher.await.unwrap_err().is_cancelled());
     }
+    assert_eq!(
+        WorkQueueDispatchRepository::find_by_id(&ctx.pool, rejected_dispatch.id)
+            .await?
+            .unwrap()
+            .status,
+        WorkQueueDispatchStatus::Leased
+    );
     connection.close().await?;
     ctx.cleanup().await?;
     result?;

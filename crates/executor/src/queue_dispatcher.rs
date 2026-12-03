@@ -41,7 +41,7 @@ use attune_common::{
 };
 use chrono::Utc;
 use serde_json::{json, Value as JsonValue};
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -97,6 +97,7 @@ pub struct WorkQueueDispatcher {
     publisher: Arc<Publisher>,
     encryption_key: Option<String>,
     recorded_identity: Option<Arc<RecordedConsumerIdentity>>,
+    manual_consumer_id: Uuid,
     config: QueueDispatcherConfig,
 }
 
@@ -112,6 +113,7 @@ impl WorkQueueDispatcher {
             publisher,
             encryption_key,
             recorded_identity,
+            manual_consumer_id: Uuid::new_v4(),
             config: QueueDispatcherConfig::default(),
         }
     }
@@ -165,6 +167,9 @@ impl WorkQueueDispatcher {
             }
         }
 
+        if let Err(error) = self.advertise_manual_dispatch().await {
+            warn!("Could not report manual queue dispatch capability: {error:#}");
+        }
         let pending = WorkQueueRepository::pending_manual_dispatches(
             &self.pool,
             *manual_after_queue,
@@ -183,6 +188,31 @@ impl WorkQueueDispatcher {
             }
         }
 
+        Ok(())
+    }
+
+    async fn advertise_manual_dispatch(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if !WorkQueueRepository::can_advertise_manual_dispatch(&mut tx).await? {
+            return Ok(());
+        }
+        let mut recorded = None;
+        if let Some(identity) = self.recorded_identity.as_deref() {
+            let mut probe = tx.begin().await?;
+            match identity.prove_executor_boot(&mut probe).await {
+                Ok(proof) => {
+                    probe.commit().await?;
+                    recorded = Some(proof);
+                }
+                Err(error) => {
+                    probe.rollback().await?;
+                    debug!("Managed manual-step capability unavailable: {error:#}");
+                }
+            }
+        }
+        WorkQueueRepository::advertise_manual_dispatch(&mut tx, self.manual_consumer_id, recorded)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -253,7 +283,14 @@ impl WorkQueueDispatcher {
                     queue,
                     leased_item_ids,
                 };
-                self.publish_dispatch(prepared).await?;
+                if let Err(error) = self.publish_dispatch(prepared).await {
+                    // Retain the fenced lease for retry or stale-lease
+                    // remediation. A denied publish must not stop other queues.
+                    warn!(
+                        "Could not publish leased dispatch {} for execution {}: {error:#}",
+                        dispatch.id, execution.id
+                    );
+                }
                 continue;
             }
 
