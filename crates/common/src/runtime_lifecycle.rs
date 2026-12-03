@@ -528,7 +528,12 @@ impl RuntimeRecipe {
         let build = self
             .prepare_build(pack_dir, source, generation_root, environment, cancellation)
             .await?;
-        check_preparation_cancelled(cancellation)?;
+        if let Err(error) = check_preparation_cancelled(cancellation) {
+            if let Err(cleanup) = tokio::fs::remove_dir_all(&build.generation).await {
+                tracing::warn!(%cleanup, "Could not remove cancelled sensor runtime preparation");
+            }
+            return Err(error);
+        }
         if environment.uses_workload_sandbox() {
             return self.bind_private_invocation(&build, generation_root, environment);
         }

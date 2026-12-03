@@ -1814,13 +1814,18 @@ fn verified_body_sse(response: axum::response::Response) -> axum::response::Resp
                                 0
                             }
                         });
-                        let end = pending.len() - incomplete;
+                        let mut end = pending.len() - incomplete;
+                        if end == pending.len() && pending.last() == Some(&b'\r') {
+                            end -= 1;
+                        }
                         let event = if end == 0 {
                             Event::default().comment("authorized-wait")
                         } else {
                             Event::default()
                                 .event(if first { "content" } else { "append" })
-                                .data(String::from_utf8_lossy(&pending[..end]))
+                                .data(
+                                    String::from_utf8_lossy(&pending[..end]).replace("\r\n", "\n"),
+                                )
                         };
                         pending.drain(..end);
                         return Some((Ok(event), Some((body, first && end == 0, pending, None))));
@@ -1836,7 +1841,7 @@ fn verified_body_sse(response: axum::response::Response) -> axum::response::Resp
                     (
                         Event::default()
                             .event(if first { "content" } else { "append" })
-                            .data(String::from_utf8_lossy(&pending)),
+                            .data(String::from_utf8_lossy(&pending).replace("\r\n", "\n")),
                         Some((body, false, Vec::new(), Some(terminal))),
                     )
                 }
@@ -2218,7 +2223,9 @@ fn protected_log_marker(
 fn require_published_file(
     version: &attune_common::models::artifact_version::ArtifactVersion,
 ) -> ApiResult<()> {
-    if version.file_path.is_some() && version.body_state == Some(ArtifactBodyState::Pending) {
+    if version.body_state == Some(ArtifactBodyState::Pending)
+        && (version.file_path.is_some() || version.object_key.is_some())
+    {
         return Err(ApiError::Conflict("Artifact file is not ready".into()));
     }
     Ok(())
@@ -5519,7 +5526,7 @@ pub async fn stream_artifact(
                                             execution_id,
                                             db,
                                             offset: offset + trailing_size,
-                                            idle_count: STREAM_IDLE_CHECKS_BEFORE_DONE,
+                                            idle_count,
                                         },
                                     ))
                                 } else {
@@ -5533,7 +5540,9 @@ pub async fn stream_artifact(
                             }
 
                             // Reset so we don't hit the DB every poll.
-                            idle_count = 0;
+                            if execution_id.is_some() {
+                                idle_count = 0;
+                            }
                         }
 
                         Some((
@@ -5826,6 +5835,56 @@ fn emit_artifact_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verified_stream_normalizes_crlf_even_when_split_between_frames() {
+        use axum::body::{to_bytes, Bytes};
+
+        for chunks in [
+            vec![b"first\r\nsecond".as_slice()],
+            vec![b"first\r", b"\nsecond"],
+        ] {
+            let body = Body::from_stream(futures::stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|bytes| Ok::<_, std::io::Error>(Bytes::from_static(bytes))),
+            ));
+            let response = verified_body_sse(axum::response::Response::new(body));
+            let frames = to_bytes(response.into_body(), 1024).await.unwrap();
+            let frames = std::str::from_utf8(&frames).unwrap();
+            let text: String = frames
+                .split("\n\n")
+                .filter(|frame| {
+                    frame.starts_with("event: content\n") || frame.starts_with("event: append\n")
+                })
+                .map(|frame| {
+                    frame
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect();
+            assert_eq!(text, "first\nsecond");
+        }
+    }
+
+    #[test]
+    fn pending_object_body_requires_publication() {
+        let version = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "artifact": 1,
+            "version": 1,
+            "object_key": "fixture-object",
+            "body_state": "pending",
+            "created": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(matches!(
+            require_published_file(&version),
+            Err(ApiError::Conflict(_))
+        ));
+    }
 
     #[tokio::test]
     async fn verified_stream_keeps_split_utf8_and_flushes_before_its_terminal_event() {

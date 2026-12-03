@@ -648,6 +648,19 @@ pub(crate) async fn terminate_sensor_child(
     child: &mut Child,
     sensor_label: &str,
 ) -> io::Result<()> {
+    terminate_sensor_child_with_grace(
+        child,
+        sensor_label,
+        tokio::time::sleep(Duration::from_secs(5)),
+    )
+    .await
+}
+
+pub(crate) async fn terminate_sensor_child_with_grace(
+    child: &mut Child,
+    sensor_label: &str,
+    grace: impl Future<Output = ()>,
+) -> io::Result<()> {
     let Some(pid) = child.id() else {
         // A previous successful wait may already have reaped this child.
         return child.wait().await.map(|_| ());
@@ -655,7 +668,7 @@ pub(crate) async fn terminate_sensor_child(
 
     #[cfg(not(unix))]
     {
-        let _ = pid;
+        let _ = (pid, grace);
         warn!(
             "Terminating sensor {} without Unix process-group signaling",
             sensor_label
@@ -671,11 +684,12 @@ pub(crate) async fn terminate_sensor_child(
             sensor_label, pid
         );
         signal_process_group_or_process(pid, libc::SIGTERM);
-        match timeout(Duration::from_secs(5), child.wait()).await {
-            Ok(result) => result.map(|_| ()),
-            Err(_) => {
+        tokio::select! {
+            biased;
+            result = child.wait() => result.map(|_| ()),
+            _ = grace => {
                 warn!(
-                    "Sensor {} did not exit after SIGTERM + 5s, sending SIGKILL",
+                    "Sensor {} did not exit during its SIGTERM grace period, sending SIGKILL",
                     sensor_label
                 );
                 signal_process_group_or_process(pid, kill_signal());
@@ -2123,6 +2137,7 @@ impl SensorManager {
             sensor.id,
             sensor.r#ref.clone(),
             workload,
+            lease_deadline,
             rotation,
             renewal,
         );
@@ -3966,69 +3981,78 @@ impl SensorManager {
         sensor_id: Id,
         sensor_ref: String,
         workload: OwnedSensorWorkload,
+        mut lease_deadline: Instant,
         rotation: Arc<SensorTokenRotation>,
         renewal: CancellationToken,
     ) {
         let manager = self.clone();
         tokio::spawn(async move {
-            let mut ticker = interval(SENSOR_WORKLOAD_RENEW_INTERVAL);
+            let mut next = Instant::now();
             loop {
-                tokio::select! {
-                    _ = ticker.tick() => {}
-                    _ = renewal.cancelled() => return,
-                }
-                if renewal.is_cancelled() {
-                    return;
-                }
-
-                let Some(result) = renewal
-                    .run_until_cancelled(SensorWorkloadAdmissionRepository::renew(
-                        &manager.inner.db,
-                        sensor_id,
-                        SensorWorkloadLeaseInput {
-                            fence: workload.fence(),
-                            lease_seconds: SENSOR_WORKLOAD_LEASE_SECONDS,
-                        },
-                    ))
+                // Leave time for the owned child to exit before another
+                // worker can acquire its workload.
+                let stop_by = lease_deadline - Duration::from_secs(7);
+                if renewal
+                    .run_until_cancelled(tokio::time::sleep_until(next.min(stop_by)))
                     .await
-                else {
+                    .is_none()
+                {
                     return;
-                };
-                match result {
-                    Ok(RenewEligibleSensorWorkloadOutcome::Renewed(_)) => {}
-                    Ok(RenewEligibleSensorWorkloadOutcome::Ineligible) => {
-                        // A disabled or otherwise ineligible child cannot keep
-                        // its lease. The manager can drain while it still holds it.
-                        if !rotation.is_cancelled() {
-                            warn!(
-                                "Stopping sensor {} because its workload is no longer eligible for this worker",
-                                sensor_ref
-                            );
-                            manager
-                                .stop_current_sensor_rotation(sensor_id, &rotation)
-                                .await;
+                }
+                if Instant::now() < stop_by {
+                    let renew_and_sample = async {
+                        let result = SensorWorkloadAdmissionRepository::renew(
+                            &manager.inner.db,
+                            sensor_id,
+                            SensorWorkloadLeaseInput {
+                                fence: workload.fence(),
+                                lease_seconds: SENSOR_WORKLOAD_LEASE_SECONDS,
+                            },
+                        )
+                        .await?;
+                        let RenewEligibleSensorWorkloadOutcome::Renewed(renewed) = result else {
+                            return Ok(None);
+                        };
+                        let mut conn = manager.inner.db.acquire().await?;
+                        let sample = Instant::now();
+                        let remaining = SensorWorkloadRepository::remaining_lease_ms(
+                            &mut conn,
+                            renewed.lease_expires_at,
+                        )
+                        .await?;
+                        Ok::<_, attune_common::Error>(Some(
+                            sample + Duration::from_millis(remaining),
+                        ))
+                    };
+                    match renewal
+                        .run_until_cancelled(timeout_at(stop_by, renew_and_sample))
+                        .await
+                    {
+                        None => return,
+                        Some(Ok(Ok(Some(deadline)))) => {
+                            lease_deadline = deadline;
+                            next = Instant::now() + SENSOR_WORKLOAD_RENEW_INTERVAL;
+                            continue;
                         }
-                        return;
-                    }
-                    Ok(RenewEligibleSensorWorkloadOutcome::OwnershipLost) => {
-                        warn!(
-                            "Stopping sensor {} because workload {} generation {} is no longer owned by this worker",
-                            sensor_ref, workload.workload_id, workload.generation
-                        );
-                        if !rotation.is_cancelled() {
-                            manager
-                                .stop_current_sensor_rotation(sensor_id, &rotation)
-                                .await;
+                        Some(Ok(Err(error))) => {
+                            warn!(sensor_ref, workload = workload.workload_id, %error, "Sensor workload renewal failed");
+                            next = Instant::now() + Duration::from_secs(1);
+                            continue;
                         }
-                        return;
-                    }
-                    Err(error) => {
-                        warn!(
-                            "Failed to renew sensor workload {} for {}: {}",
-                            workload.workload_id, sensor_ref, error
-                        );
+                        Some(Ok(Ok(None)) | Err(_)) => {}
                     }
                 }
+                if !rotation.is_cancelled() {
+                    warn!(
+                        sensor_ref,
+                        workload = workload.workload_id,
+                        "Stopping sensor without a confirmed workload renewal"
+                    );
+                    manager
+                        .stop_current_sensor_rotation(sensor_id, &rotation)
+                        .await;
+                }
+                return;
             }
         });
     }
@@ -6352,6 +6376,7 @@ mod tests {
         use attune_common::sensor_file_delivery::{
             STAGED_RESERVATION_REMAINING_HEADER, STAGED_UPLOAD_HEADER, TOKEN_TTL,
         };
+        use futures::FutureExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::sync::mpsc;
 
@@ -6405,7 +6430,9 @@ mod tests {
         let (next_chunk, resume_body) = mpsc::channel(1);
         let (renewal_response, mut renewals) = mpsc::channel(1);
         let expected_fence = workload.fence();
-        let server = tokio::spawn(async move {
+        let (send_first_upload, first_upload) = tokio::sync::oneshot::channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
             let requests = [("PUT", "/api/v1/internal/files/staged.txt", "202 Accepted")]
                 .into_iter()
                 .chain([
@@ -6446,8 +6473,7 @@ mod tests {
                         "200 OK",
                     ),
                 ]);
-            let mut paced_body = Some((chunk_sent, resume_body));
-            let mut first_upload = None;
+            let mut send_first_upload = Some(send_first_upload);
             for (index, (method, path, status)) in requests.enumerate() {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
@@ -6503,21 +6529,8 @@ mod tests {
                 if method == "PUT" {
                     assert_eq!(content_length, Some(size));
                     let mut body = vec![0; CHUNK_BYTES];
-                    if let Some((chunk_sent, mut resume_body)) = paced_body.take() {
-                        first_upload = Some(tokio::spawn(async move {
-                            for chunk in 0..=steps {
-                                stream.read_exact(&mut body).await.unwrap();
-                                chunk_sent.send(chunk).await.unwrap();
-                                if chunk < steps {
-                                    resume_body.recv().await.unwrap();
-                                }
-                            }
-                            stream
-                                .get_mut()
-                                .write_all(response.as_bytes())
-                                .await
-                                .unwrap();
-                        }));
+                    if let Some(send) = send_first_upload.take() {
+                        assert!(send.send((stream, response)).is_ok());
                         continue;
                     }
                     for _ in 0..=steps {
@@ -6533,11 +6546,10 @@ mod tests {
                     renewal_response.send(renewed).await.unwrap();
                 }
             }
-            first_upload.unwrap().await.unwrap();
         });
 
         let retry_source = source.clone();
-        let recovery = tokio::spawn(async move {
+        let recovery = tasks.spawn(async move {
             let versions = [version];
             assert!(
                 manager
@@ -6558,39 +6570,71 @@ mod tests {
             );
         });
         let test_timeout = Duration::from_secs(20);
-        assert_eq!(timeout(test_timeout, chunks.recv()).await.unwrap(), Some(0));
-        for chunk in 1..=steps {
-            tokio::time::pause();
-            tokio::time::advance(time_step).await;
-            tokio::time::resume();
-            assert!(!recovery.is_finished());
-            assert!(source.is_file());
-            let mut renewed = timeout(test_timeout, renewals.recv()).await.unwrap();
-            if chunk == 1 {
-                assert_eq!(renewed, Some(false));
-                for _ in 0..10 {
-                    tokio::time::pause();
-                    tokio::time::advance(Duration::from_secs(6)).await;
-                    tokio::time::resume();
-                    if let Ok(response) = timeout(Duration::from_millis(20), renewals.recv()).await
-                    {
-                        renewed = response;
-                        if renewed == Some(true) {
-                            break;
+        let check = std::panic::AssertUnwindSafe(async {
+            let (mut stream, response) =
+                timeout(test_timeout, first_upload).await.unwrap().unwrap();
+            let mut resume_body = resume_body;
+            tasks.spawn(async move {
+                let mut body = vec![0; CHUNK_BYTES];
+                for chunk in 0..=steps {
+                    stream.read_exact(&mut body).await.unwrap();
+                    chunk_sent.send(chunk).await.unwrap();
+                    if chunk < steps {
+                        resume_body.recv().await.unwrap();
+                    }
+                }
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            });
+            assert_eq!(timeout(test_timeout, chunks.recv()).await.unwrap(), Some(0));
+            for chunk in 1..=steps {
+                tokio::time::pause();
+                tokio::time::advance(time_step).await;
+                tokio::time::resume();
+                assert!(!recovery.is_finished());
+                assert!(source.is_file());
+                let mut renewed = timeout(test_timeout, renewals.recv()).await.unwrap();
+                if chunk == 1 {
+                    assert_eq!(renewed, Some(false));
+                    for _ in 0..10 {
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(6)).await;
+                        tokio::time::resume();
+                        if let Ok(response) =
+                            timeout(Duration::from_millis(20), renewals.recv()).await
+                        {
+                            renewed = response;
+                            if renewed == Some(true) {
+                                break;
+                            }
                         }
                     }
                 }
+                assert_eq!(renewed, Some(true));
+                next_chunk.send(()).await.unwrap();
+                assert_eq!(
+                    timeout(test_timeout, chunks.recv()).await.unwrap(),
+                    Some(chunk)
+                );
             }
-            assert_eq!(renewed, Some(true));
-            next_chunk.send(()).await.unwrap();
-            assert_eq!(
-                timeout(test_timeout, chunks.recv()).await.unwrap(),
-                Some(chunk)
-            );
+            timeout(test_timeout, async {
+                while let Some(joined) = tasks.join_next().await {
+                    joined.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!source.exists());
+        })
+        .catch_unwind()
+        .await;
+        tasks.shutdown().await;
+        if let Err(panic) = check {
+            std::panic::resume_unwind(panic);
         }
-        timeout(test_timeout, recovery).await.unwrap().unwrap();
-        timeout(test_timeout, server).await.unwrap().unwrap();
-        assert!(!source.exists());
     }
 
     #[tokio::test]

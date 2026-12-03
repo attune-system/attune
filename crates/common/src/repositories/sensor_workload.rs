@@ -326,19 +326,22 @@ impl SensorWorkloadRepository {
         fence: SensorWorkloadFence,
         lock_timeout: std::time::Duration,
     ) -> Result<bool> {
-        let mut tx = pool.begin().await?;
+        let mut session = crate::db::SessionLease::acquire(pool).await?;
+        session.begin_transaction().await?;
         sqlx::query("SELECT set_config('lock_timeout', $1, true)")
             .bind(format!("{}ms", lock_timeout.as_millis().max(1)))
-            .execute(&mut *tx)
+            .execute(&mut *session)
             .await?;
-        let released = Self::release_with_conn(&mut *tx, fence).await;
+        let released = Self::release_with_conn(&mut *session, fence).await;
         match released {
             Ok(released) => {
-                tx.commit().await?;
+                session.commit_transaction().await?;
+                session.release_clean();
                 Ok(released)
             }
             Err(error) => {
-                tx.rollback().await?;
+                session.rollback_transaction().await?;
+                session.release_clean();
                 Err(error)
             }
         }

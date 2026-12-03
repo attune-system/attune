@@ -145,13 +145,23 @@ async fn cancelled_invocation_preparation_reaps_the_build_process() {
         result = &mut preparing => panic!("fixture build ended early: {:?}", result.err()),
         pid = started => pid.expect("fixture build should start"),
     };
+    // A second writer in the build's group makes a leader-only kill fail.
+    // Keep its Child here so the fixture can reap it independently.
+    let mut writer = tokio::process::Command::new("/bin/sleep")
+        .arg("60")
+        .process_group(pid)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
     cancellation.cancel();
-    let error = tokio::time::timeout(Duration::from_secs(3), preparing)
-        .await
-        .expect("cancellation should precede the command timeout")
-        .err()
-        .expect("cancelled preparation should fail");
+    let (result, writer_status) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(preparing, writer.wait())
+    })
+    .await
+    .expect("cancellation should precede the command timeout");
+    let error = result.err().expect("cancelled preparation should fail");
     assert!(error.to_string().contains("Runtime preparation cancelled"));
+    assert!(!writer_status.unwrap().success());
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),

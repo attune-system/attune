@@ -3301,22 +3301,28 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(config.artifacts.transport, TransportMode::Volume);
-        for (compose, service) in [
-            (include_str!("../../../docker-compose.yaml"), "sensor"),
+        for (compose, service, expected_origin) in [
+            (
+                include_str!("../../../docker-compose.yaml"),
+                "sensor",
+                "http://127.0.0.1:8080",
+            ),
             (
                 include_str!("../../../docker-compose.standalone.yaml"),
                 "sensor-standalone",
+                "http://127.0.0.1:8080",
             ),
             (
                 include_str!("../../../docker/distributable/docker-compose.yaml"),
                 "sensor",
+                "http://127.0.0.1:8080",
             ),
         ] {
             let compose: serde_yaml_ng::Value = serde_yaml_ng::from_str(compose).unwrap();
             let env = &compose["services"][service]["environment"];
             let url = env["ATTUNE_API_URL"].as_str().unwrap();
             let origin = env["ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN"].as_str();
-            assert_eq!(origin, Some("http://attune-api:8080"));
+            assert_eq!(origin, Some(expected_origin));
             assert_eq!(origin, Some(url));
             assert!(
                 ApiTransport::new_for_sensor(url, "fixture", &config.artifacts_dir, origin).is_ok()
