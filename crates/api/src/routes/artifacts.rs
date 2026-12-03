@@ -1605,7 +1605,7 @@ pub async fn download_version(
     if let Some(response) =
         pending_sensor_log_response(&state, &artifact, &ver, &request_headers).await?
     {
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
     require_published_file(&ver)?;
 
@@ -1627,7 +1627,7 @@ pub async fn download_version(
 
     if ver.body_state == Some(ArtifactBodyState::Ready) {
         let response = serve_object_body(&state, &ver, &artifact.r#ref, &request_headers).await?;
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
     if matches!(
         ver.body_state,
@@ -1650,7 +1650,7 @@ pub async fn download_version(
             &request_headers,
         )
         .await?;
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
 
     // DB-stored version: need to fetch with content
@@ -1661,7 +1661,7 @@ pub async fn download_version(
         })?;
 
     let response = serve_db_content(&artifact.r#ref, version, &ver, &request_headers)?;
-    guard_selected_log_download(&state, &user, &artifact, &ver, response).await
+    guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await
 }
 
 /// Download the latest version's content
@@ -1742,7 +1742,7 @@ pub async fn download_latest(
     if let Some(response) =
         pending_sensor_log_response(&state, &artifact, &ver, &request_headers).await?
     {
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
     require_published_file(&ver)?;
 
@@ -1764,7 +1764,7 @@ pub async fn download_latest(
 
     if ver.body_state == Some(ArtifactBodyState::Ready) {
         let response = serve_object_body(&state, &ver, &artifact.r#ref, &request_headers).await?;
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
     if matches!(
         ver.body_state,
@@ -1790,8 +1790,10 @@ pub async fn download_latest(
             .await
             {
                 Ok(response) => {
-                    return guard_selected_log_download(&state, &user, &artifact, &ver, response)
-                        .await
+                    return guard_selected_artifact_download(
+                        &state, &user, &artifact, &ver, response,
+                    )
+                    .await
                 }
                 Err(ApiError::NotFound(_)) => {
                     return serve_empty_sensor_log(&artifact.r#ref, &request_headers)
@@ -1812,7 +1814,7 @@ pub async fn download_latest(
             &request_headers,
         )
         .await?;
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
 
     // DB-stored version: need to fetch with content
@@ -1821,7 +1823,7 @@ pub async fn download_latest(
         .ok_or_else(|| ApiError::NotFound(format!("No versions found for artifact {}", id)))?;
 
     let response = serve_db_content(&artifact.r#ref, ver.version, &ver, &request_headers)?;
-    guard_selected_log_download(&state, &user, &artifact, &ver, response).await
+    guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await
 }
 
 fn verified_body_sse(response: axum::response::Response) -> axum::response::Response {
@@ -2929,7 +2931,7 @@ async fn authorize_file_chunk(
     Ok(())
 }
 
-pub(crate) fn guard_selected_log_download<'a>(
+pub(crate) fn guard_selected_artifact_download<'a>(
     state: &'a Arc<AppState>,
     user: &'a AuthenticatedUser,
     artifact: &'a attune_common::models::artifact::Artifact,

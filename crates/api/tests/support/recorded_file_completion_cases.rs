@@ -369,25 +369,6 @@ async fn assert_pending_destination_remains_unreadable(fixture: &Fixture) -> Res
         before, after,
         "denied Pending body reads must not become acquired inputs"
     );
-    let bytes = b"original process output".to_vec();
-    assert_eq!(
-        raw(
-            fixture,
-            "PUT",
-            &path,
-            &fixture.token,
-            "text/plain",
-            bytes.clone()
-        )
-        .await?,
-        axum::http::StatusCode::CREATED
-    );
-    // Standard grants publication and scoped artifact reads, not decrypt. Do
-    // not widen the producer merely to force its own Ready-body GET to pass.
-    assert_eq!(
-        fixture.ctx.get(&path, Some(&fixture.token)).await?.status(),
-        StatusCode::FORBIDDEN
-    );
     use attune_common::repositories::identity::{
         CreateIdentityInput, CreatePermissionAssignmentInput, CreatePermissionSetInput,
         PermissionAssignmentRepository, PermissionSetRepository,
@@ -427,6 +408,37 @@ async fn assert_pending_destination_remains_unreadable(fixture: &Fixture) -> Res
         &reader.login,
         &fixture.ctx.state.jwt_config,
     )?;
+    // The retained origin pins the destination version. It cannot authorize a
+    // disclosure while the pinned version is still Pending.
+    for method in ["GET", "HEAD"] {
+        assert_eq!(
+            raw(fixture, method, &path, &reader_token, "text/plain", vec![]).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            raw(fixture, method, &path, &fixture.token, "text/plain", vec![]).await?,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let bytes = b"original process output".to_vec();
+    assert_eq!(
+        raw(
+            fixture,
+            "PUT",
+            &path,
+            &fixture.token,
+            "text/plain",
+            bytes.clone()
+        )
+        .await?,
+        axum::http::StatusCode::CREATED
+    );
+    // Standard grants publication and scoped artifact reads, not decrypt. Do
+    // not widen the producer merely to force its own Ready-body GET to pass.
+    assert_eq!(
+        fixture.ctx.get(&path, Some(&fixture.token)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
     let delivered = ready_file_response(
         fixture.ctx.get(&path, Some(&reader_token)).await?,
         "independent scoped Ready reader",

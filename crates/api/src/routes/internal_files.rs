@@ -460,7 +460,7 @@ pub(crate) async fn download_file(
             authorize_file_transfer(&state, &user, &file_path, FileOperation::Read)
                 .await
                 .map_err(mask_pending_denial)?;
-            let log = authorize_internal_log_read(&state, &user, &version).await?;
+            let guarded_artifact = authorize_internal_file_read(&state, &user, &version).await?;
             if matches!(
                 version.body_state,
                 Some(ArtifactBodyState::Deleting | ArtifactBodyState::CleanupClaimed)
@@ -521,8 +521,8 @@ pub(crate) async fn download_file(
                 stream_volume_download(&state.config.artifacts_dir, &file_path, &request_headers)
                     .await?
             };
-            match log {
-                Some(artifact) => crate::routes::artifacts::guard_selected_log_download(
+            match guarded_artifact {
+                Some(artifact) => crate::routes::artifacts::guard_selected_artifact_download(
                     &state, &user, &artifact, &version, response,
                 )
                 .await
@@ -556,7 +556,7 @@ pub(crate) async fn download_file(
     }
 }
 
-async fn authorize_internal_log_read(
+async fn authorize_internal_file_read(
     state: &Arc<AppState>,
     user: &AuthenticatedUser,
     version: &attune_common::models::ArtifactVersion,
@@ -567,17 +567,19 @@ async fn authorize_internal_log_read(
         .await
         .map_err(map_repository_error)?
         .ok_or_else(|| (StatusCode::FORBIDDEN, "Artifact unavailable".into()))?;
-    if artifact.classification != ArtifactClassification::RuntimeLog
-        && SensorSchemaRepository::find_log_generation(&state.db, version.id)
+    let runtime_log = artifact.classification == ArtifactClassification::RuntimeLog
+        || SensorSchemaRepository::find_log_generation(&state.db, version.id)
             .await
             .map_err(map_repository_error)?
-            .is_none()
-    {
+            .is_some();
+    if !runtime_log && user.claims.token_type != TokenType::Sensor {
         return Ok(None);
     }
-    if version.meta.as_ref().is_some_and(|meta| {
-        meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
-    }) {
+    if runtime_log
+        && version.meta.as_ref().is_some_and(|meta| {
+            meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
+        })
+    {
         return Err((
             StatusCode::FORBIDDEN,
             "Protected logs require a typed reader".into(),
@@ -4456,10 +4458,10 @@ pub(crate) async fn check_file(
     let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut selected_log = None;
+    let mut selected_file = None;
     let mut metadata = None;
     if let Some(version) = version {
-        let log = authorize_internal_log_read(&state, &user, &version)
+        let guarded_artifact = authorize_internal_file_read(&state, &user, &version)
             .await
             .map_err(|(status, _)| status)?;
         if matches!(
@@ -4471,7 +4473,7 @@ pub(crate) async fn check_file(
         let stream = LogStreamRepository::find_by_artifact_version(&state.db, version.id)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if let Some(artifact) = &log {
+        if let Some(artifact) = &guarded_artifact {
             // HEAD never polls a guarded response body.
             crate::routes::artifacts::authorize_selected_artifact_version(
                 &state, &user, artifact, &version,
@@ -4480,7 +4482,7 @@ pub(crate) async fn check_file(
             .map_err(|error| error.status_code())?;
         }
         if let Some(stream) = stream {
-            if log.is_some() && !stream.sealed {
+            if guarded_artifact.is_some() && !stream.sealed {
                 return Err(StatusCode::CONFLICT);
             }
             metadata = Some((stream.total_bytes, "text/plain"));
@@ -4494,7 +4496,7 @@ pub(crate) async fn check_file(
         }
         if metadata.is_none() {
             // The shared file still needs a stat below. Recheck after that I/O.
-            selected_log = log.map(|artifact| (artifact, version));
+            selected_file = guarded_artifact.map(|artifact| (artifact, version));
         }
     }
 
@@ -4509,7 +4511,7 @@ pub(crate) async fn check_file(
             (size.to_string(), mime_from_extension(&file_path))
         }
     };
-    if let Some((artifact, version)) = selected_log {
+    if let Some((artifact, version)) = selected_file {
         crate::routes::artifacts::authorize_selected_artifact_version(
             &state, &user, &artifact, &version,
         )
@@ -8695,7 +8697,7 @@ mod tests {
         }
 
         let unsatisfiable = || range_not_satisfiable(10, "Range starts after EOF");
-        let allowed = crate::routes::artifacts::guard_selected_log_download(
+        let allowed = crate::routes::artifacts::guard_selected_artifact_download(
             &state,
             &reader,
             &artifact,
@@ -8708,7 +8710,7 @@ mod tests {
         assert_eq!(allowed.headers()[header::CONTENT_RANGE], "bytes */10");
         let mut expired = reader.clone();
         expired.claims.exp = Utc::now().timestamp() - 1;
-        let denied = crate::routes::artifacts::guard_selected_log_download(
+        let denied = crate::routes::artifacts::guard_selected_artifact_download(
             &state,
             &expired,
             &artifact,

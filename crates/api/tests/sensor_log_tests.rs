@@ -818,13 +818,18 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         .await?
         .unwrap();
     assert_eq!(reused_artifact.retention_limit, published.retention_limit);
-    let response = app
-        .oneshot(
-            Request::get(format!("/api/v1/internal/files/{path}"))
-                .header("authorization", format!("Bearer {own_token}"))
-                .body(Body::empty())?,
-        )
-        .await?;
+    let internal_path = format!("/api/v1/internal/files/{path}");
+    let internal_read = |method: &str, range: Option<&str>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(&internal_path)
+            .header("authorization", format!("Bearer {own_token}"));
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        request.body(Body::empty())
+    };
+    let response = app.clone().oneshot(internal_read("GET", None)?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         axum::body::to_bytes(response.into_body(), 1024)
@@ -832,12 +837,36 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
             .as_ref(),
         bytes
     );
+    let head = app.clone().oneshot(internal_read("HEAD", None)?).await?;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-length"], bytes.len().to_string());
+    let unsatisfiable_range = format!("bytes={}-", bytes.len());
+    let range = app
+        .clone()
+        .oneshot(internal_read("GET", Some(unsatisfiable_range.as_str()))?)
+        .await?;
+    assert_eq!(range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        range.headers()["content-range"],
+        format!("bytes */{}", bytes.len())
+    );
+    let pending_download = app.clone().oneshot(internal_read("GET", None)?).await?;
+    assert_eq!(pending_download.status(), StatusCode::OK);
+    opened.push(pending_download.into_body());
     shared_log_stays_open_until_sealed(fixture, &own_token).await?;
     use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
     assert!(SensorWorkloadRepository::release(&ctx.pool, workload.fence()).await?);
     for body in opened {
         assert!(axum::body::to_bytes(body, 1024).await.is_err());
     }
+    let range = app
+        .clone()
+        .oneshot(internal_read("GET", Some(unsatisfiable_range.as_str()))?)
+        .await?;
+    assert_eq!(range.status(), StatusCode::UNAUTHORIZED);
+    assert!(!range.headers().contains_key("content-range"));
+    let head = app.oneshot(internal_read("HEAD", None)?).await?;
+    assert_eq!(head.status(), StatusCode::UNAUTHORIZED);
     Ok(())
 }
 

@@ -14,7 +14,9 @@ The sensor client connects directly to IPv4 or IPv6 loopback addresses for
 that hostname.
 
 The database-backed sensor service validates staged delivery at startup in both
-`api` and `volume` transport modes. For an explicit loopback HTTP endpoint, set
+`api` and `volume` transport modes. Before upgrading a manager that uses an
+approved remote HTTP origin, switch `ATTUNE_API_URL` to the HTTPS endpoint and
+install its issuing CA if needed. For an explicit loopback HTTP endpoint, set
 `sensor.insecure_artifact_http_origin`
 (`ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN`) to the exact origin, including
 its port. Both sensor log backends use the API to publish and seal immutable
@@ -134,12 +136,13 @@ of any forward proxy configured for HTTPS. Staged delivery requires HTTPS for
 every non-loopback API address, including explicitly approved plaintext origins.
 Direct HTTPS uploads to object storage honor the configured HTTP proxy
 independently of loopback API requests.
-Upgrade all API replicas before upgrading database-connected sensor managers for
-staged file delivery. For a rollback to an API version without staged delivery,
-roll back the managers before the API fleet and preserve their staging data
-until delivery succeeds. A dedicated JWT audience confines the new credential to
-supporting API endpoints. Older replicas reject it and leave staged files
-eligible for retry.
+Before upgrading a database-connected sensor manager, upgrade every API replica
+on its delivery route. During a mixed-fleet rollout, route upgraded managers
+only to replicas that support both staged upload acceptance and completion.
+Keep that route compatible until delivery drains. For a rollback to an API
+version without staged delivery, roll back the managers first and preserve
+unfinished staging for retry. A dedicated JWT audience confines the new
+credential to supporting API endpoints.
 Standalone Compose stores `/opt/attune/artifacts` in the sensor's private
 `sensor_standalone_staging` volume. Retain that volume during recreation and
 rollback. Before upgrading a container that still uses its writable layer for
