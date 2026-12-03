@@ -78,8 +78,9 @@ the same fence before a restart or when reconciling a sensor with no demand.
 Service shutdown keeps the worker registered during the drain and starts
 teardown of registered children even while an admission is still settling.
 Shutdown cancels blocked admission before it sends a commit. An in-flight
-commit keeps its exact fence through a bounded acknowledgement or release
-attempt. A confirmed stop can leave a stale process row or assignment if database
+commit keeps its exact fence through acknowledgement or a release attempt within
+the same shutdown deadline. The child drain cutoff reserves time for database
+cleanup. A confirmed stop can leave a stale process row or assignment if database
 cleanup reaches the shutdown deadline. Check the assignment lease to determine
 whether takeover is available. A stopped process row does not establish that
 the assignment was released.

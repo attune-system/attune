@@ -1,5 +1,5 @@
 use crate::service::SensorService;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use attune_common::agent_runtime_detection::DetectedRuntime;
 use attune_common::config::{Config, SensorConfig};
 use tokio_util::sync::CancellationToken;
@@ -81,19 +81,23 @@ pub async fn run_sensor_service(
     };
 
     let shutdown = CancellationToken::new();
-    let startup = service.start_with_shutdown(shutdown.clone());
-    tokio::pin!(startup, shutdown_signal);
+    let mut startup = Box::pin(service.start_with_shutdown(shutdown.clone()));
+    tokio::pin!(shutdown_signal);
     let started = tokio::select! {
         biased;
         _ = &mut shutdown_signal => {
+            let deadline = service.begin_drain();
             shutdown.cancel();
-            // The manager starts the child shutdown budget immediately.
-            // Shutdown cancels admission before COMMIT or lets startup
-            // finish its bounded acknowledgement and exact-fence handoff
-            // while the service keeps its connections open.
-            let (started, stopped) = tokio::join!(&mut startup, service.drain());
+            // A possibly committed admission retains its exact fence and
+            // uses this same budget while the service pool is still open.
+            let (started, stopped) = tokio::join!(
+                tokio::time::timeout_at(deadline, &mut startup),
+                service.drain_until(deadline),
+            );
+            drop(startup);
             service.finish_shutdown().await;
-            return started.and(stopped);
+            return started.context("Sensor startup did not finish before the shutdown deadline")?
+                .and(stopped);
         }
         result = &mut startup => {
             if result.is_ok() {

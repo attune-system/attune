@@ -913,6 +913,7 @@ struct SensorManagerInner {
     pending_restarts: Mutex<HashMap<Id, PendingSensorRestart>>,
     running: Arc<RwLock<bool>>,
     shutdown: Mutex<CancellationToken>,
+    shutdown_deadline: tokio::sync::watch::Sender<Option<SensorShutdownDeadline>>,
     shutdown_handoffs: Mutex<ShutdownHandoffs>,
     stopped_sensor_cleanup: StoppedSensorCleanup,
     unconfirmed_teardown: Mutex<HashMap<Id, PendingSensorTeardown>>,
@@ -977,6 +978,12 @@ struct ShutdownHandoffs {
     stopped: Vec<SensorInstance>,
     unstarted: Vec<(String, OwnedSensorWorkload)>,
     cleanup: Option<Arc<ShutdownDbBudget>>,
+}
+
+#[derive(Clone, Copy)]
+struct SensorShutdownDeadline {
+    drain: Instant,
+    end: Instant,
 }
 
 struct ShutdownDbBudget {
@@ -1050,6 +1057,7 @@ impl SensorManager {
                 pending_restarts: Mutex::new(HashMap::new()),
                 running: Arc::new(RwLock::new(false)),
                 shutdown: Mutex::new(CancellationToken::new()),
+                shutdown_deadline: tokio::sync::watch::Sender::new(None),
                 shutdown_handoffs: Mutex::new(ShutdownHandoffs::default()),
                 stopped_sensor_cleanup: StoppedSensorCleanup::default(),
                 unconfirmed_teardown: Mutex::new(HashMap::new()),
@@ -1115,6 +1123,9 @@ impl SensorManager {
             }
             // Quiesce prior producers before reusing the shared cleanup result.
             let _lifecycle = self.inner.lifecycle_gate.write().await;
+            if shutdown.is_cancelled() {
+                return Ok(());
+            }
             let cleanup = &self.inner.stopped_sensor_cleanup;
             if !cleanup.tasks.is_empty() {
                 return Err(anyhow!("Previous sensor manager cleanup is still running"));
@@ -1122,6 +1133,7 @@ impl SensorManager {
             cleanup.failed.store(false, Ordering::Release);
             cleanup.tasks.reopen();
             *self.inner.shutdown.lock().await = shutdown.clone();
+            self.inner.shutdown_deadline.send_replace(None);
             self.inner.shutdown_handoffs.lock().await.cleanup = None;
             *self.inner.running.write().await = true;
         }
@@ -1197,17 +1209,35 @@ impl SensorManager {
         Ok(())
     }
 
+    pub(crate) fn begin_shutdown(&self, end: Instant) {
+        let reserve =
+            (end.saturating_duration_since(Instant::now()) / 5).min(Duration::from_secs(5));
+        self.inner.shutdown_deadline.send_if_modified(|active| {
+            if active.is_some_and(|active| active.end <= end) {
+                return false;
+            }
+            *active = Some(SensorShutdownDeadline {
+                drain: end - reserve,
+                end,
+            });
+            true
+        });
+    }
+
     /// Stop the sensor manager
     pub async fn stop(&self, deadline: Instant) -> Result<()> {
         use futures::StreamExt;
 
+        self.begin_shutdown(deadline);
         let _manager = timeout_at(deadline, self.inner.manager_lifecycle.lock())
             .await
             .context("Sensor manager lifecycle transition timed out")?;
+        self.begin_shutdown(deadline);
+        let SensorShutdownDeadline {
+            drain: drain_deadline,
+            end: deadline,
+        } = (*self.inner.shutdown_deadline.borrow()).expect("shutdown deadline published");
         info!("Stopping sensor manager");
-        let release_reserve =
-            (deadline.saturating_duration_since(Instant::now()) / 5).min(Duration::from_secs(5));
-        let drain_deadline = deadline - release_reserve;
 
         *self.inner.running.write().await = false;
         // Cancel per-sensor drains that might be holding the lifecycle gate.
@@ -2687,6 +2717,31 @@ impl SensorManager {
         Ok(desired)
     }
 
+    async fn wait_for_admission<F: Future>(
+        &self,
+        budget: Duration,
+        shutdown_cutoff: impl FnOnce(SensorShutdownDeadline) -> Instant,
+        operation: F,
+    ) -> Option<F::Output> {
+        let mut shutdown = self.inner.shutdown_deadline.subscribe();
+        let deadline = Instant::now() + budget;
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            cutoff = async {
+                let current = shutdown.wait_for(Option::is_some).await.ok()?;
+                (*current).map(shutdown_cutoff)
+            } => {
+                let cutoff = deadline.min(cutoff?);
+                if Instant::now() >= cutoff {
+                    return None;
+                }
+                timeout_at(cutoff, operation).await.ok()
+            }
+            result = timeout_at(deadline, &mut operation) => result.ok(),
+        }
+    }
+
     async fn acquire_sensor_workload(
         &self,
         sensor_id: Id,
@@ -2730,39 +2785,55 @@ impl SensorManager {
         let workload = match prepared? {
             AcquireEligibleSensorWorkloadOutcome::Acquired(workload) => workload,
             _ => {
-                timeout(
+                self.wait_for_admission(
                     SENSOR_WORKLOAD_COMMIT_TIMEOUT,
+                    |shutdown| shutdown.end,
                     session.rollback_transaction(),
                 )
-                .await??;
+                .await
+                .context("Sensor admission rollback timed out")??;
                 session.release_clean();
                 return Ok(None);
             }
         };
 
-        // From this point shutdown must retain the exact possible generation
-        // until PostgreSQL acknowledges the commit or the bounded recovery ends.
-        let error =
-            match timeout(SENSOR_WORKLOAD_COMMIT_TIMEOUT, session.commit_transaction()).await {
-                Ok(Ok(())) => {
-                    session.release_clean();
-                    return Ok(Some(workload));
-                }
-                Ok(Err(error)) => error.into(),
-                Err(_) => anyhow!("Sensor admission commit timed out"),
-            };
+        if shutdown.is_cancelled() {
+            return Ok(None);
+        }
+        // Once COMMIT is sent, retain the exact possible generation until
+        // PostgreSQL acknowledges it or the bounded recovery ends.
+        let error = match self
+            .wait_for_admission(
+                SENSOR_WORKLOAD_COMMIT_TIMEOUT,
+                |shutdown| shutdown.drain,
+                session.commit_transaction(),
+            )
+            .await
+        {
+            Some(Ok(())) => {
+                session.release_clean();
+                return Ok(Some(workload));
+            }
+            Some(Err(error)) => error.into(),
+            None => anyhow!("Sensor admission commit timed out"),
+        };
         drop(session);
         if !matches!(
-            timeout(
+            self.wait_for_admission(
                 SENSOR_WORKLOAD_RELEASE_TIMEOUT,
+                |shutdown| shutdown.end,
                 SensorWorkloadAdmissionRepository::release_uncertain_admission(
                     &self.inner.db,
                     workload.fence(),
                 ),
             )
             .await,
-            Ok(Ok(()))
+            Some(Ok(()))
         ) {
+            self.inner
+                .stopped_sensor_cleanup
+                .failed
+                .store(true, Ordering::Release);
             warn!(
                 sensor_id,
                 workload = workload.workload_id,
@@ -3220,18 +3291,6 @@ impl SensorManager {
             };
             budget
         };
-        if Instant::now() >= budget.deadline {
-            // This admission completed after the registered children had
-            // already used their shutdown budget. Its exact fence still has
-            // an owner and can be released before closing the service pool.
-            self.release_sensor_workload_by(
-                &sensor_ref,
-                workload.fence(),
-                Instant::now() + SENSOR_WORKLOAD_RELEASE_TIMEOUT,
-            )
-            .await;
-            return;
-        }
         self.release_shutdown_workload(&sensor_ref, workload.fence(), &budget)
             .await;
     }
@@ -8159,6 +8218,94 @@ mod tests {
         assert!(cancelled.unwrap().unwrap().is_none());
         assert_eq!(assignment.unwrap().unwrap().generation, old.generation);
         stopped.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_deadline_bounds_a_blocked_admission_commit() {
+        let fixture = shutdown_fixture(4, 2).await;
+        let (running, running_fence) = fixture.assignments[0];
+        let (starting, starting_fence) = fixture.assignments[1];
+        let manager = &fixture.manager;
+        let pool = fixture.database.pool();
+        manager.stop_sensor(starting).await.unwrap();
+        enable_fixture_callback_demand(&fixture, starting).await;
+        // The deferred trigger runs at COMMIT, after preparation has
+        // returned the new fence. Its error ensures that this fixture's
+        // blocked transaction rolls back when the advisory lock is released.
+        sqlx::raw_sql(
+            "CREATE FUNCTION block_fixture_admission_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NEW.generation > OLD.generation THEN
+                     PERFORM pg_advisory_xact_lock(271839);
+                     RAISE EXCEPTION 'fixture admission commit rejected';
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE CONSTRAINT TRIGGER block_fixture_admission_commit
+                 AFTER UPDATE ON sensor_workload_assignment
+                 DEFERRABLE INITIALLY DEFERRED
+                 FOR EACH ROW EXECUTE FUNCTION block_fixture_admission_commit();",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(271839)")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+
+        let shutdown = manager.inner.shutdown.lock().await.clone();
+        let mut admission = Box::pin(async {
+            let _lifecycle = manager.inner.lifecycle_gate.read().await;
+            manager.acquire_sensor_workload(starting, &shutdown).await
+        });
+        let blocked = tokio::select! {
+            result = wait_for_blocked_shutdown_query(&mut blocker) => result,
+            _ = &mut admission => Err(anyhow!("Sensor admission finished before its blocked COMMIT")),
+        };
+        let stopped = if blocked.is_ok() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            manager.begin_shutdown(deadline);
+            shutdown.cancel();
+            Some(
+                timeout_at(deadline + Duration::from_millis(150), async {
+                    tokio::join!(manager.stop(deadline), &mut admission)
+                })
+                .await,
+            )
+        } else {
+            None
+        };
+        drop(admission);
+        blocker.rollback().await.unwrap();
+        let running_assignment =
+            SensorWorkloadRepository::find_assignment(pool, running_fence.workload_id).await;
+        let starting_assignment =
+            SensorWorkloadRepository::find_assignment(pool, starting_fence.workload_id).await;
+        let process =
+            SensorProcessRepository::find_by_sensor_and_worker(pool, running, fixture.worker_id)
+                .await;
+        fixture.database.cleanup().await.unwrap();
+
+        blocked.unwrap();
+        let (drain, admission) = stopped
+            .unwrap()
+            .expect("startup and drain exceeded the shared cutoff");
+        assert!(admission
+            .unwrap_err()
+            .to_string()
+            .contains("commit timed out"));
+        assert!(drain.is_err());
+        assert!(running_assignment.unwrap().unwrap().worker.is_none());
+        let starting_assignment = starting_assignment.unwrap().unwrap();
+        assert!(starting_assignment.worker.is_none());
+        assert_eq!(starting_assignment.generation, starting_fence.generation);
+        assert_eq!(
+            process.unwrap().unwrap().status,
+            SensorProcessStatus::Stopped
+        );
     }
 
     #[cfg(unix)]

@@ -453,13 +453,12 @@ impl SensorService {
     /// Keep the worker active through the bounded child and artifact drain,
     /// then withdraw it and close the service connections.
     pub async fn stop(&self) -> Result<()> {
-        let manager_result = self.drain().await;
+        let manager_result = self.drain_until(self.begin_drain()).await;
         self.finish_shutdown().await;
         manager_result
     }
 
-    pub(crate) async fn drain(&self) -> Result<()> {
-        info!("Stopping Sensor Service - initiating graceful shutdown");
+    pub(crate) fn begin_drain(&self) -> tokio::time::Instant {
         let shutdown_timeout = self
             .inner
             .config
@@ -467,15 +466,14 @@ impl SensorService {
             .as_ref()
             .map(|s| s.shutdown_timeout)
             .unwrap_or(30);
-
-        info!(
-            "Waiting up to {} seconds for sensor processes to stop",
-            shutdown_timeout
-        );
-
-        let sensor_manager = self.inner.sensor_manager.clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(shutdown_timeout);
-        let result = sensor_manager.stop(deadline).await;
+        self.inner.sensor_manager.begin_shutdown(deadline);
+        deadline
+    }
+
+    pub(crate) async fn drain_until(&self, deadline: tokio::time::Instant) -> Result<()> {
+        info!("Stopping Sensor Service - initiating graceful shutdown");
+        let result = self.inner.sensor_manager.stop(deadline).await;
         if let Err(error) = &result {
             error!(%error, "Sensor manager shutdown was incomplete");
         }
