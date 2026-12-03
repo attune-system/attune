@@ -17,7 +17,7 @@ use attune_common::artifact_transport::{
 use attune_common::auth::WorkerTokenProvider;
 use attune_common::models::{
     runtime::RuntimeExecutionConfig, Id, OwnedSensorWorkload, Sensor, SensorProcess,
-    SensorProcessStatus, Trigger,
+    SensorProcessStatus, SensorWorkloadFence, Trigger,
 };
 use attune_common::mq::{Connection, Publisher, PublisherConfig};
 use attune_common::pack_transport::PackFileTransport;
@@ -42,7 +42,7 @@ use attune_common::runtime_cache::{
     RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY,
 };
 use attune_common::runtime_detection::normalize_runtime_name;
-use attune_common::runtime_setup_process::{SetupProcessExit, SetupProcessTree};
+use attune_common::runtime_setup_process::{SetupExitObserver, SetupProcessExit, SetupProcessTree};
 use attune_common::sensor_file_delivery::SensorFileDelivery;
 use attune_common::system_alert::{emit_core_alert, SystemAlert};
 use attune_common::version_matching::select_best_version;
@@ -54,6 +54,7 @@ use std::future::Future;
 use std::io;
 #[cfg(test)]
 use std::io::SeekFrom;
+use std::path::PathBuf;
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
@@ -728,19 +729,27 @@ struct PendingSensorRuntimeCleanup {
 struct RuntimeCandidate {
     directory: Option<tempfile::TempDir>,
     runtime_root: std::path::PathBuf,
-    cleanup: Option<StoppedSensorCleanup>,
+    cleanup: StoppedSensorCleanup,
     setup_process: Option<RuntimeSetupProcess>,
 }
 
 struct RuntimeSetupProcess {
     cancellation: CancellationToken,
     completion: Option<JoinHandle<(io::Result<Output>, SetupProcessExit)>>,
+    observer: Option<SetupExitObserver>,
+}
+
+struct QuarantinedRuntimeSetup {
+    observer: Option<SetupExitObserver>,
+    runtime_root: PathBuf,
+    path: PathBuf,
 }
 
 impl RuntimeSetupProcess {
     async fn output(command: &mut Command, owner: &mut Option<Self>) -> Result<Output> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let tree = SetupProcessTree::spawn_streaming(command)?;
+        let observer = tree.exit_observer();
         let cancellation = CancellationToken::new();
         let completion = tokio::spawn({
             let cancellation = cancellation.clone();
@@ -751,6 +760,7 @@ impl RuntimeSetupProcess {
         let process = owner.insert(Self {
             cancellation,
             completion: Some(completion),
+            observer: Some(observer),
         });
         let output = process.wait_for_teardown().await?;
         owner.take();
@@ -787,39 +797,35 @@ impl RuntimeCandidate {
     fn cleanup(&mut self) -> Option<JoinHandle<()>> {
         self.directory.take().map(|directory| {
             let runtime_root = self.runtime_root.clone();
-            let failed = self.cleanup.as_ref().map(|cleanup| cleanup.failed.clone());
-            let setup_unconfirmed = self.cleanup.as_ref().map(|cleanup| cleanup.setup_unconfirmed.clone());
+            let cleanup = self.cleanup.clone();
             let setup_process = self.setup_process.take();
             let path = directory.keep();
-            let deletion = async move {
+            self.cleanup.tasks.spawn(async move {
                 if let Some(mut setup) = setup_process {
                     if let Err(error) = setup.stop().await {
-                        if let Some(unconfirmed) = setup_unconfirmed {
-                            unconfirmed.store(true, Ordering::Release);
-                        }
-                        if let Some(failed) = failed {
-                            failed.store(true, Ordering::Release);
-                        }
+                        *cleanup.quarantined_setup.lock().unwrap() = Some(QuarantinedRuntimeSetup {
+                            observer: setup.observer.take(),
+                            runtime_root,
+                            path,
+                        });
                         warn!(%error, "Retaining temporary sensor runtime because setup teardown is unconfirmed");
                         return;
                     }
                 }
-                let removed = tokio::task::spawn_blocking(move || {
-                    attune_common::runtime_paths::remove_environment_directory(&runtime_root, &path)
-                })
-                .await;
-                if !matches!(removed, Ok(Ok(()))) {
-                    if let Some(failed) = failed {
-                        failed.store(true, Ordering::Release);
-                    }
-                    warn!(result = ?removed, "Could not remove temporary sensor runtime directory");
-                }
-            };
-            match &self.cleanup {
-                Some(cleanup) => cleanup.tasks.spawn(deletion),
-                None => tokio::spawn(deletion),
-            }
+                remove_runtime_candidate(runtime_root, path, cleanup.failed).await;
+            })
         })
+    }
+}
+
+async fn remove_runtime_candidate(runtime_root: PathBuf, path: PathBuf, failed: Arc<AtomicBool>) {
+    let removed = tokio::task::spawn_blocking(move || {
+        attune_common::runtime_paths::remove_environment_directory(&runtime_root, &path)
+    })
+    .await;
+    if !matches!(removed, Ok(Ok(()))) {
+        failed.store(true, Ordering::Release);
+        warn!(result = ?removed, "Could not remove temporary sensor runtime directory");
     }
 }
 
@@ -1177,6 +1183,7 @@ struct SensorManagerInner {
     shutdown_deadline: tokio::sync::watch::Sender<Option<SensorShutdownDeadline>>,
     shutdown_handoffs: Mutex<ShutdownHandoffs>,
     stopped_sensor_cleanup: StoppedSensorCleanup,
+    pending_preparations: std::sync::Mutex<HashMap<Id, PendingSensorPreparation>>,
     stopping_sensors: std::sync::Mutex<HashSet<Id>>,
     unconfirmed_teardown: Mutex<HashMap<Id, PendingSensorTeardown>>,
     manager_lifecycle: Mutex<()>,
@@ -1234,7 +1241,22 @@ enum SensorExitDisposition {
 pub(crate) struct StoppedSensorCleanup {
     pub(crate) tasks: TaskTracker,
     pub(crate) failed: Arc<AtomicBool>,
-    pub(crate) setup_unconfirmed: Arc<AtomicBool>,
+    quarantined_setup: Arc<std::sync::Mutex<Option<QuarantinedRuntimeSetup>>>,
+}
+
+pub(crate) struct LegacyPreparation(pub(crate) StoppedSensorCleanup);
+
+impl Drop for LegacyPreparation {
+    fn drop(&mut self) {
+        self.0.tasks.close();
+    }
+}
+
+#[derive(Clone)]
+struct PendingSensorPreparation {
+    sensor_ref: String,
+    fence: SensorWorkloadFence,
+    cleanup: StoppedSensorCleanup,
 }
 
 #[derive(Default)]
@@ -1276,6 +1298,36 @@ impl ShutdownDbBudget {
 }
 
 impl StoppedSensorCleanup {
+    pub(crate) fn track_preparation(&self) -> LegacyPreparation {
+        LegacyPreparation(Self {
+            failed: self.failed.clone(),
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn confirm_preparation(&self, runtime_cleanup: &Self) -> bool {
+        if !self.tasks.is_closed() || !self.tasks.is_empty() {
+            return false;
+        }
+        let mut pending = self.quarantined_setup.lock().unwrap();
+        if let Some(candidate) = pending.as_ref() {
+            if !candidate
+                .observer
+                .as_ref()
+                .is_some_and(SetupExitObserver::is_stopped)
+            {
+                return false;
+            }
+            let candidate = pending.take().expect("stopped setup candidate");
+            runtime_cleanup.tasks.spawn(remove_runtime_candidate(
+                candidate.runtime_root,
+                candidate.path,
+                runtime_cleanup.failed.clone(),
+            ));
+        }
+        true
+    }
+
     fn clean_runtime(&self, pending: PendingSensorRuntimeCleanup) {
         let failed = self.failed.clone();
         self.tasks.spawn(async move {
@@ -1324,6 +1376,7 @@ impl SensorManager {
                 shutdown_deadline: tokio::sync::watch::Sender::new(None),
                 shutdown_handoffs: Mutex::new(ShutdownHandoffs::default()),
                 stopped_sensor_cleanup: StoppedSensorCleanup::default(),
+                pending_preparations: std::sync::Mutex::default(),
                 stopping_sensors: std::sync::Mutex::new(HashSet::new()),
                 unconfirmed_teardown: Mutex::new(HashMap::new()),
                 manager_lifecycle: Mutex::new(()),
@@ -1631,6 +1684,7 @@ impl SensorManager {
             cleanup.await
         };
         incomplete |= !finished;
+        drop(shutdown_guard);
 
         if let Some(mut task) = self.inner.reconciliation_task.lock().await.take() {
             match timeout_at(deadline, &mut task).await {
@@ -1648,6 +1702,22 @@ impl SensorManager {
             }
         }
 
+        let pending_setup: Vec<_> = self
+            .inner
+            .pending_preparations
+            .lock()
+            .unwrap()
+            .values()
+            .map(|pending| pending.cleanup.tasks.clone())
+            .collect();
+        let _ = timeout_at(
+            drain_deadline,
+            futures::future::join_all(pending_setup.iter().map(TaskTracker::wait)),
+        )
+        .await;
+        self.retry_pending_preparations(&CancellationToken::new(), Some(&budget))
+            .await;
+
         // Local task joins and directory removal run alongside drain and database
         // cleanup. A stalled join cannot keep a reaped child's workload assigned.
         self.inner.stopped_sensor_cleanup.tasks.close();
@@ -1660,7 +1730,8 @@ impl SensorManager {
         }
 
         incomplete |= budget.incomplete.load(Ordering::Acquire)
-            || !self.inner.unconfirmed_teardown.lock().await.is_empty();
+            || !self.inner.unconfirmed_teardown.lock().await.is_empty()
+            || !self.inner.pending_preparations.lock().unwrap().is_empty();
         incomplete |= self
             .inner
             .stopped_sensor_cleanup
@@ -1917,7 +1988,7 @@ impl SensorManager {
         runtime_root: &std::path::Path,
         cache_key: &RuntimeCacheKey,
         pack_ref: &str,
-        cleanup: Option<&StoppedSensorCleanup>,
+        cleanup: &StoppedSensorCleanup,
     ) -> Result<()> {
         if exec_config
             .environment
@@ -1948,7 +2019,7 @@ impl SensorManager {
         let mut temporary_owner = RuntimeCandidate {
             directory: Some(temporary_owner),
             runtime_root: runtime_root.to_path_buf(),
-            cleanup: cleanup.cloned(),
+            cleanup: cleanup.clone(),
             setup_process: None,
         };
         let result = async {
@@ -2187,6 +2258,15 @@ impl SensorManager {
         if self.sensor_instance_running(sensor.id).await {
             return Ok(());
         }
+        if self
+            .inner
+            .pending_preparations
+            .lock()
+            .unwrap()
+            .contains_key(&sensor.id)
+        {
+            return Ok(());
+        }
         self.confirm_pending_sensor_teardown(sensor.id).await?;
 
         // The monitor can reap a child while this start is checking its
@@ -2339,6 +2419,18 @@ impl SensorManager {
                             staged_recovery_stopped: None,
                             log_tasks_closed: None,
                         });
+                }
+                if self
+                    .inner
+                    .pending_preparations
+                    .lock()
+                    .unwrap()
+                    .contains_key(&sensor.id)
+                {
+                    // Cancellation may have dropped an installer future. Its
+                    // exact fence stays with the pending preparation.
+                    self.inner.reconciliation_notify.notify_one();
+                    return Err(error);
                 }
                 if startup
                     .shutdown
@@ -2648,17 +2740,36 @@ impl SensorManager {
             let runtime_root = std::path::Path::new(&self.inner.runtime_envs_dir);
             let env_dir = cache_key.path(runtime_root);
             attune_common::runtime_paths::validate_environment_path(runtime_root, &env_dir)?;
-            if let Err(e) = Self::ensure_runtime_environment(
+            let runtime_cleanup = &self.inner.stopped_sensor_cleanup;
+            let preparation = runtime_cleanup.track_preparation();
+            self.inner.pending_preparations.lock().unwrap().insert(
+                sensor.id,
+                PendingSensorPreparation {
+                    sensor_ref: sensor.r#ref.clone(),
+                    fence: workload.fence(),
+                    cleanup: preparation.0.clone(),
+                },
+            );
+            let prepared = Self::ensure_runtime_environment(
                 &self.inner.child_environment,
                 &exec_config,
                 &pack_dir,
                 runtime_root,
                 &cache_key,
                 pack_ref,
-                Some(&self.inner.stopped_sensor_cleanup),
+                &preparation.0,
             )
-            .await
+            .await;
             {
+                let mut pending = self.inner.pending_preparations.lock().unwrap();
+                let cleanup = preparation.0.clone();
+                drop(preparation);
+                if !cleanup.confirm_preparation(runtime_cleanup) {
+                    return Err(anyhow!("Sensor runtime setup teardown remains unconfirmed"));
+                }
+                pending.remove(&sensor.id);
+            }
+            if let Err(e) = prepared {
                 if self.inner.child_environment.uses_workload_sandbox() {
                     return Err(e.context("Failed to prepare sandboxed sensor environment"));
                 }
@@ -3782,6 +3893,55 @@ impl SensorManager {
             .await;
     }
 
+    async fn retry_pending_preparations(
+        &self,
+        shutdown: &CancellationToken,
+        budget: Option<&ShutdownDbBudget>,
+    ) {
+        use futures::StreamExt;
+
+        let confirmed: Vec<_> = self
+            .inner
+            .pending_preparations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, pending)| {
+                pending
+                    .cleanup
+                    .confirm_preparation(&self.inner.stopped_sensor_cleanup)
+            })
+            .map(|(sensor, pending)| (*sensor, pending.clone()))
+            .collect();
+        let deadline = Instant::now() + SENSOR_WORKLOAD_RELEASE_TIMEOUT;
+        let mut releases = Vec::with_capacity(confirmed.len());
+        for (sensor, pending) in confirmed {
+            releases.push(async move {
+                let fence = pending.fence;
+                let released = if let Some(budget) = budget {
+                    self.release_shutdown_workload(&pending.sensor_ref, fence, budget)
+                        .await
+                } else {
+                    self.release_sensor_workload_by(&pending.sensor_ref, fence, deadline)
+                        .await
+                };
+                if released {
+                    let mut preparations = self.inner.pending_preparations.lock().unwrap();
+                    if preparations
+                        .get(&sensor)
+                        .is_some_and(|pending| pending.fence == fence)
+                    {
+                        preparations.remove(&sensor);
+                    }
+                }
+            });
+        }
+        let settle = futures::stream::iter(releases)
+            .buffer_unordered(SENSOR_SHUTDOWN_DB_CONCURRENCY)
+            .for_each(|()| std::future::ready(()));
+        shutdown.run_until_cancelled(settle).await;
+    }
+
     async fn drain_shutdown_sensor_files(&self, instances: &[SensorInstance], deadline: Instant) {
         use futures::StreamExt;
 
@@ -4433,13 +4593,7 @@ impl SensorManager {
             rotation.lease_stop_requested.store(true, Ordering::Release);
             instance.cancel_token_rotation();
             if let Some(child) = instance.child_process.as_mut() {
-                #[cfg(unix)]
-                if let Some(pid) = child.id() {
-                    signal_process_group_or_process(pid, kill_signal());
-                }
-                if let Err(error) = child.start_kill() {
-                    warn!(sensor_id, %error, "Could not signal sensor after workload lease loss");
-                }
+                instance.process_group.force_stop(child);
             }
         }
         self.stop_current_sensor_rotation(sensor_id, rotation).await;
@@ -5669,6 +5823,7 @@ impl SensorManager {
         if shutdown.is_cancelled() {
             return Ok(());
         }
+        self.retry_pending_preparations(shutdown, None).await;
         let Some(sensors) = self.load_enabled_sensors(shutdown).await? else {
             return Ok(());
         };
@@ -8923,6 +9078,32 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shutdown_releases_lifecycle_gate_before_joining_reconciliation() {
+        let fixture = shutdown_fixture(2, 0).await;
+        let manager = &fixture.manager;
+        let gate = manager.inner.lifecycle_gate.read().await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stopping = manager.clone();
+        let stop = tokio::spawn(async move { stopping.stop(deadline).await });
+        let writer_queued = timeout_at(deadline, async {
+            while manager.inner.lifecycle_gate.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let reconciliation = manager.clone();
+        *manager.inner.reconciliation_task.lock().await = Some(tokio::spawn(async move {
+            let _gate = reconciliation.inner.lifecycle_gate.read().await;
+        }));
+        drop(gate);
+        let result = stop.await;
+        fixture.database.cleanup().await.unwrap();
+        writer_queued.expect("shutdown should queue behind the lifecycle reader");
+        result.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shutdown_joins_a_restart_with_blocked_sensor_lookup() {
         use sqlx::Connection;
 
@@ -9220,7 +9401,7 @@ mod tests {
                 } else {
                     fixture.path().join("unowned")
                 },
-                cleanup: Some(cleanup.clone()),
+                cleanup: cleanup.clone(),
                 setup_process,
             });
             cleanup.tasks.close();
@@ -9241,16 +9422,89 @@ mod tests {
         drop(RuntimeCandidate {
             directory: Some(directory),
             runtime_root: runtime_root.path().to_path_buf(),
-            cleanup: Some(cleanup.clone()),
+            cleanup: cleanup.clone(),
             setup_process: Some(RuntimeSetupProcess {
                 cancellation: CancellationToken::new(),
                 completion: None,
+                observer: None,
             }),
         });
         cleanup.tasks.close();
         cleanup.tasks.wait().await;
-        assert!(cleanup.failed.load(Ordering::Acquire));
+        assert!(!cleanup.confirm_preparation(&StoppedSensorCleanup::default()));
         assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deferred_legacy_setup_retains_the_lease_until_its_tree_exits() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        let pool = fixture.database.pool();
+        let (sensor_id, fence) = fixture.assignments[0];
+        let mut instance = manager
+            .inner
+            .sensors
+            .write()
+            .await
+            .remove(&sensor_id)
+            .unwrap();
+        manager
+            .stop_owned_sensor(&mut instance, None)
+            .await
+            .unwrap();
+        let runtime_cleanup = &manager.inner.stopped_sensor_cleanup;
+        let preparation = runtime_cleanup.track_preparation();
+        let cleanup = preparation.0.clone();
+        let root = tempfile::tempdir().unwrap();
+        let namespace = root.path().join("fixture");
+        tokio::fs::create_dir(&namespace).await.unwrap();
+        let directory = tempfile::tempdir_in(&namespace).unwrap();
+        let path = directory.path().to_owned();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60");
+        let tree = SetupProcessTree::spawn(command).unwrap();
+        let observer = tree.exit_observer();
+        drop(RuntimeCandidate {
+            directory: Some(directory),
+            runtime_root: root.path().to_owned(),
+            cleanup: cleanup.clone(),
+            setup_process: Some(RuntimeSetupProcess {
+                cancellation: CancellationToken::new(),
+                completion: None,
+                observer: Some(observer),
+            }),
+        });
+        drop(preparation);
+        manager.inner.pending_preparations.lock().unwrap().insert(
+            sensor_id,
+            PendingSensorPreparation {
+                sensor_ref: instance.sensor_ref.clone(),
+                fence,
+                cleanup: cleanup.clone(),
+            },
+        );
+        cleanup.tasks.wait().await;
+        let shutdown = CancellationToken::new();
+        manager.retry_pending_preparations(&shutdown, None).await;
+        let still_current = SensorWorkloadRepository::is_current_fence(pool, fence).await;
+        let quarantined = path.exists();
+
+        shutdown.cancel();
+        let (_, setup_exit) = tree.collect(&shutdown).await;
+        manager
+            .retry_pending_preparations(&CancellationToken::new(), None)
+            .await;
+        let released = SensorWorkloadRepository::is_current_fence(pool, fence).await;
+        let stopped = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        let removed = !path.exists();
+        fixture.database.cleanup().await.unwrap();
+        assert!(still_current.unwrap());
+        assert!(quarantined);
+        assert!(setup_exit.shutdown_confirmed());
+        assert!(!released.unwrap());
+        stopped.unwrap();
+        assert!(removed);
     }
 
     #[cfg(any(unix, windows))]

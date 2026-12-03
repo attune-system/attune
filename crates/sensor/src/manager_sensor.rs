@@ -43,8 +43,8 @@ use crate::sensor_manager::{
     apply_notifier_env, apply_runtime_env_vars, build_recipe_sensor_command, build_sensor_command,
     deliver_sensor_bootstrap, parse_sensor_token_expiry, resolve_sensor_script,
     sandbox_sensor_command, sensor_restart_backoff_delay, sensor_token_rotation_delay,
-    spawn_sensor_process, terminate_sensor_child_with_grace, SensorManager, SensorProcessGroup,
-    StoppedSensorCleanup,
+    spawn_sensor_process, terminate_sensor_child_with_grace, LegacyPreparation, SensorManager,
+    SensorProcessGroup, StoppedSensorCleanup,
 };
 
 type Session = watch::Receiver<Arc<ManagerSession>>;
@@ -121,18 +121,15 @@ impl PendingTeardowns {
     }
 
     fn track_legacy_preparation(&self, sensor: Id) -> LegacyPreparation {
-        let cleanup = StoppedSensorCleanup {
-            failed: self.runtime_cleanup.failed.clone(),
-            ..Default::default()
-        };
+        let preparation = self.runtime_cleanup.track_preparation();
         self.preparations.lock().unwrap().insert(
             sensor,
             PendingPreparation {
-                teardown: PreparationTeardown::Legacy(cleanup.clone()),
+                teardown: PreparationTeardown::Legacy(preparation.0.clone()),
                 settlement: None,
             },
         );
-        LegacyPreparation(cleanup)
+        preparation
     }
 
     fn defer_preparation_settlement(&self, sensor: Id, settlement: SensorSettlement) -> bool {
@@ -140,7 +137,7 @@ impl PendingTeardowns {
         let Some(preparation) = preparations.get_mut(&sensor) else {
             return false;
         };
-        if preparation.teardown.confirmed() {
+        if preparation.teardown.confirmed(&self.runtime_cleanup) {
             preparations.remove(&sensor);
             return false;
         }
@@ -181,23 +178,11 @@ enum PreparationTeardown {
 }
 
 impl PreparationTeardown {
-    fn confirmed(&self) -> bool {
+    fn confirmed(&self, runtime_cleanup: &StoppedSensorCleanup) -> bool {
         match self {
             Self::Recipe(group) => group.is_some_and(runtime_lifecycle::process_group_absent),
-            Self::Legacy(cleanup) => {
-                cleanup.tasks.is_closed()
-                    && cleanup.tasks.is_empty()
-                    && !cleanup.setup_unconfirmed.load(Ordering::Acquire)
-            }
+            Self::Legacy(cleanup) => cleanup.confirm_preparation(runtime_cleanup),
         }
-    }
-}
-
-struct LegacyPreparation(StoppedSensorCleanup);
-
-impl Drop for LegacyPreparation {
-    fn drop(&mut self) {
-        self.0.tasks.close();
     }
 }
 
@@ -317,7 +302,7 @@ async fn reconcile_retained_teardowns<F>(
             .lock()
             .unwrap()
             .retain(|sensor, preparation| {
-                if !preparation.teardown.confirmed() {
+                if !preparation.teardown.confirmed(&pending.runtime_cleanup) {
                     return true;
                 }
                 if let Some(settlement) = preparation.settlement.take() {
@@ -1187,7 +1172,7 @@ async fn launch_sensor(
                 let preparation = teardowns.track_legacy_preparation(sensor.id);
                 tokio::select! {
                     _ = stop.cancelled() => return Ok(()),
-                    result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &local.runtimes, &cache, pack_ref, Some(&preparation.0)) => result?,
+                    result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &local.runtimes, &cache, pack_ref, &preparation.0) => result?,
                 };
             }
             attune_common::runtime_paths::validate_environment_path(&local.runtimes, &dir)?;

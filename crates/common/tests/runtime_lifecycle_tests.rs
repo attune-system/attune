@@ -108,17 +108,23 @@ async fn inline_recipe_owns_an_empty_input_root_when_no_pack_exists() {
 
 #[tokio::test]
 async fn cancelled_invocation_preparation_reaps_the_build_process() {
-    check_cancelled_build_teardown(true).await;
+    check_build_failure_teardown(true, true).await;
 }
 
 // This fixture keeps a zombie addressable by its process group on Linux.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelled_invocation_reports_unconfirmed_build_teardown() {
-    check_cancelled_build_teardown(false).await;
+    check_build_failure_teardown(true, false).await;
 }
 
-async fn check_cancelled_build_teardown(reap_writer: bool) {
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn invocation_timeout_reports_unconfirmed_build_teardown_without_cancellation() {
+    check_build_failure_teardown(false, false).await;
+}
+
+async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
     use attune_common::runtime_lifecycle::Error;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
@@ -130,7 +136,7 @@ async fn check_cancelled_build_teardown(reap_writer: bool) {
         "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'Nova release=42.7\\n'; exit; fi\nprintf '%s\\n' \"$$\" > \"$4\"\nexec /bin/sleep 60\n",
     );
     recipe.prepare[0].command.push(marker.display().to_string());
-    recipe.prepare[0].timeout_seconds = 60;
+    recipe.prepare[0].timeout_seconds = if cancel { 60 } else { 2 };
     let cancellation = CancellationToken::new();
     let pack = root.path().join("pack");
     let generations = root.path().join("generations");
@@ -140,8 +146,10 @@ async fn check_cancelled_build_teardown(reap_writer: bool) {
         RuntimeSource::Inline("fixture"),
         &generations,
         &environment,
-        Some(&cancellation),
+        cancel.then_some(&cancellation),
     );
+    use futures::FutureExt;
+    let preparing = preparing.fuse();
     tokio::pin!(preparing);
     let started = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -165,19 +173,46 @@ async fn check_cancelled_build_teardown(reap_writer: bool) {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    cancellation.cancel();
-    let (result, writer_status) = tokio::time::timeout(Duration::from_secs(3), async {
+    if cancel {
+        cancellation.cancel();
+    }
+    let teardown = tokio::time::timeout(Duration::from_secs(5), async {
         if reap_writer {
-            tokio::join!(preparing, writer.wait())
+            tokio::join!(&mut preparing, writer.wait())
         } else {
             // Leave the group member unreaped until the preparation has
             // reported that it could not confirm the group is gone.
-            let result = preparing.await;
+            let result = (&mut preparing).await;
             (result, writer.wait().await)
         }
     })
-    .await
-    .expect("cancellation should precede the command timeout");
+    .await;
+    let (result, writer_status) = match teardown {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = writer.start_kill();
+            let writer_reaped = tokio::time::timeout(Duration::from_secs(2), writer.wait())
+                .await
+                .is_ok_and(|result| result.is_ok());
+            // Continue polling only group absence. Preparation may already
+            // have finished while this fixture was waiting for its writer.
+            let group_gone = tokio::time::timeout(Duration::from_secs(2), async {
+                while !attune_common::runtime_lifecycle::process_group_absent(pid as u32) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            tokio::pin!(group_gone);
+            let group_gone = tokio::select! {
+                result = &mut group_gone => result.is_ok(),
+                _ = &mut preparing => group_gone.await.is_ok(),
+            };
+            if !(writer_reaped && group_gone) {
+                let path = root.keep();
+                eprintln!("Retaining runtime fixture at {}", path.display());
+            }
+            panic!("failed preparation should return within its teardown budget");
+        }
+    };
     let error = result.err().expect("cancelled preparation should fail");
     if reap_writer {
         assert!(matches!(error, Error::PreparationCancelled));

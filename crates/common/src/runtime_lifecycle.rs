@@ -188,6 +188,8 @@ fn default_timeout() -> u64 {
     300
 }
 
+const COMMAND_TEARDOWN_BUDGET: Duration = Duration::from_secs(1);
+
 /// Stop a still-owned Unix process group and confirm that it has disappeared.
 /// Callers must retain ownership from spawn; an unknown leader is not proof of
 /// teardown. Failure leaves the generation quarantined, including zombie groups.
@@ -237,7 +239,7 @@ async fn wait_for_group_absence(group: Option<u32>) -> Result<()> {
     let group = group
         .filter(|group| *group > 1 && i32::try_from(*group).is_ok())
         .ok_or_else(|| invalid("Runtime process-group ownership is unconfirmed"))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let deadline = tokio::time::Instant::now() + COMMAND_TEARDOWN_BUDGET;
     loop {
         if process_group_absent(group) {
             return Ok(());
@@ -1151,15 +1153,17 @@ async fn collect(
     if result.is_err() {
         let teardown = async {
             group.kill()?;
-            let _ = child.kill().await;
+            let _ = child.start_kill();
             child.wait().await?;
             #[cfg(unix)]
-            if cancellation.is_some() {
-                wait_for_group_absence(owned_group).await?;
-            }
+            wait_for_group_absence(owned_group).await?;
             Ok::<_, Error>(())
         };
-        if let Err(error) = teardown.await {
+        let confirmed = tokio::time::timeout(COMMAND_TEARDOWN_BUDGET, teardown)
+            .await
+            .map_err(|_| invalid("Runtime command teardown timed out"))
+            .and_then(|result| result);
+        if let Err(error) = confirmed {
             return Err(Error::UnconfirmedTeardown {
                 source: Box::new(error),
                 group: owned_group,

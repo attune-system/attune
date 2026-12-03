@@ -307,9 +307,30 @@ async fn recorded_file_allocations_bind_worker_delivery_and_reject_impersonation
 #[tokio::test]
 async fn pending_destination_is_not_an_acquired_read_during_process_file_publication() -> Result<()>
 {
-    use attune_common::repositories::runtime_read::RuntimeReadRepository;
+    use futures::FutureExt;
+    use std::panic::{resume_unwind, AssertUnwindSafe};
     let fixture = fixture(true).await?;
-    delivery(&fixture).await?;
+    let outcome = AssertUnwindSafe(assert_pending_destination_remains_unreadable(&fixture))
+        .catch_unwind()
+        .await;
+    let cleanup = fixture.ctx.cleanup().await;
+    match outcome {
+        Ok(Ok(())) => cleanup,
+        outcome => {
+            if let Err(error) = cleanup {
+                eprintln!("Pending file fixture cleanup failed: {error}");
+            }
+            match outcome {
+                Ok(result) => result,
+                Err(panic) => resume_unwind(panic),
+            }
+        }
+    }
+}
+
+async fn assert_pending_destination_remains_unreadable(fixture: &Fixture) -> Result<()> {
+    use attune_common::repositories::runtime_read::RuntimeReadRepository;
+    delivery(fixture).await?;
     let response = fixture
         .ctx
         .post(
@@ -351,7 +372,7 @@ async fn pending_destination_is_not_an_acquired_read_during_process_file_publica
     let bytes = b"original process output".to_vec();
     assert_eq!(
         raw(
-            &fixture,
+            fixture,
             "PUT",
             &path,
             &fixture.token,
@@ -412,7 +433,6 @@ async fn pending_destination_is_not_an_acquired_read_during_process_file_publica
     )
     .await?;
     assert_eq!(delivered.bytes().await?.as_slice(), bytes.as_slice());
-    fixture.ctx.cleanup().await?;
     Ok(())
 }
 

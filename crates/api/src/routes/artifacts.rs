@@ -865,32 +865,33 @@ pub async fn append_progress(
     Path(id): Path<i64>,
     Json(request): Json<AppendProgressRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    let mut recorded_tx =
-        crate::recorded_consumers::artifact_mutation(&state.db, &user, id, Action::Update).await?;
-    let artifact = match recorded_tx.as_mut() {
-        Some(tx) => ArtifactRepository::find_by_id(&mut **tx, id).await?,
-        None => ArtifactRepository::find_by_id(&state.db, id).await?,
-    }
-    .ok_or_else(|| ApiError::NotFound(format!("Artifact with ID {} not found", id)))?;
+    let updated = if user.claims.token_type == TokenType::Sensor {
+        append_sensor_progress(&state, &user, id, &request.entry).await?
+    } else {
+        let mut recorded_tx =
+            crate::recorded_consumers::artifact_mutation(&state.db, &user, id, Action::Update)
+                .await?;
+        let artifact = match recorded_tx.as_mut() {
+            Some(tx) => ArtifactRepository::find_by_id(&mut **tx, id).await?,
+            None => ArtifactRepository::find_by_id(&state.db, id).await?,
+        }
+        .ok_or_else(|| ApiError::NotFound(format!("Artifact with ID {id} not found")))?;
 
-    if recorded_tx.is_none() {
-        authorize_artifact_action(&state, &user, Action::Update, &artifact).await?;
-    }
+        if recorded_tx.is_none() {
+            authorize_artifact_action(&state, &user, Action::Update, &artifact).await?;
+        }
+        require_progress_artifact(&artifact)?;
 
-    if artifact.r#type != ArtifactType::Progress {
-        return Err(ApiError::BadRequest(format!(
-            "Artifact '{}' is type {:?}, not progress. Use version endpoints for file artifacts.",
-            artifact.r#ref, artifact.r#type
-        )));
-    }
-
-    let updated = match recorded_tx.as_mut() {
-        Some(tx) => ArtifactRepository::append_progress(&mut **tx, id, &request.entry).await?,
-        None => ArtifactRepository::append_progress(&state.db, id, &request.entry).await?,
+        match recorded_tx {
+            Some(mut tx) => {
+                let updated =
+                    ArtifactRepository::append_progress(&mut *tx, id, &request.entry).await?;
+                tx.commit().await?;
+                updated
+            }
+            None => ArtifactRepository::append_progress(&state.db, id, &request.entry).await?,
+        }
     };
-    if let Some(tx) = recorded_tx {
-        tx.commit().await?;
-    }
 
     Ok((
         StatusCode::OK,
@@ -899,6 +900,49 @@ pub async fn append_progress(
             "Progress entry appended",
         )),
     ))
+}
+
+async fn append_sensor_progress(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    id: i64,
+    entry: &serde_json::Value,
+) -> ApiResult<attune_common::models::artifact::Artifact> {
+    use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
+
+    let mut tx = state.db.begin().await?;
+    let fence = retain_sensor_file_workload(&mut tx, user).await?;
+    let artifact = ArtifactRepository::find_by_id_for_update(&mut tx, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Artifact with ID {id} not found")))?;
+    authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner)?;
+    if artifact.classification != ArtifactClassification::General {
+        return Err(ApiError::Forbidden(
+            "Sensor progress updates require a general artifact".into(),
+        ));
+    }
+    require_progress_artifact(&artifact)?;
+    let updated = ArtifactRepository::append_progress(&mut *tx, id, entry).await?;
+    let deadline = SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?;
+    if deadline <= std::time::Instant::now() || user.claims.exp <= chrono::Utc::now().timestamp() {
+        return Err(ApiError::Forbidden(
+            "Sensor progress authority expired".into(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(updated)
+}
+
+fn require_progress_artifact(
+    artifact: &attune_common::models::artifact::Artifact,
+) -> ApiResult<()> {
+    if artifact.r#type != ArtifactType::Progress {
+        return Err(ApiError::BadRequest(format!(
+            "Artifact '{}' is type {:?}, not progress. Use version endpoints for file artifacts.",
+            artifact.r#ref, artifact.r#type
+        )));
+    }
+    Ok(())
 }
 
 /// Set the full data payload on an artifact (replaces existing data).

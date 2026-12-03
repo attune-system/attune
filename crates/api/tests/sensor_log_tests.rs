@@ -313,6 +313,51 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         .is_some());
     tx.commit().await?;
     let other_token = credential("other.sensor")?;
+    let input = CreateArtifactInput {
+        r#ref: format!("{}.progress", sensor.r#ref),
+        scope: OwnerType::Sensor,
+        owner: sensor.r#ref.clone(),
+        r#type: ArtifactType::Progress,
+        visibility: ArtifactVisibility::Private,
+        classification: ArtifactClassification::General,
+        retention_policy: RetentionPolicyType::Versions,
+        retention_limit: 10,
+        name: None,
+        description: None,
+        content_type: None,
+        data: None,
+    };
+    let progress = ArtifactRepository::create(&ctx.pool, input.clone()).await?;
+    let foreign = ArtifactRepository::create(
+        &ctx.pool,
+        CreateArtifactInput {
+            r#ref: format!("{}.foreign_progress", sensor.r#ref),
+            owner: "other.sensor".into(),
+            ..input
+        },
+    )
+    .await?;
+    let progress_url = format!("/api/v1/artifacts/{}/progress", progress.id);
+    let entry = json!({"count":1});
+    let denied = ctx
+        .post(
+            &format!("/api/v1/artifacts/{}/progress", foreign.id),
+            json!({"entry":entry}),
+            Some(&own_token),
+        )
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let appended = ctx
+        .post(&progress_url, json!({"entry":entry}), Some(&own_token))
+        .await?;
+    assert_eq!(appended.status(), StatusCode::OK);
+    let payload: Value = appended.json().await?;
+    assert_eq!(payload["data"]["id"], progress.id);
+    assert!(payload["data"].get("data").is_none_or(Value::is_null));
+    let updated = ArtifactRepository::find_by_id(&ctx.pool, progress.id)
+        .await?
+        .unwrap();
+    assert_eq!(updated.data, Some(json!([entry])));
     for (token, expected) in [
         (
             &own_token,
@@ -402,6 +447,25 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     let app = attune_api::server::Server::new(ctx.state.clone()).router();
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+    assert!(
+        LogStreamRepository::find_by_artifact_version(&ctx.pool, log.id)
+            .await?
+            .is_none()
+    );
+    let log_path = log.file_path.as_deref().unwrap();
+    let deleted = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/v1/internal/files/{log_path}"))
+                .header("authorization", format!("Bearer {}", ctx.token().unwrap()))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(deleted.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        axum::body::to_bytes(deleted.into_body(), 256).await?,
+        "Runtime logs require their dedicated delivery endpoints"
+    );
     let appended = app
         .clone()
         .oneshot(

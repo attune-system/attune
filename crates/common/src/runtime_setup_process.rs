@@ -42,8 +42,30 @@ pub struct SetupProcessTree {
     #[cfg(unix)]
     group: Option<libc::pid_t>,
     #[cfg(windows)]
-    job: crate::runtime_windows_process::WindowsProcessTree,
+    job: std::sync::Arc<crate::runtime_windows_process::WindowsProcessTree>,
     child: Child,
+}
+
+/// Retained observation of an owned setup tree after teardown has started.
+/// It cannot signal a process group or job.
+pub struct SetupExitObserver {
+    #[cfg(unix)]
+    group: Option<libc::pid_t>,
+    #[cfg(windows)]
+    job: std::sync::Arc<crate::runtime_windows_process::WindowsProcessTree>,
+}
+
+impl SetupExitObserver {
+    pub fn is_stopped(&self) -> bool {
+        #[cfg(unix)]
+        return self
+            .group
+            .is_some_and(|group| crate::runtime_lifecycle::process_group_absent(group as u32));
+        #[cfg(windows)]
+        return self.job.is_stopped().unwrap_or(false);
+        #[cfg(not(any(unix, windows)))]
+        false
+    }
 }
 
 impl SetupProcessTree {
@@ -77,9 +99,18 @@ impl SetupProcessTree {
                     .ok_or_else(|| io::Error::other("No setup process group"))?,
             ),
             #[cfg(windows)]
-            job,
+            job: std::sync::Arc::new(job),
             child,
         })
+    }
+
+    pub fn exit_observer(&self) -> SetupExitObserver {
+        SetupExitObserver {
+            #[cfg(unix)]
+            group: self.group,
+            #[cfg(windows)]
+            job: self.job.clone(),
+        }
     }
 
     #[cfg(unix)]
@@ -412,7 +443,12 @@ impl Drop for SetupProcessTree {
     fn drop(&mut self) {
         #[cfg(unix)]
         self.terminate_group();
-        // The Windows job closes on drop and terminates any remaining members.
+        // An exit observer may still hold the Windows job after this owner
+        // drops. Request termination even when that handle stays open.
+        #[cfg(windows)]
+        if !self.job.is_stopped().unwrap_or(false) {
+            self.job.terminate();
+        }
     }
 }
 
