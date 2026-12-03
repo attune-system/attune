@@ -43,6 +43,13 @@ pub struct OwnedCommitRelay {
     task: tokio::task::JoinHandle<io::Result<Report>>,
     release: tokio::sync::watch::Sender<bool>,
 }
+#[derive(Clone)]
+struct RelayTarget {
+    address: String,
+    selected_id: i64,
+    selection: Option<fn(&[u8]) -> bool>,
+}
+
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -50,7 +57,27 @@ fn invalid() -> io::Error {
     )
 }
 impl OwnedCommitRelay {
+    #[allow(
+        dead_code,
+        reason = "Some fixtures use an additional statement selector"
+    )]
     pub async fn start(target: String, stream: i64, plan: Vec<Class>) -> io::Result<Self> {
+        Self::start_with_selection(target, stream, plan, None).await
+    }
+
+    /// Match an additional prepared statement in this relay's dedicated fixture.
+    /// Its first parameter must bind the selected ID.
+    pub async fn start_with_selection(
+        address: String,
+        selected_id: i64,
+        plan: Vec<Class>,
+        selection: Option<fn(&[u8]) -> bool>,
+    ) -> io::Result<Self> {
+        let target = RelayTarget {
+            address,
+            selected_id,
+            selection,
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let (events_tx, events) = mpsc::channel(16);
@@ -67,7 +94,7 @@ impl OwnedCommitRelay {
                     _ = &mut stop_rx => break None,
                     accepted=listener.accept()=> { let (client,_)=match accepted {Ok(v)=>v,Err(e)=>break Some(e)}; id+=1;
                         let target=target.clone(); let events=events_tx.clone(); let plan=plan.clone(); let report=report.clone();
-                        let mut cancelled=cancel.subscribe(); let release=release_rx.clone(); tasks.spawn(async move { tokio::select! { result=connection(client,target,stream,id,events,plan,(report,release))=>result, _=cancelled.changed()=>Ok(()) } });
+                        let mut cancelled=cancel.subscribe(); let release=release_rx.clone(); tasks.spawn(async move { tokio::select! { result=connection(client,target,id,events,plan,(report,release))=>result, _=cancelled.changed()=>Ok(()) } });
                     }
                     result=tasks.join_next(), if !tasks.is_empty()=> { match result {Some(Ok(Ok(())))=>(),Some(Ok(Err(e)))=>break Some(e),Some(Err(e))=>break Some(io::Error::other(e)),None=>break Some(invalid())} }
                 }
@@ -154,6 +181,7 @@ struct Parser {
     publication_executions: usize,
     selected: bool,
     publication: bool,
+    selection: Option<fn(&[u8]) -> bool>,
 }
 fn string<'a>(b: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     let n = b.iter().position(|x| *x == 0).ok_or_else(invalid)?;
@@ -207,6 +235,14 @@ fn fingerprint(sql: &[u8]) -> u8 {
     }
 }
 impl Parser {
+    fn classify(&self, sql: &[u8]) -> u8 {
+        if self.selection.is_some_and(|select| select(sql)) {
+            1
+        } else {
+            fingerprint(sql)
+        }
+    }
+
     fn frontend(&mut self, k: u8, mut b: &[u8], stream: i64) -> io::Result<Option<Option<Class>>> {
         if self.statements.len() > 4096 || self.portals.len() > 4096 {
             return Err(invalid());
@@ -221,7 +257,7 @@ impl Parser {
                 {
                     return Err(invalid());
                 }
-                self.statements.insert(name, fingerprint(sql));
+                self.statements.insert(name, self.classify(sql));
             }
             b'B' => {
                 let portal = name(&mut b)?.to_vec();
@@ -312,7 +348,7 @@ impl Parser {
             }
             b'Q' => {
                 let sql = string(&mut b)?;
-                if fingerprint(sql) != 0 {
+                if self.classify(sql) != 0 {
                     return Err(invalid());
                 }
                 let sql = std::str::from_utf8(sql)
@@ -387,15 +423,14 @@ impl Parser {
 }
 async fn connection(
     client: TcpStream,
-    target: String,
-    stream: i64,
+    target: RelayTarget,
     id: u64,
     events: mpsc::Sender<CommitHeld>,
     plan: Arc<Mutex<std::collections::VecDeque<Class>>>,
     ownership: (Arc<Mutex<Report>>, tokio::sync::watch::Receiver<bool>),
 ) -> io::Result<()> {
     let (report, mut release) = ownership;
-    let server = TcpStream::connect(target).await?;
+    let server = TcpStream::connect(target.address).await?;
     client.set_nodelay(true)?;
     server.set_nodelay(true)?;
     let (mut cr, mut cw) = client.into_split();
@@ -413,11 +448,14 @@ async fn connection(
         }
         sw.write_u32(len).await?;
         sw.write_all(&startup).await?;
-        let mut parser = Parser::default();
+        let mut parser = Parser {
+            selection: target.selection,
+            ..Parser::default()
+        };
         loop {
             let (k, b) = frame(&mut cr).await?;
             let before = parser.publication_executions;
-            let event = parser.frontend(k, &b, stream)?;
+            let event = parser.frontend(k, &b, target.selected_id)?;
             report.lock().await.publications += parser.publication_executions - before;
             if let Some(class) = event {
                 tx.send(class).await.map_err(|_| invalid())?;
@@ -646,6 +684,23 @@ mod tests {
             p.frontend(b'Q', b"COMMIT\0", 42).unwrap(),
             Some(Some(Class::Publication))
         );
+    }
+
+    #[test]
+    fn fixture_selection_requires_the_expected_bound_id() {
+        let mut parser = Parser {
+            selection: Some(|sql| sql == b"SELECT fixture_selection($1)"),
+            ..Parser::default()
+        };
+        parse(&mut parser, b"s", b"SELECT fixture_selection($1)");
+        assert!(bind(&mut parser, 43).is_err());
+        bind(&mut parser, 42).unwrap();
+        parser.frontend(b'E', b"\0\0\0\0\0", 42).unwrap();
+        assert_eq!(
+            parser.frontend(b'Q', b"COMMIT\0", 42).unwrap(),
+            Some(Some(Class::SelectedOnly))
+        );
+        assert_eq!(parser.frontend(b'Q', b"COMMIT\0", 42).unwrap(), Some(None));
     }
 }
 

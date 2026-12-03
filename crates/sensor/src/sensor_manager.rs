@@ -5898,6 +5898,10 @@ pub struct SensorStatus {
     pub last_poll: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/sqlx-session/src/commit_relay.rs"]
+mod commit_relay;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8423,6 +8427,139 @@ mod tests {
             .is_err());
         expired.await;
         assert_eq!(Instant::now(), began + Duration::from_secs(25));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_releases_committed_admission_without_acknowledgement() {
+        use super::commit_relay::{Class, Decision, OwnedCommitRelay};
+        use anyhow::{bail, ensure};
+        use attune_common::models::{WorkerRole, WorkerType};
+        use attune_common::repositories::runtime::CreateWorkerInput;
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+
+        let fixture = shutdown_fixture(4, 2).await;
+        let (sensor, previous) = fixture.assignments[0];
+        let (_, unrelated) = fixture.assignments[1];
+        fixture.manager.stop_sensor(sensor).await.unwrap();
+        enable_fixture_callback_demand(&fixture, sensor).await;
+        let observer = fixture.database.pool();
+        let opts: PgConnectOptions = fixture.database.database_url().parse().unwrap();
+        let mut relay = OwnedCommitRelay::start_with_selection(
+            format!("{}:{}", opts.get_host(), opts.get_port()),
+            previous.workload_id,
+            vec![Class::SelectedOnly],
+            Some(|sql| {
+                sql.starts_with(
+                    b"UPDATE sensor_workload_assignment AS assignment SET generation = generation + 1, renewed_at = clock_timestamp()",
+                )
+            }),
+        )
+        .await
+        .unwrap();
+        let pool = PgPoolOptions::new().max_connections(2).connect_lazy_with(
+            opts.host("127.0.0.1")
+                .port(relay.port)
+                .ssl_mode(PgSslMode::Disable)
+                .options([("search_path", fixture.database.schema())]),
+        );
+        let manager = test_file_manager(
+            pool.clone(),
+            "http://127.0.0.1:1".into(),
+            fixture._directory.path().to_str().unwrap(),
+            None,
+        );
+        let case = async {
+            let worker = WorkerRepository::register_incarnation(
+                observer,
+                CreateWorkerInput {
+                    name: "shutdown-manager".into(),
+                    worker_type: WorkerType::Local,
+                    runtime: None,
+                    host: None,
+                    port: None,
+                    status: None,
+                    capabilities: Some(serde_json::json!({"runtimes": ["shutdown-fixture"]})),
+                    meta: None,
+                },
+                WorkerRole::Sensor,
+                manager.inner.worker_instance,
+            )
+            .await?;
+            manager.set_worker_id(worker.id);
+            let shutdown = manager.inner.shutdown.lock().await.clone();
+            let admission = async {
+                let _lifecycle = manager.inner.lifecycle_gate.read().await;
+                manager.acquire_sensor_workload(sensor, &shutdown).await
+            };
+            tokio::pin!(admission);
+            let held = tokio::select! {
+                event = timeout(Duration::from_secs(5), relay.next_event()) => event??,
+                _ = &mut admission => bail!("admission returned ahead of the acknowledgement gate"),
+            };
+            ensure!(
+                held.connection == 1 && held.status == b'I' && held.class == Class::SelectedOnly
+            );
+            let observer_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_one(observer)
+                .await?;
+            ensure!(
+                observer_pid != held.backend_pid,
+                "the commit witness needs an independent connection"
+            );
+            let committed =
+                SensorWorkloadRepository::find_assignment(observer, previous.workload_id)
+                    .await?
+                    .context("committed assignment was not visible")?;
+            ensure!(committed.generation == previous.generation + 1);
+            ensure!(committed.worker == Some(worker.id));
+            ensure!(committed.worker_instance == Some(manager.inner.worker_instance));
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let (stopped, admitted) = timeout_at(deadline + Duration::from_millis(150), async {
+                tokio::join!(manager.stop(deadline), &mut admission)
+            })
+            .await
+            .context("shutdown and recovery exceeded the shared cutoff")?;
+            ensure!(
+                stopped.is_err(),
+                "shutdown should report the interrupted lifecycle"
+            );
+            ensure!(admitted
+                .unwrap_err()
+                .to_string()
+                .contains("commit timed out"));
+            ensure!(
+                !manager
+                    .inner
+                    .stopped_sensor_cleanup
+                    .failed
+                    .load(Ordering::Acquire),
+                "the exact release was not acknowledged"
+            );
+            let released =
+                SensorWorkloadRepository::find_assignment(observer, previous.workload_id)
+                    .await?
+                    .context("released assignment was not visible")?;
+            ensure!(released.generation == committed.generation);
+            ensure!(released.worker.is_none() && released.worker_instance.is_none());
+            ensure!(SensorWorkloadRepository::is_current_fence(observer, unrelated).await?);
+            // The manager may already have disposed of the held connection.
+            let _ = held.decide(Decision::Disconnect);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        relay.release_holds();
+        let relay_result = relay.shutdown().await;
+        pool.close().await;
+        let stopped = fixture
+            .manager
+            .stop(Instant::now() + Duration::from_secs(5))
+            .await;
+        fixture.database.cleanup().await.unwrap();
+        case.unwrap();
+        stopped.unwrap();
+        assert_eq!(relay_result.unwrap().held, 1);
     }
 
     #[cfg(unix)]
