@@ -9,6 +9,9 @@ Install the proxy's issuing CA in the sensor image or operating-system trust
 store when using a private CA. The included single-host Compose sensors share
 the API's network namespace and deliver over its literal loopback address.
 Recreate the sensors alongside the API when replacing that container.
+An approved HTTP `localhost` endpoint also works for same-host staging.
+The sensor client connects directly to IPv4 or IPv6 loopback addresses for
+that hostname.
 
 Other sensor API operations support an explicit private HTTP origin through
 `sensor.insecure_artifact_http_origin`

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection, Row};
+use sqlx::{FromRow, PgConnection, PgPool, Row};
 
 use super::runtime_preparation::{
     can_consume, worker_matches_target, RuntimePreparationRepository,
@@ -57,6 +57,25 @@ pub struct SensorWorkerEligibility {
 }
 
 impl SensorAdmissionRepository {
+    pub async fn current_demand(pool: &PgPool, sensor_id: Id) -> Result<(i64, bool)> {
+        let current = sqlx::query_as::<_, (i64, Option<serde_json::Value>)>(
+            "SELECT (SELECT COUNT(*) FROM rule r JOIN trigger t ON r.trigger = t.id
+                     WHERE t.sensor = s.id AND r.effective_enabled AND t.effective_enabled
+                       AND r.retired_at IS NULL AND t.retired_at IS NULL),
+                    CASE WHEN s.effective_enabled THEN s.config END
+             FROM sensor s WHERE s.id = $1",
+        )
+        .bind(sensor_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(current.map_or((0, false), |(count, config)| {
+            (
+                count,
+                crate::inquiry_callback_adapter::sensor_has_callback_demand(config.as_ref()),
+            )
+        }))
+    }
+
     pub async fn lock_mutations(connection: &mut PgConnection) -> Result<()> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('sensor_rule_admission')::BIGINT)")
             .execute(connection)

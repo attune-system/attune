@@ -70,8 +70,22 @@ pub fn build_sensor_api_http_client(
 ) -> Result<reqwest::Client, reqwest::Error> {
     // Callers validate the exact plaintext origin before constructing a
     // sensor client. Keep its credentials off inherited forward proxies.
-    if reqwest::Url::parse(api_url).is_ok_and(|url| url.scheme() == "http") {
-        build_http_client(|| builder().no_proxy())
+    let url = reqwest::Url::parse(api_url).ok();
+    if url.as_ref().is_some_and(|url| url.scheme() == "http") {
+        build_http_client(|| {
+            let builder = builder().no_proxy();
+            if url.as_ref().and_then(reqwest::Url::host_str) == Some("localhost") {
+                builder.resolve_to_addrs(
+                    "localhost",
+                    &[
+                        (std::net::Ipv6Addr::LOCALHOST, 0).into(),
+                        (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                    ],
+                )
+            } else {
+                builder
+            }
+        })
     } else {
         build_api_http_client(api_url, builder)
     }

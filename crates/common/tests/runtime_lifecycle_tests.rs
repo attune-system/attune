@@ -106,6 +106,59 @@ async fn inline_recipe_owns_an_empty_input_root_when_no_pack_exists() {
     target.cleanup().await.unwrap();
 }
 
+#[tokio::test]
+async fn cancelled_invocation_preparation_reaps_the_build_process() {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let (root, mut recipe) = fixture();
+    let marker = root.path().join("build-pid");
+    executable(
+        &root.path().join("nova"),
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'Nova release=42.7\\n'; exit; fi\nprintf '%s\\n' \"$$\" > \"$4\"\nexec /bin/sleep 60\n",
+    );
+    recipe.prepare[0].command.push(marker.display().to_string());
+    recipe.prepare[0].timeout_seconds = 60;
+    let cancellation = CancellationToken::new();
+    let pack = root.path().join("pack");
+    let generations = root.path().join("generations");
+    let environment = environment(&recipe);
+    let preparing = recipe.prepare_with_cancellation(
+        &pack,
+        RuntimeSource::Inline("fixture"),
+        &generations,
+        &environment,
+        Some(&cancellation),
+    );
+    tokio::pin!(preparing);
+    let started = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(contents) = tokio::fs::read_to_string(&marker).await {
+                if let Ok(pid) = contents.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let pid = tokio::select! {
+        result = &mut preparing => panic!("fixture build ended early: {:?}", result.err()),
+        pid = started => pid.expect("fixture build should start"),
+    };
+    cancellation.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(3), preparing)
+        .await
+        .expect("cancellation should precede the command timeout")
+        .err()
+        .expect("cancelled preparation should fail");
+    assert!(error.to_string().contains("Runtime preparation cancelled"));
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires Linux Bubblewrap with unprivileged namespaces"]

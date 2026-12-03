@@ -512,9 +512,23 @@ impl RuntimeRecipe {
         generation_root: &Path,
         environment: &ChildProcessEnvironment,
     ) -> Result<PreparedTarget> {
+        self.prepare_with_cancellation(pack_dir, source, generation_root, environment, None)
+            .await
+    }
+
+    /// Cancel an invocation's preparation while retaining ownership of its commands.
+    pub async fn prepare_with_cancellation(
+        &self,
+        pack_dir: &Path,
+        source: RuntimeSource<'_>,
+        generation_root: &Path,
+        environment: &ChildProcessEnvironment,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<PreparedTarget> {
         let build = self
-            .prepare_build(pack_dir, source, generation_root, environment, None)
+            .prepare_build(pack_dir, source, generation_root, environment, cancellation)
             .await?;
+        check_preparation_cancelled(cancellation)?;
         if environment.uses_workload_sandbox() {
             return self.bind_private_invocation(&build, generation_root, environment);
         }

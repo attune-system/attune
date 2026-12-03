@@ -61,9 +61,10 @@ permitted metadata header is absent. Database/internal failures remain real
 request failures rather than successful empty results or masked disclosure denials.
 Stream frames and guarded download chunks retain live revocation/freshness checks.
 Ordinary artifact data/progress reads retain their existing protected semantics.
-Pending files cannot be downloaded, streamed, or inspected for file size until
-publication completes. Authorized live log streams support streaming before
-their versions are sealed.
+Pending ordinary files become available for downloads, streaming, and file size
+inspection once publication completes. Before sealing, authorized live sensor
+logs with an attached stream support streaming and exact-version or latest
+downloads, including byte ranges.
 Identity clients publish files through multipart
 `POST /api/v1/artifacts/{id}/versions/upload` or
 `POST /api/v1/artifacts/ref/{ref}/versions/upload`. The shared-file allocation

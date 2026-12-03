@@ -273,28 +273,53 @@ async fn run_with_database(
     let local = Arc::new(local);
     let (sessions, session) = watch::channel(Arc::new(session));
     let session_stop = CancellationToken::new();
-    let renewal = tokio::spawn(renew_session(
+    let mut background = JoinSet::new();
+    background.spawn(renew_session(
         api.clone(),
         sessions,
         session_stop.clone(),
         stop.clone(),
     ));
-    let database = database
-        .map(|database| tokio::spawn(database.run(api.clone(), session.clone(), stop.clone())));
+    if let Some(database) = database {
+        background.spawn(database.run(api.clone(), session.clone(), stop.clone()));
+    }
     let unconfirmed_teardown = Arc::new(PendingTeardowns::default());
-    let result = reconcile(&api, &session, local, &stop, &unconfirmed_teardown).await;
+    let (result, deadline) = reconcile_until_shutdown(
+        &stop,
+        reconcile(&api, &session, local, &stop, &unconfirmed_teardown),
+    )
+    .await;
     stop.cancel();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    settle_teardowns_before_shutdown(
-        &unconfirmed_teardown,
-        |fence, report| publish_process(&api, &session, fence, report),
+    let settled = tokio::time::timeout_at(
         deadline,
+        settle_teardowns_before_shutdown(
+            &unconfirmed_teardown,
+            |fence, report| publish_process(&api, &session, fence, report),
+            deadline,
+        ),
     )
     .await;
     session_stop.cancel();
-    renewal.await?;
-    if let Some(database) = database {
-        database.await?;
+    if settled.is_err() {
+        result?;
+        return Err(anyhow!(
+            "Sensor settlements exceeded the manager shutdown deadline"
+        ));
+    }
+    let joined = async {
+        while let Some(result) = background.join_next().await {
+            result?;
+        }
+        Ok::<_, tokio::task::JoinError>(())
+    };
+    match tokio::time::timeout_at(deadline, joined).await {
+        Ok(joined) => joined?,
+        Err(_) => {
+            result?;
+            return Err(anyhow!(
+                "Sensor manager background tasks exceeded the shutdown deadline"
+            ));
+        }
     }
     unconfirmed_teardown.runtime_cleanup.close();
     if tokio::time::timeout_at(deadline, unconfirmed_teardown.runtime_cleanup.wait())
@@ -322,8 +347,15 @@ async fn run_with_database(
         ));
     }
     let current = session.borrow().clone();
-    if let Err(error) = api.withdraw(&current).await {
-        warn!(%error, "Sensor manager withdrawal failed");
+    match tokio::time::timeout_at(deadline, api.withdraw(&current)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(%error, "Sensor manager withdrawal failed"),
+        Err(_) => {
+            result?;
+            return Err(anyhow!(
+                "Sensor manager withdrawal exceeded the shutdown deadline"
+            ));
+        }
     }
     if unconfirmed_teardown
         .settlement_failed
@@ -335,6 +367,26 @@ async fn run_with_database(
         ));
     }
     result
+}
+
+async fn reconcile_until_shutdown(
+    stop: &CancellationToken,
+    reconciliation: impl Future<Output = Result<()>>,
+) -> (Result<()>, Instant) {
+    let duration = Duration::from_secs(5);
+    tokio::pin!(reconciliation);
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => {
+            let deadline = Instant::now() + duration;
+            let result = tokio::time::timeout_at(deadline, reconciliation)
+                .await
+                .context("Sensor generations exceeded the manager shutdown deadline")
+                .and_then(|result| result);
+            (result, deadline)
+        }
+        result = &mut reconciliation => (result, Instant::now() + duration),
+    }
 }
 
 async fn renew_session(
@@ -717,14 +769,20 @@ async fn launch_sensor(
                     .await?
             }
             None => {
-                recipe
-                    .prepare(
+                match recipe
+                    .prepare_with_cancellation(
                         &pack,
                         RuntimeSource::File(&script),
                         &local.runtimes.join("lifecycle-generations"),
                         &environment,
+                        Some(stop),
                     )
-                    .await?
+                    .await
+                {
+                    Ok(target) => target,
+                    Err(_) if stop.is_cancelled() => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                }
             }
         })
     } else {
@@ -903,6 +961,17 @@ async fn forward_log(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn manager_shutdown_bounds_an_unresponsive_generation() {
+        let stop = CancellationToken::new();
+        let requested = Instant::now();
+        stop.cancel();
+        let (result, deadline) = reconcile_until_shutdown(&stop, std::future::pending()).await;
+        assert!(result.is_err());
+        assert_eq!(deadline, requested + Duration::from_secs(5));
+        assert_eq!(Instant::now(), deadline);
+    }
 
     #[tokio::test]
     async fn replacement_waits_for_the_previous_process_group() {

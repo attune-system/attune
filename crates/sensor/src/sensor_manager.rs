@@ -845,9 +845,44 @@ struct SensorTokenRotation {
 struct SensorStartup {
     shutdown: CancellationToken,
     spawned: AtomicBool,
+    lease_deadline: tokio::sync::watch::Sender<Instant>,
 }
 
 impl SensorStartup {
+    fn new(shutdown: CancellationToken, lease_deadline: Instant) -> Self {
+        Self {
+            shutdown,
+            spawned: AtomicBool::new(false),
+            lease_deadline: tokio::sync::watch::channel(lease_deadline).0,
+        }
+    }
+
+    fn extend_lease(&self, deadline: Instant) {
+        self.lease_deadline.send_if_modified(|current| {
+            if deadline <= *current {
+                return false;
+            }
+            *current = deadline;
+            true
+        });
+    }
+
+    async fn lease_expired(&self) {
+        let mut lease = self.lease_deadline.subscribe();
+        loop {
+            let deadline = *lease.borrow_and_update();
+            tokio::select! {
+                biased;
+                changed = lease.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => return,
+            }
+        }
+    }
+
     async fn run<T>(&self, startup: impl Future<Output = Result<T>>) -> Result<T> {
         tokio::pin!(startup);
         tokio::select! {
@@ -1238,8 +1273,6 @@ impl SensorManager {
 
     /// Stop the sensor manager
     pub async fn stop(&self, deadline: Instant) -> Result<()> {
-        use futures::StreamExt;
-
         self.begin_shutdown(deadline);
         let _manager = timeout_at(deadline, self.inner.manager_lifecycle.lock())
             .await
@@ -1264,49 +1297,58 @@ impl SensorManager {
         for instance in &instances {
             instance.cancel_token_rotation();
         }
-        let stop_children = futures::future::join_all(instances.iter_mut().map(|instance| async {
-            let error = match timeout_at(
-                drain_deadline,
-                instance.stop(&self.inner.stopped_sensor_cleanup, drain_deadline),
-            )
-            .await
-            {
-                Ok(Ok(())) => {
-                    self.clear_confirmed_teardown(instance.sensor.id, &instance.process_group)
-                        .await;
-                    return None;
-                }
-                Ok(Err(error)) => error,
-                Err(_) => {
-                    if let Some(child) = instance.child_process.as_mut() {
-                        #[cfg(unix)]
-                        if let Some(pid) = child.id() {
-                            signal_process_group_or_process(pid, kill_signal());
-                        }
-                        let _ = child.start_kill();
+        let reap_and_drain = async {
+            let stopped = futures::future::join_all(instances.iter_mut().map(|instance| async {
+                let error = match timeout_at(
+                    drain_deadline,
+                    instance.stop(&self.inner.stopped_sensor_cleanup, drain_deadline),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        self.clear_confirmed_teardown(instance.sensor.id, &instance.process_group)
+                            .await;
+                        return None;
                     }
-                    anyhow!("Sensor stop reached its shutdown cutoff")
+                    Ok(Err(error)) => error,
+                    Err(_) => {
+                        if let Some(child) = instance.child_process.as_mut() {
+                            #[cfg(unix)]
+                            if let Some(pid) = child.id() {
+                                signal_process_group_or_process(pid, kill_signal());
+                            }
+                            let _ = child.start_kill();
+                        }
+                        anyhow!("Sensor stop reached its shutdown cutoff")
+                    }
+                };
+                Some(error)
+            }))
+            .await;
+            let mut confirmed = Vec::with_capacity(instances.len());
+            for (instance, error) in instances.into_iter().zip(stopped) {
+                if let Some(error) = error {
+                    self.retain_failed_stop(instance, &error).await;
+                } else {
+                    confirmed.push(instance);
                 }
-            };
-            Some(error)
-        }));
-        let (shutdown_guard, stopped) = tokio::join!(
+            }
+
+            // The closed launch gate and the removed, confirmed instances
+            // give this batch exclusive ownership while lifecycle work exits.
+            self.drain_shutdown_sensor_files(&confirmed, drain_deadline)
+                .await;
+            confirmed
+        };
+        let (shutdown_guard, mut instances) = tokio::join!(
             timeout_at(drain_deadline, self.inner.lifecycle_gate.write()),
-            stop_children,
+            reap_and_drain,
         );
         let mut incomplete = shutdown_guard.is_err();
-        if shutdown_guard.is_err() {
+        if incomplete {
             warn!("Sensor lifecycle work reached its shutdown cutoff");
         }
-        let mut confirmed = Vec::with_capacity(instances.len());
-        for (instance, error) in instances.into_iter().zip(stopped) {
-            if let Some(error) = error {
-                self.retain_failed_stop(instance, &error).await;
-            } else {
-                confirmed.push(instance);
-            }
-        }
-        let mut instances = confirmed;
+        let already_drained = instances.len();
         if shutdown_guard.is_ok() {
             let pending: Vec<_> = self
                 .inner
@@ -1344,22 +1386,8 @@ impl SensorManager {
             std::mem::take(&mut handoffs.unstarted)
         };
 
-        if Instant::now() < drain_deadline {
-            let drain = futures::stream::iter(&instances).for_each_concurrent(
-                SENSOR_FILE_RECOVERY_CONCURRENCY,
-                |instance| {
-                    self.drain_sensor_files_once(
-                        &instance.sensor,
-                        &instance.workload,
-                        instance.staged_recovery_stopped.as_ref(),
-                        drain_deadline,
-                    )
-                },
-            );
-            if timeout_at(drain_deadline, drain).await.is_err() {
-                warn!("Shutdown staged file drain reached its deadline");
-            }
-        }
+        self.drain_shutdown_sensor_files(&instances[already_drained..], drain_deadline)
+            .await;
 
         let cleanup =
             self.finish_sensor_shutdown(&instances, &unstarted, &pending_restarts, &budget, true);
@@ -1928,14 +1956,13 @@ impl SensorManager {
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        let Some(workload) = self.acquire_sensor_workload(sensor.id, &shutdown).await? else {
+        let Some((workload, lease_deadline)) =
+            self.acquire_sensor_workload(sensor.id, &shutdown).await?
+        else {
             debug!(sensor_ref = %sensor.r#ref, "Sensor workload was not admitted");
             return Ok(());
         };
-        let startup = SensorStartup {
-            shutdown,
-            spawned: AtomicBool::new(false),
-        };
+        let startup = SensorStartup::new(shutdown, lease_deadline);
         let mut prepared_target = None;
         let mut spawned_instance = None;
         let startup_work = async {
@@ -2002,8 +2029,9 @@ impl SensorManager {
         };
         let started = tokio::select! {
             biased;
+            _ = startup.lease_expired() => Err(anyhow!("Sensor startup workload lease expired")),
             result = startup.run(startup_work) => result,
-            error = self.maintain_sensor_startup_lease(&workload) => Err(error),
+            error = self.maintain_sensor_startup_lease(&startup, &workload, &sensor.r#ref, pack_ref) => Err(error),
         };
         let recovery_cutoff = match started {
             Ok(cutoff) => cutoff,
@@ -2043,16 +2071,31 @@ impl SensorManager {
         };
 
         let mut instance = spawned_instance.expect("successful startup owns its spawned child");
-        let running = self.inner.running.read().await;
-        if !*running {
-            drop(running);
-            self.finish_spawned_startup(instance).await?;
-            debug!(
-                "Terminated sensor {} created concurrently with manager shutdown",
-                sensor.r#ref
-            );
-            return Ok(());
-        }
+        let lease_deadline = *startup.lease_deadline.borrow();
+        let registration = timeout_at(lease_deadline, async {
+            let running = self.inner.running.read().await;
+            let sensors = self.inner.sensors.write().await;
+            (running, sensors)
+        })
+        .await;
+        let (running, mut sensors) = match registration {
+            Ok((running, sensors))
+                if *running
+                    && !startup.shutdown.is_cancelled()
+                    && Instant::now() < lease_deadline =>
+            {
+                (running, sensors)
+            }
+            expired_or_stopping => {
+                drop(expired_or_stopping);
+                self.finish_spawned_startup(instance).await?;
+                debug!(
+                    "Terminated sensor {} because startup authority ended before registration",
+                    sensor.r#ref
+                );
+                return Ok(());
+            }
+        };
 
         // Store instance
         let token_expires_at = instance.token_expires_at;
@@ -2067,7 +2110,8 @@ impl SensorManager {
                 .recover_staged_sensor_files(&recovery_sensor, &recovery_workload, recovery_cutoff)
                 .await;
         }));
-        self.inner.sensors.write().await.insert(sensor.id, instance);
+        sensors.insert(sensor.id, instance);
+        drop(sensors);
         drop(running);
         self.schedule_sensor_token_rotation(
             sensor.id,
@@ -2535,6 +2579,7 @@ impl SensorManager {
                 sensor.r#ref
             ));
         };
+        startup.extend_lease(lease_cutoff.into());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2759,7 +2804,7 @@ impl SensorManager {
         &self,
         sensor_id: Id,
         shutdown: &CancellationToken,
-    ) -> Result<Option<OwnedSensorWorkload>> {
+    ) -> Result<Option<(OwnedSensorWorkload, Instant)>> {
         let worker_id = self.inner.worker_id.load(Ordering::SeqCst);
         if worker_id <= 0 {
             return Err(anyhow!(
@@ -2810,7 +2855,18 @@ impl SensorManager {
             }
         };
 
-        if shutdown.is_cancelled() {
+        let sampled_at = Instant::now();
+        let Some(remaining) = shutdown
+            .run_until_cancelled(SensorWorkloadRepository::remaining_lease_ms(
+                &mut session,
+                workload.lease_expires_at,
+            ))
+            .await
+        else {
+            return Ok(None);
+        };
+        let lease_deadline = sampled_at + Duration::from_millis(remaining?);
+        if shutdown.is_cancelled() || Instant::now() >= lease_deadline {
             return Ok(None);
         }
         // Once COMMIT is sent, retain the exact possible generation until
@@ -2825,7 +2881,7 @@ impl SensorManager {
         {
             Some(Ok(())) => {
                 session.release_clean();
-                return Ok(Some(workload));
+                return Ok(Some((workload, lease_deadline)));
             }
             Some(Err(error)) => error.into(),
             None => anyhow!("Sensor admission commit timed out"),
@@ -3245,7 +3301,13 @@ impl SensorManager {
             .await?
     }
 
-    async fn maintain_sensor_startup_lease(&self, workload: &OwnedSensorWorkload) -> anyhow::Error {
+    async fn maintain_sensor_startup_lease(
+        &self,
+        startup: &SensorStartup,
+        workload: &OwnedSensorWorkload,
+        sensor_ref: &str,
+        pack_ref: &str,
+    ) -> anyhow::Error {
         loop {
             tokio::time::sleep(SENSOR_STARTUP_RENEW_INTERVAL).await;
             match SensorWorkloadAdmissionRepository::renew(
@@ -3258,7 +3320,20 @@ impl SensorManager {
             )
             .await
             {
-                Ok(RenewEligibleSensorWorkloadOutcome::Renewed(_)) => {}
+                Ok(RenewEligibleSensorWorkloadOutcome::Renewed(_)) => {
+                    match SensorWorkloadRepository::current_fence_deadline_for_sensor_scope(
+                        &self.inner.db,
+                        workload.fence(),
+                        sensor_ref,
+                        pack_ref,
+                    )
+                    .await
+                    {
+                        Ok(Some(deadline)) => startup.extend_lease(deadline.into()),
+                        Ok(None) => return anyhow!("Sensor startup lost its workload lease"),
+                        Err(error) => return error.into(),
+                    }
+                }
                 Ok(_) => return anyhow!("Sensor startup lost its workload lease"),
                 Err(error) => return error.into(),
             }
@@ -3350,6 +3425,28 @@ impl SensorManager {
         };
         self.release_shutdown_workload(&sensor_ref, workload.fence(), &budget)
             .await;
+    }
+
+    async fn drain_shutdown_sensor_files(&self, instances: &[SensorInstance], deadline: Instant) {
+        use futures::StreamExt;
+
+        if instances.is_empty() || Instant::now() >= deadline {
+            return;
+        }
+        let drain = futures::stream::iter(instances).for_each_concurrent(
+            SENSOR_FILE_RECOVERY_CONCURRENCY,
+            |instance| {
+                self.drain_sensor_files_once(
+                    &instance.sensor,
+                    &instance.workload,
+                    instance.staged_recovery_stopped.as_ref(),
+                    deadline,
+                )
+            },
+        );
+        if timeout_at(deadline, drain).await.is_err() {
+            warn!("Shutdown staged file drain reached its deadline");
+        }
     }
 
     async fn drain_sensor_files_once(
@@ -4396,18 +4493,13 @@ impl SensorManager {
         let demand = shutdown
             .run_until_cancelled(tokio::time::timeout(
                 SENSOR_WORKLOAD_RELEASE_TIMEOUT,
-                async {
-                    let count = self.sensor_active_rule_count(exited.sensor.id).await?;
-                    let sensor =
-                        SensorRepository::find_by_id(&self.inner.db, exited.sensor.id).await?;
-                    let current_transport_demand = sensor
-                        .is_some_and(|sensor| sensor.enabled && sensor.has_transport_demand());
-                    Ok::<_, anyhow::Error>((active_rule_count_i32(count), current_transport_demand))
-                },
+                SensorAdmissionRepository::current_demand(&self.inner.db, exited.sensor.id),
             ))
             .await;
         let (active_rule_count, transport_demand) = match demand {
-            Some(Ok(Ok(demand))) => demand,
+            Some(Ok(Ok((count, transport_demand)))) => {
+                (active_rule_count_i32(count), transport_demand)
+            }
             Some(Ok(Err(error))) => {
                 warn!(sensor_ref = %exited.sensor.r#ref, %error, "Will retry sensor exit demand lookup");
                 return;
@@ -4542,8 +4634,14 @@ impl SensorManager {
         };
         self.schedule_sensor_restart(exited.sensor.id, exited.instance_identity, backoff_delay);
         if let Some(process) = process {
-            self.queue_sensor_failure_alert(exited.sensor, *process, backoff_delay, stderr_excerpt)
-                .await;
+            self.queue_sensor_failure_alert(
+                exited.sensor,
+                *process,
+                transport_demand,
+                backoff_delay,
+                stderr_excerpt,
+            )
+            .await;
         }
     }
 
@@ -4715,19 +4813,24 @@ impl SensorManager {
             return;
         }
 
-        let active_rule_count = match self.sensor_active_rule_count(sensor.id).await {
-            Ok(count) => active_rule_count_i32(count),
-            Err(e) => {
-                warn!(
-                    "Failed to count active rules after restart failure for sensor {}: {}",
-                    sensor.r#ref, e
-                );
-                self.schedule_sensor_restart(sensor.id, identity, sensor_restart_backoff_delay(1));
-                return;
-            }
-        };
+        let (active_rule_count, transport_demand) =
+            match SensorAdmissionRepository::current_demand(&self.inner.db, sensor.id).await {
+                Ok((count, transport_demand)) => (active_rule_count_i32(count), transport_demand),
+                Err(e) => {
+                    warn!(
+                        "Failed to count active rules after restart failure for sensor {}: {}",
+                        sensor.r#ref, e
+                    );
+                    self.schedule_sensor_restart(
+                        sensor.id,
+                        identity,
+                        sensor_restart_backoff_delay(1),
+                    );
+                    return;
+                }
+            };
 
-        if active_rule_count <= 0 && !sensor.has_transport_demand() {
+        if active_rule_count <= 0 && !transport_demand {
             let _ = self.cancel_pending_sensor_restart(sensor.id).await;
             return;
         }
@@ -4774,8 +4877,14 @@ impl SensorManager {
 
         self.schedule_sensor_restart(sensor.id, identity, backoff_delay);
         if let Some(process) = process {
-            self.queue_sensor_failure_alert(sensor, process, backoff_delay, stderr_excerpt)
-                .await;
+            self.queue_sensor_failure_alert(
+                sensor,
+                process,
+                transport_demand,
+                backoff_delay,
+                stderr_excerpt,
+            )
+            .await;
         }
     }
 
@@ -4783,9 +4892,13 @@ impl SensorManager {
         &self,
         sensor: Sensor,
         process: SensorProcess,
+        transport_demand: bool,
         backoff_delay: Duration,
         stderr_excerpt: Option<String>,
     ) {
+        if process.active_rule_count <= 0 && !transport_demand {
+            return;
+        }
         let shutdown = self.inner.shutdown.lock().await.clone();
         let manager = self.clone();
         self.inner.stopped_sensor_cleanup.tasks.spawn(async move {
@@ -4813,8 +4926,7 @@ impl SensorManager {
         backoff_delay: Duration,
         stderr_excerpt: Option<&str>,
     ) {
-        if (process.active_rule_count <= 0 && !sensor.has_transport_demand())
-            || process.consecutive_failures < SENSOR_ALERT_FAILURE_THRESHOLD
+        if process.consecutive_failures < SENSOR_ALERT_FAILURE_THRESHOLD
             || process.last_alerted_failure_count >= process.consecutive_failures
         {
             return;
@@ -6494,10 +6606,10 @@ mod tests {
             let manager = manager.clone();
             tokio::spawn(async move {
                 let _gate = manager.inner.lifecycle_gate.read().await;
-                let startup = SensorStartup {
-                    shutdown: manager.inner.shutdown.lock().await.clone(),
-                    spawned: AtomicBool::new(false),
-                };
+                let startup = SensorStartup::new(
+                    manager.inner.shutdown.lock().await.clone(),
+                    Instant::now() + SENSOR_STARTUP_TIMEOUT,
+                );
                 let error = startup
                     .run(async move {
                         preparing.send(()).unwrap();
@@ -6516,10 +6628,10 @@ mod tests {
 
         // Check the final spawn gate on its own, including the interval after
         // the manager stops accepting launches and before it signals cancellation.
-        let uncancelled = SensorStartup {
-            shutdown: CancellationToken::new(),
-            spawned: AtomicBool::new(false),
-        };
+        let uncancelled = SensorStartup::new(
+            CancellationToken::new(),
+            Instant::now() + SENSOR_STARTUP_TIMEOUT,
+        );
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.arg("--list").kill_on_drop(true);
         let rejected = uncancelled
@@ -7075,7 +7187,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn volume_sensor_drain_publishes_a_pending_version() {
+    async fn shutdown_drains_staged_files_while_lifecycle_work_is_pending() {
         use attune_common::auth::{crypto_provider, JwtConfig};
         use attune_common::models::{
             ArtifactClassification, ArtifactType, ArtifactVisibility, OwnerType,
@@ -7100,13 +7212,9 @@ mod tests {
         })
         .await;
         let (id, fence) = fixture.assignments[0];
-        let (sensor, workload) = {
-            let instances = fixture.manager.inner.sensors.read().await;
-            (
-                instances[&id].sensor.clone(),
-                instances[&id].workload.clone(),
-            )
-        };
+        let sensor = fixture.manager.inner.sensors.read().await[&id]
+            .sensor
+            .clone();
         let pool = fixture.database.pool();
         let artifact = ArtifactRepository::create(
             pool,
@@ -7186,21 +7294,18 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        fixture
-            .manager
-            .drain_sensor_files_once(&sensor, &workload, None, deadline)
-            .await;
-        let served = timeout_at(deadline, &mut server).await;
+        let lifecycle = fixture.manager.inner.lifecycle_gate.read().await;
+        let manager = fixture.manager.clone();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let shutdown = tokio::spawn(async move { manager.stop(deadline).await });
+        let served = timeout(Duration::from_secs(4), &mut server).await;
+        drop(lifecycle);
         if served.is_err() {
             server.abort();
             let _ = server.await;
         }
+        let shutdown = shutdown.await.unwrap();
         let removed = !source.exists();
-        let shutdown = fixture
-            .manager
-            .stop(Instant::now() + Duration::from_secs(5))
-            .await;
         fixture.database.cleanup().await.unwrap();
         served.unwrap().unwrap();
         assert!(removed);
@@ -7820,12 +7925,13 @@ mod tests {
         let fixture = shutdown_fixture(2, 1).await;
         let manager = &fixture.manager;
         let (id, fence) = fixture.assignments[0];
-        enable_fixture_callback_demand(&fixture, id).await;
         let pool = fixture.database.pool();
         let sensor = SensorRepository::find_by_id(pool, id)
             .await
             .unwrap()
             .unwrap();
+        assert!(!sensor.has_transport_demand());
+        enable_fixture_callback_demand(&fixture, id).await;
         let mut member = Command::new("sleep")
             .arg("60")
             .process_group(fixture.child_pids[0])
@@ -7871,6 +7977,7 @@ mod tests {
         assert_eq!(row.status, SensorProcessStatus::Backoff);
         assert_eq!(row.last_exit_code, Some(7));
         assert_eq!(row.consecutive_failures, 1);
+        assert_eq!(row.active_rule_count, 0);
         shutdown.unwrap();
     }
 
@@ -8289,10 +8396,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_rejects_a_lease_that_expired_before_spawn() {
-        let startup = SensorStartup {
-            shutdown: CancellationToken::new(),
-            spawned: AtomicBool::new(false),
-        };
+        let startup = SensorStartup::new(CancellationToken::new(), Instant::now());
         let running = RwLock::new(true);
         let mut command = Command::new("attune-unused-expired-startup-fixture");
         let error = startup
@@ -8301,6 +8405,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(!startup.spawned.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_watchdog_uses_the_latest_confirmed_lease() {
+        let began = Instant::now();
+        let startup = SensorStartup::new(CancellationToken::new(), began + Duration::from_secs(15));
+        let expired = startup.lease_expired();
+        tokio::pin!(expired);
+        assert!(timeout(Duration::from_secs(10), &mut expired)
+            .await
+            .is_err());
+        startup.extend_lease(began + Duration::from_secs(25));
+        startup.extend_lease(began + Duration::from_secs(19));
+        assert!(timeout(Duration::from_secs(14), &mut expired)
+            .await
+            .is_err());
+        expired.await;
+        assert_eq!(Instant::now(), began + Duration::from_secs(25));
     }
 
     #[cfg(unix)]

@@ -30,8 +30,9 @@ use crate::sensor_file_delivery::{
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const STAGED_UPLOAD_RENEW_RETRY: Duration = Duration::from_secs(5);
 
-fn proxy_settlement_expired(status: reqwest::StatusCode, body: &str) -> bool {
-    status == reqwest::StatusCode::CONFLICT && body == PROXY_UPLOAD_SETTLEMENT_EXPIRED
+fn retry_proxy_settlement(status: reqwest::StatusCode, body: Option<&str>) -> bool {
+    status == reqwest::StatusCode::CONFLICT
+        && body.is_none_or(|body| body == PROXY_UPLOAD_SETTLEMENT_EXPIRED)
 }
 
 #[derive(Debug, Clone)]
@@ -155,14 +156,9 @@ impl ApiTransport {
         crate::http_client::validate_sensor_api_url(api_url, insecure_http_origin)?;
         let url = reqwest::Url::parse(api_url)
             .map_err(|_| Error::configuration("Invalid staged sensor API URL"))?;
-        let local = match url.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => false,
-        };
-        if url.scheme() != "https" && !local {
+        if url.scheme() != "https" && !crate::http_client::api_url_is_loopback(&url) {
             return Err(Error::configuration(
-                "Staged sensor delivery requires HTTPS or a literal loopback API address",
+                "Staged sensor delivery requires HTTPS or a loopback API address",
             ));
         }
         let mut transport = Self::new_static(
@@ -473,12 +469,12 @@ impl ApiTransport {
             let body = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, response.text())
                 .await
                 .ok()
-                .and_then(std::result::Result::ok)
-                .unwrap_or_default();
-            if retry_settlement && proxy_settlement_expired(status, &body) {
+                .and_then(std::result::Result::ok);
+            if retry_settlement && retry_proxy_settlement(status, body.as_deref()) {
                 retry_settlement = false;
                 continue;
             }
+            let body = body.unwrap_or_default();
             return Err(Error::Io(format!(
                 "API streamed upload failed for {file_path}: HTTP {status} - {body}"
             )));
@@ -537,10 +533,7 @@ impl ApiTransport {
                         let body = tokio::time::timeout_at(deadline, response.text())
                             .await
                             .map_err(|_| Error::Io("Staged upload reservation expired".into()))?;
-                        if body
-                            .as_ref()
-                            .map_or(true, |body| proxy_settlement_expired(status, body))
-                        {
+                        if retry_proxy_settlement(status, body.as_deref().ok()) {
                             delay = STAGED_UPLOAD_RENEW_RETRY;
                             continue;
                         }
@@ -694,11 +687,15 @@ impl ArtifactFileTransport for ApiTransport {
             {
                 return Ok(());
             }
-            let body = response.text().await.unwrap_or_default();
-            if retry_settlement && proxy_settlement_expired(status, &body) {
+            let body = response.text().await.ok();
+            if retry_settlement
+                && (!staged || body.is_some())
+                && retry_proxy_settlement(status, body.as_deref())
+            {
                 retry_settlement = false;
                 continue;
             }
+            let body = body.unwrap_or_default();
             return Err(Error::Io(format!(
                 "API write_file failed for {file_path}: HTTP {status} - {body}"
             )));
@@ -1213,32 +1210,56 @@ mod tests {
         let digest = crate::runtime_cache::sha256_bytes(bytes);
         tokio::fs::write(&source, bytes).await.unwrap();
         for streamed in [false, true] {
-            let (base, requests, server) = spawn_mock_server(vec![
-                MockResponse::new(409, PROXY_UPLOAD_SETTLEMENT_EXPIRED),
-                MockResponse::new(201, ""),
-            ])
-            .await;
-            let transport =
-                ApiTransport::new(&base, "fixture", directory.path().to_str().unwrap()).unwrap();
-            if streamed {
-                transport
-                    .send_file_through_api(
-                        "file.txt",
-                        &source,
-                        bytes.len() as u64,
-                        &digest,
-                        "text/plain",
-                    )
-                    .await
-                    .unwrap();
-            } else {
-                transport
-                    .write_file("file.txt", bytes, Some("text/plain"))
-                    .await
-                    .unwrap();
+            for (responses, expected_ok, attempts) in [
+                (
+                    vec![
+                        MockResponse::new(409, PROXY_UPLOAD_SETTLEMENT_EXPIRED),
+                        MockResponse::new(201, ""),
+                    ],
+                    true,
+                    2,
+                ),
+                (
+                    vec![
+                        MockResponse::new(409, "").truncated(),
+                        MockResponse::new(201, ""),
+                    ],
+                    true,
+                    2,
+                ),
+                (vec![MockResponse::new(409, "")], false, 1),
+                (
+                    vec![
+                        MockResponse::new(409, "").truncated(),
+                        MockResponse::new(409, "").truncated(),
+                    ],
+                    false,
+                    2,
+                ),
+            ] {
+                let (base, requests, server) = spawn_mock_server(responses).await;
+                let transport =
+                    ApiTransport::new(&base, "fixture", directory.path().to_str().unwrap())
+                        .unwrap();
+                let result = if streamed {
+                    transport
+                        .send_file_through_api(
+                            "file.txt",
+                            &source,
+                            bytes.len() as u64,
+                            &digest,
+                            "text/plain",
+                        )
+                        .await
+                } else {
+                    transport
+                        .write_file("file.txt", bytes, Some("text/plain"))
+                        .await
+                };
+                assert_eq!(result.is_ok(), expected_ok, "{result:?}");
+                server.await.unwrap();
+                assert_eq!(requests.lock().await.len(), attempts);
             }
-            server.await.unwrap();
-            assert_eq!(requests.lock().await.len(), 2);
         }
     }
 
@@ -1756,12 +1777,18 @@ mod tests {
             worker_instance: provider.instance_id(),
             generation: 2,
         };
-        let (base_url, headers, server) = spawn_mock_server(vec![
-            MockResponse::new(202, "").for_staged_upload(),
-            MockResponse::new(202, "").for_staged_upload(),
-            MockResponse::new(200, "").with_headers("x-attune-size: 4\r\n"),
-        ])
+        let (base_url, headers, server) = spawn_mock_server_with_accept_deadline(
+            vec![
+                MockResponse::new(202, "").for_staged_upload(),
+                MockResponse::new(202, "").for_staged_upload(),
+                MockResponse::new(200, "")
+                    .with_headers("x-attune-size: 4\r\n")
+                    .for_staged_upload(),
+            ],
+            Duration::from_secs(2),
+        )
         .await;
+        let base_url = base_url.replacen("127.0.0.1", "localhost", 1);
         let staging = tempfile::tempdir().unwrap();
         let source = staging.path().join("staged.txt");
         tokio::fs::write(&source, b"file").await.unwrap();
