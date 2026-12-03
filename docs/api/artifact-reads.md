@@ -89,6 +89,18 @@ when creating a file returns 403. Allocating a version of an existing file uses
 its stored visibility. General artifact mutations require an identity or
 execution credential.
 
+Sensor credentials no longer replace artifact `data` through
+`PUT /api/v1/artifacts/{id}/data` or create JSON versions through
+`POST /api/v1/artifacts/{id}/versions`. Existing integrations that need
+either of those data models can have an authorized identity or execution
+with artifact Update permission perform the write. When the sensor itself
+publishes a JSON document, allocate a `file_text` version by ref with
+`content_type: application/json` and deliver the document through the sensor
+file transport described above. Read that document through the version
+download endpoint. Sensor credentials also use this allocation and completion
+path in place of the general ID-based file allocation or multipart upload
+endpoints.
+
 To use Progress from a sensor, an authorized identity first calls
 `POST /api/v1/artifacts` with `type: progress`, `scope: sensor`, the sensor ref
 as `owner`, and `visibility: private`. The owning Sensor credential can then

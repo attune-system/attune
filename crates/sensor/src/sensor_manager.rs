@@ -4385,6 +4385,15 @@ impl SensorManager {
         timeout(SENSOR_PROCESS_STATE_WRITE_TIMEOUT, async {
             let mut session =
                 attune_common::db::SessionLease::acquire_autocommit(&self.inner.db).await?;
+            let stopped = input
+                .workload_fence
+                .map(|fence| MarkSensorProcessStoppedInput {
+                    sensor: input.sensor,
+                    worker: input.worker,
+                    stopped_at: input.stopped_at,
+                    active_rule_count: Some(input.active_rule_count),
+                    workload_fence: Some(fence),
+                });
             let process = match attempt {
                 Some(attempt) => {
                     SensorProcessRepository::mark_restart_failure(&mut session, input, attempt)
@@ -4394,6 +4403,13 @@ impl SensorManager {
                     SensorProcessRepository::mark_failed_or_backoff(&mut *session, input).await?
                 }
             };
+            // A takeover can make Backoff inapplicable while the departing
+            // worker's exact row still holds the reaped child's PID.
+            if process.is_none() {
+                if let Some(stopped) = stopped {
+                    SensorProcessRepository::mark_stopped(&mut *session, stopped).await?;
+                }
+            }
             session.release_clean();
             Ok(process)
         })
@@ -12183,12 +12199,37 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            fixture
-                .manager
-                .persist_sensor_process_stopped(&instance.sensor, replacement.fence(), None)
-                .await
-        );
+        let takeover_pid = 43;
+        fixture
+            .manager
+            .persist_sensor_process_started(
+                &instance.sensor,
+                takeover.fence(),
+                Some(takeover_pid),
+                false,
+            )
+            .await
+            .unwrap();
+        let backoff = fixture
+            .manager
+            .persist_sensor_backoff(
+                MarkSensorProcessFailedInput {
+                    sensor,
+                    worker: fixture.worker_id,
+                    status: SensorProcessStatus::Backoff,
+                    exit_code: Some(1),
+                    signal: None,
+                    stopped_at: None,
+                    stderr_excerpt: None,
+                    active_rule_count: 1,
+                    next_restart_at: None,
+                    workload_fence: Some(replacement.fence()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(backoff.is_none());
         let departed =
             SensorProcessRepository::find_by_sensor_and_worker(pool, sensor, fixture.worker_id)
                 .await
@@ -12196,6 +12237,14 @@ mod tests {
                 .unwrap();
         assert_eq!(departed.status, SensorProcessStatus::Stopped);
         assert_eq!(departed.pid, None);
+        assert_eq!(departed.consecutive_failures, process.consecutive_failures);
+        let current =
+            SensorProcessRepository::find_by_sensor_and_worker(pool, sensor, other_worker.id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(current.status, SensorProcessStatus::Running);
+        assert_eq!(current.pid, Some(takeover_pid as i32));
         assert!(
             SensorWorkloadRepository::is_current_fence(pool, takeover.fence())
                 .await

@@ -54,6 +54,7 @@ const LEASE_TEARDOWN_RESERVE: Duration = Duration::from_secs(3);
 const LEASE_REAP_RESERVE: Duration = Duration::from_secs(2);
 const TERMINAL_RECEIPT_GRACE: Duration = Duration::from_secs(5);
 const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(250);
+const RETAINED_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct PendingTeardowns {
@@ -432,6 +433,8 @@ async fn reconcile_retained_teardowns<F>(
                 }
             },
             _ = tokio::time::sleep_until(next_retry.unwrap_or_else(Instant::now)), if next_retry.is_some() && reports.len() < MAX_REPORTS => {},
+            // A retained child can exit without a log writer to wake this sweep.
+            _ = tokio::time::sleep(RETAINED_EXIT_POLL_INTERVAL), if !reports.is_empty() && reports.len() < MAX_REPORTS => {},
             _ = pending.settlement_ready.notified(), if reports.len() < MAX_REPORTS => {},
         }
     }
@@ -638,7 +641,7 @@ async fn settle_teardowns_before_shutdown<F>(
         if !pending.has_pending_teardown().await || Instant::now() >= deadline {
             return;
         }
-        let next_pass = (Instant::now() + Duration::from_millis(100)).min(deadline);
+        let next_pass = (Instant::now() + RETAINED_EXIT_POLL_INTERVAL).min(deadline);
         let _ = tokio::time::timeout_at(next_pass, pending.settlement_ready.notified()).await;
     }
 }
@@ -2480,6 +2483,110 @@ mod tests {
                 assert!(!pending.sensors.lock().await.contains_key(&2));
             },
         );
+    }
+
+    #[tokio::test]
+    async fn retained_child_exit_is_observed_while_a_report_is_waiting() {
+        let pending = PendingTeardowns::default();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "read -r line || exit 0"])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let group = SensorProcessGroup::new(child.id());
+        let blocked = SensorWorkloadFence {
+            workload_id: 1,
+            generation: 1,
+            worker_id: 3,
+            worker_instance: Uuid::new_v4(),
+        };
+        let exiting = SensorWorkloadFence {
+            workload_id: 2,
+            ..blocked
+        };
+        let operation = SensorSettlementOperation::Report(SensorProcessReport::Stopped);
+        let lease_expires = Instant::now() + Duration::from_secs(2);
+        pending.sensors.lock().await.extend([
+            (
+                1,
+                DeferredSensorTeardown {
+                    process: None,
+                    settlement: SensorSettlement {
+                        fence: blocked,
+                        operation,
+                        lease_expires: Instant::now() + Duration::from_secs(10),
+                        report_attempted: false,
+                    },
+                    initial_report: std::sync::Weak::new(),
+                },
+            ),
+            (
+                2,
+                DeferredSensorTeardown {
+                    process: Some(UnconfirmedSensorTeardown {
+                        child,
+                        group,
+                        target: None,
+                        report: SensorProcessReport::Stopped,
+                        output: JoinSet::new(),
+                        segment_writers: Default::default(),
+                        writers_closed: None,
+                        log_deadline: None,
+                    }),
+                    settlement: SensorSettlement {
+                        fence: exiting,
+                        operation,
+                        lease_expires,
+                        report_attempted: false,
+                    },
+                    initial_report: std::sync::Weak::new(),
+                },
+            ),
+        ]);
+        let started = Notify::new();
+        let reported = Notify::new();
+        let stop = CancellationToken::new();
+        let settle = |fence, _| {
+            let started = &started;
+            let reported = &reported;
+            async move {
+                if fence == blocked {
+                    started.notify_one();
+                    return std::future::pending().await;
+                }
+                assert_eq!(fence, exiting);
+                reported.notify_one();
+                Ok(())
+            }
+        };
+        let ((), (started, reported)) = tokio::join!(
+            reconcile_retained_teardowns(&pending, settle, None, Some(&stop)),
+            async {
+                let started = timeout(Duration::from_secs(1), started.notified()).await;
+                // EOF lets the child exit without a segment-writer notification.
+                drop(input);
+                let reported = tokio::time::timeout_at(lease_expires, reported.notified()).await;
+                stop.cancel();
+                (started, reported)
+            },
+        );
+        if let Some(mut process) = pending
+            .sensors
+            .lock()
+            .await
+            .remove(&2)
+            .and_then(|teardown| teardown.process)
+        {
+            timeout(Duration::from_secs(2), process.child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        started.expect("the first terminal report must enter its RPC");
+        reported.expect("the later exit must be reported before its lease cutoff");
     }
 
     #[tokio::test]

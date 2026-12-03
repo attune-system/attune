@@ -1215,9 +1215,7 @@ async fn collect(
                 return Err(original);
             }
             check_preparation_cancelled(cancellation)?;
-            if !exit_status.is_some_and(|status| status.success()) {
-                return Err(invalid("Runtime command failed"));
-            }
+            check_command_result(command_deadline, exit_status)?;
             match captured.take() {
                 Some(output) => output,
                 None => tokio::time::timeout_at(cutoff, readers.as_mut())
@@ -1226,17 +1224,25 @@ async fn collect(
             }
         }
     };
-    if tokio::time::Instant::now() >= command_deadline {
-        return Err(invalid("Runtime command timed out"));
-    }
-    if !exit_status.is_some_and(|status| status.success()) {
-        return Err(invalid("Runtime command failed"));
-    }
+    check_command_result(command_deadline, exit_status)?;
     Ok(format!(
         "{}\n{}",
         String::from_utf8_lossy(&out),
         String::from_utf8_lossy(&err)
     ))
+}
+
+fn check_command_result(
+    deadline: tokio::time::Instant,
+    status: Option<std::process::ExitStatus>,
+) -> Result<()> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(invalid("Runtime command timed out"));
+    }
+    if !status.is_some_and(|status| status.success()) {
+        return Err(invalid("Runtime command failed"));
+    }
+    Ok(())
 }
 
 async fn read_bounded(reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
@@ -1277,6 +1283,23 @@ impl Drop for ProcessGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn command_deadline_takes_priority_over_a_nonzero_exit() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = Some(std::process::ExitStatus::from_raw(1 << 8));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        assert!(matches!(
+            check_command_result(deadline, exit),
+            Err(Error::Invalid(message)) if message == "Runtime command failed"
+        ));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            check_command_result(deadline, exit),
+            Err(Error::Invalid(message)) if message == "Runtime command timed out"
+        ));
+    }
 
     #[test]
     fn install_copy_stops_before_writing_a_chunk_read_during_cancellation() {

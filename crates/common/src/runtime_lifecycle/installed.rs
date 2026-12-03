@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::models::{Action, ParameterDelivery, ParameterFormat, Runtime, Sensor};
-use std::io::Write;
+use std::io::{Read, Write};
 use uuid::Uuid;
 
 mod archive;
@@ -293,7 +293,8 @@ impl RuntimeRecipe {
             .to_owned();
         let tool_hashes = hash_tools(&build.tools)?;
         let seal = Uuid::new_v4();
-        let retained = fingerprint_preparation(&pack, &build.generation, true).await?;
+        let retained =
+            fingerprint_preparation(&pack, &build.generation, true, Some(cancellation)).await?;
         check_preparation_cancelled(Some(cancellation))?;
         let mut marker = std::fs::File::create_new(root.join("ready"))?;
         write!(marker, "{seal}")?;
@@ -353,7 +354,9 @@ impl RuntimeRecipe {
         {
             return Err(invalid("Invalid installed runtime generation paths"));
         }
-        if fingerprint_preparation(&pack_dir, &generation, false).await? != prepared.retained {
+        if fingerprint_preparation(&pack_dir, &generation, false, cancellation).await?
+            != prepared.retained
+        {
             return Err(invalid(
                 "Installed runtime files differ from the prepared generation",
             ));
@@ -440,13 +443,19 @@ async fn fingerprint_preparation(
     pack: &Path,
     build: &Path,
     sync: bool,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<(String, String)> {
+    check_preparation_cancelled(cancellation)?;
     let pack = pack.to_path_buf();
     let build = build.to_path_buf();
+    let cancellation =
+        cancellation.map_or_else(CancellationToken::new, CancellationToken::child_token);
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    // The preparation task owns this join even after its token is cancelled.
     tokio::task::spawn_blocking(move || {
         Ok((
-            fingerprint_tree(&pack, &build, sync)?,
-            fingerprint_tree(&build, &pack, sync)?,
+            fingerprint_tree(&pack, &build, sync, &cancellation)?,
+            fingerprint_tree(&build, &pack, sync, &cancellation)?,
         ))
     })
     .await
@@ -455,7 +464,13 @@ async fn fingerprint_preparation(
 
 // Bind complete file contents, permissions, relative paths and link identities.
 // Retained links may target this preparation or its revisioned system image.
-fn fingerprint_tree(root: &Path, other_root: &Path, sync: bool) -> Result<String> {
+fn fingerprint_tree(
+    root: &Path,
+    other_root: &Path,
+    sync: bool,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    check_preparation_cancelled(Some(cancellation))?;
     if root.canonicalize()? != root {
         return Err(invalid("Retained runtime root is an alias"));
     }
@@ -468,6 +483,7 @@ fn fingerprint_tree(root: &Path, other_root: &Path, sync: bool) -> Result<String
         .into_iter()
         .enumerate()
     {
+        check_preparation_cancelled(Some(cancellation))?;
         if index >= MAX_WORKSPACE_FILES {
             return Err(invalid("Retained runtime tree exceeds the file limit"));
         }
@@ -509,10 +525,14 @@ fn fingerprint_tree(root: &Path, other_root: &Path, sync: bool) -> Result<String
             if bytes > MAX_WORKSPACE_BYTES {
                 return Err(invalid("Retained runtime tree exceeds the size limit"));
             }
-            let hash = crate::pack_registry::calculate_file_checksum(path)
+            if !path.is_file() {
+                return Err(invalid("Cannot hash a retained runtime file"));
+            }
+            let file = std::fs::File::open(path)
                 .map_err(|_| invalid("Cannot hash a retained runtime file"))?;
+            let hash = hash_retained_file(&file, cancellation)?;
             if sync {
-                std::fs::File::open(path)?.sync_all()?;
+                file.sync_all()?;
             }
             ("file", hash)
         } else {
@@ -525,12 +545,59 @@ fn fingerprint_tree(root: &Path, other_root: &Path, sync: bool) -> Result<String
     }
     if sync {
         for directory in directories.into_iter().rev() {
+            check_preparation_cancelled(Some(cancellation))?;
             sync_dir(&directory)?;
         }
     }
+    check_preparation_cancelled(Some(cancellation))?;
     Ok(fingerprint
         .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
+}
+
+fn hash_retained_file(mut input: impl Read, cancellation: &CancellationToken) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        check_preparation_cancelled(Some(cancellation))?;
+        let size = input
+            .read(&mut buffer)
+            .map_err(|_| invalid("Cannot hash a retained runtime file"))?;
+        check_preparation_cancelled(Some(cancellation))?;
+        if size == 0 {
+            return Ok(hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect());
+        }
+        hasher.update(&buffer[..size]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_file_hash_stops_after_cancellation_during_read() {
+        let cancellation = CancellationToken::new();
+        let mut reads = 0;
+        struct CancelAfterChunk<'a>(&'a CancellationToken, &'a mut usize);
+        impl Read for CancelAfterChunk<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                *self.1 += 1;
+                self.0.cancel();
+                buffer[0] = b'x';
+                Ok(1)
+            }
+        }
+        assert!(matches!(
+            hash_retained_file(CancelAfterChunk(&cancellation, &mut reads), &cancellation),
+            Err(Error::PreparationCancelled)
+        ));
+        assert_eq!(reads, 1);
+    }
 }
