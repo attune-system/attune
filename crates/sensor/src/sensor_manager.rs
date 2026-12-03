@@ -42,6 +42,7 @@ use attune_common::runtime_cache::{
     RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY,
 };
 use attune_common::runtime_detection::normalize_runtime_name;
+use attune_common::runtime_setup_process::{SetupProcessExit, SetupProcessTree};
 use attune_common::sensor_file_delivery::SensorFileDelivery;
 use attune_common::system_alert::{emit_core_alert, SystemAlert};
 use attune_common::version_matching::select_best_version;
@@ -340,13 +341,20 @@ pub(crate) fn configure_sensor_process(cmd: &mut Command) -> io::Result<()> {
 }
 
 pub(crate) struct StartupProcessGuard {
+    #[cfg(unix)]
     pid: Option<u32>,
     armed: bool,
 }
 
 impl StartupProcessGuard {
     pub(crate) fn new(pid: Option<u32>) -> Self {
-        Self { pid, armed: true }
+        #[cfg(not(unix))]
+        let _ = pid;
+        Self {
+            #[cfg(unix)]
+            pid,
+            armed: true,
+        }
     }
 
     pub(crate) fn disarm(&mut self) {
@@ -719,53 +727,53 @@ struct RuntimeCandidate {
 }
 
 struct RuntimeSetupProcess {
-    child: Child,
-    group: SensorProcessGroup,
+    cancellation: CancellationToken,
+    completion: Option<JoinHandle<(io::Result<Output>, SetupProcessExit)>>,
 }
 
 impl RuntimeSetupProcess {
     async fn output(command: &mut Command, owner: &mut Option<Self>) -> Result<Output> {
-        configure_sensor_process(command)?;
-        let mut child = command
-            .kill_on_drop(true)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdout = child.stdout.take().expect("setup stdout pipe");
-        let mut stderr = child.stderr.take().expect("setup stderr pipe");
-        let group = SensorProcessGroup::new(child.id());
-        let process = owner.insert(Self { child, group });
-        let mut output = Vec::new();
-        let mut diagnostics = Vec::new();
-        let (status, _, _) = tokio::try_join!(
-            process.child.wait(),
-            stdout.read_to_end(&mut output),
-            stderr.read_to_end(&mut diagnostics),
-        )?;
-        process.group.confirm_exit().await?;
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let tree = SetupProcessTree::spawn_streaming(command)?;
+        let cancellation = CancellationToken::new();
+        let completion = tokio::spawn({
+            let cancellation = cancellation.clone();
+            async move { tree.collect(&cancellation).await }
+        });
+        // The candidate keeps the join handle while startup awaits output. If
+        // startup is cancelled, cleanup can still stop and join the same tree.
+        let process = owner.insert(Self {
+            cancellation,
+            completion: Some(completion),
+        });
+        let output = process.wait_for_teardown().await?;
         owner.take();
-        Ok(Output {
-            status,
-            stdout: output,
-            stderr: diagnostics,
-        })
+        Ok(output?)
+    }
+
+    async fn wait_for_teardown(&mut self) -> Result<io::Result<Output>> {
+        let result = self
+            .completion
+            .as_mut()
+            .context("Sensor setup process-tree teardown is unconfirmed")?
+            .await;
+        self.completion.take();
+        let (output, exit) = result.context("Could not join sensor runtime setup")?;
+        if !exit.shutdown_confirmed() {
+            return Err(anyhow!("Sensor setup process-tree teardown is unconfirmed"));
+        }
+        Ok(output)
     }
 
     async fn stop(&mut self) -> Result<()> {
-        terminate_sensor_child_with_grace(
-            &mut self.child,
-            "sensor runtime setup",
-            std::future::ready(()),
-        )
-        .await?;
-        #[cfg(unix)]
-        {
-            self.group.confirm_exit().await
-        }
-        #[cfg(not(unix))]
-        {
-            Err(anyhow!("Sensor setup process-tree teardown is unconfirmed"))
-        }
+        self.cancellation.cancel();
+        self.wait_for_teardown().await.map(|_| ())
+    }
+}
+
+impl Drop for RuntimeSetupProcess {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
     }
 }
 
@@ -778,12 +786,11 @@ impl RuntimeCandidate {
             let path = directory.keep();
             let deletion = async move {
                 if let Some(mut setup) = setup_process {
-                    let stopped = timeout(Duration::from_secs(2), setup.stop()).await;
-                    if !matches!(stopped, Ok(Ok(()))) {
+                    if let Err(error) = setup.stop().await {
                         if let Some(failed) = failed {
                             failed.store(true, Ordering::Release);
                         }
-                        warn!(result = ?stopped, "Retaining temporary sensor runtime because setup teardown is unconfirmed");
+                        warn!(%error, "Retaining temporary sensor runtime because setup teardown is unconfirmed");
                         return;
                     }
                 }
@@ -8583,16 +8590,33 @@ mod tests {
             let directory = tempfile::tempdir_in(&namespace).unwrap();
             let path = directory.path().to_path_buf();
             let cleanup = StoppedSensorCleanup::default();
-            let mut command = Command::new("sleep");
-            command.arg("60");
+            let leader_path = fixture.path().join("setup.pid");
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "printf '%s' \"$$\" > \"$1\"; exec sleep 60", "setup"])
+                .arg(&leader_path);
             let mut setup_process = None;
             let mut setup = Box::pin(RuntimeSetupProcess::output(
                 &mut command,
                 &mut setup_process,
             ));
-            assert!(futures::poll!(&mut setup).is_pending());
+            let ready = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(pid) = fs::read_to_string(&leader_path)
+                        .await
+                        .ok()
+                        .and_then(|pid| pid.parse::<i32>().ok())
+                    {
+                        return pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            let group = tokio::select! {
+                result = &mut setup => panic!("setup exited before cancellation: {result:?}"),
+                ready = ready => ready.unwrap(),
+            };
             drop(setup);
-            let group = setup_process.as_ref().unwrap().child.id().unwrap() as i32;
             drop(RuntimeCandidate {
                 directory: Some(directory),
                 runtime_root: if valid_root {
@@ -8612,32 +8636,93 @@ mod tests {
         }
     }
 
-    #[cfg(not(unix))]
     #[tokio::test]
     async fn interrupted_runtime_candidate_is_retained_without_process_tree_confirmation() {
         let runtime_root = tempfile::tempdir().unwrap();
         let directory = tempfile::tempdir_in(runtime_root.path()).unwrap();
         let path = directory.path().to_path_buf();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .arg("--list")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let group = SensorProcessGroup::new(child.id());
-        assert!(child.wait().await.unwrap().success());
         let cleanup = StoppedSensorCleanup::default();
         drop(RuntimeCandidate {
             directory: Some(directory),
             runtime_root: runtime_root.path().to_path_buf(),
             cleanup: Some(cleanup.clone()),
-            setup_process: Some(RuntimeSetupProcess { child, group }),
+            setup_process: Some(RuntimeSetupProcess {
+                cancellation: CancellationToken::new(),
+                completion: None,
+            }),
         });
         cleanup.tasks.close();
         cleanup.tasks.wait().await;
         assert!(cleanup.failed.load(Ordering::Acquire));
         assert!(path.exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn runtime_setup_descendant_fixture() {
+        let Some(root) = std::env::var_os("ATTUNE_TEST_SETUP_TREE_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let ready = root.join("ready");
+        if std::env::var_os("ATTUNE_TEST_SETUP_TREE_DESCENDANT").is_some() {
+            std::fs::write(&ready, b"started").unwrap();
+            while !root.join("release").is_file() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
+        let mut descendant = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sensor_manager::tests::runtime_setup_descendant_fixture",
+            ])
+            .env("ATTUNE_TEST_SETUP_TREE_DESCENDANT", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        while std::time::Instant::now() < deadline {
+            if ready.is_file() {
+                // Complete the setup leader normally while its descendant is active.
+                std::process::exit(0);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = descendant.kill();
+        let _ = descendant.wait();
+        panic!("Setup descendant did not start");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn runtime_setup_rejects_success_while_a_descendant_is_still_running() {
+        let root = tempfile::tempdir().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "sensor_manager::tests::runtime_setup_descendant_fixture",
+            ])
+            .env("ATTUNE_TEST_SETUP_TREE_ROOT", root.path())
+            .env_remove("ATTUNE_TEST_SETUP_TREE_DESCENDANT");
+        let mut owner = None;
+        let result = timeout(
+            Duration::from_secs(6),
+            RuntimeSetupProcess::output(&mut command, &mut owner),
+        )
+        .await;
+        std::fs::write(root.path().join("release"), b"release").unwrap();
+        assert!(root.path().join("ready").is_file());
+        let error = result.unwrap().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Runtime setup did not finish before process-tree teardown"),
+            "{error:#}"
+        );
+        assert!(owner.is_none());
     }
 
     #[cfg(unix)]
