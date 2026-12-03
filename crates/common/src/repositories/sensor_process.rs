@@ -217,6 +217,27 @@ impl SensorProcessRepository {
     where
         E: Executor<'e, Database = Postgres> + 'e,
     {
+        Self::mark_failure(executor, input, None).await
+    }
+
+    /// An exact restart disposition may be retried after a lost acknowledgement.
+    /// PostgreSQL evaluates the increment against the locked version of the row.
+    pub async fn mark_restart_failure(
+        connection: &mut sqlx::PgConnection,
+        input: MarkSensorProcessFailedInput,
+        attempt: uuid::Uuid,
+    ) -> Result<Option<SensorProcess>> {
+        Self::mark_failure(connection, input, Some(attempt)).await
+    }
+
+    async fn mark_failure<'e, E>(
+        executor: E,
+        input: MarkSensorProcessFailedInput,
+        attempt: Option<uuid::Uuid>,
+    ) -> Result<Option<SensorProcess>>
+    where
+        E: Executor<'e, Database = Postgres> + 'e,
+    {
         if !matches!(
             input.status,
             SensorProcessStatus::Failed | SensorProcessStatus::Backoff
@@ -230,13 +251,17 @@ impl SensorProcessRepository {
             "UPDATE sensor_process
              SET status = $1,
                  pid = NULL,
-                 consecutive_failures = consecutive_failures + 1,
+                 consecutive_failures = consecutive_failures + CASE
+                    WHEN $11::text IS NOT NULL AND meta->>'restart_failure_attempt' = $11
+                    THEN 0 ELSE 1 END,
                  last_exit_code = $2,
                  last_signal = $3,
                  last_stopped_at = COALESCE($4, NOW()),
                  stderr_excerpt = $5,
                  active_rule_count = $6,
                  next_restart_at = $7,
+                 meta = CASE WHEN $11::text IS NULL THEN meta
+                     ELSE jsonb_set(meta, '{{restart_failure_attempt}}', to_jsonb($11::text)) END,
                  updated = NOW()
              WHERE sensor = $8 AND worker = $9
                AND ($10::jsonb IS NULL OR meta->'workload_fence' = $10)
@@ -252,6 +277,7 @@ impl SensorProcessRepository {
         .bind(input.sensor)
         .bind(input.worker)
         .bind(input.workload_fence.map(sqlx::types::Json))
+        .bind(attempt.map(|attempt| attempt.to_string()))
         .fetch_optional(executor)
         .await?;
 

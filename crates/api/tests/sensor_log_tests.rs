@@ -1206,42 +1206,14 @@ async fn sensor_allocation_commit_case(fixture: &SensorLogFixture) -> helpers::R
     )
     .execute(&ctx.pool)
     .await?;
-    let mut blocker = ctx.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(741285)")
-        .execute(&mut *blocker)
-        .await?;
-    let unblock = async {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_locks
-                     WHERE locktype = 'advisory' AND NOT granted
-                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                )
-                .fetch_one(&mut *blocker)
-                .await?;
-                if waiting {
-                    return Ok::<(), sqlx::Error>(());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
-        // The route has sampled the full fixture lease and reached COMMIT.
-        // Advance its monotonic clock past that deadline while COMMIT is held.
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(301)).await;
-        tokio::time::resume();
-        blocker.commit().await?;
-        Ok::<(), Box<dyn std::error::Error>>(())
-    };
+    let blocker = hold_sensor_commit_gate(&ctx.pool).await?;
     let (response, ()) = tokio::try_join!(
         ctx.post(
             "/api/v1/artifacts/ref/sensor_commit_fixture/versions/file",
             json!({}),
             Some(&token),
         ),
-        unblock,
+        expire_sensor_lease_at_commit(blocker),
     )?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let response: Value = response.json().await?;
@@ -1266,6 +1238,95 @@ async fn sensor_allocation_commit_case(fixture: &SensorLogFixture) -> helpers::R
         Some(attune_common::models::ArtifactBodyState::Pending)
     );
     Ok(())
+}
+
+async fn hold_sensor_commit_gate(
+    pool: &sqlx::PgPool,
+) -> helpers::Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut blocker = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(741285)")
+        .execute(&mut *blocker)
+        .await?;
+    Ok(blocker)
+}
+
+async fn expire_sensor_lease_at_commit(
+    mut blocker: sqlx::Transaction<'_, sqlx::Postgres>,
+) -> helpers::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                     WHERE locktype = 'advisory' AND NOT granted
+                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *blocker)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    // The route has sampled the full fixture lease and reached COMMIT.
+    // Advance its monotonic clock past that deadline while COMMIT is held.
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(301)).await;
+    tokio::time::resume();
+    blocker.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sensor_progress_withholds_acknowledgement_when_the_lease_expires_at_commit(
+) -> helpers::Result<()> {
+    use attune_common::auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence;
+    use attune_common::repositories::FindById;
+
+    let fixture = sensor_log_fixture().await?;
+    let outcome = AssertUnwindSafe(async {
+        let SensorLogFixture { ctx, pack, sensor, workload, .. } = &fixture;
+        let credential = generate_sensor_token_with_cache_authority_and_workload_fence(
+            ctx.user.as_ref().unwrap().id, &sensor.r#ref, vec![], Some(&pack.r#ref),
+            &[], &[], workload.fence(), &ctx.state.jwt_config, Some(120),
+        )?;
+        let progress = ArtifactRepository::create(&ctx.pool, CreateArtifactInput {
+            r#ref: format!("{}.progress", sensor.r#ref),
+            scope: OwnerType::Sensor,
+            owner: sensor.r#ref.clone(),
+            r#type: ArtifactType::Progress,
+            visibility: ArtifactVisibility::Private,
+            classification: ArtifactClassification::General,
+            retention_policy: RetentionPolicyType::Versions,
+            retention_limit: 10,
+            name: None,
+            description: None,
+            content_type: None,
+            data: None,
+        }).await?;
+        sqlx::raw_sql(
+            "CREATE FUNCTION test_wait_for_sensor_progress_commit() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_advisory_xact_lock(741285); RETURN NEW; END; $$;
+             CREATE CONSTRAINT TRIGGER test_sensor_progress_commit
+             AFTER UPDATE ON artifact DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW EXECUTE FUNCTION test_wait_for_sensor_progress_commit()",
+        ).execute(&ctx.pool).await?;
+        let blocker = hold_sensor_commit_gate(&ctx.pool).await?;
+        let path = format!("/api/v1/artifacts/{}/progress", progress.id);
+        let entry = json!({"count": 1});
+        let (response, ()) = tokio::try_join!(
+            ctx.post(&path, json!({"entry": entry}), Some(&credential)),
+            expire_sensor_lease_at_commit(blocker),
+        )?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body: Value = response.json().await?;
+        assert!(body.get("data").is_none());
+        let stored = ArtifactRepository::find_by_id(&ctx.pool, progress.id).await?.unwrap();
+        assert_eq!(stored.data, Some(json!([entry])));
+        Ok(())
+    }).catch_unwind().await;
+    finish_sensor_fixture(fixture.ctx, outcome).await
 }
 
 async fn sensor_metadata_case(

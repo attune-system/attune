@@ -370,6 +370,45 @@ async fn reconcile_retained_teardowns<F>(
 ) where
     F: Future<Output = attune_common::Result<()>>,
 {
+    use futures::stream::FuturesUnordered;
+
+    const MAX_REPORTS: usize = 4;
+    let mut reports = FuturesUnordered::new();
+    let mut scheduled = HashSet::new();
+    loop {
+        for (sensor, settlement) in
+            ready_sensor_settlements(pending, shutdown_deadline, stop_normal_sweep, &scheduled)
+                .await
+                .into_iter()
+                .take(MAX_REPORTS - reports.len())
+        {
+            scheduled.insert(sensor);
+            reports.push(settle_sensor(
+                pending,
+                sensor,
+                settlement,
+                &settle,
+                shutdown_deadline,
+                stop_normal_sweep,
+            ));
+        }
+        if reports.is_empty() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = pending.settlement_ready.notified(), if reports.len() < MAX_REPORTS => {},
+            _ = reports.next() => {},
+        }
+    }
+}
+
+async fn ready_sensor_settlements(
+    pending: &PendingTeardowns,
+    shutdown_deadline: Option<Instant>,
+    stop_normal_sweep: Option<&CancellationToken>,
+    scheduled: &HashSet<Id>,
+) -> Vec<(Id, SensorSettlement)> {
     let sensors: Vec<_> = {
         let mut sensors = pending.sensors.lock().await;
         for (sensor, mut teardown) in std::mem::take(&mut *pending.interrupted.lock().unwrap()) {
@@ -401,7 +440,11 @@ async fn reconcile_retained_teardowns<F>(
                 }
                 false
             });
-        sensors.keys().copied().collect()
+        sensors
+            .keys()
+            .copied()
+            .filter(|sensor| !scheduled.contains(sensor))
+            .collect()
     };
     let mut confirmed = Vec::new();
     for sensor in sensors {
@@ -418,18 +461,7 @@ async fn reconcile_retained_teardowns<F>(
     confirmed.sort_unstable_by_key(|(_, settlement)| {
         (settlement.lease_expires <= now, settlement.lease_expires)
     });
-    futures::stream::iter(confirmed)
-        .for_each_concurrent(4, |(sensor, settlement)| {
-            settle_sensor(
-                pending,
-                sensor,
-                settlement,
-                &settle,
-                shutdown_deadline,
-                stop_normal_sweep,
-            )
-        })
-        .await;
+    confirmed
 }
 
 async fn settle_sensor<F>(
@@ -1420,14 +1452,14 @@ async fn launch_sensor(
             tokio::select! {
                 _ = stop.cancelled() => Ok(()),
                 _ = tokio::time::sleep(rotate) => Ok(()),
-                exit = child.wait() => Err(anyhow!("Sensor process exited ({})", exit?)),
+                exit = process.group.reap_exited_leader(child) => Err(anyhow!("Sensor process exited ({})", exit?)),
             }
         }.await;
         process.report = terminal_process_report(&result);
         let teardown = async {
             let lease_expires = *lease_cutoff.borrow();
             let grace = managed_termination_grace(manager_stop, &teardowns.shutdown_deadline, lease_expires);
-            terminate_sensor_child_with_grace(child, &sensor.r#ref, grace)
+            terminate_sensor_child_with_grace(child, &process.group, &sensor.r#ref, grace)
                 .await
                 .context("Failed to reap managed sensor")?;
             process.group.confirm_exit().await
@@ -1952,10 +1984,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let shared = OnceLock::from(deadline);
         stop.cancel();
+        let group = SensorProcessGroup::new(child.id());
         tokio::time::timeout_at(
             deadline - Duration::from_secs(1),
             terminate_sensor_child_with_grace(
                 &mut child,
+                &group,
                 "term-resistant fixture",
                 managed_termination_grace(&stop, &shared, deadline + Duration::from_secs(30)),
             ),
@@ -2293,7 +2327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_segment_writer_wakes_settlement_when_joined() {
+    async fn retained_segment_writer_wakes_settlement_while_another_report_waits() {
         use attune_common::artifact_transport::VolumeTransport;
         use attune_common::log_stream::{SegmentedLogConfig, SegmentedLogWriter};
 
@@ -2330,43 +2364,75 @@ mod tests {
             worker_id: 3,
             worker_instance: Uuid::new_v4(),
         };
+        let blocked = SensorWorkloadFence {
+            workload_id: 2,
+            ..fence
+        };
+        let operation = SensorSettlementOperation::Report(SensorProcessReport::Stopped);
         pending.sensors.lock().await.insert(
-            1,
+            2,
             DeferredSensorTeardown {
-                process: Some(UnconfirmedSensorTeardown {
-                    child,
-                    group,
-                    target: None,
-                    report: SensorProcessReport::Stopped,
-                    output: JoinSet::new(),
-                    segment_writers: [completion, SegmentWriterCompletion::default()],
-                    writers_closed: None,
-                    log_deadline: None,
-                }),
+                process: None,
                 settlement: SensorSettlement {
-                    fence,
-                    operation: SensorSettlementOperation::Report(SensorProcessReport::Stopped),
-                    lease_expires: Instant::now() + Duration::from_secs(2),
+                    fence: blocked,
+                    operation,
+                    lease_expires: Instant::now() + Duration::from_secs(10),
                     report_attempted: false,
                 },
                 initial_report: std::sync::Weak::new(),
             },
         );
-        assert!(confirmed_sensor_settlement(&pending, 1, None)
-            .await
-            .unwrap()
-            .is_none());
-        timeout(Duration::from_secs(2), pending.settlement_ready.notified())
-            .await
-            .unwrap();
-        assert_eq!(
-            confirmed_sensor_settlement(&pending, 1, None)
-                .await
-                .unwrap()
-                .unwrap()
-                .fence,
-            fence
+        let started = Notify::new();
+        let reported = Notify::new();
+        let stop = CancellationToken::new();
+        let settle = |actual, _| {
+            let started = &started;
+            let reported = &reported;
+            async move {
+                if actual == blocked {
+                    started.notify_one();
+                    return std::future::pending().await;
+                }
+                assert_eq!(actual, fence);
+                reported.notify_one();
+                Ok(())
+            }
+        };
+        let ((), report) = tokio::join!(
+            reconcile_retained_teardowns(&pending, settle, None, Some(&stop)),
+            async {
+                timeout(Duration::from_secs(1), started.notified())
+                    .await
+                    .unwrap();
+                pending.sensors.lock().await.insert(
+                    1,
+                    DeferredSensorTeardown {
+                        process: Some(UnconfirmedSensorTeardown {
+                            child,
+                            group,
+                            target: None,
+                            report: SensorProcessReport::Stopped,
+                            output: JoinSet::new(),
+                            segment_writers: [completion, SegmentWriterCompletion::default()],
+                            writers_closed: None,
+                            log_deadline: None,
+                        }),
+                        settlement: SensorSettlement {
+                            fence,
+                            operation,
+                            lease_expires: Instant::now() + Duration::from_secs(2),
+                            report_attempted: false,
+                        },
+                        initial_report: std::sync::Weak::new(),
+                    },
+                );
+                pending.settlement_ready.notify_one();
+                let report = timeout(Duration::from_secs(2), reported.notified()).await;
+                stop.cancel();
+                report
+            },
         );
+        report.expect("ready retained report should start before the other report returns");
         pending.runtime_cleanup.tasks.close();
         timeout(Duration::from_secs(2), pending.runtime_cleanup.tasks.wait())
             .await

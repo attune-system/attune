@@ -416,18 +416,7 @@ impl LeaderExit for SetupProcessTree {
     async fn wait_for_leader(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            use tokio::signal::unix::{signal, SignalKind};
-
-            // Subscribe before inspecting the child. Signals can coalesce, so
-            // each notification prompts a check of this specific leader.
-            let mut child_exit = signal(SignalKind::child())?;
-            while !self.leader_has_exited()? {
-                child_exit
-                    .recv()
-                    .await
-                    .ok_or_else(|| io::Error::other("Setup process exit notifications stopped"))?;
-            }
-            Ok(())
+            wait_for_unix_child_exit(&self.child).await
         }
         #[cfg(not(unix))]
         self.child.wait().await.map(|_| ())
@@ -442,6 +431,35 @@ impl LeaderExit for SetupProcessTree {
         #[cfg(not(unix))]
         return self.child.try_wait().map(|status| status.is_some());
     }
+}
+
+/// Observe exit without reaping the owned leader or releasing its process group ID.
+#[cfg(unix)]
+pub fn unix_child_has_exited(child: &Child) -> io::Result<bool> {
+    match child.id() {
+        Some(pid) => unix_leader_exited(
+            libc::pid_t::try_from(pid)
+                .ok()
+                .filter(|pid| *pid > 1)
+                .ok_or_else(|| io::Error::other("No owned child PID"))?,
+        ),
+        None => Ok(true),
+    }
+}
+
+#[cfg(unix)]
+pub async fn wait_for_unix_child_exit(child: &Child) -> io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    // Subscribe before inspecting the child. Signals can coalesce.
+    let mut child_exit = signal(SignalKind::child())?;
+    while !unix_child_has_exited(child)? {
+        child_exit
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::other("Child process exit notifications stopped"))?;
+    }
+    Ok(())
 }
 
 async fn observe_action_leader(

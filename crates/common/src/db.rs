@@ -386,11 +386,26 @@ pub struct PoolStats {
 /// Owns a session across transaction boundaries (for session advisory locks).
 /// Cancellation at any suspension point disposes the socket. Only an explicitly
 /// confirmed normal cleanup may return this connection to the pool.
-pub struct SessionLease(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+pub struct SessionLease {
+    connection: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    discard_immediately: bool,
+}
 
 impl SessionLease {
     pub async fn acquire(pool: &PgPool) -> std::result::Result<Self, sqlx::Error> {
-        Ok(Self(Some(pool.acquire().await?)))
+        Ok(Self {
+            connection: Some(pool.acquire().await?),
+            discard_immediately: false,
+        })
+    }
+
+    /// A cancelled autocommit operation drops its socket and returns the slot
+    /// immediately. The caller must account for a possibly committed effect.
+    pub async fn acquire_autocommit(pool: &PgPool) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            connection: Some(pool.acquire().await?),
+            discard_immediately: true,
+        })
     }
 
     /// Track the transaction without lending the session across its commit.
@@ -412,12 +427,12 @@ impl SessionLease {
 
     /// Call only after acknowledged transaction completion and session unlock.
     pub fn release_clean(mut self) {
-        drop(self.0.take());
+        drop(self.connection.take());
     }
 
     /// Drop the socket and release its pool slot without waiting for the server.
     pub fn discard(mut self) {
-        if let Some(connection) = self.0.take() {
+        if let Some(connection) = self.connection.take() {
             drop(connection.detach());
         }
     }
@@ -426,17 +441,23 @@ impl SessionLease {
 impl std::ops::Deref for SessionLease {
     type Target = PgConnection;
     fn deref(&self) -> &PgConnection {
-        self.0.as_ref().expect("session lease released")
+        self.connection.as_ref().expect("session lease released")
     }
 }
 impl std::ops::DerefMut for SessionLease {
     fn deref_mut(&mut self) -> &mut PgConnection {
-        self.0.as_mut().expect("session lease released")
+        self.connection.as_mut().expect("session lease released")
     }
 }
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        if let Some(conn) = self.0.as_mut() {
+        if self.discard_immediately {
+            if let Some(connection) = self.connection.take() {
+                drop(connection.detach());
+            }
+            return;
+        }
+        if let Some(conn) = self.connection.as_mut() {
             static DISPOSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let uncertain_session_disposals = DISPOSALS
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)

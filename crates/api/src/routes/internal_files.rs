@@ -518,6 +518,13 @@ pub(crate) async fn download_file(
                 }
             } else {
                 if version.body_state == Some(ArtifactBodyState::Pending) {
+                    if let Some(artifact) = &guarded_artifact {
+                        crate::routes::artifacts::authorize_selected_artifact_version(
+                            &state, &user, artifact, &version,
+                        )
+                        .await
+                        .map_err(map_api_error)?;
+                    }
                     return Err((StatusCode::CONFLICT, "Artifact file is not ready".into()));
                 }
                 stream_volume_download(&state.config.artifacts_dir, &file_path, &request_headers)

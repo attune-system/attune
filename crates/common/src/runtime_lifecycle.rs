@@ -244,7 +244,7 @@ pub fn process_group_absent(group: u32) -> bool {
 }
 
 #[cfg(unix)]
-async fn wait_for_group_absence(group: Option<u32>) -> Result<()> {
+pub async fn wait_for_group_absence(group: Option<u32>) -> Result<()> {
     let group = group
         .filter(|group| *group > 1 && i32::try_from(*group).is_ok())
         .ok_or_else(|| invalid("Runtime process-group ownership is unconfirmed"))?;
@@ -1121,23 +1121,38 @@ async fn collect(
     let mut exit_status = None;
     let mut confirmed = false;
     let work = async {
-        exit_status = Some(loop {
-            tokio::select! {
-                result = child.wait() => break result?,
-                result = &mut readers, if captured.is_none() => captured = Some(result?),
+        #[cfg(unix)]
+        {
+            loop {
+                tokio::select! {
+                    result = crate::runtime_setup_process::wait_for_unix_child_exit(&child) => break result?,
+                    result = &mut readers, if captured.is_none() => captured = Some(result?),
+                }
             }
-        });
+        }
+        #[cfg(not(unix))]
+        {
+            exit_status = Some(loop {
+                tokio::select! {
+                    result = child.wait() => break result?,
+                    result = &mut readers, if captured.is_none() => captured = Some(result?),
+                }
+            });
+        }
         group.kill().map_err(|error| Error::UnconfirmedTeardown {
             source: Arc::new(error),
             group: owned_group,
         })?;
         #[cfg(unix)]
-        wait_for_group_absence(owned_group)
-            .await
-            .map_err(|error| Error::UnconfirmedTeardown {
-                source: Arc::new(error),
-                group: owned_group,
+        {
+            exit_status = Some(child.wait().await?);
+            wait_for_group_absence(owned_group).await.map_err(|error| {
+                Error::UnconfirmedTeardown {
+                    source: Arc::new(error),
+                    group: owned_group,
+                }
             })?;
+        }
         confirmed = true;
         match captured.take() {
             Some(value) => Ok(value),
@@ -1167,8 +1182,12 @@ async fn collect(
                 // if observation can still confirm that the whole group is gone.
                 let signal = group.kill();
                 if exit_status.is_none() {
+                    // Retire signal authority before reaping even when the
+                    // signal failed. Nothing can prove numerical ownership
+                    // again once wait() has handed the PID back to the OS.
+                    group.0.store(0, std::sync::atomic::Ordering::Release);
                     let _ = child.start_kill();
-                    child.wait().await?;
+                    exit_status = Some(child.wait().await?);
                 }
                 #[cfg(unix)]
                 if let Err(observation) = wait_for_group_absence(owned_group).await {
@@ -1191,9 +1210,6 @@ async fn collect(
                     group: owned_group,
                 });
             }
-            // Observation also resolves an earlier signal error. Disarm Drop so
-            // it does not signal a numeric group whose owner has already exited.
-            group.0.store(0, std::sync::atomic::Ordering::Release);
             if !matches!(original, Error::UnconfirmedTeardown { .. }) {
                 return Err(original);
             }

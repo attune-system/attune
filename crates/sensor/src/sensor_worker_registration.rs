@@ -406,13 +406,16 @@ impl SensorWorkerRegistration {
         capabilities: &HashMap<String, serde_json::Value>,
     ) -> Result<()> {
         if let Some(worker_id) = self.worker_id {
+            let mut session =
+                attune_common::db::SessionLease::acquire_autocommit(&self.pool).await?;
             WorkerRepository::update_incarnation_capabilities(
-                &self.pool,
+                &mut *session,
                 worker_id,
                 self.incarnation,
                 serde_json::to_value(capabilities)?,
             )
             .await?;
+            session.release_clean();
 
             info!("Sensor worker capabilities updated");
         }
@@ -955,14 +958,22 @@ mod tests {
     #[tokio::test]
     async fn cancelled_metrics_write_retries_even_when_metrics_revert() {
         use attune_common::repositories::FindById;
+        use sqlx::Connection;
 
         let _lock = AGENT_ENV_LOCK.lock().await;
-        let (config, pool, database) = isolated_test_context().await;
+        let (config, fixture_pool, database) = isolated_test_context().await;
+        let options = fixture_pool.connect_options();
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*options).clone())
+            .await
+            .unwrap();
         let mut registration = SensorWorkerRegistration::new(pool.clone(), &config);
         registration.add_capability("sensor_processes_running".into(), json!(1));
         let worker = registration.register(&config).await.unwrap();
 
-        let mut blocked = pool.begin().await.unwrap();
+        let mut blocker = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        let mut blocked = blocker.begin().await.unwrap();
         sqlx::query("SELECT id FROM worker WHERE id = $1 FOR UPDATE")
             .bind(worker)
             .execute(&mut *blocked)
@@ -972,8 +983,30 @@ mod tests {
             let mut write = std::pin::pin!(
                 registration.sync_capabilities([("sensor_processes_running", json!(0))])
             );
-            futures::poll!(write.as_mut()).is_pending()
+            let observe = async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    )
+                    .fetch_one(&mut *blocked)
+                    .await?;
+                    if waiting {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = tokio::time::timeout(std::time::Duration::from_secs(3), observe) => matches!(result, Ok(Ok(()))),
+                _ = &mut write => false,
+            }
         };
+        let reclaimed_slot = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool),
+        )
+        .await;
         // Model a database write that committed without acknowledgement.
         sqlx::query("UPDATE worker SET capabilities = jsonb_set(capabilities, '{sensor_processes_running}', '0') WHERE id = $1")
             .bind(worker)
@@ -981,15 +1014,18 @@ mod tests {
             .await
             .unwrap();
         blocked.commit().await.unwrap();
+        blocker.close().await.unwrap();
 
         let synced = registration
             .sync_capabilities([("sensor_processes_running", json!(1))])
             .await;
         let observed = WorkerRepository::get_by_id(&pool, worker).await;
         drop(registration);
+        pool.close().await;
         database.cleanup().await.unwrap();
 
         assert!(interrupted);
+        assert_eq!(reclaimed_slot.unwrap().unwrap(), 1);
         synced.unwrap();
         assert_eq!(
             observed.unwrap().capabilities.unwrap()["sensor_processes_running"],

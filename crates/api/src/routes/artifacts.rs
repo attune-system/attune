@@ -923,13 +923,23 @@ async fn append_sensor_progress(
     }
     require_progress_artifact(&artifact)?;
     let updated = ArtifactRepository::append_progress(&mut *tx, id, entry).await?;
-    let deadline = SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?;
-    if deadline <= std::time::Instant::now() || user.claims.exp <= chrono::Utc::now().timestamp() {
+    let deadline = tokio::time::Instant::from_std(
+        SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?,
+    );
+    let expired = || {
+        deadline <= tokio::time::Instant::now() || user.claims.exp <= chrono::Utc::now().timestamp()
+    };
+    if expired() {
         return Err(ApiError::Forbidden(
             "Sensor progress authority expired".into(),
         ));
     }
     tx.commit().await?;
+    if expired() {
+        return Err(ApiError::Forbidden(
+            "Sensor progress authority expired after the entry was committed".into(),
+        ));
+    }
     Ok(updated)
 }
 

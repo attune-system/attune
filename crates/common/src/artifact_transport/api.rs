@@ -718,13 +718,15 @@ where
             if staged
                 && matches!(
                     response.status(),
-                    reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::GATEWAY_TIMEOUT
+                    reqwest::StatusCode::INTERNAL_SERVER_ERROR
+                        | reqwest::StatusCode::BAD_GATEWAY
+                        | reqwest::StatusCode::GATEWAY_TIMEOUT
                 ) => {}
         Err(Error::Io(_)) if staged => {}
         result => return result,
     }
-    // The exact version may already be committed. Retry completion with a
-    // current credential without sending the file body again.
+    // Staged completion is idempotent even if the first attempt committed or
+    // its storage check failed. Retry once without sending the file body again.
     send_with_auth_retry(client, auth, build_request, error_context).await
 }
 
@@ -1968,6 +1970,10 @@ mod tests {
                 MockResponse::new(200, "")
                     .with_headers("x-attune-size: 4\r\n")
                     .for_staged_upload(),
+                MockResponse::new(500, "storage check failed").for_staged_upload(),
+                MockResponse::new(200, "")
+                    .with_headers("x-attune-size: 4\r\n")
+                    .for_staged_upload(),
             ],
             Duration::from_secs(2),
         )
@@ -2030,6 +2036,10 @@ mod tests {
             transport.complete_file("staged.txt").await.unwrap(),
             Some(4)
         );
+        assert_eq!(
+            transport.complete_file("staged.txt").await.unwrap(),
+            Some(4)
+        );
         let digest = encode_digest(&crate::blob_store::sha256(b"file"));
         assert!(transport
             .complete_ready_staged_file("staged.txt", 4, &"0".repeat(64))
@@ -2041,7 +2051,7 @@ mod tests {
             .unwrap());
         server.await.unwrap();
         let headers = headers.lock().await;
-        assert_eq!(headers.len(), 10);
+        assert_eq!(headers.len(), 12);
         for header in headers.iter() {
             let claims = crate::sensor_file_delivery::validate_token(
                 header.strip_prefix("Bearer ").unwrap(),
@@ -2073,7 +2083,8 @@ mod tests {
         }
         tokio::time::advance(idle + Duration::from_secs(1)).await;
         assert!(matches!(
-            upload.await.unwrap(),
+            timeout(Duration::from_secs(5), upload)
+                .await.expect("independent idle watchdog test deadline").unwrap(),
             Err(Error::Io(message)) if message == "Staged file I/O stalled"
         ));
     }
@@ -2161,7 +2172,10 @@ mod tests {
         body_sent.cancel();
         let progress = tokio::sync::Notify::new();
         assert!(matches!(
-            wait_for_staged_upload(std::future::pending::<Result<()>>(), &progress, &body_sent, Duration::from_secs(1)).await,
+            timeout(
+                TOKEN_TTL + Duration::from_secs(5),
+                wait_for_staged_upload(std::future::pending::<Result<()>>(), &progress, &body_sent, Duration::from_secs(1)),
+            ).await.expect("independent confirmation watchdog test deadline"),
             Err(Error::Io(message)) if message == "Staged upload confirmation timed out"
         ));
     }

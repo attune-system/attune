@@ -825,14 +825,14 @@ impl WorkerRepository {
         Ok(())
     }
 
-    pub async fn update_incarnation_capabilities(
-        pool: &sqlx::PgPool,
+    pub async fn update_incarnation_capabilities<'e>(
+        executor: impl Executor<'e, Database = Postgres>,
         id: Id,
         incarnation: uuid::Uuid,
         capabilities: serde_json::Value,
     ) -> Result<()> {
         sqlx::query("UPDATE worker SET capabilities = $3, updated = NOW() WHERE id = $1 AND meta->>'registration_incarnation' = $2")
-            .bind(id).bind(incarnation.to_string()).bind(capabilities).execute(pool).await?;
+            .bind(id).bind(incarnation.to_string()).bind(capabilities).execute(executor).await?;
         Ok(())
     }
 
