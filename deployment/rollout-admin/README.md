@@ -177,6 +177,9 @@ For an explicit deployment, use this sequence.
    `INSERT`, `UPDATE` and `DELETE` on that table to the executor login.
    Step capability reports expire after 30 seconds. These grants govern manual
    stepping separately from ordinary recorded rollout readiness.
+   For API-managed queue dispatch, grant table-level `SELECT` and `UPDATE`
+   on at least one column of `work_queue_item_ad_hoc_dispatch` for read locks.
+   Pack-managed leasing uses the fixed-input binding.
 3. Configure each service to use its dedicated login and supply its owner-0600
    identity file with the staged `snapshot`, `instance` and `boot`. Activate the
    receipt and start the services. Admission requires fresh observations for
@@ -185,6 +188,10 @@ For an explicit deployment, use this sequence.
 Default Compose and Helm startup omit these provisioning steps. The host
 acceptance lane uses a separate SQLx ledger and test-specific DML grants.
 Validate the grant inventory and startup sequence on each target deployment.
+Executor rollback or loss of step grants leaves unclaimed steps pending. Use
+queue details to account for outstanding requests before restoring compatible
+executors. Restoring capability lets them resume. Re-enabling a queue clears
+its pending step and resumes automatic processing.
 See the [managed-work acceptance procedure](../../docs/testing/running-tests.md#managed-queue-acceptance-on-owned-services).
 
 ## Unfrozen cache DDL candidate

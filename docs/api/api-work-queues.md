@@ -59,6 +59,11 @@ A step returns `409 Conflict` if processing is enabled, no items are ready,
 another step is pending, or the required rollout or executor is unavailable.
 Re-enabling processing clears a pending step. If the executor finds no
 eligible items, it clears the step.
+Unclaimed steps survive an executor restart, rollback, or temporary loss of
+capability. Queue details show the blocker until a compatible executor
+returns. Once the executor leases the work, publication retries and
+stale-lease remediation follow the ordinary dispatch lifecycle. An unpublished
+lease occupies a dispatch slot until that lifecycle resolves it.
 
 ## Batch requester grouping
 

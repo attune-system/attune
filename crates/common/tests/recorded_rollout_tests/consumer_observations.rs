@@ -633,6 +633,48 @@ async fn queue_sequence_privileges_gate_readiness_renewal_for_real_logins() {
             let mut observer = fixture.db.acquire().await.unwrap();
             assert!(WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
                 .await.unwrap());
+            if !check_api {
+                use attune_common::{
+                    models::WorkQueueItemStatus,
+                    repositories::work_queue::{LeaseWorkQueueItemsInput, WorkQueueItemRepository},
+                };
+                sqlx::query(&format!(
+                    "REVOKE SELECT, UPDATE ON \"{schema}\".work_queue_item_ad_hoc_dispatch FROM {role}"
+                )).execute(&mut *observer).await.unwrap();
+                assert!(has_access(&mut conn).await);
+                assert!(!WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                    .await.unwrap());
+                let queue: i64 = sqlx::query_scalar(
+                    "INSERT INTO work_queue (ref, label, is_adhoc, dispatch_action_ref)
+                     VALUES ('test.managed_step_grants', 'Managed step grants', FALSE, 'test.action')
+                     RETURNING id",
+                ).fetch_one(&mut *observer).await.unwrap();
+                let item: i64 = sqlx::query_scalar(
+                    "INSERT INTO work_queue_item (queue, queue_ref, payload, enqueue_source)
+                     VALUES ($1, 'test.managed_step_grants', '{}', 'test') RETURNING id",
+                ).bind(queue).fetch_one(&mut *observer).await.unwrap();
+                let leased = WorkQueueItemRepository::lease_batch_from_dispatch_item(
+                    &mut conn,
+                    LeaseWorkQueueItemsInput {
+                        queue,
+                        ready_statuses: vec![WorkQueueItemStatus::Queued],
+                        limit: 1,
+                        batch_coalescing: None,
+                        separate_requesters: false,
+                        leased_execution: None,
+                        lease_token: Uuid::new_v4(),
+                        lease_expires_at: chrono::Utc::now() + chrono::TimeDelta::minutes(5),
+                    },
+                    item,
+                    None,
+                ).await.unwrap();
+                assert_eq!(leased[0].id, item);
+                sqlx::query(&format!(
+                    "GRANT SELECT, UPDATE (template_digest) ON \"{schema}\".work_queue_item_ad_hoc_dispatch TO {role}"
+                )).execute(&mut *observer).await.unwrap();
+                assert!(WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                    .await.unwrap());
+            }
             sqlx::query(&format!(
                 "REVOKE SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch FROM {role}"
             )).execute(&*fixture.db).await.unwrap();

@@ -340,12 +340,13 @@ impl WorkQueueRepository {
                   ), 'USAGE')
                   AND has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch'), 'SELECT')
                   AND has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch'), 'DELETE')
-                  AND ($1::UUID IS NULL OR (
-                    consumer.rollout = $1 AND EXISTS (
+                  AND CASE WHEN $1::UUID IS NULL THEN
+                    has_table_privilege(role.oid, to_regclass('work_queue_item_ad_hoc_dispatch'), 'SELECT')
+                    AND has_any_column_privilege(role.oid, to_regclass('work_queue_item_ad_hoc_dispatch'), 'UPDATE')
+                  ELSE consumer.rollout = $1 AND EXISTS (
                         SELECT 1 FROM unnest($2::UUID[], $3::UUID[]) AS member(instance, boot)
                         WHERE member.instance = consumer.instance AND member.boot = consumer.boot
-                    )
-                  ))
+                  ) END
             )",
         )
         .bind(generation)
@@ -2373,6 +2374,19 @@ impl WorkQueueItemRepository {
             "item.{}",
             WORK_QUEUE_ITEM_SELECT_COLUMNS.replace(", ", ", item.")
         );
+        // Managed leases already bind an anchor and its fixed inputs. The
+        // ad hoc template table is only part of the ad hoc lease contract.
+        let (ad_hoc_anchor, ad_hoc_match) = if anchor.is_none() {
+            (
+                "(SELECT template_digest FROM work_queue_item_ad_hoc_dispatch
+                  WHERE item = work_queue_item.id) AS ad_hoc_template,",
+                "AND (SELECT template_digest FROM work_queue_item_ad_hoc_dispatch
+                      WHERE work_queue_item_ad_hoc_dispatch.item = item.id)
+                          IS NOT DISTINCT FROM anchor.ad_hoc_template",
+            )
+        } else {
+            ("", "")
+        };
         let query = format!(
             r#"
             WITH anchor AS (
@@ -2382,8 +2396,7 @@ impl WorkQueueItemRepository {
                        pack_release,
                        pack_release_digest,
                        executable_snapshot,
-                       (SELECT template_digest FROM work_queue_item_ad_hoc_dispatch
-                        WHERE item = work_queue_item.id) AS ad_hoc_template,
+                       {ad_hoc_anchor}
                        (SELECT jsonb_build_object('policy',fixed.policy_revision,'config',fixed.configuration_revision,
                            'template',fixed.binding->'template_digest','schema',fixed.binding->'item_schema_digest',
                            'keys',fixed.binding->'key_versions') FROM work_queue_item_configuration_input fixed WHERE fixed.item=work_queue_item.id) AS fixed_configuration,
@@ -2411,9 +2424,7 @@ impl WorkQueueItemRepository {
                   AND item.pack_release IS NOT DISTINCT FROM anchor.pack_release
                   AND item.pack_release_digest IS NOT DISTINCT FROM anchor.pack_release_digest
                   AND item.executable_snapshot IS NOT DISTINCT FROM anchor.executable_snapshot
-                  AND (SELECT template_digest FROM work_queue_item_ad_hoc_dispatch
-                       WHERE work_queue_item_ad_hoc_dispatch.item = item.id)
-                      IS NOT DISTINCT FROM anchor.ad_hoc_template
+                  {ad_hoc_match}
                   AND (SELECT jsonb_build_object('policy',fixed.policy_revision,'config',fixed.configuration_revision,
                            'template',fixed.binding->'template_digest','schema',fixed.binding->'item_schema_digest',
                            'keys',fixed.binding->'key_versions') FROM work_queue_item_configuration_input fixed WHERE fixed.item=item.id)

@@ -1729,6 +1729,12 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
         )
         .await?,
     );
+    // Keep reconciliation blocked while the separate renewal loop reports
+    // the same executor twice. The lock is released before waiting on leases.
+    let mut recovery_block = ctx.pool.begin().await?;
+    sqlx::query("LOCK TABLE work_queue_dispatch IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *recovery_block)
+        .await?;
     // Competing polls exercise the shared request/dispatch transaction.
     let dispatchers = [0, 1].map(|_| {
         let dispatcher = WorkQueueDispatcher::new(
@@ -1740,6 +1746,39 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
         tokio::spawn(async move { dispatcher.start().await })
     });
     let result = async {
+        let renewed = tokio::time::timeout(Duration::from_secs(25), async {
+            let (first_consumer, first_expiry) = loop {
+                if let Some(observation) =
+                    sqlx::query_as::<_, (uuid::Uuid, chrono::DateTime<chrono::Utc>)>(
+                        "SELECT consumer, expires_at FROM work_queue_manual_dispatch_consumer
+                     WHERE consumer <> $1 ORDER BY consumer LIMIT 1",
+                    )
+                    .bind(consumer)
+                    .fetch_optional(&ctx.pool)
+                    .await?
+                {
+                    break observation;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            loop {
+                let renewed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM work_queue_manual_dispatch_consumer
+                     WHERE consumer = $1 AND expires_at > $2)",
+                )
+                .bind(first_consumer)
+                .bind(first_expiry)
+                .fetch_one(&ctx.pool)
+                .await?;
+                if renewed {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        recovery_block.rollback().await?;
+        renewed??;
         for (queue_id, expected_count, items) in queues {
             let dispatched = tokio::time::timeout(Duration::from_secs(20), async {
                 loop {

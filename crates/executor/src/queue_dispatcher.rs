@@ -49,6 +49,7 @@ use crate::work_queue_events;
 use crate::workflow::context::WorkflowContext;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MANUAL_DISPATCH_RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_QUEUES_PER_POLL: u32 = 1_000;
 const MAX_LEASED_DISPATCHES_PER_POLL: u32 = 1_000;
@@ -123,13 +124,28 @@ impl WorkQueueDispatcher {
             "Starting work queue dispatcher (poll interval: {:?}, lease duration: {:?})",
             self.config.poll_interval, self.config.lease_duration
         );
+        tokio::join!(self.dispatch_loop(), self.renew_manual_dispatch());
+        Ok(())
+    }
 
+    async fn dispatch_loop(&self) {
         let mut manual_after_queue = 0;
         loop {
             if let Err(error) = self.poll_once(&mut manual_after_queue).await {
                 error!("Work queue dispatch poll failed: {error:#}");
             }
             tokio::time::sleep(self.config.poll_interval).await;
+        }
+    }
+
+    async fn renew_manual_dispatch(&self) {
+        let mut interval = tokio::time::interval(MANUAL_DISPATCH_RENEWAL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            if let Err(error) = self.advertise_manual_dispatch().await {
+                warn!("Could not report manual queue dispatch capability: {error:#}");
+            }
         }
     }
 
@@ -167,9 +183,6 @@ impl WorkQueueDispatcher {
             }
         }
 
-        if let Err(error) = self.advertise_manual_dispatch().await {
-            warn!("Could not report manual queue dispatch capability: {error:#}");
-        }
         let pending = WorkQueueRepository::pending_manual_dispatches(
             &self.pool,
             *manual_after_queue,
