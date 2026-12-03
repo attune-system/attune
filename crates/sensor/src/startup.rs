@@ -88,8 +88,9 @@ pub async fn run_sensor_service(
         _ = &mut shutdown_signal => {
             shutdown.cancel();
             // The manager starts the child shutdown budget immediately.
-            // Startup owns any admission already committing and can hand off
-            // its exact fence while the service keeps its connections open.
+            // Shutdown cancels admission before COMMIT or lets startup
+            // finish its bounded acknowledgement and exact-fence handoff
+            // while the service keeps its connections open.
             let (started, stopped) = tokio::join!(&mut startup, service.drain());
             service.finish_shutdown().await;
             return started.and(stopped);

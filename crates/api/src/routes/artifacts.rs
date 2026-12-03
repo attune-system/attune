@@ -1217,7 +1217,7 @@ pub async fn create_version_json(
 /// receiving the response. The worker finalizes `size_bytes` after execution.
 ///
 /// Only applicable to file-type artifacts (FileBinary, FileDatatable, FileText, Log).
-/// Identity callers without an execution use the multipart upload endpoint instead.
+/// Identity callers use the multipart upload endpoint instead.
 #[utoipa::path(
     post,
     path = "/api/v1/artifacts/{id}/versions/file",
@@ -1826,7 +1826,7 @@ fn verified_body_sse(response: axum::response::Response) -> axum::response::Resp
                         pending.drain(..end);
                         return Some((Ok(event), Some((body, first && end == 0, pending, None))));
                     }
-                    Ok(None) => Event::default().event("done").data(""),
+                    Ok(None) => Event::default().event("done").data("{}"),
                     Err(_) => Event::default()
                         .event("error")
                         .data("Artifact delivery is unavailable or incomplete"),
@@ -1845,7 +1845,12 @@ fn verified_body_sse(response: axum::response::Response) -> axum::response::Resp
             Some((Ok(next.0), next.1))
         },
     );
-    Sse::new(stream).into_response()
+    let mut response = Sse::new(stream).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
 pub(crate) fn authorize_selected_artifact_version<'a>(
@@ -2883,6 +2888,10 @@ pub(crate) fn guard_selected_log_download<'a>(
         authorize()
             .await
             .map_err(|_| ApiError::NotFound("Log disclosure authority is unavailable".into()))?;
+        parts.headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
         if parts.status == StatusCode::RANGE_NOT_SATISFIABLE {
             return Ok(axum::response::Response::from_parts(parts, body));
         }
@@ -3339,7 +3348,7 @@ pub(crate) async fn stage_multipart_file(
 ///
 /// The caller writes the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}` on the
 /// shared volume — no HTTP upload needed.
-/// Identity callers without an execution use the multipart upload endpoint instead.
+/// Identity callers use the multipart upload endpoint instead.
 #[utoipa::path(
     post,
     path = "/api/v1/artifacts/ref/{ref}/versions/file",
@@ -3516,14 +3525,12 @@ fn shared_file_execution(
     user: &AuthenticatedUser,
     requested: Option<i64>,
 ) -> ApiResult<Option<i64>> {
-    let execution = crate::recorded_files::execution_attribution(user, requested)?;
-    if user.claims.token_type == TokenType::Access && execution.is_none() {
+    if user.claims.token_type == TokenType::Access {
         return Err(ApiError::BadRequest(
-            "An identity without an execution must use the multipart versions/upload endpoint"
-                .into(),
+            "Identity credentials must use the multipart versions/upload endpoint".into(),
         ));
     }
-    Ok(execution)
+    crate::recorded_files::execution_attribution(user, requested)
 }
 
 async fn reserve_sensor_file_by_ref(
@@ -4962,34 +4969,7 @@ pub async fn stream_artifact(
         ));
     }
     if let Some(response) = protected_file_response(&state, &user, &ver, &HeaderMap::new()).await? {
-        let stream = futures::stream::unfold(
-            (response.into_body().into_data_stream(), false, true),
-            |(mut body, done, first)| async move {
-                if done {
-                    return None;
-                }
-                let (event, done) = match body.try_next().await {
-                    Ok(Some(bytes)) => (
-                        Event::default()
-                            .event(if first { "content" } else { "append" })
-                            .data(String::from_utf8_lossy(&bytes)),
-                        false,
-                    ),
-                    Ok(None) => (Event::default().event("done").data(""), true),
-                    Err(_) => (
-                        Event::default()
-                            .event("error")
-                            .data("File delivery authority unavailable"),
-                        true,
-                    ),
-                };
-                Some((
-                    Ok::<_, std::convert::Infallible>(event),
-                    (body, done, false),
-                ))
-            },
-        );
-        return Ok(Sse::new(stream).into_response());
+        return Ok(verified_body_sse(response));
     }
     let artifacts_dir = std::path::PathBuf::from(&state.config.artifacts_dir);
     authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
@@ -5548,12 +5528,14 @@ pub async fn stream_artifact(
                 }
             }
         });
-    Ok(Sse::new(stream)
-        .keep_alive(
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Sse::new(stream).keep_alive(
             KeepAlive::new()
                 .interval(std::time::Duration::from_secs(15))
                 .text("keepalive"),
-        )
+        ),
+    )
         .into_response())
 }
 
@@ -5799,6 +5781,10 @@ mod tests {
             let response = verified_body_sse(axum::response::Response::new(Body::from_stream(
                 futures::stream::iter(chunks),
             )));
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
             let frames = to_bytes(response.into_body(), 1024).await.unwrap();
             let frames = std::str::from_utf8(&frames).unwrap();
             assert!(frames.contains("data: prefix "));
@@ -5807,7 +5793,7 @@ mod tests {
             let terminal = if failed {
                 "event: error"
             } else {
-                "event: done"
+                "event: done\ndata: {}\n\n"
             };
             assert!(frames.contains(&format!("data: �\n\n{terminal}")));
             assert_eq!(frames.matches('�').count(), 1);

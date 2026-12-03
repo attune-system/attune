@@ -622,12 +622,16 @@ async fn check_log_segment_response(
         return Ok(());
     }
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = response.text().await;
     let message = format!(
-        "Log segment failed for version {artifact_version} sequence {sequence}: HTTP {status} - {body}"
+        "Log segment failed for version {artifact_version} sequence {sequence}: HTTP {status} - {}",
+        body.as_deref().unwrap_or("response body unavailable")
     );
     if is_transient_http_status(status)
-        || (status == reqwest::StatusCode::CONFLICT && body == super::LOG_UPLOAD_SETTLEMENT_EXPIRED)
+        || (status == reqwest::StatusCode::CONFLICT
+            && body
+                .as_deref()
+                .map_or(true, |body| body == super::LOG_UPLOAD_SETTLEMENT_EXPIRED))
     {
         return Err(Error::retryable_transport(message));
     }
@@ -1161,15 +1165,18 @@ mod tests {
     async fn expired_log_settlement_is_retryable_but_other_conflicts_are_not() {
         let (base, _, server) = spawn_mock_server(vec![
             MockResponse::new(409, super::super::LOG_UPLOAD_SETTLEMENT_EXPIRED),
+            MockResponse::new(409, super::super::LOG_UPLOAD_SETTLEMENT_EXPIRED).truncated(),
             MockResponse::new(409, "Log sequence is reserved for different bytes"),
         ])
         .await;
         let client = Client::builder().no_proxy().build().unwrap();
-        let retry = client.get(&base).send().await.unwrap();
-        assert!(matches!(
-            check_log_segment_response(retry, 1, 0).await,
-            Err(Error::RetryableTransport(_))
-        ));
+        for _ in 0..2 {
+            let retry = client.get(&base).send().await.unwrap();
+            assert!(matches!(
+                check_log_segment_response(retry, 1, 0).await,
+                Err(Error::RetryableTransport(_))
+            ));
+        }
         let conflict = client.get(&base).send().await.unwrap();
         assert!(matches!(
             check_log_segment_response(conflict, 1, 0).await,
@@ -1220,6 +1227,7 @@ mod tests {
         body: &'static str,
         extra_headers: &'static str,
         delay: Duration,
+        missing_bytes: usize,
     }
 
     impl MockResponse {
@@ -1229,6 +1237,7 @@ mod tests {
                 body,
                 extra_headers: "",
                 delay: Duration::from_millis(0),
+                missing_bytes: 0,
             }
         }
 
@@ -1238,7 +1247,13 @@ mod tests {
                 body,
                 extra_headers: "",
                 delay,
+                missing_bytes: 0,
             }
+        }
+
+        fn truncated(mut self) -> Self {
+            self.missing_bytes = 1;
+            self
         }
 
         fn with_headers(mut self, headers: &'static str) -> Self {
@@ -1315,7 +1330,7 @@ mod tests {
                     "HTTP/1.1 {} {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
                     response.status,
                     status_text(response.status),
-                    body.len(),
+                    body.len() + response.missing_bytes,
                     response.extra_headers,
                 );
                 if stream.write_all(header.as_bytes()).await.is_err() {

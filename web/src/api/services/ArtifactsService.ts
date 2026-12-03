@@ -292,7 +292,7 @@ export class ArtifactsService {
    *
    * The caller writes the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}` on the
    * shared volume — no HTTP upload needed.
-   * Identity callers without an execution use the multipart upload endpoint instead.
+   * Identity callers use the multipart upload endpoint instead.
    * @returns any File version allocated
    * @throws ApiError
    */
@@ -1139,7 +1139,7 @@ export class ArtifactsService {
    * receiving the response. The worker finalizes `size_bytes` after execution.
    *
    * Only applicable to file-type artifacts (FileBinary, FileDatatable, FileText, Log).
-   * Identity callers without an execution use the multipart upload endpoint instead.
+   * Identity callers use the multipart upload endpoint instead.
    * @returns any File version allocated
    * @throws ApiError
    */

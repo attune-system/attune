@@ -54,6 +54,7 @@ struct PendingTeardowns {
     sensors: Mutex<HashMap<Id, DeferredSensorTeardown>>,
     runtime_cleanup: TaskTracker,
     runtime_cleanup_failed: Arc<AtomicBool>,
+    settlement_failed: AtomicBool,
 }
 
 struct DeferredSensorTeardown {
@@ -127,7 +128,7 @@ async fn reconcile_retained_teardowns<F>(
                 } else {
                     let report = settle(teardown.process.fence, teardown.process.report);
                     match tokio::time::timeout_at(report_deadline, report).await {
-                        Ok(Ok(())) => false,
+                        Ok(Ok(())) => return,
                         Ok(Err(Error::RetryableTransport(error))) => {
                             warn!(sensor, %error, "Deferred sensor settlement will be retried");
                             true
@@ -144,6 +145,9 @@ async fn reconcile_retained_teardowns<F>(
                 };
                 if retry && teardown.lease_expires > Instant::now() {
                     pending.sensors.lock().await.insert(sensor, teardown);
+                } else {
+                    pending.settlement_failed.store(true, Ordering::Release);
+                    warn!(sensor, "Deferred terminal report was not acknowledged");
                 }
             }
         })
@@ -302,6 +306,15 @@ async fn run_with_database(
     let current = session.borrow().clone();
     if let Err(error) = api.withdraw(&current).await {
         warn!(%error, "Sensor manager withdrawal failed");
+    }
+    if unconfirmed_teardown
+        .settlement_failed
+        .load(Ordering::Acquire)
+    {
+        result?;
+        return Err(anyhow!(
+            "Sensor manager shutdown has unacknowledged terminal reports"
+        ));
     }
     result
 }
@@ -771,8 +784,12 @@ async fn launch_sensor(
             let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
             if let Some(pid) = pid {
                 let report = SensorProcessReport::Running { pid };
-                if let Err(error) = publish_process(api, session, launch.fence, report).await {
-                    warn!(%error, sensor = sensor.id, "Managed sensor startup was not acknowledged");
+                match stop.run_until_cancelled(publish_process(api, session, launch.fence, report)).await {
+                    None => return Ok(()),
+                    Some(Err(error)) => {
+                        warn!(%error, sensor = sensor.id, "Managed sensor startup was not acknowledged");
+                    }
+                    Some(Ok(())) => {}
                 }
             }
             let expires = parse_sensor_token_expiry(&launch.token_expiry)?;
@@ -919,6 +936,51 @@ mod tests {
             ));
         }
         assert!(pending.sensors.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_deferred_report_is_recorded_as_unacknowledged() {
+        let pending = PendingTeardowns::default();
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let leader = child.id().unwrap();
+        child.kill().await.unwrap();
+        pending.sensors.lock().await.insert(
+            1,
+            DeferredSensorTeardown {
+                process: UnconfirmedSensorTeardown {
+                    child,
+                    group: SensorProcessGroup::new(Some(leader)),
+                    target: None,
+                    fence: SensorWorkloadFence {
+                        workload_id: 1,
+                        generation: 1,
+                        worker_id: 3,
+                        worker_instance: Uuid::new_v4(),
+                    },
+                    report: SensorProcessReport::Stopped,
+                },
+                lease_expires: Instant::now(),
+            },
+        );
+        let attempted = AtomicBool::new(false);
+        settle_teardowns_before_shutdown(
+            &pending,
+            |_, _| {
+                attempted.store(true, Ordering::Release);
+                std::future::ready(Ok(()))
+            },
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await;
+
+        assert!(!attempted.load(Ordering::Acquire));
+        assert!(pending.sensors.lock().await.is_empty());
+        assert!(pending.settlement_failed.load(Ordering::Acquire));
     }
 
     #[tokio::test]

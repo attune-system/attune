@@ -443,6 +443,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
             )
             .await?;
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
         snapshots.push(response.into_body());
     }
     let sealed = app

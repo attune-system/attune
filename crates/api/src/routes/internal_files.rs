@@ -3578,6 +3578,15 @@ async fn publish_stream_owned(
         if grant.state != ArtifactUploadGrantState::Issued {
             return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
         }
+        if !ArtifactUploadGrantRepository::settlement_is_live(&mut *transaction, grant.id)
+            .await
+            .map_err(map_repository_error)?
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                attune_common::artifact_transport::PROXY_UPLOAD_SETTLEMENT_EXPIRED.into(),
+            ));
+        }
     }
     require_stored_upload_version(state, &key, &stored).await?;
     ObjectMaintenanceRepository::record_uploaded(
@@ -6763,6 +6772,52 @@ mod tests {
                 .body_state,
             Some(ArtifactBodyState::Pending),
         );
+        // Expire the grant only once the proxied body starts streaming.
+        // The mock lookup still reports a missing provider version.
+        let expired_body = Box::pin(futures::stream::once({
+            let pool = state.db.clone();
+            let content = content.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE artifact_upload_grant
+                     SET expires_at = clock_timestamp() - INTERVAL '2 seconds',
+                         settle_until = clock_timestamp() - INTERVAL '1 second'
+                     WHERE token = $1",
+                )
+                .bind(grant_token)
+                .execute(&pool)
+                .await
+                .unwrap();
+                Ok(content.into())
+            }
+        }));
+        let expired = publish_stream(
+            &state,
+            &worker,
+            &version,
+            expired_body,
+            content.len() as u64,
+            digest,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            expired,
+            (
+                StatusCode::CONFLICT,
+                attune_common::artifact_transport::PROXY_UPLOAD_SETTLEMENT_EXPIRED.into(),
+            ),
+        );
+        sqlx::query(
+            "UPDATE artifact_upload_grant SET expires_at = $2, settle_until = $3 WHERE token = $1",
+        )
+        .bind(grant_token)
+        .bind(original.expires_at)
+        .bind(original.settle_until)
+        .execute(&state.db)
+        .await
+        .unwrap();
         store
             .missing_pinned_version
             .store(false, std::sync::atomic::Ordering::Relaxed);

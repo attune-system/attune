@@ -11,8 +11,10 @@ it is nondefault. The included Compose sensor services approve only
 `http://attune-api:8080`. This hop relies on the private network to protect the
 sensor and staged-delivery bearers, file bytes, and log traffic. The origin check
 restricts where the client sends those credentials. Use HTTPS when the API
-connection crosses that network boundary. Both sensor log backends use the API
-to publish and seal immutable segments.
+connection crosses that network boundary. The operator is responsible for
+keeping the approved hostname and its DNS resolution inside the private
+network. The client checks the configured origin and connects directly. Both
+sensor log backends use the API to publish and seal immutable segments.
 
 Client-facing presigned uploads require HTTPS. When object storage uses an HTTP
 endpoint, the API proxies the upload through its configured storage connection.
@@ -75,9 +77,12 @@ pending for retry. A failed release after confirmed teardown is retried with
 the same fence before a restart or when reconciling a sensor with no demand.
 Service shutdown keeps the worker registered during the drain and starts
 teardown of registered children even while an admission is still settling.
-A confirmed stop can leave a stale process row or assignment if database cleanup
-reaches the shutdown deadline. An unreleased assignment becomes eligible for
-takeover when its lease expires.
+Shutdown cancels blocked admission before it sends a commit. An in-flight
+commit keeps its exact fence through a bounded acknowledgement or release
+attempt. A confirmed stop can leave a stale process row or assignment if database
+cleanup reaches the shutdown deadline. Check the assignment lease to determine
+whether takeover is available. A stopped process row does not establish that
+the assignment was released.
 With a one-connection pool, shutdown bounds each release attempt and returns
 the connection between lock-contention retries so late stopped-state writes can
 reach PostgreSQL. The service

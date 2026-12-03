@@ -88,6 +88,7 @@ const SENSOR_FILE_RECOVERY_CONCURRENCY: usize = 4;
 const SENSOR_SHUTDOWN_DB_CONCURRENCY: usize = 4;
 const SENSOR_EXIT_HANDLING_CONCURRENCY: usize = 4;
 const SENSOR_EXIT_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(5);
+const SENSOR_WORKLOAD_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SENSOR_WORKLOAD_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const SENSOR_PROCESS_STATE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SENSOR_SINGLE_CONNECTION_RELEASE_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -685,6 +686,7 @@ pub(crate) async fn terminate_sensor_child(
 
 pub(crate) struct SensorProcessGroup {
     leader: Option<u32>,
+    termination_attempted: AtomicBool,
     confirmed: tokio::sync::OnceCell<()>,
 }
 
@@ -737,6 +739,7 @@ impl SensorProcessGroup {
     pub(crate) fn new(leader: Option<u32>) -> Self {
         Self {
             leader,
+            termination_attempted: AtomicBool::new(false),
             confirmed: tokio::sync::OnceCell::new(),
         }
     }
@@ -744,6 +747,9 @@ impl SensorProcessGroup {
     async fn confirm_exit(&self) -> Result<()> {
         self.confirmed
             .get_or_try_init(|| async {
+                if self.termination_attempted.swap(true, Ordering::AcqRel) {
+                    return self.check_absence();
+                }
                 #[cfg(unix)]
                 attune_common::runtime_lifecycle::stop_owned_process_group(self.leader).await?;
                 #[cfg(not(unix))]
@@ -756,24 +762,31 @@ impl SensorProcessGroup {
 
     pub(crate) async fn observe_exit(&self) -> Result<()> {
         self.confirmed
-            .get_or_try_init(|| async {
-                #[cfg(unix)]
-                if let Some(leader) = self
-                    .leader
-                    .and_then(|pid| i32::try_from(pid).ok())
-                    .filter(|pid| *pid > 1)
-                {
-                    // A later check observes the old group without signaling an
-                    // ID that may have been recycled since the first attempt.
-                    if unsafe { libc::kill(-leader, 0) } == -1
-                        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                    {
-                        return Ok(());
-                    }
-                }
-                Err(anyhow!("Sensor process group teardown remains unconfirmed"))
-            })
+            .get_or_try_init(|| async { self.check_absence() })
             .await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn check_absence(&self) -> Result<()> {
+        if let Some(leader) = self
+            .leader
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|pid| *pid > 1)
+        {
+            // The numeric ID can be reused after the first attempt. Only
+            // check for absence once we can no longer establish ownership.
+            if unsafe { libc::kill(-leader, 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return Ok(());
+            }
+        }
+        Err(anyhow!("Sensor process group teardown remains unconfirmed"))
+    }
+
+    #[cfg(not(unix))]
+    fn check_absence(&self) -> Result<()> {
         Ok(())
     }
 }
@@ -1873,13 +1886,8 @@ impl SensorManager {
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        // Complete admission so we can release the exact fence if shutdown
-        // arrived while the acquisition committed.
-        let Some(workload) = self.acquire_sensor_workload(sensor.id).await? else {
-            info!(
-                "Skipping sensor {} because another worker owns its workload",
-                sensor.r#ref
-            );
+        let Some(workload) = self.acquire_sensor_workload(sensor.id, &shutdown).await? else {
+            debug!(sensor_ref = %sensor.r#ref, "Sensor workload was not admitted");
             return Ok(());
         };
         let startup = SensorStartup {
@@ -2679,7 +2687,11 @@ impl SensorManager {
         Ok(desired)
     }
 
-    async fn acquire_sensor_workload(&self, sensor_id: Id) -> Result<Option<OwnedSensorWorkload>> {
+    async fn acquire_sensor_workload(
+        &self,
+        sensor_id: Id,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<OwnedSensorWorkload>> {
         let worker_id = self.inner.worker_id.load(Ordering::SeqCst);
         if worker_id <= 0 {
             return Err(anyhow!(
@@ -2687,22 +2699,77 @@ impl SensorManager {
             ));
         }
 
-        match SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
-            &self.inner.db,
-            AcquireSensorWorkloadInput {
+        let Some(session) = shutdown
+            .run_until_cancelled(attune_common::db::SessionLease::acquire(&self.inner.db))
+            .await
+        else {
+            return Ok(None);
+        };
+        let mut session = session?;
+        let prepared = shutdown
+            .run_until_cancelled(async {
+                session.begin_transaction().await?;
+                SensorWorkloadAdmissionRepository::prepare_admission(
+                    &mut session,
+                    AcquireSensorWorkloadInput {
+                        sensor_id,
+                        worker_id,
+                        worker_instance: self.inner.worker_instance,
+                        lease_seconds: SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS,
+                    },
+                    self.inner.encryption_key.as_deref(),
+                )
+                .await
+            })
+            .await;
+        let Some(prepared) = prepared else {
+            // No COMMIT was sent. Dropping the lease disposes its session
+            // even when PostgreSQL is still waiting for an admission lock.
+            return Ok(None);
+        };
+        let workload = match prepared? {
+            AcquireEligibleSensorWorkloadOutcome::Acquired(workload) => workload,
+            _ => {
+                timeout(
+                    SENSOR_WORKLOAD_COMMIT_TIMEOUT,
+                    session.rollback_transaction(),
+                )
+                .await??;
+                session.release_clean();
+                return Ok(None);
+            }
+        };
+
+        // From this point shutdown must retain the exact possible generation
+        // until PostgreSQL acknowledges the commit or the bounded recovery ends.
+        let error =
+            match timeout(SENSOR_WORKLOAD_COMMIT_TIMEOUT, session.commit_transaction()).await {
+                Ok(Ok(())) => {
+                    session.release_clean();
+                    return Ok(Some(workload));
+                }
+                Ok(Err(error)) => error.into(),
+                Err(_) => anyhow!("Sensor admission commit timed out"),
+            };
+        drop(session);
+        if !matches!(
+            timeout(
+                SENSOR_WORKLOAD_RELEASE_TIMEOUT,
+                SensorWorkloadAdmissionRepository::release_uncertain_admission(
+                    &self.inner.db,
+                    workload.fence(),
+                ),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            warn!(
                 sensor_id,
-                worker_id,
-                worker_instance: self.inner.worker_instance,
-                lease_seconds: SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS,
-            },
-            self.inner.encryption_key.as_deref(),
-        )
-        .await?
-        {
-            AcquireEligibleSensorWorkloadOutcome::Acquired(workload) => Ok(Some(workload)),
-            AcquireEligibleSensorWorkloadOutcome::Ineligible
-            | AcquireEligibleSensorWorkloadOutcome::HeldByOther(_) => Ok(None),
+                workload = workload.workload_id,
+                "Could not confirm release after an unacknowledged sensor admission"
+            );
         }
+        Err(error)
     }
 
     async fn persist_sensor_process_started(
@@ -2936,6 +3003,7 @@ impl SensorManager {
         if group.confirmed.get().is_some() {
             return;
         }
+        group.termination_attempted.store(true, Ordering::Release);
         unconfirmed
             .entry(sensor.id)
             .or_insert_with(|| PendingSensorTeardown {
@@ -4037,14 +4105,17 @@ impl SensorManager {
                 restart.release_pending,
             )
         };
-        if release_pending && !self.retry_pending_sensor_release(&sensor, fence).await {
-            return Err(anyhow!("Failed to release stopped sensor workload"));
-        }
-        if !self
+        // Try both effects so a stuck assignment cannot hide a reaped
+        // process. With one connection, the status write gets its own turn.
+        let persisted = self
             .persist_stopped_sensor_before_timeout(&sensor, fence)
-            .await
-        {
+            .await;
+        let released = !release_pending || self.retry_pending_sensor_release(&sensor, fence).await;
+        if !persisted {
             return Err(anyhow!("Failed to persist stopped sensor state"));
+        }
+        if !released {
+            return Err(anyhow!("Failed to release stopped sensor workload"));
         }
         self.inner.pending_restarts.lock().await.remove(&sensor_id);
         Ok(true)
@@ -4152,24 +4223,6 @@ impl SensorManager {
             instance.log_tasks_closed.clone()
         };
         let shutdown = self.inner.shutdown.lock().await.clone();
-        let active_rule_count = shutdown
-            .run_until_cancelled(tokio::time::timeout(
-                SENSOR_WORKLOAD_RELEASE_TIMEOUT,
-                self.sensor_active_rule_count(exited.sensor.id),
-            ))
-            .await;
-        let active_rule_count = match active_rule_count {
-            Some(Ok(Ok(count))) => active_rule_count_i32(count),
-            Some(Ok(Err(error))) => {
-                warn!(sensor_ref = %exited.sensor.r#ref, %error, "Will retry sensor exit demand lookup");
-                return;
-            }
-            Some(Err(_)) => {
-                warn!(sensor_ref = %exited.sensor.r#ref, "Sensor exit demand lookup timed out");
-                return;
-            }
-            None => return,
-        };
         let diagnostics = async {
             let manager_running = *self.inner.running.read().await;
             if !manager_running {
@@ -4225,6 +4278,24 @@ impl SensorManager {
             // The reaped instance is still in the map for the batch shutdown.
             return;
         }
+        let active_rule_count = shutdown
+            .run_until_cancelled(tokio::time::timeout(
+                SENSOR_WORKLOAD_RELEASE_TIMEOUT,
+                self.sensor_active_rule_count(exited.sensor.id),
+            ))
+            .await;
+        let active_rule_count = match active_rule_count {
+            Some(Ok(Ok(count))) => active_rule_count_i32(count),
+            Some(Ok(Err(error))) => {
+                warn!(sensor_ref = %exited.sensor.r#ref, %error, "Will retry sensor exit demand lookup");
+                return;
+            }
+            Some(Err(_)) => {
+                warn!(sensor_ref = %exited.sensor.r#ref, "Sensor exit demand lookup timed out");
+                return;
+            }
+            None => return,
+        };
         let stderr_excerpt = stderr_excerpt.flatten();
         renewal.cancel();
         let Some(released) = shutdown
@@ -7192,6 +7263,59 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn targeted_stop_retries_process_state_while_workload_release_is_blocked() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        let (id, fence) = fixture.assignments[0];
+        let pool = fixture.database.pool();
+        let mut instance = manager.inner.sensors.write().await.remove(&id).unwrap();
+        manager.stop_owned_sensor(&mut instance).await.unwrap();
+        manager.inner.pending_restarts.lock().await.insert(
+            id,
+            PendingSensorRestart {
+                sensor: instance.sensor.clone(),
+                identity: instance.token_rotation.clone(),
+                fence,
+                cancelled: true,
+                release_pending: true,
+            },
+        );
+        let mut blocker = pool.begin().await.unwrap();
+        assert!(
+            SensorWorkloadRepository::lock_current_fence(&mut blocker, id, fence)
+                .await
+                .unwrap()
+        );
+        let mut retry = Box::pin(manager.cancel_pending_sensor_restart(id));
+        let result = tokio::select! {
+            ready = wait_for_blocked_shutdown_query(&mut blocker) => ready,
+            _ = &mut retry => Err(anyhow!("Workload release did not wait for the assignment lock")),
+        };
+        let process = SensorProcessRepository::find_by_sensor_and_worker(
+            &mut *blocker,
+            id,
+            fixture.worker_id,
+        )
+        .await;
+        blocker.rollback().await.unwrap();
+        let finished = if result.is_ok() {
+            Some(retry.await)
+        } else {
+            None
+        };
+        let shutdown = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+
+        result.unwrap();
+        assert!(finished.unwrap().unwrap());
+        let process = process.unwrap().unwrap();
+        assert_eq!(process.status, SensorProcessStatus::Stopped);
+        assert_eq!(process.pid, None);
+        shutdown.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shutdown_takes_over_exit_disposition_after_the_child_is_removed() {
         use sqlx::Connection;
 
@@ -7960,6 +8084,81 @@ mod tests {
                 .unwrap();
         assert_eq!(process.status, SensorProcessStatus::Running);
         fixture.database.cleanup().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_observes_a_previously_signaled_group_without_signaling_again() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let (id, fence) = fixture.assignments[0];
+        let mut member = Command::new("sleep")
+            .arg("60")
+            .process_group(fixture.child_pids[0])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (sensor, group) = {
+            let mut instances = fixture.manager.inner.sensors.write().await;
+            let instance = instances.get_mut(&id).unwrap();
+            instance.child_process.take().unwrap().kill().await.unwrap();
+            (instance.sensor.clone(), instance.process_group.clone())
+        };
+        fixture
+            .manager
+            .record_unconfirmed_teardown(
+                &sensor,
+                &group,
+                &anyhow!("fixture previously attempted group teardown"),
+            )
+            .await;
+        let stopped = fixture
+            .manager
+            .stop(Instant::now() + Duration::from_secs(5))
+            .await;
+        let still_running = member.try_wait();
+        member.kill().await.unwrap();
+        let held = SensorWorkloadRepository::is_current_fence(fixture.database.pool(), fence).await;
+        fixture.database.cleanup().await.unwrap();
+
+        assert!(stopped.is_err());
+        assert!(still_running.unwrap().is_none());
+        assert!(held.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_cancels_admission_waiting_on_a_database_lock() {
+        use attune_common::repositories::sensor_admission::SensorAdmissionRepository;
+        let fixture = shutdown_fixture(2, 1).await;
+        let (sensor, old) = fixture.assignments[0];
+        let manager = &fixture.manager;
+        let pool = fixture.database.pool();
+        // Own a database lock that blocks a new admission before COMMIT.
+        let mut blocker = pool.begin().await.unwrap();
+        SensorAdmissionRepository::lock_mutations(&mut blocker)
+            .await
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let (cancelled, ready) = tokio::join!(
+            timeout(
+                Duration::from_secs(6),
+                manager.acquire_sensor_workload(sensor, &shutdown)
+            ),
+            async {
+                let ready = wait_for_blocked_shutdown_query(&mut blocker).await;
+                shutdown.cancel();
+                ready
+            }
+        );
+        blocker.rollback().await.unwrap();
+        let assignment = SensorWorkloadRepository::find_assignment(pool, old.workload_id).await;
+        let stopped = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+
+        ready.unwrap();
+        assert!(cancelled.unwrap().unwrap().is_none());
+        assert_eq!(assignment.unwrap().unwrap().generation, old.generation);
+        stopped.unwrap();
     }
 
     #[cfg(unix)]

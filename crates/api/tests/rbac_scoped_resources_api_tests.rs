@@ -941,7 +941,7 @@ mod artifact_authz_tests {
     use attune_common::repositories::FindById;
 
     #[tokio::test]
-    async fn identity_without_execution_uses_multipart_file_publication() -> helpers::Result<()> {
+    async fn identity_uses_multipart_file_publication() -> helpers::Result<()> {
         use attune_common::repositories::{ArtifactVersionRepository, FindByRef};
         use futures::FutureExt;
         use tower::ServiceExt;
@@ -961,8 +961,10 @@ mod artifact_authz_tests {
                 format!("{path}/versions/file"),
                 "/api/v1/artifacts/ref/unallocated_identity_fixture/versions/file".into(),
             ] {
-                assert_eq!(ctx.post(&route, json!({"type":"file_text"}), Some(&token))
-                    .await?.status(), StatusCode::BAD_REQUEST);
+                for request in [json!({"type":"file_text"}), json!({"type":"file_text", "execution": 1})] {
+                    assert_eq!(ctx.post(&route, request, Some(&token))
+                        .await?.status(), StatusCode::BAD_REQUEST);
+                }
             }
             assert!(ArtifactRepository::find_by_ref(&ctx.pool, "unallocated_identity_fixture")
                 .await?.is_none());
@@ -980,7 +982,9 @@ mod artifact_authz_tests {
             assert_eq!(response.status(), StatusCode::CREATED);
             let version = ArtifactVersionRepository::find_latest(&ctx.pool, artifact.id).await?.unwrap();
             assert_eq!(version.body_state, Some(attune_common::models::ArtifactBodyState::Ready));
-            assert_eq!(ctx.get(&format!("{path}/download"), Some(&token)).await?.status(), StatusCode::OK);
+            let content = ctx.get(&format!("{path}/download"), Some(&token)).await?;
+            assert_eq!(content.status(), StatusCode::OK);
+            assert_eq!(content.bytes().await?.as_slice(), b"identity fixture bytes");
             Ok::<(), Box<dyn std::error::Error>>(())
         }).catch_unwind().await;
         let cleanup = ctx.cleanup().await;
