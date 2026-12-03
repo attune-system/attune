@@ -32,9 +32,9 @@ use crate::dto::{
     common::{ApiResponse, PaginatedResponse, PaginationMeta, SuccessResponse},
     dashboard::{
         CloneDashboardRequest, CreateDashboardRequest, DashboardDataRequest, DashboardDataResponse,
-        DashboardListItemResponse, DashboardMetadataResponse, DashboardSourceCatalogResponse,
-        DashboardSourceContractResponse, DashboardSourceParamSchemaResponse,
-        PreviewDashboardRequest, UpdateDashboardRequest,
+        DashboardLaunchRequest, DashboardLauncherSchemaResponse, DashboardListItemResponse,
+        DashboardMetadataResponse, DashboardSourceCatalogResponse, DashboardSourceContractResponse,
+        DashboardSourceParamSchemaResponse, PreviewDashboardRequest, UpdateDashboardRequest,
     },
     event::{EnforcementResponse, EnforcementSummary, EventResponse, EventSummary},
     execution::{
@@ -451,6 +451,8 @@ use attune_common::audit::{AuditCategory, AuditOutcome};
         crate::routes::dashboards::clone_dashboard,
         crate::routes::dashboards::preview_dashboard,
         crate::routes::dashboards::get_dashboard_data,
+        crate::routes::dashboards::get_dashboard_launcher_schema,
+        crate::routes::dashboards::execute_dashboard_launcher,
 
         // Webhooks
         crate::routes::webhooks::enable_webhook,
@@ -517,6 +519,8 @@ use attune_common::audit::{AuditCategory, AuditOutcome};
             DashboardSourceContractResponse,
             DashboardSourceParamSchemaResponse,
             DashboardDataResponse,
+            DashboardLaunchRequest,
+            DashboardLauncherSchemaResponse,
             ApiResponse<QueueStatsResponse>,
             ApiResponse<WorkQueueResponse>,
             ApiResponse<WorkQueueItemResponse>,
@@ -1051,12 +1055,12 @@ mod tests {
             .sum();
 
         assert_eq!(
-            path_count, 216,
+            path_count, 218,
             "Expected every mounted API path in the OpenAPI spec"
         );
 
         assert_eq!(
-            operation_count, 280,
+            operation_count, 282,
             "Expected every mounted API operation in the OpenAPI spec"
         );
 

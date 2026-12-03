@@ -13,6 +13,7 @@ import {
   useDashboardMetadata,
 } from "@/hooks/useDashboards";
 import { hasPermission } from "@/lib/permissions";
+import { isDashboardLauncherCard } from "@/types/dashboard";
 import type {
   DashboardDataRequest,
   DashboardFilterSpec,
@@ -193,6 +194,7 @@ export default function DashboardPage() {
     data: dashboardMetadata,
     isLoading: specLoading,
     error: specError,
+    refetch: refetchMetadata,
   } = useDashboardMetadata(effectiveDashboardRef);
   const spec = dashboardMetadata?.spec;
 
@@ -410,7 +412,10 @@ export default function DashboardPage() {
           )}
           <button
             type="button"
-            onClick={() => refetch()}
+            onClick={() => {
+              void refetchMetadata();
+              void refetch();
+            }}
             className="px-3 py-1.5 rounded border border-gray-300 bg-white text-sm text-gray-700 hover:bg-gray-50"
             disabled={dataFetching}
           >
@@ -533,13 +538,26 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {dataLoading && !dataResponse ? (
+      {dataLoading &&
+      !dataResponse &&
+      !spec.cards.some(isDashboardLauncherCard) ? (
         <div className="text-sm text-gray-600">Loading card data…</div>
       ) : (
         <DashboardPreviewGrid
           spec={spec}
           breakpoint={activeBreakpoint}
           sourceById={sourceById}
+          isLoading={dataLoading && !dataResponse}
+          launcherTarget={
+            dashboardMetadata
+              ? {
+                  dashboardRef: effectiveDashboardRef,
+                  dashboardId: dashboardMetadata.id,
+                  revision: dashboardMetadata.revision,
+                  canExecute: hasPermission(user, "actions", "execute"),
+                }
+              : undefined
+          }
           isRefreshing={dataFetching}
           onRetry={() => {
             void refetch();

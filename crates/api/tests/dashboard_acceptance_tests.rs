@@ -1,6 +1,6 @@
 use attune_api::authz::AuthorizationService;
 use attune_common::models::{
-    ActionReferenceVisibility, DashboardScopeType, DashboardVisibility, WorkQueueBatchMode,
+    ActionReferenceVisibility, DashboardScopeType, DashboardVisibility, Pack, WorkQueueBatchMode,
     WorkQueueDispatchStatus, WorkQueueItemStatus, WorkQueueUpdateStrategy,
 };
 use attune_common::repositories::dashboard::{
@@ -399,6 +399,15 @@ async fn register_user_with_grants(
     login_prefix: &str,
     grants: Value,
 ) -> Result<String> {
+    register_user_with_scoped_grants(ctx, login_prefix, grants, None).await
+}
+
+async fn register_user_with_scoped_grants(
+    ctx: &TestContext,
+    login_prefix: &str,
+    grants: Value,
+    pack: Option<&Pack>,
+) -> Result<String> {
     let login = format!("{}_{}", login_prefix, uuid::Uuid::new_v4().simple());
     let response = ctx
         .post(
@@ -428,9 +437,13 @@ async fn register_user_with_grants(
     let permset = PermissionSetRepository::create(
         &ctx.pool,
         CreatePermissionSetInput {
-            r#ref: format!("test.dashboard_{}", uuid::Uuid::new_v4().simple()),
-            pack: None,
-            pack_ref: None,
+            r#ref: format!(
+                "{}.dashboard_{}",
+                pack.map_or("test", |pack| &pack.r#ref),
+                uuid::Uuid::new_v4().simple()
+            ),
+            pack: pack.map(|pack| pack.id),
+            pack_ref: pack.map(|pack| pack.r#ref.clone()),
             label: Some("Dashboard test grants".to_string()),
             description: None,
             grants,
@@ -2409,6 +2422,387 @@ async fn cancelled_dashboard_begin_cannot_contaminate_later_api_requests() -> Re
     );
     pool.close().await;
     tokio::time::timeout(StdDuration::from_secs(10), relay).await??;
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dashboard_launcher_persists_inputs_and_uses_normal_execution_authority() -> Result<()> {
+    use attune_common::audit::{
+        event_type::execution::DASHBOARD_LAUNCH_ADMITTED, AuditEventFilters, AuditRepository,
+    };
+    use attune_common::repositories::{
+        action::{ActionRepository, UpdateActionInput},
+        component_lifecycle::PackProjectionIds,
+    };
+    let ctx = TestContext::new().await?;
+    let pack = create_test_pack(&ctx.pool, "launcher_test").await?;
+    let action_ref = "launcher_test.refresh";
+    let action = create_test_action(&ctx.pool, pack.id, &pack.r#ref, action_ref).await?;
+    let action = ActionRepository::update(
+        &ctx.pool,
+        action.id,
+        UpdateActionInput {
+            param_schema: Some(json!({
+                "sandbox_name": {"type": "string", "required": true, "minLength": 1},
+                "sandbox_type": {"type": "string", "enum": ["Developer", "Full"]},
+                "auto_activate": {"type": "boolean", "default": false},
+                "org_credential_key": {"type": "string", "required": true},
+                "settings": {"type": "object", "required": ["region"], "properties": {
+                    "region": {"type": "string", "default": "us"}
+                }},
+                "credentials": {"type": "object", "properties": {
+                    "token": {"type": "string", "secret": true}
+                }}
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let private_ref = "launcher_test.private";
+    let private = create_test_action(&ctx.pool, pack.id, &pack.r#ref, private_ref).await?;
+    ActionRepository::update(
+        &ctx.pool,
+        private.id,
+        UpdateActionInput {
+            reference_visibility: Some(ActionReferenceVisibility::Private),
+            ..Default::default()
+        },
+    )
+    .await?;
+    helpers::activate_test_pack_release_with_projections(
+        &ctx.pool,
+        &pack,
+        &PackProjectionIds {
+            actions: vec![action.id],
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let author = register_user_with_grants(
+        &ctx,
+        "launcher_author",
+        json!([
+            {"resource": "dashboards", "actions": ["read", "create", "update"]},
+            {"resource": "actions", "actions": ["execute"], "constraints": {"refs": [action_ref]}},
+            {"resource": "queue_items", "actions": ["read"]}
+        ]),
+    )
+    .await?;
+    let reader = register_user_with_grants(
+        &ctx,
+        "launcher_reader",
+        json!([
+            {"resource": "dashboards", "actions": ["read", "update"]},
+            {"resource": "queue_items", "actions": ["read"]}
+        ]),
+    )
+    .await?;
+
+    let schema = ctx
+        .get(
+            &format!("/api/v1/dashboards/action-schema/{action_ref}"),
+            Some(&author),
+        )
+        .await?;
+    assert_eq!(schema.status(), StatusCode::OK);
+    let schema: Value = schema.json().await?;
+    assert_eq!(schema["data"]["secret_inputs"], json!(["credentials"]));
+    assert_eq!(schema["data"]["defaults"]["auto_activate"], false);
+
+    let mut spec = dashboard_acceptance_fixtures::dashboard_spec(
+        &[("queue_source", "queue_backlog")],
+        &[("queue_card", "queue_source")],
+        None,
+    );
+    spec["cards"].as_array_mut().unwrap().push(json!({
+        "id": "refresh",
+        "title": "Refresh sandbox",
+        "position": {
+            "lg": {"x": 6, "y": 0, "w": 6, "h": 6},
+            "sm": {"x": 0, "y": 4, "w": 4, "h": 6}
+        },
+        "launcher": {
+            "action_ref": action_ref,
+            "layout": "inline",
+            "confirm": true,
+            "inputs": {
+                "sandbox_name": {"mode": "primary", "value": "uat"},
+                "sandbox_type": {"mode": "advanced", "value": "Developer"},
+                "auto_activate": {"mode": "advanced", "value": false},
+                "org_credential_key": {"mode": "fixed", "value": "salesforce.ops"},
+                "settings": {"mode": "advanced", "value": {}}
+            }
+        }
+    }));
+    let create = |spec: &Value| {
+        json!({
+            "ref": "launcher_test.dashboard",
+            "label": "Launchers",
+            "scope_type": "global",
+            "visibility": "public",
+            "spec_version": 1,
+            "spec": spec
+        })
+    };
+    let mut unsafe_spec = spec.clone();
+    unsafe_spec["cards"][1]["launcher"]["inputs"]["credentials"] =
+        json!({"mode": "fixed", "value": {"token": "do-not-persist"}});
+    let rejected = ctx
+        .post("/api/v1/dashboards", create(&unsafe_spec), Some(&author))
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!rejected.text().await?.contains("do-not-persist"));
+
+    for reference in [private_ref, "launcher_test.missing"] {
+        let mut candidate = spec.clone();
+        candidate["cards"][1]["launcher"]["action_ref"] = json!(reference);
+        let rejected = ctx
+            .post("/api/v1/dashboards", create(&candidate), Some(&author))
+            .await?;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = rejected.json().await?;
+        assert_eq!(body["error"], "Launcher action is unavailable");
+    }
+
+    let mut empty_card_id = spec.clone();
+    empty_card_id["cards"][1]["id"] = json!("");
+    let rejected = ctx
+        .post("/api/v1/dashboards", create(&empty_card_id), Some(&author))
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let saved = ctx
+        .post("/api/v1/dashboards", create(&spec), Some(&author))
+        .await?;
+    let status = saved.status();
+    let saved: Value = saved.json().await?;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(
+        saved["data"]["spec"]["cards"][1]["launcher"],
+        spec["cards"][1]["launcher"]
+    );
+    let dashboard_path = "/api/v1/dashboards/launcher_test.dashboard";
+    let data = ctx
+        .post(
+            &format!("{dashboard_path}/data"),
+            json!({"card_ids": ["queue_card", "refresh"]}),
+            Some(&author),
+        )
+        .await?;
+    assert_eq!(data.status(), StatusCode::OK);
+    let data: Value = data.json().await?;
+    assert_eq!(data["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(data["sources"][0]["source_id"], "queue_source");
+
+    let execute_path = format!("{dashboard_path}/cards/refresh/execute");
+    let launch = |parameters: Value| {
+        json!({
+            "dashboard_id": saved["data"]["id"],
+            "expected_revision": saved["data"]["revision"],
+            "parameters": parameters
+        })
+    };
+    let denied = ctx
+        .post(&execute_path, launch(json!({})), Some(&reader))
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    for parameters in [
+        json!({"org_credential_key": "salesforce.other"}),
+        json!({"unlisted": "unexpected"}),
+    ] {
+        let denied = ctx
+            .post(&execute_path, launch(parameters), Some(&author))
+            .await?;
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let started = ctx
+        .post(
+            &execute_path,
+            launch(json!({"sandbox_name": "qa", "sandbox_type": "Full"})),
+            Some(&author),
+        )
+        .await?;
+    let status = started.status();
+    let started: Value = started.json().await?;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    assert_eq!(started["data"]["action_ref"], action_ref);
+    assert_eq!(
+        started["message"],
+        "Queue dispatch is unconfirmed. Check the execution status before trying again."
+    );
+    assert_eq!(
+        started["data"]["config"],
+        json!({
+            "sandbox_name": "qa",
+            "sandbox_type": "Full",
+            "auto_activate": false,
+            "org_credential_key": "salesforce.ops",
+            "settings": {"region": "us"}
+        })
+    );
+    let events = AuditRepository::search(
+        &ctx.pool,
+        &AuditEventFilters {
+            event_type: Some(DASHBOARD_LAUNCH_ADMITTED.into()),
+            resource_id: started["data"]["id"].as_i64(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].details.as_ref().unwrap()["dashboard"],
+        json!({
+            "id": saved["data"]["id"],
+            "revision": saved["data"]["revision"],
+            "card_id": "refresh",
+        })
+    );
+
+    let managed_dashboard = DashboardRepository::create(
+        &ctx.pool,
+        CreateDashboardInput {
+            r#ref: "launcher_test.managed".into(),
+            scope_type: DashboardScopeType::Pack,
+            scope_ref: pack.r#ref.clone(),
+            pack: Some(pack.id),
+            owner_identity: None,
+            visibility: DashboardVisibility::Public,
+            is_adhoc: false,
+            label: "Managed launchers".into(),
+            description: None,
+            enabled: true,
+            is_default_home: false,
+            spec_version: 1,
+            spec: spec.clone(),
+            tags: vec![],
+            created_by: None,
+        },
+    )
+    .await?;
+    let pack_reader = register_user_with_scoped_grants(
+        &ctx,
+        "launcher_pack_reader",
+        json!([
+            {"resource": "dashboards", "actions": ["read"], "scope": "pack"},
+            {"resource": "actions", "actions": ["execute"], "scope": "pack", "constraints": {"refs": [action_ref]}}
+        ]),
+        Some(&pack),
+    )
+    .await?;
+    let managed_path = "/api/v1/dashboards/launcher_test.managed";
+    let response = ctx.get(managed_path, Some(&pack_reader)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = ctx
+        .post(
+            &format!("{managed_path}/cards/refresh/execute"),
+            json!({
+                "dashboard_id": managed_dashboard.id,
+                "expected_revision": managed_dashboard.revision,
+                "parameters": {}
+            }),
+            Some(&pack_reader),
+        )
+        .await?;
+    let status = response.status();
+    assert_eq!(status, StatusCode::CREATED, "{}", response.text().await?);
+    let denied = ctx
+        .post(&execute_path, launch(json!({})), Some(&pack_reader))
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let mut updated_spec = spec;
+    updated_spec["cards"][1]["launcher"]["inputs"]["sandbox_name"]["value"] = json!("qa2");
+    let updated = ctx
+        .put(
+            dashboard_path,
+            json!({"expected_revision": saved["data"]["revision"], "spec": updated_spec}),
+            Some(&author),
+        )
+        .await?;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated: Value = updated.json().await?;
+    let stale = ctx
+        .post(&execute_path, launch(json!({})), Some(&author))
+        .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+    ActionRepository::update(
+        &ctx.pool,
+        action.id,
+        UpdateActionInput {
+            reference_visibility: Some(ActionReferenceVisibility::Private),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut report_edit = updated["data"]["spec"].clone();
+    report_edit["cards"][0]["title"] = json!("Renamed report");
+    let preview = ctx
+        .post(
+            "/api/v1/dashboards/preview",
+            json!({
+                "dashboard": create(&report_edit),
+                "data_request": {"card_ids": ["queue_card"]}
+            }),
+            Some(&reader),
+        )
+        .await?;
+    let status = preview.status();
+    let preview: Value = preview.json().await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["sources"][0]["source_id"], "queue_source");
+    let report_update = ctx
+        .put(
+            dashboard_path,
+            json!({"expected_revision": updated["data"]["revision"], "spec": report_edit}),
+            Some(&reader),
+        )
+        .await?;
+    let status = report_update.status();
+    let report_update: Value = report_update.json().await?;
+    assert_eq!(status, StatusCode::OK, "{report_update}");
+    assert_eq!(
+        report_update["data"]["spec"]["cards"][0]["title"],
+        "Renamed report"
+    );
+
+    let mut launcher_edit = report_edit;
+    launcher_edit["cards"][1]["launcher"]["inputs"]["sandbox_name"]["value"] = json!("qa3");
+    let rejected = ctx
+        .put(
+            dashboard_path,
+            json!({"expected_revision": report_update["data"]["revision"], "spec": launcher_edit}),
+            Some(&reader),
+        )
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let disabled = ctx
+        .put(
+            dashboard_path,
+            json!({
+                "expected_revision": report_update["data"]["revision"],
+                "enabled": false,
+                "spec": report_update["data"]["spec"]
+            }),
+            Some(&author),
+        )
+        .await?;
+    assert_eq!(disabled.status(), StatusCode::OK);
+    let disabled: Value = disabled.json().await?;
+    assert_eq!(disabled["data"]["enabled"], false);
+    let reenable = ctx
+        .put(
+            dashboard_path,
+            json!({"expected_revision": disabled["data"]["revision"], "enabled": true}),
+            Some(&author),
+        )
+        .await?;
+    assert_eq!(reenable.status(), StatusCode::UNPROCESSABLE_ENTITY);
     ctx.cleanup().await?;
     Ok(())
 }
