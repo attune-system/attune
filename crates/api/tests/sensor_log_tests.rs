@@ -255,9 +255,9 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         workload,
         binding,
         artifact,
-        ..
+        manager,
     } = fixture;
-    let credential = |reference: &str| {
+    let credential = |reference: &str, fence| {
         generate_sensor_token_with_cache_authority_and_workload_fence(
             ctx.user.as_ref().unwrap().id,
             reference,
@@ -265,12 +265,12 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
             Some(&pack.r#ref),
             &[],
             &[],
-            workload.fence(),
+            fence,
             &ctx.state.jwt_config,
             Some(120),
         )
     };
-    let own_token = credential(&sensor.r#ref)?;
+    let own_token = credential(&sensor.r#ref, workload.fence())?;
     let mut tx = ctx.pool.begin().await?;
     let log = ArtifactVersionRepository::create_file_backed_with_conn(
         &mut tx,
@@ -307,7 +307,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         .await?
         .is_some());
     tx.commit().await?;
-    let other_token = credential("other.sensor")?;
+    let other_token = credential("other.sensor", workload.fence())?;
     let input = CreateArtifactInput {
         r#ref: format!("{}.progress", sensor.r#ref),
         scope: OwnerType::Sensor,
@@ -881,6 +881,26 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         .collect();
     assert_eq!(ranges.len(), 2);
     assert!(ranges.iter().all(|details| details["bytes_delivered"] == 6));
+    let replacement =
+        admit_sensor_fixture_workload(ctx, sensor.id, workload.worker_id, manager.instance_id())
+            .await?;
+    assert_ne!(replacement.fence(), workload.fence());
+    let replacement_token = credential(&sensor.r#ref, replacement.fence())?;
+    let user = attune_api::auth::middleware::AuthenticatedUser {
+        claims: validate_token(&replacement_token, &ctx.state.jwt_config)?,
+    };
+    let denied = attune_api::secret_disclosure::authorize_sensor_runtime_log(
+        &ctx.state,
+        &user,
+        log.id,
+        &sensor.r#ref,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(denied, attune_api::middleware::ApiError::Forbidden(ref message) if message == "Sensor log is outside the credential scope"),
+        "{denied}"
+    );
     Ok(())
 }
 
@@ -1098,6 +1118,7 @@ async fn shared_log_case(fixture: &SensorLogFixture, sensor_token: &str) -> help
     let disabled_read = ctx.get(&metadata_url, Some(sensor_token)).await?;
     assert_eq!(disabled_read.status(), StatusCode::UNAUTHORIZED);
     let response = app
+        .clone()
         .oneshot(
             Request::post(format!("/api/v1/internal/logs/{}/seal", version.id))
                 .header("authorization", format!("Bearer {sensor_token}"))
@@ -1112,12 +1133,18 @@ async fn shared_log_case(fixture: &SensorLogFixture, sensor_token: &str) -> help
         "{}",
         String::from_utf8_lossy(&detail)
     );
+    // Simulate an oversized copy on the replica serving the stream.
+    let mut oversized = tokio::fs::read(&path).await?;
+    oversized.extend_from_slice(b"\nbytes beyond the sealed log");
+    tokio::fs::rename(&path, path.with_extension("published-fixture")).await?;
+    tokio::fs::write(&path, oversized).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut trailing = false;
         while let Some(frame) = frames.next().await {
             let frame = frame?;
             let frame = std::str::from_utf8(&frame)?;
             assert!(!frame.contains("event: error"), "{frame}");
+            assert!(!frame.contains("bytes beyond the sealed log"), "{frame}");
             trailing |= frame.contains("event: append") && frame.contains("trailing log bytes");
             if frame.contains("event: done") {
                 assert!(trailing);
@@ -1127,6 +1154,23 @@ async fn shared_log_case(fixture: &SensorLogFixture, sensor_token: &str) -> help
         panic!("sealed shared log ended without done");
     })
     .await??;
+    let fresh = app
+        .oneshot(
+            Request::get(format!("/api/v1/artifacts/{}/stream", artifact.id))
+                .header("authorization", format!("Bearer {}", ctx.token().unwrap()))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(fresh.status(), StatusCode::OK);
+    let frames = tokio::time::timeout(
+        Duration::from_secs(5),
+        axum::body::to_bytes(fresh.into_body(), 4096),
+    )
+    .await??;
+    let frames = std::str::from_utf8(&frames)?;
+    assert!(frames.contains("trailing log bytes"));
+    assert!(frames.contains("event: done"));
+    assert!(!frames.contains("bytes beyond the sealed log"));
     tokio::fs::rename(&path, path.with_extension("sealed-fixture")).await?;
     tokio::fs::write(&path, b"short replica").await?;
     let mut short_frames = short_response.into_body().into_data_stream();
@@ -1974,6 +2018,15 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
             .await?
             .status(),
         StatusCode::OK
+    );
+    let recovered = ArtifactVersionRepository::find_by_id(&ctx.pool, staged[1].0)
+        .await?
+        .unwrap();
+    assert_eq!(recovered.body_state, Some(ArtifactBodyState::Ready));
+    assert!(recovered_reservation.staged_provider_version.is_some());
+    assert_eq!(
+        recovered.provider_version,
+        recovered_reservation.staged_provider_version
     );
     sqlx::query(
         "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp() - INTERVAL '1 second'

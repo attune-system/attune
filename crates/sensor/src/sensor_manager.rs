@@ -3158,10 +3158,24 @@ impl SensorManager {
                     .pack_transport
                     .sync_prepared_runtime(pack_revision.release_id, &ready)
                     .await?;
-                recipe
-                    .open_installed(&ready, runtime_root, environment)
-                    .await
-                    .context("Sensor runtime preparation failed")?
+                let recipe = recipe.clone();
+                let runtime_root = runtime_root.to_owned();
+                let environment = environment.clone();
+                self.prepare_tracked_sensor_recipe(
+                    &sensor,
+                    workload.fence(),
+                    move |cancel| async move {
+                        recipe
+                            .open_installed_with_cancellation(
+                                &ready,
+                                &runtime_root,
+                                &environment,
+                                Some(&cancel),
+                            )
+                            .await
+                    },
+                )
+                .await?
             } else {
                 let recipe = recipe.clone();
                 let pack = pack_dir.clone();
@@ -4375,10 +4389,11 @@ impl SensorManager {
         sensor_ref: &str,
         pack_ref: &str,
     ) -> anyhow::Error {
+        let mut delay = SENSOR_STARTUP_RENEW_INTERVAL;
         loop {
-            tokio::time::sleep(SENSOR_STARTUP_RENEW_INTERVAL).await;
-            match retry_startup_lock_timeout(|| {
-                SensorWorkloadAdmissionRepository::renew(
+            tokio::time::sleep(delay).await;
+            let renewal = async {
+                match SensorWorkloadAdmissionRepository::renew(
                     &self.inner.db,
                     workload.sensor_id,
                     SensorWorkloadLeaseInput {
@@ -4386,27 +4401,30 @@ impl SensorManager {
                         lease_seconds: SENSOR_WORKLOAD_STARTUP_LEASE_SECONDS,
                     },
                 )
-            })
-            .await
-            {
-                Ok(RenewEligibleSensorWorkloadOutcome::Renewed(_)) => {
-                    match retry_startup_lock_timeout(|| {
+                .await?
+                {
+                    RenewEligibleSensorWorkloadOutcome::Renewed(_) => {
                         SensorWorkloadRepository::current_fence_deadline_for_sensor_scope(
                             &self.inner.db,
                             workload.fence(),
                             sensor_ref,
                             pack_ref,
                         )
-                    })
-                    .await
-                    {
-                        Ok(Some(deadline)) => startup.extend_lease(deadline.into()),
-                        Ok(None) => return anyhow!("Sensor startup lost its workload lease"),
-                        Err(error) => return error.into(),
+                        .await
                     }
+                    _ => Ok(None),
                 }
-                Ok(_) => return anyhow!("Sensor startup lost its workload lease"),
-                Err(error) => return error.into(),
+            };
+            match renewal.await {
+                Ok(Some(deadline)) => {
+                    startup.extend_lease(deadline.into());
+                    delay = SENSOR_STARTUP_RENEW_INTERVAL;
+                }
+                Ok(None) => return anyhow!("Sensor startup lost its workload lease"),
+                Err(error) => {
+                    warn!(sensor_ref, %error, "Sensor startup lease refresh failed; retrying");
+                    delay = Duration::from_secs(1);
+                }
             }
         }
     }

@@ -320,6 +320,18 @@ impl RuntimeRecipe {
         runtime_root: &Path,
         environment: &ChildProcessEnvironment,
     ) -> Result<PreparedTarget> {
+        self.open_installed_with_cancellation(prepared, runtime_root, environment, None)
+            .await
+    }
+
+    pub async fn open_installed_with_cancellation(
+        &self,
+        prepared: &InstalledPreparation,
+        runtime_root: &Path,
+        environment: &ChildProcessEnvironment,
+        cancellation: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<PreparedTarget> {
+        check_preparation_cancelled(cancellation)?;
         if !self.prepare_at_install
             || prepared.target.recipe_digest != self.require_admission(environment)?
             || PreparationScope::open(runtime_root, environment)?.as_ref() != Some(&prepared.scope)
@@ -355,7 +367,9 @@ impl RuntimeRecipe {
             return Err(invalid("Installed runtime source is unavailable"));
         }
         let execution_environment = environment.for_install_preparation();
-        let tools = self.discover(&execution_environment).await?;
+        let tools = self
+            .discover_tools(&execution_environment, cancellation)
+            .await?;
         if tools != prepared.tools || hash_tools(&tools)? != prepared.tool_hashes {
             return Err(invalid(
                 "Installed runtime toolchain changed since preparation",
@@ -396,6 +410,7 @@ impl RuntimeRecipe {
             recipe_digest: prepared.target.recipe_digest.clone(),
             primary_version,
         };
+        check_preparation_cancelled(cancellation)?;
         let invocation_root = runtime_root.join("lifecycle-generations");
         std::fs::create_dir_all(&invocation_root)?;
         let mut target =

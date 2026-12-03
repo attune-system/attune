@@ -340,11 +340,7 @@ impl SetupProcessTree {
         let reaped_and_drained =
             leader_reaped && stdout_drained == Some(true) && stderr_drained == Some(true);
         self.reaped_and_drained.send_replace(reaped_and_drained);
-        if !reaped_and_drained
-            && self.reaped_and_drained.receiver_count() != 0
-            && stdout_drained != Some(false)
-            && stderr_drained != Some(false)
-        {
+        if !reaped_and_drained && self.reaped_and_drained.receiver_count() != 0 {
             // The observer keeps its quarantine while the owned leader and
             // pipes settle. The foreground retains bytes already captured.
             // The deferred drain discards further output and has no signal
@@ -353,18 +349,8 @@ impl SetupProcessTree {
                 let settle = async {
                     let (reaped, stdout, stderr) = tokio::join!(
                         async { leader_reaped || self.child.wait().await.is_ok() },
-                        async {
-                            stdout_drained.is_some()
-                                || tokio::io::copy(&mut stdout, &mut tokio::io::sink())
-                                    .await
-                                    .is_ok()
-                        },
-                        async {
-                            stderr_drained.is_some()
-                                || tokio::io::copy(&mut stderr, &mut tokio::io::sink())
-                                    .await
-                                    .is_ok()
-                        },
+                        confirm_setup_pipe_eof(&mut stdout, stdout_drained),
+                        confirm_setup_pipe_eof(&mut stderr, stderr_drained),
                     );
                     reaped && stdout && stderr
                 };
@@ -499,6 +485,15 @@ async fn capture_setup_pipe(
             false
         }
     }
+}
+
+async fn confirm_setup_pipe_eof(
+    pipe: &mut (impl tokio::io::AsyncRead + Unpin),
+    drained: Option<bool>,
+) -> bool {
+    // A failed capture preserved the original setup error. Retry the read
+    // for teardown alone and hold the fence if EOF remains unconfirmed.
+    drained == Some(true) || tokio::io::copy(pipe, &mut tokio::io::sink()).await.is_ok()
 }
 
 async fn wait_for_setup_capture(
@@ -757,6 +752,44 @@ mod tests {
         assert!(!finished);
         close_pipe.send(()).unwrap();
         timeout(SHUTDOWN_BUDGET, capture.as_mut()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn setup_teardown_can_confirm_eof_after_one_capture_error() {
+        struct PipeWithReadError {
+            recover: bool,
+            failed: bool,
+        }
+        impl tokio::io::AsyncRead for PipeWithReadError {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                if self.failed && self.recover {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                self.failed = true;
+                std::task::Poll::Ready(Err(io::Error::other("fixture pipe read error")))
+            }
+        }
+        for recover in [true, false] {
+            let mut pipe = PipeWithReadError {
+                recover,
+                failed: false,
+            };
+            let (report, mut errors) = mpsc::channel(1);
+            let drained = capture_setup_pipe(pipe.read_to_end(&mut Vec::new()), &report).await;
+            assert!(!drained);
+            assert_eq!(
+                errors.try_recv().unwrap().to_string(),
+                "fixture pipe read error"
+            );
+            assert_eq!(
+                confirm_setup_pipe_eof(&mut pipe, Some(drained)).await,
+                recover
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

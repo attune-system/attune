@@ -187,7 +187,10 @@ and checks that both the child and its group have exited before starting a
 replacement. Once it confirms teardown, it retries the terminal report for
 that exact generation within the remaining workload lease, even if launch
 demand has disappeared. The final shutdown sweep keeps the session active and
-retries transient report failures within a five-second shared budget. A stale
+retries transient report failures within a five-second shared budget. If
+shutdown interrupted an admission response, the sweep reuses the same request
+ID and releases the recovered assignment without starting a child. An
+unacknowledged recovery leaves shutdown incomplete. A stale
 process cannot ingest events or write the replacement's
 logs. Sensor log rotation and provenance use existing private sensor artifacts.
 Session expiry or withdrawal revokes API authority immediately. The workload

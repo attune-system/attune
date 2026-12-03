@@ -747,6 +747,11 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
         assert!((1..=30_000).contains(&replay.lease_remaining_ms));
         assert_remaining(first.lease_expires_at, before, after, first.lease_remaining_ms);
         assert_remaining(replay.lease_expires_at, before, after, replay.lease_remaining_ms);
+        let stored_deadline = attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
+            &mut *pool.acquire().await?, first.fence,
+        ).await?;
+        assert_eq!(stored_deadline, first.lease_expires_at);
+        assert_eq!(stored_deadline, replay.lease_expires_at);
         let shortened_deadline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
             "UPDATE sensor_workload_assignment
              SET lease_expires_at = clock_timestamp() + INTERVAL '10 seconds'

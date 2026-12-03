@@ -158,9 +158,10 @@ impl ApiTransport {
         use tokio::io::AsyncSeekExt;
 
         let (size, digest) = self.fingerprint_staged_file(&mut source).await?;
-        source
-            .rewind()
+        let (_, idle_timeout) = self.file_recovery.as_ref().expect("staged transport");
+        tokio::time::timeout(*idle_timeout, source.rewind())
             .await
+            .map_err(|_| Error::io("Staged file rewind exceeded its idle timeout"))?
             .map_err(|error| Error::io(error.to_string()))?;
         let digest = &encode_digest(&digest);
         let url = &self.file_url(file_path)?;
@@ -908,13 +909,16 @@ impl ArtifactFileTransport for ApiTransport {
         source_path: &Path,
         content_type: Option<&str>,
     ) -> Result<u64> {
-        if self.file_recovery.is_some() {
-            let file = tokio::fs::File::open(source_path).await.map_err(|error| {
-                Error::Io(format!(
-                    "Failed to open local artifact '{}': {error}",
-                    source_path.display()
-                ))
-            })?;
+        if let Some((_, idle_timeout)) = &self.file_recovery {
+            let file = tokio::time::timeout(*idle_timeout, tokio::fs::File::open(source_path))
+                .await
+                .map_err(|_| Error::io("Staged file open exceeded its idle timeout"))?
+                .map_err(|error| {
+                    Error::Io(format!(
+                        "Failed to open local artifact '{}': {error}",
+                        source_path.display()
+                    ))
+                })?;
             return self
                 .send_open_staged_file(file_path, file, content_type)
                 .await;

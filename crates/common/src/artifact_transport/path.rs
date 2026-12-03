@@ -104,7 +104,10 @@ pub(super) async fn open_staged_file(
 ) -> Result<Option<tokio::fs::File>> {
     let file = tokio::task::spawn_blocking(move || {
         let path = root.join(relative.as_path());
-        let file = match open_staged_file_beneath(&root, &relative) {
+        let file = match root
+            .canonicalize()
+            .and_then(|root| open_staged_file_beneath(&root, &relative))
+        {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -378,20 +381,21 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn staged_file_handle_keeps_the_selected_file_after_a_rename() {
+    async fn staged_file_beneath_a_linked_root_keeps_the_selected_file_after_a_rename() {
         use tokio::io::AsyncReadExt;
 
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("staged.txt");
+        let storage = root.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let alias = root.path().join("artifacts");
+        std::os::unix::fs::symlink(&storage, &alias).unwrap();
+        let path = storage.join("staged.txt");
         std::fs::write(&path, b"original").unwrap();
-        let mut file = open_staged_file(
-            root.path().to_owned(),
-            ValidatedRelativePath::new("staged.txt").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        std::fs::rename(&path, root.path().join("previous.txt")).unwrap();
+        let mut file = open_staged_file(alias, ValidatedRelativePath::new("staged.txt").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::rename(&path, storage.join("previous.txt")).unwrap();
         std::fs::write(&path, b"replacement").unwrap();
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).await.unwrap();

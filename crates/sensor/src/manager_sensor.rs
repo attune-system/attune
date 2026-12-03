@@ -53,10 +53,12 @@ type Session = watch::Receiver<Arc<ManagerSession>>;
 const LEASE_TEARDOWN_RESERVE: Duration = Duration::from_secs(3);
 const LEASE_REAP_RESERVE: Duration = Duration::from_secs(2);
 const TERMINAL_RECEIPT_GRACE: Duration = Duration::from_secs(5);
+const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct PendingTeardowns {
     sensors: Mutex<HashMap<Id, DeferredSensorTeardown>>,
+    admissions: std::sync::Mutex<HashMap<Id, Uuid>>,
     spawned: std::sync::Mutex<HashSet<(Id, i64)>>,
     preparations: std::sync::Mutex<HashMap<Id, PendingPreparation>>,
     interrupted: std::sync::Mutex<Vec<(Id, DeferredSensorTeardown)>>,
@@ -86,13 +88,22 @@ impl PendingTeardowns {
         // Reconciliation moves interrupted ownership under this map's lock.
         let sensors = self.sensors.lock().await;
         !sensors.is_empty()
+            || !self.admissions.lock().unwrap().is_empty()
             || !self.interrupted.lock().unwrap().is_empty()
             || !self.spawned.lock().unwrap().is_empty()
             || !self.preparations.lock().unwrap().is_empty()
     }
 
-    fn preparation_pending(&self, sensor: Id) -> bool {
-        self.preparations.lock().unwrap().contains_key(&sensor)
+    async fn teardown_blocks_launch(&self, sensor: Id) -> bool {
+        let sensors = self.sensors.lock().await;
+        sensors.contains_key(&sensor)
+            || self
+                .interrupted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(pending, _)| *pending == sensor)
+            || self.preparations.lock().unwrap().contains_key(&sensor)
     }
 
     async fn prepare<F, Fut>(
@@ -374,31 +385,54 @@ async fn reconcile_retained_teardowns<F>(
 
     const MAX_REPORTS: usize = 4;
     let mut reports = FuturesUnordered::new();
-    let mut scheduled = HashSet::new();
+    let mut in_flight = HashSet::new();
+    let mut retry_at = HashMap::new();
+    let settle = &settle;
     loop {
-        for (sensor, settlement) in
-            ready_sensor_settlements(pending, shutdown_deadline, stop_normal_sweep, &scheduled)
-                .await
-                .into_iter()
-                .take(MAX_REPORTS - reports.len())
+        if stop_normal_sweep.is_some_and(CancellationToken::is_cancelled)
+            || shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline)
         {
-            scheduled.insert(sensor);
-            reports.push(settle_sensor(
-                pending,
-                sensor,
-                settlement,
-                &settle,
-                shutdown_deadline,
-                stop_normal_sweep,
-            ));
+            return;
         }
-        if reports.is_empty() {
+        retry_at.retain(|_, until| *until > Instant::now());
+        for (sensor, settlement) in
+            ready_sensor_settlements(pending, shutdown_deadline, stop_normal_sweep, |sensor| {
+                in_flight.contains(&sensor) || retry_at.contains_key(&sensor)
+            })
+            .await
+            .into_iter()
+            .take(MAX_REPORTS - reports.len())
+        {
+            in_flight.insert(sensor);
+            reports.push(async move {
+                let retry = settle_sensor(
+                    pending,
+                    sensor,
+                    settlement,
+                    settle,
+                    shutdown_deadline,
+                    stop_normal_sweep,
+                )
+                .await;
+                (sensor, retry)
+            });
+        }
+        let next_retry = retry_at.values().copied().min();
+        if reports.is_empty() && next_retry.is_none() {
             return;
         }
         tokio::select! {
             biased;
+            _ = async { if let Some(stop) = stop_normal_sweep { stop.cancelled().await } }, if stop_normal_sweep.is_some() => return,
+            _ = tokio::time::sleep_until(shutdown_deadline.unwrap_or_else(Instant::now)), if shutdown_deadline.is_some() => return,
+            Some((sensor, retry)) = reports.next(), if !reports.is_empty() => {
+                in_flight.remove(&sensor);
+                if retry {
+                    retry_at.insert(sensor, Instant::now() + SETTLEMENT_RETRY_DELAY);
+                }
+            },
+            _ = tokio::time::sleep_until(next_retry.unwrap_or_else(Instant::now)), if next_retry.is_some() && reports.len() < MAX_REPORTS => {},
             _ = pending.settlement_ready.notified(), if reports.len() < MAX_REPORTS => {},
-            _ = reports.next() => {},
         }
     }
 }
@@ -407,7 +441,7 @@ async fn ready_sensor_settlements(
     pending: &PendingTeardowns,
     shutdown_deadline: Option<Instant>,
     stop_normal_sweep: Option<&CancellationToken>,
-    scheduled: &HashSet<Id>,
+    temporarily_deferred: impl Fn(Id) -> bool,
 ) -> Vec<(Id, SensorSettlement)> {
     let sensors: Vec<_> = {
         let mut sensors = pending.sensors.lock().await;
@@ -443,7 +477,7 @@ async fn ready_sensor_settlements(
         sensors
             .keys()
             .copied()
-            .filter(|sensor| !scheduled.contains(sensor))
+            .filter(|sensor| !temporarily_deferred(*sensor))
             .collect()
     };
     let mut confirmed = Vec::new();
@@ -471,7 +505,8 @@ async fn settle_sensor<F>(
     settle: impl FnOnce(SensorWorkloadFence, SensorSettlementOperation) -> F,
     shutdown_deadline: Option<Instant>,
     stop_normal_sweep: Option<&CancellationToken>,
-) where
+) -> bool
+where
     F: Future<Output = attune_common::Result<()>>,
 {
     let now = Instant::now();
@@ -489,7 +524,7 @@ async fn settle_sensor<F>(
     };
     let report_deadline = report_deadline.min(shutdown_deadline.unwrap_or(report_deadline));
     if shutdown_deadline.is_some_and(|deadline| now >= deadline) {
-        return;
+        return false;
     }
     if now < report_deadline {
         let report = async {
@@ -509,17 +544,17 @@ async fn settle_sensor<F>(
         match result {
             Some(Ok(Ok(()))) => {
                 pending.sensors.lock().await.remove(&sensor);
-                return;
+                return false;
             }
             Some(Ok(Err(Error::RetryableTransport(error)))) => {
                 warn!(sensor, %error, "Deferred sensor settlement will be retried");
-                return;
+                return true;
             }
             Some(Err(_)) => {
                 warn!(sensor, "Deferred sensor settlement timed out");
-                return;
+                return true;
             }
-            None => return,
+            None => return false,
             Some(Ok(Err(error))) => {
                 warn!(sensor, %error, "Deferred sensor settlement was rejected");
             }
@@ -528,6 +563,7 @@ async fn settle_sensor<F>(
     pending.sensors.lock().await.remove(&sensor);
     pending.settlement_failed.store(true, Ordering::Release);
     warn!(sensor, "Deferred sensor settlement was not acknowledged");
+    false
 }
 
 async fn queue_sensor_settlement<F>(
@@ -569,7 +605,7 @@ async fn queue_sensor_settlement<F>(
     pending.transfer_spawned_teardown(settlement.fence);
     if let Some(first_report) = first_report {
         // A first report must start even when all sweep slots are occupied.
-        settle_sensor(
+        let retry = settle_sensor(
             pending,
             sensor,
             settlement,
@@ -578,6 +614,13 @@ async fn queue_sensor_settlement<F>(
             None,
         )
         .await;
+        if retry {
+            let retry_at = Instant::now() + SETTLEMENT_RETRY_DELAY;
+            tokio::time::sleep_until(
+                retry_at.min(pending.shutdown_deadline.get().copied().unwrap_or(retry_at)),
+            )
+            .await;
+        }
         drop(first_report);
     }
     pending.settlement_ready.notify_one();
@@ -598,6 +641,70 @@ async fn settle_teardowns_before_shutdown<F>(
         let next_pass = (Instant::now() + Duration::from_millis(100)).min(deadline);
         let _ = tokio::time::timeout_at(next_pass, pending.settlement_ready.notified()).await;
     }
+}
+
+async fn recover_pending_admissions<F>(
+    pending: &PendingTeardowns,
+    replay: impl Fn(Id, Uuid) -> F,
+    deadline: Instant,
+) where
+    F: Future<Output = attune_common::Result<(SensorWorkloadFence, u64)>>,
+{
+    let admissions: Vec<_> = pending
+        .admissions
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&sensor, &request)| (sensor, request))
+        .collect();
+    // Leave part of the shutdown allowance for release of the recovered fence.
+    let cutoff = deadline
+        - deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(250));
+    let replay = &replay;
+    futures::stream::iter(admissions)
+        .for_each_concurrent(4, |(sensor, request)| async move {
+            loop {
+                let started = Instant::now();
+                if started >= cutoff {
+                    return;
+                }
+                match tokio::time::timeout_at(cutoff, replay(sensor, request)).await {
+                    Ok(Ok((fence, remaining))) => {
+                        let mut sensors = pending.sensors.lock().await;
+                        sensors.insert(
+                            sensor,
+                            DeferredSensorTeardown {
+                                process: None,
+                                settlement: SensorSettlement {
+                                    fence,
+                                    operation: SensorSettlementOperation::Release,
+                                    lease_expires: lease_deadline(started, remaining),
+                                    report_attempted: false,
+                                },
+                                initial_report: std::sync::Weak::new(),
+                            },
+                        );
+                        pending.admissions.lock().unwrap().remove(&sensor);
+                        pending.settlement_ready.notify_one();
+                        return;
+                    }
+                    Ok(Err(Error::RetryableTransport(_))) => {
+                        tokio::time::sleep_until(
+                            (Instant::now() + Duration::from_millis(100)).min(cutoff),
+                        )
+                        .await;
+                    }
+                    Ok(Err(error)) => {
+                        warn!(sensor, %error, "Could not recover unacknowledged sensor admission");
+                        return;
+                    }
+                    Err(_) => return,
+                }
+            }
+        })
+        .await;
 }
 
 pub struct SensorManagerConfig {
@@ -696,21 +803,45 @@ async fn run_with_database(
         background.spawn(database.run(api.clone(), session.clone(), stop.clone()));
     }
     let unconfirmed_teardown = Arc::new(PendingTeardowns::default());
+    let reconcile_generations = async {
+        let generations = async {
+            let result = reconcile(&api, &session, local, &stop, &unconfirmed_teardown).await;
+            stop.cancel();
+            result
+        };
+        let (result, ()) = tokio::join!(
+            generations,
+            reconcile_pending_settlements(&api, &session, &stop, &unconfirmed_teardown),
+        );
+        result
+    };
     let (result, deadline) = reconcile_until_shutdown(
         &stop,
         &unconfirmed_teardown.shutdown_deadline,
-        reconcile(&api, &session, local, &stop, &unconfirmed_teardown),
+        reconcile_generations,
     )
     .await;
     stop.cancel();
-    let settled = tokio::time::timeout_at(
-        deadline,
-        settle_teardowns_before_shutdown(
-            &unconfirmed_teardown,
-            |fence, operation| settle_generation(&api, &session, fence, operation),
-            deadline,
-        ),
-    )
+    let settled = tokio::time::timeout_at(deadline, async {
+        let api = &api;
+        let session = &session;
+        tokio::join!(
+            recover_pending_admissions(
+                &unconfirmed_teardown,
+                |sensor, request| async move {
+                    let current = session.borrow().clone();
+                    let launch = api.start_sensor(&current, sensor, request).await?;
+                    Ok((launch.fence, launch.lease_remaining_ms))
+                },
+                deadline
+            ),
+            settle_teardowns_before_shutdown(
+                &unconfirmed_teardown,
+                |fence, operation| settle_generation(api, session, fence, operation),
+                deadline,
+            ),
+        );
+    })
     .await;
     session_stop.cancel();
     if settled.is_err() {
@@ -913,6 +1044,31 @@ async fn reconcile(
     result
 }
 
+async fn reconcile_pending_settlements(
+    api: &ManagerControlClient,
+    session: &Session,
+    stop: &CancellationToken,
+    pending: &PendingTeardowns,
+) {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return,
+            _ = pending.settlement_ready.notified() => {},
+            _ = tick.tick() => {},
+        }
+        reconcile_retained_teardowns(
+            pending,
+            |fence, operation| settle_generation(api, session, fence, operation),
+            None,
+            Some(stop),
+        )
+        .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_loop(
     api: &ManagerControlClient,
@@ -942,15 +1098,7 @@ async fn reconcile_loop(
                     failures.remove(&sensor);
                 }
             }
-            _ = unconfirmed_teardown.settlement_ready.notified() => {
-                reconcile_retained_teardowns(unconfirmed_teardown, |fence, operation| {
-                    settle_generation(api, session, fence, operation)
-                }, None, Some(stop)).await;
-            }
             _ = tick.tick() => {
-                reconcile_retained_teardowns(unconfirmed_teardown, |fence, operation| {
-                    settle_generation(api, session, fence, operation)
-                }, None, Some(stop)).await;
                 if stop.is_cancelled() {
                     return Ok(());
                 }
@@ -996,9 +1144,7 @@ async fn reconcile_loop(
                 let now = tokio::time::Instant::now();
                 for sensor in available {
                     if !failures.get(&sensor).is_some_and(|(_, until)| *until > now) && !running.contains(&sensor) {
-                        if unconfirmed_teardown.preparation_pending(sensor)
-                            || unconfirmed_teardown.sensors.lock().await.contains_key(&sensor)
-                        {
+                        if unconfirmed_teardown.teardown_blocks_launch(sensor).await {
                             continue;
                         }
                         running.insert(sensor);
@@ -1035,17 +1181,35 @@ async fn run_generation(
     stop: CancellationToken,
     unconfirmed_teardown: &PendingTeardowns,
 ) -> Result<()> {
-    let request = Uuid::new_v4();
+    let request = *unconfirmed_teardown
+        .admissions
+        .lock()
+        .unwrap()
+        .entry(sensor)
+        .or_insert_with(Uuid::new_v4);
     let current = session.borrow().clone();
     let mut admission_started = Instant::now();
-    let launch = match api.start_sensor(&current, sensor, request).await {
+    let admission = match api.start_sensor(&current, sensor, request).await {
         Err(Error::RetryableTransport(_)) => {
             let current = session.borrow().clone();
             admission_started = Instant::now();
             api.start_sensor(&current, sensor, request).await
         }
         result => result,
-    }?;
+    };
+    let launch = match admission {
+        Ok(launch) => launch,
+        Err(error) => {
+            if !stop.is_cancelled() && !matches!(error, Error::RetryableTransport(_)) {
+                unconfirmed_teardown
+                    .admissions
+                    .lock()
+                    .unwrap()
+                    .remove(&sensor);
+            }
+            return Err(error.into());
+        }
+    };
     let fence = launch.fence;
     let child_stop = stop.child_token();
     let mut lease_expires = lease_deadline(admission_started, launch.lease_remaining_ms);
@@ -1060,6 +1224,11 @@ async fn run_generation(
         owns_settlement: true,
         release_unstarted: false,
     };
+    unconfirmed_teardown
+        .admissions
+        .lock()
+        .unwrap()
+        .remove(&sensor);
     if lease_expires.saturating_duration_since(Instant::now()) <= LEASE_TEARDOWN_RESERVE
         && !stop.is_cancelled()
     {
@@ -1206,14 +1375,12 @@ async fn settle_generation(
     fence: SensorWorkloadFence,
     operation: SensorSettlementOperation,
 ) -> attune_common::Result<()> {
+    let current = session.borrow().clone();
     match operation {
         SensorSettlementOperation::Report(report) => {
-            publish_process(api, session, fence, report).await
+            api.report_sensor_process(&current, fence, report).await
         }
-        SensorSettlementOperation::Release => {
-            let current = session.borrow().clone();
-            api.release_sensor(&current, fence).await
-        }
+        SensorSettlementOperation::Release => api.release_sensor(&current, fence).await,
     }
 }
 
@@ -1303,38 +1470,44 @@ async fn launch_sensor(
         None => config,
     };
     let mut target = if let Some(recipe) = &config.lifecycle {
-        Some(match &launch.prepared {
-            Some(ready) => {
-                recipe
-                    .open_installed(ready, &local.runtimes, &environment)
-                    .await?
-            }
-            None => {
-                let generation_root = local.runtimes.join("lifecycle-generations");
-                let recipe = recipe.clone();
-                let recipe_pack = pack.clone();
-                let recipe_script = script.clone();
-                let recipe_environment = environment.clone();
-                match teardowns
-                    .prepare(sensor.id, stop.child_token(), move |cancel| async move {
+        let runtime_root = local.runtimes.clone();
+        let recipe = recipe.clone();
+        let recipe_pack = pack.clone();
+        let recipe_script = script.clone();
+        let recipe_environment = environment.clone();
+        let installed = launch.prepared;
+        let prepared = teardowns
+            .prepare(sensor.id, stop.child_token(), move |cancel| async move {
+                match installed {
+                    Some(ready) => {
                         recipe
-                            .prepare_with_cancellation(
-                                &recipe_pack,
-                                RuntimeSource::File(&recipe_script),
-                                &generation_root,
+                            .open_installed_with_cancellation(
+                                &ready,
+                                &runtime_root,
                                 &recipe_environment,
                                 Some(&cancel),
                             )
                             .await
-                    })
-                    .await
-                {
-                    Ok(target) => target,
-                    Err(runtime_lifecycle::Error::PreparationCancelled) => return Ok(()),
-                    Err(error) => return Err(error.into()),
+                    }
+                    None => {
+                        recipe
+                            .prepare_with_cancellation(
+                                &recipe_pack,
+                                RuntimeSource::File(&recipe_script),
+                                &runtime_root.join("lifecycle-generations"),
+                                &recipe_environment,
+                                Some(&cancel),
+                            )
+                            .await
+                    }
                 }
-            }
-        })
+            })
+            .await;
+        match prepared {
+            Ok(target) => Some(target),
+            Err(runtime_lifecycle::Error::PreparationCancelled) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
     } else {
         None
     };
@@ -1712,7 +1885,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(pending.preparation_pending(1));
+        assert!(pending.teardown_blocks_launch(1).await);
         let reports = std::sync::Mutex::new(Vec::new());
         let settle = |fence, report| {
             reports.lock().unwrap().push((fence, report));
@@ -2075,9 +2248,8 @@ mod tests {
             })
         };
         reconcile_retained_teardowns(&pending, settle, None, None).await;
-        group_member.kill().await.unwrap();
-        reconcile_retained_teardowns(&pending, settle, None, None).await;
         let retry_pending = pending.sensors.lock().await.contains_key(&1);
+        group_member.kill().await.unwrap();
         settle_teardowns_before_shutdown(&pending, settle, Instant::now() + Duration::from_secs(1))
             .await;
         assert!(blocked);
@@ -2327,7 +2499,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_segment_writer_wakes_settlement_while_another_report_waits() {
+    async fn retained_segment_writer_wakes_and_retries_settlement_while_another_report_waits() {
         use attune_common::artifact_transport::VolumeTransport;
         use attune_common::log_stream::{SegmentedLogConfig, SegmentedLogWriter};
 
@@ -2385,15 +2557,26 @@ mod tests {
         let started = Notify::new();
         let reported = Notify::new();
         let stop = CancellationToken::new();
+        let first_attempt = std::sync::Mutex::new(None::<Instant>);
         let settle = |actual, _| {
             let started = &started;
             let reported = &reported;
+            let first_attempt = &first_attempt;
             async move {
                 if actual == blocked {
                     started.notify_one();
                     return std::future::pending().await;
                 }
                 assert_eq!(actual, fence);
+                let mut first = first_attempt.lock().unwrap();
+                if let Some(started) = *first {
+                    assert!(started.elapsed() >= SETTLEMENT_RETRY_DELAY);
+                } else {
+                    *first = Some(Instant::now());
+                    return Err(Error::RetryableTransport(
+                        "fixture transient failure".into(),
+                    ));
+                }
                 reported.notify_one();
                 Ok(())
             }
@@ -2432,7 +2615,7 @@ mod tests {
                 report
             },
         );
-        report.expect("ready retained report should start before the other report returns");
+        report.expect("ready retained report should retry before the other report returns");
         pending.runtime_cleanup.tasks.close();
         timeout(Duration::from_secs(2), pending.runtime_cleanup.tasks.wait())
             .await
@@ -2473,6 +2656,43 @@ mod tests {
             .unwrap();
         assert!(!generation.exists());
         assert!(!pending.runtime_cleanup.failed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn shutdown_replays_an_unacknowledged_admission_and_releases_its_fence() {
+        let pending = PendingTeardowns::default();
+        let request = Uuid::new_v4();
+        let fence = SensorWorkloadFence {
+            workload_id: 7,
+            generation: 11,
+            worker_id: 3,
+            worker_instance: Uuid::new_v4(),
+        };
+        pending.admissions.lock().unwrap().insert(1, request);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let released = AtomicBool::new(false);
+        tokio::join!(
+            recover_pending_admissions(
+                &pending,
+                |sensor, actual| {
+                    assert_eq!((sensor, actual), (1, request));
+                    std::future::ready(Ok((fence, 30_000)))
+                },
+                deadline
+            ),
+            settle_teardowns_before_shutdown(
+                &pending,
+                |actual, operation| {
+                    assert_eq!(actual, fence);
+                    assert!(matches!(operation, SensorSettlementOperation::Release));
+                    released.store(true, Ordering::Release);
+                    std::future::ready(Ok(()))
+                },
+                deadline
+            ),
+        );
+        assert!(released.load(Ordering::Acquire));
+        assert!(!pending.has_pending_teardown().await);
     }
 
     #[tokio::test]

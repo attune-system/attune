@@ -4991,18 +4991,7 @@ async fn final_read_bytes(
     let mut file = tokio::fs::File::open(full_path).await?;
     let metadata = file.metadata().await?;
     reject_hard_linked_regular_file(full_path, &metadata).map_err(std::io::Error::other)?;
-    let end = match sealed_bytes {
-        Some(total) => u64::try_from(total)
-            .ok()
-            .filter(|total| *total <= metadata.len())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "Shared log is shorter than its sealed byte count",
-                )
-            })?,
-        None => metadata.len(),
-    };
+    let (end, _) = tail_extent(metadata.len(), sealed_bytes)?;
     let remaining = end.checked_sub(offset).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -5017,6 +5006,61 @@ async fn final_read_bytes(
     let mut tail = vec![0; size as usize];
     file.read_exact(&mut tail).await?;
     Ok(Some((String::from_utf8_lossy(&tail).into_owned(), size)))
+}
+
+fn tail_extent(local_size: u64, sealed_bytes: Option<i64>) -> std::io::Result<(u64, bool)> {
+    let Some(total) = sealed_bytes else {
+        return Ok((local_size, false));
+    };
+    u64::try_from(total)
+        .ok()
+        .filter(|total| *total <= local_size)
+        .map(|total| (total, true))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Shared log is shorter than its sealed byte count",
+            )
+        })
+}
+
+async fn shared_tail_extent(
+    db: &sqlx::PgPool,
+    shared_stream: Option<i64>,
+    local_size: u64,
+) -> Result<(u64, bool), Event> {
+    let read_error = || {
+        artifact_stream_error_event(
+            "artifact_stream_read_failed",
+            "The shared log stream could not be read",
+            true,
+        )
+    };
+    let sealed_bytes = if let Some(id) = shared_stream {
+        let stream = LogStreamRepository::find_by_id_in_pool(db, id)
+            .await
+            .map_err(|_| read_error())?;
+        stream.sealed.then_some(stream.total_bytes)
+    } else {
+        None
+    };
+    tail_extent(local_size, sealed_bytes).map_err(|_| read_error())
+}
+
+async fn read_tail_chunk(
+    file: tokio::fs::File,
+    available: u64,
+    sealed: bool,
+) -> std::io::Result<Vec<u8>> {
+    let size = available.min(STREAM_CHUNK_BYTES as u64) as usize;
+    if sealed {
+        let mut bytes = vec![0; size];
+        file.take(size as u64).read_exact(&mut bytes).await?;
+        return Ok(bytes);
+    }
+    let mut bytes = Vec::with_capacity(size);
+    file.take(size as u64).read_to_end(&mut bytes).await?;
+    Ok(bytes)
 }
 
 async fn checked_tail_path(
@@ -5492,15 +5536,18 @@ pub async fn stream_artifact(
                                     TailState::Finished,
                                 ));
                             }
-                            let mut buf = Vec::with_capacity(
-                                (metadata.len() as usize).min(STREAM_CHUNK_BYTES),
-                            );
-                            match file
-                                .take(STREAM_CHUNK_BYTES as u64)
-                                .read_to_end(&mut buf)
-                                .await
+                            let (end, sealed) = match shared_tail_extent(
+                                &db,
+                                shared_stream,
+                                metadata.len(),
+                            )
+                            .await
                             {
-                                Ok(_) => {
+                                Ok(extent) => extent,
+                                Err(event) => return Some((Ok(event), TailState::Finished)),
+                            };
+                            match read_tail_chunk(file, end, sealed).await {
+                                Ok(buf) => {
                                     let offset = buf.len() as u64;
                                     debug!(
                                         "artifact stream: sent initial {} bytes for '{}'",
@@ -5609,7 +5656,24 @@ pub async fn stream_artifact(
                         ));
                     }
 
-                    let file_len = meta.len();
+                    let (file_len, sealed) =
+                        match shared_tail_extent(&db, shared_stream, meta.len()).await {
+                            Ok(extent) => extent,
+                            Err(event) => return Some((Ok(event), TailState::Finished)),
+                        };
+
+                    if sealed && offset >= file_len {
+                        let event = if offset == file_len {
+                            Event::default().event("done").data("File stream closed")
+                        } else {
+                            artifact_stream_error_event(
+                                "artifact_stream_read_failed",
+                                "The sealed log length is shorter than the streamed bytes",
+                                true,
+                            )
+                        };
+                        return Some((Ok(event), TailState::Finished));
+                    }
 
                     if file_len > offset {
                         // New data available — seek and read.
@@ -5623,17 +5687,10 @@ pub async fn stream_artifact(
                                 TailState::Finished,
                             ));
                         }
-                        let mut new_buf = Vec::with_capacity(
-                            ((file_len - offset) as usize).min(STREAM_CHUNK_BYTES),
-                        );
-                        match file
-                            .take(STREAM_CHUNK_BYTES as u64)
-                            .read_to_end(&mut new_buf)
-                            .await
-                        {
-                            Ok(n) => {
+                        match read_tail_chunk(file, file_len - offset, sealed).await {
+                            Ok(new_buf) => {
                                 let event = if offset == 0 { "content" } else { "append" };
-                                offset += n as u64;
+                                offset += new_buf.len() as u64;
                                 idle_count = 0;
                                 Some((
                                     Ok(Event::default()
@@ -5675,36 +5732,15 @@ pub async fn stream_artifact(
                         idle_count += 1;
 
                         if idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE {
-                            let (done, sealed_bytes) = match shared_stream {
-                                Some(id) => {
-                                    match LogStreamRepository::find_by_id_in_pool(&db, id).await {
-                                        Ok(stream) => (
-                                            stream.sealed,
-                                            stream.sealed.then_some(stream.total_bytes),
-                                        ),
-                                        Err(_) => {
-                                            return Some((
-                                                Ok(artifact_stream_error_event(
-                                                    "artifact_stream_read_failed",
-                                                    "The shared log stream could not be read",
-                                                    true,
-                                                )),
-                                                TailState::Finished,
-                                            ));
-                                        }
-                                    }
-                                }
-                                None if execution_id.is_some() => {
-                                    (is_execution_terminal(&db, execution_id).await, None)
-                                }
-                                None => (idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE * 4, None),
+                            let done = match (shared_stream, execution_id) {
+                                (Some(_), _) => false,
+                                (None, Some(_)) => is_execution_terminal(&db, execution_id).await,
+                                (None, None) => idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE * 4,
                             };
 
                             if done {
                                 // One final read to catch trailing bytes.
-                                return match final_read_bytes(&full_path, offset, sealed_bytes)
-                                    .await
-                                {
+                                return match final_read_bytes(&full_path, offset, None).await {
                                     Ok(Some((trailing, trailing_size))) => Some((
                                         Ok(Event::default()
                                             .event(if offset == 0 { "content" } else { "append" })
@@ -5734,7 +5770,7 @@ pub async fn stream_artifact(
                                 };
                             }
 
-                            // Reset so we don't hit the DB every poll.
+                            // Keep polling live shared streams and executions.
                             if shared_stream.is_some() || execution_id.is_some() {
                                 idle_count = 0;
                             }
