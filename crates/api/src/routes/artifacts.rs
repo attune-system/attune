@@ -4672,7 +4672,10 @@ async fn pending_sensor_log_response(
     version: &attune_common::models::ArtifactVersion,
     headers: &HeaderMap,
 ) -> ApiResult<Option<axum::response::Response>> {
-    use crate::routes::internal_files::{map_log_stream_read_error, stream_log_stream};
+    use crate::routes::internal_files::{
+        map_log_stream_read_error, resolve_shared_file_log_snapshot, stream_log_stream,
+        stream_shared_file_log,
+    };
     use attune_common::{blob_store::ByteRange, models::LogStreamBackend};
 
     let Some(file_path) = version.file_path.as_deref() else {
@@ -4693,7 +4696,7 @@ async fn pending_sensor_log_response(
         response.extensions_mut().insert(pin);
         Some(response)
     };
-    if stream.backend == LogStreamBackend::SharedFile {
+    if stream.backend == LogStreamBackend::SharedFile && !stream.sealed {
         let response = serve_file_from_disk(
             &state.config.artifacts_dir,
             file_path,
@@ -4711,6 +4714,14 @@ async fn pending_sensor_log_response(
         Ok(range) => range,
         Err(message) => return Ok(pin_response(range_not_satisfiable(size, message))),
     };
+    let map_read_error = |error| {
+        let (status, message) = map_log_stream_read_error(error);
+        if status == StatusCode::NOT_FOUND {
+            ApiError::NotFound(message)
+        } else {
+            ApiError::InternalServerError(message)
+        }
+    };
     let reader: attune_common::blob_store::BlobReader = if range.len() == 0 {
         Box::pin(futures::stream::empty())
     } else {
@@ -4718,16 +4729,18 @@ async fn pending_sensor_log_response(
             start: range.start,
             end: range.end,
         };
-        stream_log_stream(state, stream.id, Some(snapshot))
-            .await
-            .map_err(|error| {
-                let (status, message) = map_log_stream_read_error(error);
-                if status == StatusCode::NOT_FOUND {
-                    ApiError::NotFound(message)
-                } else {
-                    ApiError::InternalServerError(message)
-                }
-            })?
+        if stream.backend == LogStreamBackend::SharedFile {
+            let shared = resolve_shared_file_log_snapshot(state, &stream)
+                .await
+                .map_err(map_read_error)?;
+            stream_shared_file_log(&state.config.artifacts_dir, true, shared, Some(snapshot))
+                .await
+                .map_err(map_read_error)?
+        } else {
+            stream_log_stream(state, stream.id, Some(snapshot))
+                .await
+                .map_err(map_read_error)?
+        }
     };
     artifact_object_response(version, &artifact.r#ref, range, size, reader).map(pin_response)
 }

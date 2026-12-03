@@ -160,6 +160,21 @@ impl SensorWorkloadAdmissionRepository {
         let mut tx = session.begin().await?;
         super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
         SensorAdmissionRepository::lock_workload_checks(&mut tx).await?;
+        let worker = super::runtime::WorkerRepository::find_registration_for_share(
+            &mut tx,
+            input.fence.worker_id,
+        )
+        .await?;
+        if !worker.is_some_and(|worker| {
+            super::runtime::WorkerRepository::matches_registration_incarnation(
+                &worker,
+                input.fence.worker_instance,
+            )
+        }) {
+            tx.commit().await?;
+            session.release_clean();
+            return Ok(RenewEligibleSensorWorkloadOutcome::OwnershipLost);
+        }
         if !SensorAdmissionRepository::worker_is_eligible_for_active_workload(
             &mut tx,
             sensor_id,

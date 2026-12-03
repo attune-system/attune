@@ -699,6 +699,16 @@ impl Delete for WorkerRepository {
 }
 
 impl WorkerRepository {
+    pub(crate) fn matches_registration_incarnation(worker: &Worker, instance: uuid::Uuid) -> bool {
+        worker
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("registration_incarnation"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            == Some(instance)
+    }
+
     /// Hold a registration through the assigned execution claim. Replacement
     /// and cordoning cannot cross that transition with a stale worker boot.
     pub async fn find_registration_for_share(
@@ -815,13 +825,13 @@ impl WorkerRepository {
         Ok(())
     }
 
-    pub async fn heartbeat_incarnation(
-        pool: &sqlx::PgPool,
+    pub async fn heartbeat_incarnation<'e>(
+        executor: impl Executor<'e, Database = Postgres>,
         id: Id,
         incarnation: uuid::Uuid,
     ) -> Result<()> {
         sqlx::query("UPDATE worker SET status = 'active', last_heartbeat = NOW(), updated = NOW() WHERE id = $1 AND meta->>'registration_incarnation' = $2")
-            .bind(id).bind(incarnation.to_string()).execute(pool).await?;
+            .bind(id).bind(incarnation.to_string()).execute(executor).await?;
         Ok(())
     }
 

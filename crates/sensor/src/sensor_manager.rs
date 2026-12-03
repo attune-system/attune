@@ -1069,6 +1069,23 @@ struct SensorStartup {
     lease_deadline: tokio::sync::watch::Sender<Instant>,
 }
 
+struct SpawnedSensorStartup<'a> {
+    manager: &'a SensorManager,
+    startup: &'a SensorStartup,
+    instance: Option<SensorInstance>,
+    _tracked: tokio_util::task::task_tracker::TaskTrackerToken,
+}
+
+impl Drop for SpawnedSensorStartup<'_> {
+    fn drop(&mut self) {
+        if let Some(instance) = self.instance.take() {
+            let lease_deadline = *self.startup.lease_deadline.borrow();
+            self.manager
+                .track_removed_sensor_stop(instance, Some(lease_deadline));
+        }
+    }
+}
+
 // Startup and spawn each own a cutoff around the whole operation. A lock
 // timeout ends a database attempt, but can leave time for another attempt.
 async fn retry_startup_lock_timeout<T, F>(
@@ -2773,7 +2790,12 @@ impl SensorManager {
         };
         let startup = SensorStartup::new(shutdown, lease_deadline);
         let mut prepared_target = None;
-        let mut spawned_instance = None;
+        let mut spawned = SpawnedSensorStartup {
+            manager: self,
+            startup: &startup,
+            instance: None,
+            _tracked: self.inner.stopped_sensor_cleanup.tasks.token(),
+        };
         let startup_work = async {
             use attune_common::repositories::sensor_schema::SensorSchemaRepository;
             let release_id = workload.pack_release.ok_or_else(|| {
@@ -2822,7 +2844,7 @@ impl SensorManager {
                 self.start_standalone_sensor(
                     &startup,
                     &mut prepared_target,
-                    &mut spawned_instance,
+                    &mut spawned.instance,
                     process_write_fence,
                     sensor,
                     token_trigger_types,
@@ -2846,7 +2868,7 @@ impl SensorManager {
         let recovery_cutoff = match started {
             Ok(cutoff) => cutoff,
             Err(error) => {
-                if let Some(instance) = spawned_instance {
+                if let Some(instance) = spawned.instance.take() {
                     let lease_deadline = *startup.lease_deadline.borrow();
                     self.stop_and_settle_removed_sensor(instance, Some(lease_deadline))
                         .await?;
@@ -2890,17 +2912,23 @@ impl SensorManager {
             }
         };
 
-        let mut instance = spawned_instance.expect("successful startup owns its spawned child");
         let lease_deadline = *startup.lease_deadline.borrow();
         let registration_cutoff = startup.cutoff(lease_deadline);
-        let registration = timeout_at(registration_cutoff, async {
-            let running = self.inner.running.read().await;
-            let sensors = self.inner.sensors.write().await;
-            (running, sensors)
-        })
-        .await;
+        let registration = self
+            .wait_for_shutdown_until(registration_cutoff, |shutdown| shutdown.drain, async {
+                let running = self.inner.running.read().await;
+                let sensors = self.inner.sensors.write().await;
+                (running, sensors)
+            })
+            .await;
+        // Keep the guard through the registration wait. Once it yields, the
+        // instance moves directly into the running map or a tracked stop.
+        let mut instance = spawned
+            .instance
+            .take()
+            .expect("successful startup owns its spawned child");
         let (running, mut sensors) = match registration {
-            Ok((running, sensors))
+            Some((running, sensors))
                 if *running
                     && !startup.shutdown.is_cancelled()
                     && Instant::now() < registration_cutoff =>
@@ -4295,6 +4323,15 @@ impl SensorManager {
         instance: SensorInstance,
         lease_deadline: Option<Instant>,
     ) -> Result<()> {
+        self.track_removed_sensor_stop(instance, lease_deadline)
+            .await?
+    }
+
+    fn track_removed_sensor_stop(
+        &self,
+        instance: SensorInstance,
+        lease_deadline: Option<Instant>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
         let manager = self.clone();
         let sensor = instance.sensor.id;
         // Register ownership before the first await so a cancelled caller
@@ -4305,34 +4342,30 @@ impl SensorManager {
             .unwrap()
             .insert(sensor, instance.sensor.pack_ref.clone());
         // The tracked task owns teardown and fenced cleanup if its caller is cancelled.
-        self.inner
-            .stopped_sensor_cleanup
-            .tasks
-            .spawn(async move {
-                let result = async {
-                    let instance = manager
-                        .stop_removed_sensor_with_lease(instance, lease_deadline)
-                        .await?;
-                    manager.finish_targeted_sensor_stop(instance).await
-                }
-                .await;
-                if result.is_err() && manager.inner.shutdown.lock().await.is_cancelled() {
-                    manager
-                        .inner
-                        .stopped_sensor_cleanup
-                        .failed
-                        .store(true, Ordering::Release);
-                }
+        self.inner.stopped_sensor_cleanup.tasks.spawn(async move {
+            let result = async {
+                let instance = manager
+                    .stop_removed_sensor_with_lease(instance, lease_deadline)
+                    .await?;
+                manager.finish_targeted_sensor_stop(instance).await
+            }
+            .await;
+            if result.is_err() && manager.inner.shutdown.lock().await.is_cancelled() {
                 manager
                     .inner
-                    .stopping_sensors
-                    .lock()
-                    .unwrap()
-                    .remove(&sensor);
-                manager.inner.reconciliation_notify.notify_one();
-                result
-            })
-            .await?
+                    .stopped_sensor_cleanup
+                    .failed
+                    .store(true, Ordering::Release);
+            }
+            manager
+                .inner
+                .stopping_sensors
+                .lock()
+                .unwrap()
+                .remove(&sensor);
+            manager.inner.reconciliation_notify.notify_one();
+            result
+        })
     }
 
     async fn maintain_sensor_startup_lease(
@@ -11044,6 +11077,31 @@ mod tests {
             Some(libc::SIGKILL)
         );
         stopped.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_startup_transfers_its_spawned_instance_to_tracked_teardown() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        let (sensor, fence) = fixture.assignments[0];
+        let instance = manager.inner.sensors.write().await.remove(&sensor).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let startup = SensorStartup::new(CancellationToken::new(), deadline);
+        startup.mark_spawned();
+        let owned = SpawnedSensorStartup {
+            manager,
+            startup: &startup,
+            instance: Some(instance),
+            _tracked: manager.inner.stopped_sensor_cleanup.tasks.token(),
+        };
+        drop(owned);
+        let stopped = manager.stop(deadline).await;
+        let current =
+            SensorWorkloadRepository::is_current_fence(fixture.database.pool(), fence).await;
+        fixture.database.cleanup().await.unwrap();
+        stopped.unwrap();
+        assert!(!current.unwrap());
     }
 
     #[cfg(unix)]

@@ -96,6 +96,65 @@ pub struct StoredObject {
     pub sha256: [u8; 32],
 }
 
+/// A mutable upload was hashed outside the publication transaction. On the
+/// filesystem the open inode and its shared lock stay with the verification
+/// until publication finishes.
+pub struct StagedObjectVerification {
+    pub object: StoredObject,
+    filesystem: Option<FilesystemUploadFence>,
+}
+
+struct FilesystemUploadFence {
+    _file: tokio::fs::File,
+    path: PathBuf,
+    metadata: std::fs::Metadata,
+}
+
+impl StagedObjectVerification {
+    pub async fn ensure_unchanged(&self) -> Result<(), BlobStoreError> {
+        if let Some(fence) = &self.filesystem {
+            let metadata = tokio::fs::metadata(&fence.path)
+                .await
+                .map_err(local_object_error)?;
+            if !same_local_object(&fence.metadata, &metadata) {
+                return Err(BlobStoreError::VersionMismatch);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn same_local_object(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (
+            before.dev(),
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+        {
+            return false;
+        }
+    }
+    after.is_file()
+        && before.len() == after.len()
+        && before
+            .modified()
+            .ok()
+            .zip(after.modified().ok())
+            .is_some_and(|(before, after)| before == after)
+}
+
+fn local_object_error(error: std::io::Error) -> BlobStoreError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        BlobStoreError::NotFound
+    } else {
+        BlobStoreError::Backend(error.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectUploadSpec {
     pub content_length: u64,
@@ -240,6 +299,20 @@ pub trait BlobStore: Send + Sync {
             .head_version(key, version)
             .await?
             .map(|object| object.size))
+    }
+
+    async fn verify_staged_object(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<StagedObjectVerification>, BlobStoreError> {
+        Ok(self
+            .head_version(key, version)
+            .await?
+            .map(|object| StagedObjectVerification {
+                object,
+                filesystem: None,
+            }))
     }
 
     async fn delete(
@@ -537,14 +610,13 @@ pub async fn body_from_file(path: impl AsRef<StdPath>) -> Result<BlobBody, BlobS
 }
 
 pub async fn hash_file(path: impl AsRef<StdPath>) -> Result<(u64, [u8; 32]), BlobStoreError> {
-    hash_file_with_progress(path, || {}).await
+    hash_body(body_from_file(path).await?, || {}).await
 }
 
-pub(crate) async fn hash_file_with_progress(
-    path: impl AsRef<StdPath>,
+pub(crate) async fn hash_body(
+    mut body: impl futures::Stream<Item = Result<Bytes, BlobStoreError>> + Unpin,
     mut on_chunk: impl FnMut(),
 ) -> Result<(u64, [u8; 32]), BlobStoreError> {
-    let mut body = body_from_file(path).await?;
     let mut size = 0_u64;
     let mut hasher = Sha256::new();
     while let Some(chunk) = body.next().await {
@@ -1245,6 +1317,52 @@ impl BlobStore for FilesystemBlobStore {
         version: &ProviderVersion,
     ) -> Result<Option<u64>, BlobStoreError> {
         self.inner.head_version_size(key, version).await
+    }
+
+    async fn verify_staged_object(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<StagedObjectVerification>, BlobStoreError> {
+        let path = self.root.join(key.as_str());
+        let open_path = path.clone();
+        let mut file = match tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(open_path)?;
+            file.try_lock_shared().map_err(std::io::Error::from)?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await
+        .map_err(|error| BlobStoreError::Backend(error.to_string()))?
+        {
+            Ok(file) => tokio::fs::File::from_std(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(local_object_error(error)),
+        };
+        let metadata = file.metadata().await.map_err(local_object_error)?;
+        if !metadata.is_file() {
+            return Err(BlobStoreError::VersionMismatch);
+        }
+        let body = ReaderStream::with_capacity(&mut file, 64 * 1024)
+            .map(|chunk| chunk.map_err(|error| BlobStoreError::Interrupted(error.to_string())));
+        let (size, sha256) = hash_body(body, || {}).await?;
+        let verification = StagedObjectVerification {
+            object: StoredObject {
+                key: key.clone(),
+                provider_version: version.clone(),
+                size,
+                sha256,
+            },
+            filesystem: Some(FilesystemUploadFence {
+                _file: file,
+                path,
+                metadata,
+            }),
+        };
+        verification.ensure_unchanged().await?;
+        if self.head_version_size(key, version).await? != Some(size) {
+            return Err(BlobStoreError::VersionMismatch);
+        }
+        Ok(Some(verification))
     }
 
     async fn delete(
@@ -3137,6 +3255,34 @@ mod tests {
         assert!(matches!(
             reader.next().await,
             Some(Err(BlobStoreError::DigestMismatch))
+        ));
+    }
+
+    #[tokio::test]
+    async fn filesystem_staged_verification_detects_changed_metadata_before_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let key = ObjectKey::new("staged/object").unwrap();
+        let original = Bytes::from_static(b"original");
+        let stored = store
+            .put(&key, body_from_bytes(original.clone()), sha256(&original))
+            .await
+            .unwrap();
+        let verified = store
+            .verify_staged_object(&key, &stored.provider_version)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.object, stored);
+        verified.ensure_unchanged().await.unwrap();
+        let path = directory.path().join(key.as_str());
+        // Use a distinct write time even on filesystems with coarse timestamps.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(
+            verified.ensure_unchanged().await,
+            Err(BlobStoreError::VersionMismatch)
         ));
     }
 

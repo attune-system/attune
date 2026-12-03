@@ -328,8 +328,11 @@ impl SensorWorkerRegistration {
     /// Send heartbeat to update last_heartbeat timestamp
     pub async fn heartbeat(&self) -> Result<()> {
         if let Some(worker_id) = self.worker_id {
-            WorkerRepository::heartbeat_incarnation(&self.pool, worker_id, self.incarnation)
+            let mut session =
+                attune_common::db::SessionLease::acquire_autocommit(&self.pool).await?;
+            WorkerRepository::heartbeat_incarnation(&mut *session, worker_id, self.incarnation)
                 .await?;
+            session.release_clean();
 
             debug!("Sensor worker heartbeat sent");
         }

@@ -475,9 +475,14 @@ impl SensorWorkloadRepository {
         let worker =
             super::runtime::WorkerRepository::find_registration_for_share(tx, fence.worker_id)
                 .await?;
-        if !worker
-            .is_some_and(|worker| !worker.cordoned && worker.status == Some(WorkerStatus::Active))
-        {
+        if !worker.is_some_and(|worker| {
+            !worker.cordoned
+                && worker.status == Some(WorkerStatus::Active)
+                && super::runtime::WorkerRepository::matches_registration_incarnation(
+                    &worker,
+                    fence.worker_instance,
+                )
+        }) {
             return Ok(None);
         }
         Self::retain_scoped_fence_deadline(tx, fence, sensor_ref, pack_ref, true).await

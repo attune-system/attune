@@ -1043,7 +1043,7 @@ async fn create_worker(pool: &PgPool, name: String, runtime_name: &str) -> Worke
             port: None,
             status: Some(WorkerStatus::Active),
             capabilities: Some(json!({"runtimes": [runtime_name]})),
-            meta: None,
+            meta: Some(json!({"registration_incarnation": Uuid::new_v4()})),
         },
     )
     .await
@@ -1056,6 +1056,11 @@ async fn create_worker(pool: &PgPool, name: String, runtime_name: &str) -> Worke
     .await
     .expect("make live sensor worker");
     worker
+}
+
+fn sensor_worker_incarnation(worker: &Worker) -> Uuid {
+    serde_json::from_value(worker.meta.as_ref().unwrap()["registration_incarnation"].clone())
+        .unwrap()
 }
 
 async fn create_active_rule(pool: &PgPool, sensor: &Sensor) -> i64 {
@@ -2396,7 +2401,7 @@ async fn callback_demand_acquires_and_renews_without_active_rules() {
 
     let acquired = SensorWorkloadAdmissionRepository::acquire(
         &pool,
-        acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+        acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
     )
     .await
     .expect("acquire callback workload");
@@ -2511,7 +2516,7 @@ async fn eligibility_aware_renewal_stops_on_ineligibility_or_ownership_loss() {
         let rule_id = create_active_rule(&pool, &sensor).await;
         let acquired = SensorWorkloadAdmissionRepository::acquire(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
         )
         .await
         .expect("acquire workload");
@@ -2538,6 +2543,11 @@ async fn eligibility_aware_renewal_stops_on_ineligibility_or_ownership_loss() {
             .execute(&*pool)
             .await
             .expect("enable active rule");
+        let renewed = SensorWorkloadAdmissionRepository::renew(&pool, sensor.id, renewal_input)
+            .await
+            .expect("renew after re-enabling the active rule");
+        assert!(matches!(renewed, RenewEligibleSensorWorkloadOutcome::Renewed(workload)
+            if workload.fence() == acquired.fence()));
         sqlx::query("UPDATE worker SET cordoned = TRUE WHERE id = $1")
             .bind(worker.id)
             .execute(&*pool)
@@ -2552,6 +2562,27 @@ async fn eligibility_aware_renewal_stops_on_ineligibility_or_ownership_loss() {
             .execute(&*pool)
             .await
             .expect("uncordon assigned worker");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("UPDATE worker SET meta = jsonb_build_object('registration_incarnation', $2::text) WHERE id = $1")
+            .bind(worker.id)
+            .bind(Uuid::new_v4().to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(SensorWorkloadRepository::retain_launch_fence(
+            &mut tx, acquired.fence(), &sensor.r#ref, sensor.pack_ref.as_deref().unwrap(),
+        ).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        let replaced = SensorWorkloadAdmissionRepository::renew(&pool, sensor.id, renewal_input)
+            .await
+            .expect("reject renewal after worker replacement");
+        assert_eq!(replaced, RenewEligibleSensorWorkloadOutcome::OwnershipLost);
+        sqlx::query("UPDATE worker SET meta = $2 WHERE id = $1")
+            .bind(worker.id)
+            .bind(worker.meta.clone())
+            .execute(&*pool)
+            .await
+            .unwrap();
         assert!(SensorWorkloadRepository::release(&pool, acquired.fence())
             .await
             .expect("release workload"));
@@ -2851,7 +2882,7 @@ async fn periodic_reconciliation_converges_when_one_replica_misses_pack_lifecycl
 
     let owner_a = match SensorWorkloadAdmissionRepository::acquire(
         &pool,
-        acquire_input(sensor.id, worker_a.id, Uuid::new_v4()),
+        acquire_input(sensor.id, worker_a.id, sensor_worker_incarnation(&worker_a)),
     )
     .await
     .expect("replica a initial reconciliation")

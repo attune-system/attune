@@ -89,6 +89,12 @@ when creating a file returns 403. Allocating a version of an existing file uses
 its stored visibility. General artifact mutations require an identity or
 execution credential.
 
+To use Progress from a sensor, an authorized identity first calls
+`POST /api/v1/artifacts` with `type: progress`, `scope: sensor`, the sensor ref
+as `owner`, and `visibility: private`. The owning Sensor credential can then
+append entries through `POST /api/v1/artifacts/{id}/progress` while its workload
+is active. The sensor allocation endpoint provisions file artifacts only.
+
 The execution endpoint accepts an optional `type` filter. Progress discovery uses
 `?type=progress&per_page=1`, so it does not depend on where progress appears in an
 unfiltered page. The execution identity always comes from the URL path.

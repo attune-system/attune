@@ -97,6 +97,124 @@ pub fn reject_hard_linked_regular_file(path: &Path, metadata: &std::fs::Metadata
     Ok(())
 }
 
+/// Open a regular staged file without following links beneath the trusted root.
+pub(super) async fn open_staged_file(
+    root: PathBuf,
+    relative: ValidatedRelativePath,
+) -> Result<Option<tokio::fs::File>> {
+    let file = tokio::task::spawn_blocking(move || {
+        let path = root.join(relative.as_path());
+        let file = match open_staged_file_beneath(&root, &relative) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(Error::io(format!(
+                    "Cannot open staged artifact '{}': {error}",
+                    path.display()
+                )))
+            }
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|error| Error::io(error.to_string()))?;
+        if !metadata.is_file() {
+            return Err(Error::validation("Staged artifact must be a regular file"));
+        }
+        reject_hard_linked_regular_file(&path, &metadata)?;
+        Ok(Some(file))
+    })
+    .await
+    .map_err(|error| Error::io(error.to_string()))??;
+    Ok(file.map(tokio::fs::File::from_std))
+}
+
+#[cfg(unix)]
+fn open_staged_file_beneath(
+    root: &Path,
+    relative: &ValidatedRelativePath,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+
+    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = open(root, directory_flags, Mode::empty())?;
+    let path = relative.as_path();
+    for component in path.parent().expect("validated relative path").components() {
+        directory = openat(
+            &directory,
+            component.as_os_str(),
+            directory_flags,
+            Mode::empty(),
+        )?;
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = openat(
+        directory,
+        path.file_name().expect("validated relative path"),
+        flags,
+        Mode::empty(),
+    )?;
+    Ok(file.into())
+}
+
+#[cfg(windows)]
+fn open_staged_file_beneath(
+    root: &Path,
+    relative: &ValidatedRelativePath,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let open = |path: &Path, directory: bool| {
+        // Parent handles remain open without delete sharing, pinning the
+        // pathname while the next component is opened and inspected.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | if directory { 0 } else { FILE_SHARE_WRITE })
+            .custom_flags(
+                FILE_FLAG_OPEN_REPARSE_POINT
+                    | if directory {
+                        FILE_FLAG_BACKUP_SEMANTICS
+                    } else {
+                        0
+                    },
+            )
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (directory && !metadata.is_dir())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Invalid staged artifact path component",
+            ));
+        }
+        Ok(file)
+    };
+    let mut path = root.to_owned();
+    let mut parents = vec![open(&path, true)?];
+    for component in relative
+        .as_path()
+        .parent()
+        .expect("validated relative path")
+        .components()
+    {
+        path.push(component.as_os_str());
+        parents.push(open(&path, true)?);
+    }
+    open(&root.join(relative.as_path()), false)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_staged_file_beneath(_: &Path, _: &ValidatedRelativePath) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Secure staged files are unsupported on this platform",
+    ))
+}
+
 /// Resolve a validated artifact path and reject every existing symlink component.
 ///
 /// This prevents stable symlink escapes. A hostile process with write access to
@@ -256,5 +374,27 @@ mod tests {
             assert!(ValidatedRelativePath::new(invalid).is_err(), "{invalid}");
         }
         assert!(ValidatedRelativePath::new("not..a-parent/file").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_file_handle_keeps_the_selected_file_after_a_rename() {
+        use tokio::io::AsyncReadExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("staged.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let mut file = open_staged_file(
+            root.path().to_owned(),
+            ValidatedRelativePath::new("staged.txt").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        std::fs::rename(&path, root.path().join("previous.txt")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"original");
     }
 }

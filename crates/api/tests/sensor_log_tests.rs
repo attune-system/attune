@@ -1764,6 +1764,10 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
             .fetch_one(&ctx.pool)
             .await?;
     let renewed = app.clone().oneshot(renew(path, &credential)?).await?;
+    let after_renewal: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&ctx.pool)
+            .await?;
     assert_eq!(renewed.status(), StatusCode::NO_CONTENT);
     let remaining: u64 = renewed.headers()
         [attune_common::sensor_file_delivery::STAGED_RESERVATION_REMAINING_HEADER]
@@ -1776,7 +1780,13 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     assert!(refreshed.settle_until > replacement_grant.expires_at);
     assert_eq!(refreshed.settle_until.timestamp(), claims.exp);
     let upper = u64::try_from((refreshed.settle_until - before_renewal).num_seconds())?;
-    assert!((1..=upper).contains(&remaining));
+    // The route subtracts elapsed time including the settlement update, so
+    // allow one request interval beyond the post-response snapshot.
+    let elapsed = after_renewal - before_renewal;
+    let lower = (refreshed.settle_until - after_renewal - elapsed)
+        .num_seconds()
+        .max(1) as u64;
+    assert!((lower..=upper).contains(&remaining));
 
     let read = app
         .clone()

@@ -1367,6 +1367,7 @@ async fn complete_artifact_upload(
         };
         (StatusCode::CONFLICT, message.into())
     };
+    let mut staged_verification = None;
     let stored = match completion {
         ArtifactUploadCompletion::Staged => {
             let provider_version = grant.staged_provider_version.as_deref().ok_or_else(|| {
@@ -1380,9 +1381,9 @@ async fn complete_artifact_upload(
             // A mutable filesystem version is only a lookup condition. Hash
             // its content before taking the publication transaction's locks.
             if !state.blob_store.has_immutable_versions() {
-                state
+                let verified = state
                     .blob_store
-                    .head_version(&key, &provider_version)
+                    .verify_staged_object(&key, &provider_version)
                     .await
                     .map_err(map_blob_error)?
                     .ok_or_else(|| {
@@ -1390,7 +1391,10 @@ async fn complete_artifact_upload(
                             StatusCode::CONFLICT,
                             "Verified staged object is unavailable".into(),
                         )
-                    })?
+                    })?;
+                let object = verified.object.clone();
+                staged_verification = Some(verified);
+                object
             } else {
                 attune_common::blob_store::StoredObject {
                     key: key.clone(),
@@ -1533,6 +1537,20 @@ async fn complete_artifact_upload(
         .ensure_fresh_on(&mut transaction)
         .await
         .map_err(map_api_error)?;
+    if let Some(verified) = &staged_verification {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verified.ensure_unchanged(),
+        )
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Staged publication verification timed out".into(),
+            )
+        })?
+        .map_err(map_blob_error)?;
+    }
     effect.commit(transaction).await.map_err(map_api_error)?;
     effect.ensure_fresh().map_err(map_api_error)?;
     let mut headers = HeaderMap::new();
@@ -2386,7 +2404,7 @@ async fn reserve_proxy_log_upload(
             .await
             .map_err(map_api_error)?;
         effect.commit(transaction).await.map_err(map_api_error)?;
-        effect.ensure_fresh().map_err(map_api_error)?;
+        require_fresh_log_acknowledgement(&effect)?;
         return Ok(decision);
     }
     let grant = ArtifactUploadGrantRepository::find_log_segment_for_update(

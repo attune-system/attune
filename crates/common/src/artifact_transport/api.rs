@@ -20,7 +20,7 @@ use super::{
     DIRECT_UPLOAD_SETTLEMENT_EXPIRED, PROXY_UPLOAD_SETTLEMENT_EXPIRED,
 };
 use crate::auth::WorkerTokenProvider;
-use crate::blob_store::{encode_digest, hash_file, hash_file_with_progress};
+use crate::blob_store::{encode_digest, hash_body, hash_file, BlobStoreError};
 use crate::error::{Error, Result};
 use crate::sensor_file_delivery::{
     SensorFileDelivery, STAGED_RESERVATION_REMAINING_HEADER, STAGED_UPLOAD_HEADER,
@@ -89,19 +89,22 @@ impl ApiTransport {
         let Some(source) = self.staged_local_source(file_path).await? else {
             return Ok(None);
         };
-        self.write_file_from_path(file_path, &source, content_type)
+        self.send_open_staged_file(file_path, source, content_type)
             .await
             .map(Some)
     }
 
-    async fn staged_local_source(&self, file_path: &str) -> Result<Option<std::path::PathBuf>> {
+    async fn staged_local_source(&self, file_path: &str) -> Result<Option<tokio::fs::File>> {
         let (_, idle_timeout) = self
             .file_recovery
             .as_ref()
             .ok_or_else(|| Error::Configuration("Staged transport is required".into()))?;
         tokio::time::timeout(
             *idle_timeout,
-            super::local_artifact_file_path(Path::new(&self.artifacts_dir), file_path),
+            super::path::open_staged_file(
+                self.artifacts_dir.clone().into(),
+                ValidatedRelativePath::new(file_path)?,
+            ),
         )
         .await
         .map_err(|_| Error::Io("Staged file lookup exceeded its idle timeout".into()))?
@@ -115,10 +118,10 @@ impl ApiTransport {
         size: u64,
         sha256: &str,
     ) -> Result<bool> {
-        let Some(source) = self.staged_local_source(file_path).await? else {
+        let Some(mut source) = self.staged_local_source(file_path).await? else {
             return Ok(false);
         };
-        let (local_size, local_digest) = self.fingerprint_file(&source).await?;
+        let (local_size, local_digest) = self.fingerprint_staged_file(&mut source).await?;
         if local_size != size || encode_digest(&local_digest) != sha256 {
             return Err(Error::Io(
                 "Local staging does not match the published artifact".into(),
@@ -130,20 +133,52 @@ impl ApiTransport {
         Ok(true)
     }
 
-    async fn fingerprint_file(&self, source_path: &Path) -> Result<(u64, [u8; 32])> {
-        if let Some((_, idle_timeout)) = &self.file_recovery {
-            let progress = tokio::sync::Notify::new();
-            let hash = async {
-                hash_file_with_progress(source_path, || progress.notify_one())
-                    .await
-                    .map_err(|error| Error::Io(error.to_string()))
-            };
-            with_io_idle_timeout(hash, &progress, *idle_timeout).await
-        } else {
-            hash_file(source_path)
+    async fn fingerprint_staged_file(
+        &self,
+        source: &mut tokio::fs::File,
+    ) -> Result<(u64, [u8; 32])> {
+        let (_, idle_timeout) = self.file_recovery.as_ref().expect("staged transport");
+        let progress = tokio::sync::Notify::new();
+        let hash = async {
+            let body = ReaderStream::with_capacity(source, 64 * 1024)
+                .map(|chunk| chunk.map_err(|error| BlobStoreError::Interrupted(error.to_string())));
+            hash_body(body, || progress.notify_one())
                 .await
                 .map_err(|error| Error::Io(error.to_string()))
-        }
+        };
+        with_io_idle_timeout(hash, &progress, *idle_timeout).await
+    }
+
+    async fn send_open_staged_file(
+        &self,
+        file_path: &str,
+        mut source: tokio::fs::File,
+        content_type: Option<&str>,
+    ) -> Result<u64> {
+        use tokio::io::AsyncSeekExt;
+
+        let (size, digest) = self.fingerprint_staged_file(&mut source).await?;
+        source
+            .rewind()
+            .await
+            .map_err(|error| Error::io(error.to_string()))?;
+        let digest = &encode_digest(&digest);
+        let url = &self.file_url(file_path)?;
+        let content_type = content_type.unwrap_or("application/octet-stream");
+        // A staged credential cannot refresh or replay a PUT in this call.
+        // A later recovery attempt opens and verifies its own descriptor.
+        let mut source = Some(source);
+        self.send_proxy_upload(file_path, |token| {
+            let file = source.take();
+            async move {
+                let file =
+                    file.ok_or_else(|| Error::invalid_state("Staged file upload already started"))?;
+                self.send_file(url, &token, file, size, digest, content_type)
+                    .await
+            }
+        })
+        .await?;
+        Ok(size)
     }
 
     async fn seal_with_manifest(
@@ -418,7 +453,7 @@ impl ApiTransport {
         &self,
         url: &str,
         token: &str,
-        source_path: &Path,
+        file: tokio::fs::File,
         size: u64,
         sha256: &str,
         content_type: &str,
@@ -436,12 +471,6 @@ impl ApiTransport {
         });
         let stream_progress = progress.clone();
         let request = async {
-            let file = tokio::fs::File::open(source_path).await.map_err(|error| {
-                Error::Io(format!(
-                    "Failed to open local artifact '{}': {error}",
-                    source_path.display()
-                ))
-            })?;
             let mut remaining = size;
             if let Some((progress, body_sent, _)) = &stream_progress {
                 progress.notify_one();
@@ -518,7 +547,13 @@ impl ApiTransport {
         let url = self.file_url(file_path)?;
         let url = &url;
         self.send_proxy_upload(file_path, |token| async move {
-            self.send_file(url, &token, source_path, size, digest, content_type)
+            let file = tokio::fs::File::open(source_path).await.map_err(|error| {
+                Error::Io(format!(
+                    "Failed to open local artifact '{}': {error}",
+                    source_path.display()
+                ))
+            })?;
+            self.send_file(url, &token, file, size, digest, content_type)
                 .await
         })
         .await
@@ -527,7 +562,7 @@ impl ApiTransport {
     async fn send_proxy_upload<F>(
         &self,
         file_path: &str,
-        send: impl Fn(String) -> F + Send,
+        mut send: impl FnMut(String) -> F + Send,
     ) -> Result<()>
     where
         F: std::future::Future<Output = Result<reqwest::Response>> + Send,
@@ -873,14 +908,22 @@ impl ArtifactFileTransport for ApiTransport {
         source_path: &Path,
         content_type: Option<&str>,
     ) -> Result<u64> {
-        let (size, digest) = self.fingerprint_file(source_path).await?;
+        if self.file_recovery.is_some() {
+            let file = tokio::fs::File::open(source_path).await.map_err(|error| {
+                Error::Io(format!(
+                    "Failed to open local artifact '{}': {error}",
+                    source_path.display()
+                ))
+            })?;
+            return self
+                .send_open_staged_file(file_path, file, content_type)
+                .await;
+        }
+        let (size, digest) = hash_file(source_path)
+            .await
+            .map_err(|error| Error::io(error.to_string()))?;
         let digest = encode_digest(&digest);
         let content_type = content_type.unwrap_or("application/octet-stream");
-        if self.file_recovery.is_some() {
-            self.send_file_through_api(file_path, source_path, size, &digest, content_type)
-                .await?;
-            return Ok(size);
-        }
         let grant_url = self.direct_upload_url(file_path)?;
         let request = DirectUploadRequest {
             size_bytes: size,
@@ -964,14 +1007,17 @@ impl ArtifactFileTransport for ApiTransport {
                     .await?;
                     if !response.status().is_success() {
                         let status = response.status();
-                        let body = response.text().await.unwrap_or_default();
+                        let body = response.text().await.ok();
                         if retry_available
                             && status == reqwest::StatusCode::CONFLICT
-                            && body == DIRECT_UPLOAD_SETTLEMENT_EXPIRED
+                            && body
+                                .as_deref()
+                                .is_none_or(|body| body == DIRECT_UPLOAD_SETTLEMENT_EXPIRED)
                         {
                             retry_available = false;
                             continue;
                         }
+                        let body = body.unwrap_or_default();
                         return Err(Error::Io(format!(
                             "Direct artifact upload completion failed for {file_path}: HTTP {status} - {body}"
                         )));
@@ -2015,10 +2061,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             transport
-                .write_file_from_path("staged.txt", &source, None)
+                .stage_local_file("staged.txt", None)
                 .await
                 .unwrap(),
-            4
+            Some(4)
         );
         transport
             .write_file("staged.txt", b"file", None)

@@ -45,6 +45,11 @@ deployment without a writable shared volume, set `artifacts.transport: api` on
 workers and configure every API replica with the same S3 or GCS bucket and
 prefix.
 
+Keep the filesystem object root writable only by the API and its maintenance
+service. Stored objects are created once. Perform out-of-band restores with
+the API and maintenance service stopped so a restore cannot change a body
+during verification or publication.
+
 The database-connected sensor service uses the sensor's current workload
 credential to append and seal its log segments. For general staged files, the
 registered manager uses a separate delivery credential bound to the exact

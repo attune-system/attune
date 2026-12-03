@@ -725,15 +725,28 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .available_sensors(&sensor)
             .await?
             .contains(&fixture.sensor.id));
+        let database_now = || {
+            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT clock_timestamp()")
+                .fetch_one(pool)
+        };
+        let assert_remaining = |expires: chrono::DateTime<chrono::Utc>, before, after, reported| {
+            let bound = |sample: chrono::DateTime<chrono::Utc>| (expires - sample).num_milliseconds().max(0) as u64;
+            let bounds = bound(after)..=bound(before);
+            assert!(bounds.contains(&reported), "Lease budget {reported} outside {bounds:?}");
+        };
         let request = Uuid::new_v4();
+        let before = database_now().await?;
         let (first, replay) = tokio::try_join!(
             control.start_sensor(&sensor, fixture.sensor.id, request),
             control.start_sensor(&sensor, fixture.sensor.id, request),
         )?;
+        let after = database_now().await?;
         assert_eq!(first.fence, replay.fence);
         assert_eq!(first.lease_expires_at, replay.lease_expires_at);
         assert!((1..=30_000).contains(&first.lease_remaining_ms));
         assert!((1..=30_000).contains(&replay.lease_remaining_ms));
+        assert_remaining(first.lease_expires_at, before, after, first.lease_remaining_ms);
+        assert_remaining(replay.lease_expires_at, before, after, replay.lease_remaining_ms);
         let shortened_deadline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
             "UPDATE sensor_workload_assignment
              SET lease_expires_at = clock_timestamp() + INTERVAL '10 seconds'
@@ -744,15 +757,6 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
         .bind(first.fence.generation)
         .fetch_one(pool)
         .await?;
-        let database_now = || {
-            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT clock_timestamp()")
-                .fetch_one(pool)
-        };
-        let assert_remaining = |expires: chrono::DateTime<chrono::Utc>, before, after, reported| {
-            let bound = |sample: chrono::DateTime<chrono::Utc>| (expires - sample).num_milliseconds().max(0) as u64;
-            let bounds = bound(after)..=bound(before);
-            assert!(bounds.contains(&reported), "Lease budget {reported} outside {bounds:?}");
-        };
         let before = database_now().await?;
         let replay = control.start_sensor(&sensor, fixture.sensor.id, request).await?;
         let after = database_now().await?;
