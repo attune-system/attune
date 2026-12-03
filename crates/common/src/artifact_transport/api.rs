@@ -436,7 +436,7 @@ impl ApiTransport {
         content_type: &str,
     ) -> Result<()> {
         let url = self.file_url(file_path)?;
-        let mut retry_settlement = self.file_recovery.is_none();
+        let mut retry_available = self.file_recovery.is_none();
         loop {
             // Minting rounds down to whole seconds. Until the API confirms its
             // reservation, use a conservative bound from the initial credential.
@@ -470,8 +470,11 @@ impl ApiTransport {
                 .await
                 .ok()
                 .and_then(std::result::Result::ok);
-            if retry_settlement && retry_proxy_settlement(status, body.as_deref()) {
-                retry_settlement = false;
+            if retry_available
+                && (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    || retry_proxy_settlement(status, body.as_deref()))
+            {
+                retry_available = false;
                 continue;
             }
             let body = body.unwrap_or_default();
@@ -605,6 +608,24 @@ where
     Ok(response)
 }
 
+async fn send_file_completion<F>(
+    client: &Client,
+    auth: &AuthTokenSource,
+    build_request: F,
+    error_context: &str,
+    retry_unavailable: bool,
+) -> Result<reqwest::Response>
+where
+    F: Fn(&Client, &str) -> reqwest::RequestBuilder,
+{
+    let response = send_with_auth_retry(client, auth, &build_request, error_context).await?;
+    if retry_unavailable && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        // Completion is idempotent for the exact version and may have committed.
+        return send_with_auth_retry(client, auth, build_request, error_context).await;
+    }
+    Ok(response)
+}
+
 fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::REQUEST_TIMEOUT
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -659,7 +680,7 @@ impl ArtifactFileTransport for ApiTransport {
         let digest = crate::runtime_cache::sha256_bytes(content);
         let request_error = format!("API write_file request failed for {file_path}");
         let staged = self.file_recovery.is_some();
-        let mut retry_settlement = true;
+        let mut retry_available = true;
         loop {
             let response = send_with_auth_retry(
                 &self.client,
@@ -688,11 +709,12 @@ impl ArtifactFileTransport for ApiTransport {
                 return Ok(());
             }
             let body = response.text().await.ok();
-            if retry_settlement
-                && (!staged || body.is_some())
-                && retry_proxy_settlement(status, body.as_deref())
+            if retry_available
+                && ((!staged && status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                    || ((!staged || body.is_some())
+                        && retry_proxy_settlement(status, body.as_deref())))
             {
-                retry_settlement = false;
+                retry_available = false;
                 continue;
             }
             let body = body.unwrap_or_default();
@@ -797,7 +819,7 @@ impl ArtifactFileTransport for ApiTransport {
                 };
                 let completion_url = self.direct_upload_completion_url(grant_token);
                 let completion = DirectUploadCompletionRequest { provider_version };
-                let response = send_with_auth_retry(
+                let response = send_file_completion(
                     &self.client,
                     &self.auth_token_source,
                     |client, token| {
@@ -807,6 +829,7 @@ impl ArtifactFileTransport for ApiTransport {
                             .json(&completion)
                     },
                     "Direct artifact upload completion request failed",
+                    true,
                 )
                 .await?;
                 if !response.status().is_success() {
@@ -998,7 +1021,7 @@ impl ArtifactFileTransport for ApiTransport {
     async fn complete_file(&self, file_path: &str) -> Result<Option<u64>> {
         let url = self.completion_url(file_path)?;
         let request_error = format!("API complete_file request failed for {file_path}");
-        let resp = send_with_auth_retry(
+        let resp = send_file_completion(
             &self.client,
             &self.auth_token_source,
             |client, token| {
@@ -1010,6 +1033,7 @@ impl ArtifactFileTransport for ApiTransport {
                 }
             },
             &request_error,
+            self.file_recovery.is_none(),
         )
         .await?;
         if !resp.status().is_success() {
@@ -1966,9 +1990,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn complete_file_calls_completion_endpoint_and_requires_verified_size() {
+    async fn complete_file_retries_unavailable_confirmation_and_requires_verified_size() {
         let (base_url, _, server_task) = spawn_mock_server(vec![
-            MockResponse::new(200, "").with_headers("x-attune-size: 0\r\n")
+            MockResponse::new(503, "Upload confirmation timed out"),
+            MockResponse::new(200, "").with_headers("x-attune-size: 0\r\n"),
         ])
         .await;
         let transport = ApiTransport::new(&base_url, "token", "/artifacts").unwrap();

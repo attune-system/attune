@@ -1412,7 +1412,11 @@ impl SensorManager {
             let stopped = futures::future::join_all(instances.iter_mut().map(|instance| async {
                 let error = match timeout_at(
                     drain_deadline,
-                    instance.stop(&self.inner.stopped_sensor_cleanup, drain_deadline, None),
+                    instance.stop(
+                        &self.inner.stopped_sensor_cleanup,
+                        drain_deadline,
+                        Some(drain_deadline),
+                    ),
                 )
                 .await
                 {
@@ -4795,11 +4799,11 @@ impl SensorManager {
                     "Sensor {} exited without rule or transport demand; marking stopped and not restarting",
                     exited.sensor.r#ref
                 );
-                return if self.persist_stopped_sensor_before_timeout(&exited.sensor, workload.fence()).await {
+                return Some(if self.persist_stopped_sensor_before_timeout(&exited.sensor, workload.fence()).await {
                     SensorExitDisposition::Finished
                 } else {
                     SensorExitDisposition::RetryStoppedState
-                };
+                });
             }
 
             let worker_id = self.inner.worker_id.load(Ordering::SeqCst);
@@ -4808,19 +4812,23 @@ impl SensorManager {
                     "Sensor {} exited with active demand but worker_id is unset; cannot persist backoff or restart safely",
                     exited.sensor.r#ref
                 );
-                return SensorExitDisposition::Finished;
+                return Some(SensorExitDisposition::Finished);
             }
 
-            let current_failure_count = SensorProcessRepository::find_by_sensor_and_worker(
-                &self.inner.db,
-                exited.sensor.id,
-                worker_id,
-            )
-            .await
-            .ok()
-            .flatten()
-            .map(|process| process.consecutive_failures.saturating_add(1))
-            .unwrap_or(1);
+            let current_failure_count = match self.reconciliation_query(
+                &shutdown,
+                Some(Instant::now() + SENSOR_WORKLOAD_RELEASE_TIMEOUT),
+                async |conn| SensorProcessRepository::find_by_sensor_and_worker(
+                    conn, exited.sensor.id, worker_id,
+                ).await,
+            ).await {
+                Ok(Some(process)) => process.map_or(1, |process| process.consecutive_failures.saturating_add(1)),
+                Ok(None) => return None,
+                Err(error) => {
+                    warn!(sensor_ref = %exited.sensor.r#ref, %error, "Could not read sensor failure count");
+                    1
+                }
+            };
             let backoff_delay = sensor_restart_backoff_delay(current_failure_count);
             let next_restart_at = Utc::now() + duration_to_chrono(backoff_delay);
             let process = match self.persist_sensor_backoff(
@@ -4849,9 +4857,9 @@ impl SensorManager {
                 }
             };
 
-            SensorExitDisposition::Restart(backoff_delay, process.map(Box::new))
+            Some(SensorExitDisposition::Restart(backoff_delay, process.map(Box::new)))
         }).await;
-        let Some(disposition) = disposition else {
+        let Some(disposition) = disposition.flatten() else {
             self.handoff_stopped_sensor(instance).await;
             return;
         };
@@ -6063,14 +6071,14 @@ impl SensorInstance {
         &mut self,
         cleanup: &StoppedSensorCleanup,
         log_deadline: Instant,
-        lease_deadline: Option<Instant>,
+        teardown_deadline: Option<Instant>,
     ) -> Result<()> {
         self.cancel_staged_recovery(cleanup);
         self.status.write().await.running = false;
-        let reaped = match (self.child_process.as_mut(), lease_deadline) {
-            (Some(child), Some(lease_deadline)) => {
+        let reaped = match (self.child_process.as_mut(), teardown_deadline) {
+            (Some(child), Some(teardown_deadline)) => {
                 let force_at = (Instant::now() + SENSOR_PROCESS_TERM_GRACE)
-                    .min(lease_deadline - SENSOR_PROCESS_REAP_RESERVE);
+                    .min(teardown_deadline - SENSOR_PROCESS_REAP_RESERVE);
                 terminate_sensor_child_with_grace(
                     child,
                     &self.sensor_ref,
@@ -7180,6 +7188,54 @@ mod tests {
             statuses,
             child_pids,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_shutdown_reaps_a_term_resistant_child_before_the_drain_cutoff() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; printf 'ready\n'; exec /bin/sleep 60"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        timeout(Duration::from_secs(3), stdout.read_line(&mut ready))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+
+        let fixture = shutdown_fixture(2, 1).await;
+        let (sensor, fence) = fixture.assignments[0];
+        {
+            let mut sensors = fixture.manager.inner.sensors.write().await;
+            let instance = sensors.get_mut(&sensor).unwrap();
+            instance.child_process.take().unwrap().kill().await.unwrap();
+            instance.process_group = Arc::new(SensorProcessGroup::new(child.id()));
+            instance.child_process = Some(child);
+        }
+
+        let stopped = fixture
+            .manager
+            .stop(Instant::now() + Duration::from_secs(5))
+            .await;
+        let pool = fixture.database.pool();
+        let current = SensorWorkloadRepository::is_current_fence(pool, fence).await;
+        let process =
+            SensorProcessRepository::find_by_sensor_and_worker(pool, sensor, fixture.worker_id)
+                .await;
+        fixture.database.cleanup().await.unwrap();
+
+        stopped.unwrap();
+        assert!(!current.unwrap());
+        let process = process.unwrap().unwrap();
+        assert_eq!(process.status, SensorProcessStatus::Stopped);
+        assert_eq!(process.pid, None);
     }
 
     #[cfg(unix)]

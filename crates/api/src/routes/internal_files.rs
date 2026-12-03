@@ -664,7 +664,8 @@ async fn complete_file(
                             "Staged artifact upload is unavailable".into(),
                         )
                     })?;
-            complete_artifact_upload(&state, &user, grant.token, None).await?;
+            complete_artifact_upload(&state, &user, grant.token, ArtifactUploadCompletion::Staged)
+                .await?;
         } else {
             let relative = ValidatedRelativePath::new(&file_path).map_err(map_transport_error)?;
             let staged_path = attune_common::artifact_transport::resolve_checked_path(
@@ -1231,16 +1232,21 @@ async fn complete_direct_artifact_upload(
         &state,
         &user,
         grant_token,
-        request.provider_version.as_deref(),
+        ArtifactUploadCompletion::Direct(request.provider_version.as_deref()),
     )
     .await
+}
+
+enum ArtifactUploadCompletion<'a> {
+    Staged,
+    Direct(Option<&'a str>),
 }
 
 async fn complete_artifact_upload(
     state: &Arc<AppState>,
     user: &AuthenticatedUser,
     grant_token: uuid::Uuid,
-    provider_version: Option<&str>,
+    completion: ArtifactUploadCompletion<'_>,
 ) -> Result<(StatusCode, HeaderMap), (StatusCode, String)> {
     let grant = ArtifactUploadGrantRepository::find_by_token(&state.db, grant_token)
         .await
@@ -1270,35 +1276,46 @@ async fn complete_artifact_upload(
     authorize_file_transfer(state, user, file_path, FileOperation::Mutate).await?;
 
     let key = ObjectKey::new(&grant.object_key).map_err(map_blob_error)?;
-    let requested_version = provider_version
-        .map(ProviderVersion::from_stored)
-        .transpose()
-        .map_err(map_blob_error)?;
-    let stored = match &requested_version {
-        Some(provider_version) => state
-            .blob_store
-            .head_version(&key, provider_version)
-            .await
-            .map_err(map_blob_error)?,
-        None => state.blob_store.head(&key).await.map_err(map_blob_error)?,
-    }
-    .ok_or_else(|| {
+    let expected_digest = decode_hex_digest(&grant.expected_sha256)?;
+    let expected_size = u64::try_from(grant.expected_size).map_err(|_| {
         (
-            StatusCode::CONFLICT,
-            "Uploaded object was not found".to_string(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Upload grant has an invalid size".into(),
         )
     })?;
-    let expected_digest = decode_hex_digest(&grant.expected_sha256)?;
-    if !stored_object_matches(
-        &stored,
-        u64::try_from(grant.expected_size).map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Upload grant has an invalid size".into(),
-            )
-        })?,
-        expected_digest,
-    ) {
+    let staged = matches!(completion, ArtifactUploadCompletion::Staged);
+    let stored = match completion {
+        ArtifactUploadCompletion::Staged => {
+            let provider_version = grant.staged_provider_version.as_deref().ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    "Artifact has no verified staged body".into(),
+                )
+            })?;
+            attune_common::blob_store::StoredObject {
+                key: key.clone(),
+                provider_version: ProviderVersion::from_stored(provider_version)
+                    .map_err(map_blob_error)?,
+                size: expected_size,
+                sha256: expected_digest,
+            }
+        }
+        ArtifactUploadCompletion::Direct(provider_version) => {
+            let requested_version = provider_version
+                .map(ProviderVersion::from_stored)
+                .transpose()
+                .map_err(map_blob_error)?;
+            match &requested_version {
+                Some(provider_version) => {
+                    state.blob_store.head_version(&key, provider_version).await
+                }
+                None => state.blob_store.head(&key).await,
+            }
+            .map_err(map_blob_error)?
+            .ok_or_else(|| (StatusCode::CONFLICT, "Uploaded object was not found".into()))?
+        }
+    };
+    if !stored_object_matches(&stored, expected_size, expected_digest) {
         return Err((
             StatusCode::CONFLICT,
             "Uploaded object does not match its grant".to_string(),
@@ -1335,6 +1352,15 @@ async fn complete_artifact_upload(
             .await
             .map_err(map_repository_error)?
             .ok_or_else(|| (StatusCode::NOT_FOUND, "Upload grant not found".to_string()))?;
+    if staged
+        && (locked_grant.staged_provider_version.as_deref()
+            != Some(stored.provider_version.as_stored())
+            || locked_grant.object_key != grant.object_key
+            || locked_grant.expected_size != grant.expected_size
+            || locked_grant.expected_sha256 != grant.expected_sha256)
+    {
+        return Err((StatusCode::CONFLICT, "Verified staged body changed".into()));
+    }
     if locked_grant.state == ArtifactUploadGrantState::Completed {
         if locked_grant.completed_provider_version.as_deref()
             == Some(stored.provider_version.as_stored())
@@ -3429,7 +3455,7 @@ async fn publish_stream_owned(
         )
     })?)
     .map_err(map_blob_error)?;
-    let retention_put = reserve_proxy_artifact_upload(
+    let reservation = reserve_proxy_artifact_upload(
         state,
         user,
         version,
@@ -3448,12 +3474,16 @@ async fn publish_stream_owned(
             if stage_only {
                 if let Some(stored) = blob_store.head(&put_key).await.map_err(map_blob_error)? {
                     if stored_object_matches(&stored, size, digest) {
+                        verify_reader(body, size, Some(digest))
+                            .try_for_each(|_| std::future::ready(Ok(())))
+                            .await
+                            .map_err(|_| (StatusCode::BAD_REQUEST, "Staged upload body failed verification".into()))?;
                         return Ok(stored);
                     }
                     return Err((StatusCode::CONFLICT, "Staged object contains different bytes".into()));
                 }
             }
-            let outcome = if retention_put.is_some() {
+            let outcome = if reservation.retention_put.is_some() {
                 blob_store
                     .put_file_atomic(&put_key, body, size, digest)
                     .await
@@ -3492,15 +3522,32 @@ async fn publish_stream_owned(
             Ok::<_, (StatusCode, String)>(stored)
         }
         .await;
-        attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::finish_put(&put_pool,retention_put,result.as_ref().ok()).await.map_err(map_transport_error)?;
+        attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::finish_put(&put_pool,reservation.retention_put,result.as_ref().ok()).await.map_err(map_transport_error)?;
         result
     }.await;
     let stored = result?;
     if stage_only {
-        // The verified body stays private in object storage. A separate
-        // completion request retains current authority through publication.
+        // An in-flight staged upload may outlast its first credential. The
+        // active reservation can retain an exact storage observation. A
+        // separate completion request must authorize publication.
+        if let Some(grant_id) = reservation.grant_id {
+            if !ArtifactUploadGrantRepository::record_staged_version(
+                &state.db,
+                grant_id,
+                stored.provider_version.as_stored(),
+            )
+            .await
+            .map_err(map_repository_error)?
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Staged artifact upload grant changed".into(),
+                ));
+            }
+        }
         return Ok(());
     }
+
     let digest_hex = hex_digest(&digest);
     let mut transaction = state.db.begin().await.map_err(map_sqlx_error)?;
     attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::lock_capture(&mut transaction)
@@ -3661,6 +3708,12 @@ async fn publish_stream_owned(
     Ok(())
 }
 
+#[derive(Debug)]
+struct ProxyArtifactReservation {
+    grant_id: Option<i64>,
+    retention_put: Option<uuid::Uuid>,
+}
+
 async fn reserve_proxy_artifact_upload(
     state: &AppState,
     user: &AuthenticatedUser,
@@ -3669,7 +3722,7 @@ async fn reserve_proxy_artifact_upload(
     digest: [u8; 32],
     object_key: &str,
     delivery_size: u64,
-) -> Result<Option<uuid::Uuid>, (StatusCode, String)> {
+) -> Result<ProxyArtifactReservation, (StatusCode, String)> {
     let size = i64::try_from(size).map_err(|_| {
         (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -3744,7 +3797,10 @@ async fn reserve_proxy_artifact_upload(
             .map_err(map_api_error)?;
         let retention_put=attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::begin_put(&mut transaction,version.id).await.map_err(map_transport_error)?;
         effect.commit(transaction).await.map_err(map_api_error)?;
-        return Ok(retention_put);
+        return Ok(ProxyArtifactReservation {
+            grant_id: None,
+            retention_put,
+        });
     }
     if locked_version.body_state != Some(ArtifactBodyState::Pending)
         || locked_version.object_key.as_deref() != Some(object_key)
@@ -3760,7 +3816,7 @@ async fn reserve_proxy_artifact_upload(
     )
     .await
     .map_err(map_repository_error)?;
-    match grant {
+    let grant_id = match grant {
         Some(grant)
             if grant.expected_size == size
                 && grant.expected_sha256 == sha256
@@ -3796,6 +3852,7 @@ async fn reserve_proxy_artifact_upload(
             {
                 return Err((StatusCode::CONFLICT, "Artifact upload grant changed".into()));
             }
+            grant.id
         }
         Some(_) => {
             return Err((
@@ -3819,9 +3876,10 @@ async fn reserve_proxy_artifact_upload(
                 },
             )
             .await
-            .map_err(map_repository_error)?;
+            .map_err(map_repository_error)?
+            .id
         }
-    }
+    };
     ObjectMaintenanceRepository::reserve_upload(&mut *transaction, object_key, "artifact")
         .await
         .map_err(map_repository_error)?;
@@ -3831,7 +3889,10 @@ async fn reserve_proxy_artifact_upload(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
-    Ok(retention_put)
+    Ok(ProxyArtifactReservation {
+        grant_id: Some(grant_id),
+        retention_put,
+    })
 }
 
 pub(crate) async fn stream_object_body(
@@ -6756,9 +6817,14 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-            let error = complete_artifact_upload(&state, &worker, grant_token, None)
-                .await
-                .unwrap_err();
+            let error = complete_artifact_upload(
+                &state,
+                &worker,
+                grant_token,
+                ArtifactUploadCompletion::Direct(None),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error.0, StatusCode::CONFLICT);
             assert_eq!(
                 error.1,

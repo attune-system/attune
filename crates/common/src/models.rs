@@ -2423,6 +2423,7 @@ pub mod artifact_upload_grant {
         pub state: ArtifactUploadGrantState,
         pub expires_at: DateTime<Utc>,
         pub settle_until: DateTime<Utc>,
+        pub staged_provider_version: Option<String>,
         pub completed_provider_version: Option<String>,
         pub completed_at: Option<DateTime<Utc>>,
         pub created: DateTime<Utc>,
@@ -2432,7 +2433,7 @@ pub mod artifact_upload_grant {
     pub const SELECT_COLUMNS: &str =
         "id, token, artifact_version, segment_sequence, object_key, expected_size, \
          expected_sha256, content_type, state, expires_at, settle_until, \
-         completed_provider_version, completed_at, created, updated";
+         staged_provider_version, completed_provider_version, completed_at, created, updated";
 }
 
 /// Artifact version model — immutable content snapshots

@@ -97,6 +97,9 @@ impl PendingTeardowns {
 struct DeferredSensorTeardown {
     process: Option<UnconfirmedSensorTeardown>,
     settlement: SensorSettlement,
+    // The generation owns its first report. Dropping that task releases
+    // ownership so a later sweep can retry the exact same settlement.
+    initial_report: std::sync::Weak<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +133,9 @@ async fn confirmed_sensor_settlement(
     let Some(teardown) = sensors.get_mut(&sensor) else {
         return Ok(None);
     };
+    if teardown.initial_report.upgrade().is_some() {
+        return Ok(None);
+    }
     if let Some(process) = &mut teardown.process {
         if !process.observe_exit().await {
             return Err(anyhow!("Managed sensor teardown remains unconfirmed"));
@@ -166,63 +172,113 @@ async fn reconcile_retained_teardowns<F>(
     });
     futures::stream::iter(confirmed)
         .for_each_concurrent(4, |(sensor, settlement)| {
-            let settle = &settle;
-            async move {
-                let now = Instant::now();
-                // The API checks the exact terminal receipt before requiring a
-                // live workload for a first-time terminal mutation.
-                let check_receipt = now >= settlement.lease_expires && settlement.report_attempted;
-                let report_deadline = if check_receipt {
-                    (now + Duration::from_secs(1))
-                        .min(settlement.lease_expires + TERMINAL_RECEIPT_GRACE)
-                } else {
-                    (now + Duration::from_secs(3)).min(settlement.lease_expires)
-                };
-                let report_deadline =
-                    report_deadline.min(shutdown_deadline.unwrap_or(report_deadline));
-                if shutdown_deadline.is_some_and(|deadline| now >= deadline) {
-                    return;
-                }
-                if now < report_deadline {
-                    let report = async {
-                        if let Some(teardown) = pending.sensors.lock().await.get_mut(&sensor) {
-                            teardown.settlement.report_attempted = true;
-                        }
-                        tokio::time::timeout_at(
-                            report_deadline,
-                            settle(settlement.fence, settlement.report),
-                        )
-                        .await
-                    };
-                    let result = match stop_normal_sweep {
-                        Some(stop) => stop.run_until_cancelled(report).await,
-                        None => Some(report.await),
-                    };
-                    match result {
-                        Some(Ok(Ok(()))) => {
-                            pending.sensors.lock().await.remove(&sensor);
-                            return;
-                        }
-                        Some(Ok(Err(Error::RetryableTransport(error)))) => {
-                            warn!(sensor, %error, "Deferred sensor settlement will be retried");
-                            return;
-                        }
-                        Some(Err(_)) => {
-                            warn!(sensor, "Deferred sensor settlement timed out");
-                            return;
-                        }
-                        None => return,
-                        Some(Ok(Err(error))) => {
-                            warn!(sensor, %error, "Deferred sensor settlement was rejected");
-                        }
-                    }
-                }
-                pending.sensors.lock().await.remove(&sensor);
-                pending.settlement_failed.store(true, Ordering::Release);
-                warn!(sensor, "Deferred terminal report was not acknowledged");
-            }
+            settle_sensor(
+                pending,
+                sensor,
+                settlement,
+                &settle,
+                shutdown_deadline,
+                stop_normal_sweep,
+            )
         })
         .await;
+}
+
+async fn settle_sensor<F>(
+    pending: &PendingTeardowns,
+    sensor: Id,
+    settlement: SensorSettlement,
+    settle: impl FnOnce(SensorWorkloadFence, SensorProcessReport) -> F,
+    shutdown_deadline: Option<Instant>,
+    stop_normal_sweep: Option<&CancellationToken>,
+) where
+    F: Future<Output = attune_common::Result<()>>,
+{
+    let now = Instant::now();
+    // The API checks the exact terminal receipt before requiring a
+    // live workload for a first-time terminal mutation.
+    let check_receipt = now >= settlement.lease_expires && settlement.report_attempted;
+    let report_deadline = if check_receipt {
+        (now + Duration::from_secs(1)).min(settlement.lease_expires + TERMINAL_RECEIPT_GRACE)
+    } else {
+        (now + Duration::from_secs(3)).min(settlement.lease_expires)
+    };
+    let report_deadline = report_deadline.min(shutdown_deadline.unwrap_or(report_deadline));
+    if shutdown_deadline.is_some_and(|deadline| now >= deadline) {
+        return;
+    }
+    if now < report_deadline {
+        let report = async {
+            if let Some(teardown) = pending.sensors.lock().await.get_mut(&sensor) {
+                teardown.settlement.report_attempted = true;
+            }
+            tokio::time::timeout_at(report_deadline, settle(settlement.fence, settlement.report))
+                .await
+        };
+        let result = match stop_normal_sweep {
+            Some(stop) => stop.run_until_cancelled(report).await,
+            None => Some(report.await),
+        };
+        match result {
+            Some(Ok(Ok(()))) => {
+                pending.sensors.lock().await.remove(&sensor);
+                return;
+            }
+            Some(Ok(Err(Error::RetryableTransport(error)))) => {
+                warn!(sensor, %error, "Deferred sensor settlement will be retried");
+                return;
+            }
+            Some(Err(_)) => {
+                warn!(sensor, "Deferred sensor settlement timed out");
+                return;
+            }
+            None => return,
+            Some(Ok(Err(error))) => {
+                warn!(sensor, %error, "Deferred sensor settlement was rejected");
+            }
+        }
+    }
+    pending.sensors.lock().await.remove(&sensor);
+    pending.settlement_failed.store(true, Ordering::Release);
+    warn!(sensor, "Deferred terminal report was not acknowledged");
+}
+
+async fn queue_sensor_settlement<F>(
+    pending: &PendingTeardowns,
+    sensor: Id,
+    process: Option<UnconfirmedSensorTeardown>,
+    settlement: SensorSettlement,
+    settle: impl FnOnce(SensorWorkloadFence, SensorProcessReport) -> F,
+) where
+    F: Future<Output = attune_common::Result<()>>,
+{
+    let first_report = process.is_none().then(|| Arc::new(()));
+    pending.sensors.lock().await.insert(
+        sensor,
+        DeferredSensorTeardown {
+            process,
+            settlement,
+            initial_report: first_report
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+        },
+    );
+    pending.transfer_spawned_teardown(settlement.fence);
+    if let Some(first_report) = first_report {
+        // A first report must start even when all sweep slots are occupied.
+        settle_sensor(
+            pending,
+            sensor,
+            settlement,
+            settle,
+            pending.shutdown_deadline.get().copied(),
+            None,
+        )
+        .await;
+        drop(first_report);
+    }
+    pending.settlement_ready.notify_one();
 }
 
 async fn settle_teardowns_before_shutdown<F>(
@@ -753,20 +809,19 @@ async fn run_generation(
         || terminal_process_report(&result),
         |process| process.report,
     );
-    unconfirmed_teardown.sensors.lock().await.insert(
+    queue_sensor_settlement(
+        unconfirmed_teardown,
         sensor,
-        DeferredSensorTeardown {
-            process: pending,
-            settlement: SensorSettlement {
-                fence,
-                report,
-                lease_expires,
-                report_attempted: false,
-            },
+        pending,
+        SensorSettlement {
+            fence,
+            report,
+            lease_expires,
+            report_attempted: false,
         },
-    );
-    unconfirmed_teardown.transfer_spawned_teardown(fence);
-    unconfirmed_teardown.settlement_ready.notify_one();
+        |fence, report| publish_process(api, session, fence, report),
+    )
+    .await;
     if unconfirmed {
         // Terminal reports release the workload and must follow teardown.
         return result.and(Err(anyhow!("Managed sensor teardown remains unconfirmed")));
@@ -1214,6 +1269,7 @@ mod tests {
         pending.sensors.lock().await.insert(
             1,
             DeferredSensorTeardown {
+                initial_report: std::sync::Weak::new(),
                 process: Some(UnconfirmedSensorTeardown {
                     child,
                     group: SensorProcessGroup::new(Some(leader)),
@@ -1277,6 +1333,7 @@ mod tests {
         pending.sensors.lock().await.insert(
             1,
             DeferredSensorTeardown {
+                initial_report: std::sync::Weak::new(),
                 process: Some(UnconfirmedSensorTeardown {
                     child,
                     group: SensorProcessGroup::new(Some(leader)),
@@ -1321,6 +1378,7 @@ mod tests {
             pending.sensors.lock().await.insert(
                 id,
                 DeferredSensorTeardown {
+                    initial_report: std::sync::Weak::new(),
                     process: None,
                     settlement: SensorSettlement {
                         fence: SensorWorkloadFence {
@@ -1375,6 +1433,7 @@ mod tests {
         pending.sensors.lock().await.insert(
             1,
             DeferredSensorTeardown {
+                initial_report: std::sync::Weak::new(),
                 process: None,
                 settlement: SensorSettlement {
                     fence,
@@ -1413,6 +1472,57 @@ mod tests {
         assert!(!pending.settlement_failed.load(Ordering::Acquire));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn newly_confirmed_generation_reports_while_a_previous_sweep_is_blocked() {
+        let pending = PendingTeardowns::default();
+        let settlement = |sensor, lease_expires| SensorSettlement {
+            fence: SensorWorkloadFence {
+                workload_id: sensor,
+                generation: 1,
+                worker_id: 3,
+                worker_instance: Uuid::new_v4(),
+            },
+            report: SensorProcessReport::Stopped,
+            lease_expires,
+            report_attempted: false,
+        };
+        pending.sensors.lock().await.insert(
+            1,
+            DeferredSensorTeardown {
+                process: None,
+                settlement: settlement(1, Instant::now() + Duration::from_secs(30)),
+                initial_report: std::sync::Weak::new(),
+            },
+        );
+        let started = Notify::new();
+        let stop = CancellationToken::new();
+        let send = |_, _| {
+            let started = &started;
+            async move {
+                started.notify_one();
+                std::future::pending().await
+            }
+        };
+        let ((), ()) = tokio::join!(
+            reconcile_retained_teardowns(&pending, send, None, Some(&stop)),
+            async {
+                started.notified().await;
+                let cutoff = Instant::now() + Duration::from_millis(500);
+                let reported = AtomicBool::new(false);
+                queue_sensor_settlement(&pending, 2, None, settlement(2, cutoff), |fence, _| {
+                    assert_eq!(fence.workload_id, 2);
+                    assert!(Instant::now() < cutoff);
+                    reported.store(true, Ordering::Release);
+                    std::future::ready(Ok(()))
+                })
+                .await;
+                stop.cancel();
+                assert!(reported.load(Ordering::Acquire));
+                assert!(!pending.sensors.lock().await.contains_key(&2));
+            },
+        );
+    }
+
     #[tokio::test]
     async fn deferred_settlements_do_not_wait_for_another_report() {
         let pending = PendingTeardowns::default();
@@ -1428,6 +1538,7 @@ mod tests {
             pending.sensors.lock().await.insert(
                 sensor,
                 DeferredSensorTeardown {
+                    initial_report: std::sync::Weak::new(),
                     process: Some(UnconfirmedSensorTeardown {
                         child,
                         group: SensorProcessGroup::new(Some(leader)),

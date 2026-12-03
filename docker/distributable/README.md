@@ -65,6 +65,17 @@ Or with an explicit tag:
 ATTUNE_IMAGE_TAG=sha-xxxxxxxxxxxx docker compose up -d
 ```
 
+For updates and rollbacks that replace the API container, recreate the sensor
+after the new API is healthy so its loopback endpoint uses the new container's
+network namespace. Apply the same image tag to the API, sensor and remaining
+services in this order:
+
+```bash
+ATTUNE_IMAGE_TAG=sha-xxxxxxxxxxxx docker compose up -d --wait api && \
+  ATTUNE_IMAGE_TAG=sha-xxxxxxxxxxxx docker compose up -d --force-recreate sensor && \
+  ATTUNE_IMAGE_TAG=sha-xxxxxxxxxxxx docker compose up -d
+```
+
 ### Upgrading from a bundle with a development signing key
 
 Check the installation's provisioning history and secret references to determine

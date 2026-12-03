@@ -290,9 +290,11 @@ export class ArtifactsService {
    * If it already exists, the execution link is updated (if provided).
    * Then a new file-backed version is allocated and the `file_path` is returned.
    *
-   * The caller writes the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}` on the
-   * shared volume — no HTTP upload needed.
-   * Identity callers use the multipart upload endpoint instead.
+   * Write the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}`. For sensor files,
+   * ordinary reads return 409 until the Sensor Manager publishes the file
+   * during drain or recovery. In shared-volume mode, the owning sensor can
+   * publish the file sooner with `POST /api/v1/internal/artifacts/complete/{file_path}`.
+   * Identity callers use the multipart upload endpoint.
    * @returns any File version allocated
    * @throws ApiError
    */

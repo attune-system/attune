@@ -3415,9 +3415,11 @@ pub(crate) async fn stage_multipart_file(
 /// If it already exists, the execution link is updated (if provided).
 /// Then a new file-backed version is allocated and the `file_path` is returned.
 ///
-/// The caller writes the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}` on the
-/// shared volume — no HTTP upload needed.
-/// Identity callers use the multipart upload endpoint instead.
+/// Write the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}`. For sensor files,
+/// ordinary reads return 409 until the Sensor Manager publishes the file
+/// during drain or recovery. In shared-volume mode, the owning sensor can
+/// publish the file sooner with `POST /api/v1/internal/artifacts/complete/{file_path}`.
+/// Identity callers use the multipart upload endpoint.
 #[utoipa::path(
     post,
     path = "/api/v1/artifacts/ref/{ref}/versions/file",
@@ -4851,24 +4853,27 @@ async fn is_execution_terminal(db: &sqlx::PgPool, execution_id: Option<i64>) -> 
 }
 
 /// Do one final read from `offset` to EOF and return the new bytes (if any).
-async fn final_read_bytes(full_path: &std::path::Path, offset: u64) -> Option<(String, u64)> {
-    let mut f = tokio::fs::File::open(full_path).await.ok()?;
-    let meta = f.metadata().await.ok()?;
-    reject_hard_linked_regular_file(full_path, &meta).ok()?;
-    if meta.len() <= offset {
-        return None;
+async fn final_read_bytes(
+    full_path: &std::path::Path,
+    offset: u64,
+) -> std::io::Result<Option<(String, u64)>> {
+    let mut file = tokio::fs::File::open(full_path).await?;
+    let metadata = file.metadata().await?;
+    reject_hard_linked_regular_file(full_path, &metadata).map_err(std::io::Error::other)?;
+    let remaining = metadata.len().checked_sub(offset).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Artifact shrank during streaming",
+        )
+    })?;
+    if remaining == 0 {
+        return Ok(None);
     }
-    f.seek(std::io::SeekFrom::Start(offset)).await.ok()?;
-    let mut tail = Vec::with_capacity(((meta.len() - offset) as usize).min(STREAM_CHUNK_BYTES));
-    f.take(STREAM_CHUNK_BYTES as u64)
-        .read_to_end(&mut tail)
-        .await
-        .ok()?;
-    if tail.is_empty() {
-        return None;
-    }
-    let size = tail.len() as u64;
-    Some((String::from_utf8_lossy(&tail).into_owned(), size))
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let size = remaining.min(STREAM_CHUNK_BYTES as u64);
+    let mut tail = vec![0; size as usize];
+    file.read_exact(&mut tail).await?;
+    Ok(Some((String::from_utf8_lossy(&tail).into_owned(), size)))
 }
 
 async fn checked_tail_path(
@@ -5549,10 +5554,8 @@ pub async fn stream_artifact(
 
                             if done {
                                 // One final read to catch trailing bytes.
-                                return if let Some((trailing, trailing_size)) =
-                                    final_read_bytes(&full_path, offset).await
-                                {
-                                    Some((
+                                return match final_read_bytes(&full_path, offset).await {
+                                    Ok(Some((trailing, trailing_size))) => Some((
                                         Ok(Event::default()
                                             .event(if offset == 0 { "content" } else { "append" })
                                             .data(trailing)),
@@ -5563,14 +5566,21 @@ pub async fn stream_artifact(
                                             offset: offset + trailing_size,
                                             idle_count,
                                         },
-                                    ))
-                                } else {
-                                    Some((
+                                    )),
+                                    Ok(None) => Some((
                                         Ok(Event::default()
                                             .event("done")
                                             .data("File stream closed")),
                                         TailState::Finished,
-                                    ))
+                                    )),
+                                    Err(_) => Some((
+                                        Ok(artifact_stream_error_event(
+                                            "artifact_stream_read_failed",
+                                            "The final artifact bytes could not be read",
+                                            true,
+                                        )),
+                                        TailState::Finished,
+                                    )),
                                 };
                             }
 
@@ -5870,6 +5880,21 @@ fn emit_artifact_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn final_shared_log_read_distinguishes_eof_from_read_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sensor.log");
+        tokio::fs::write(&path, b"last bytes").await.unwrap();
+        assert_eq!(
+            final_read_bytes(&path, 5).await.unwrap(),
+            Some(("bytes".into(), 5))
+        );
+        assert!(final_read_bytes(&path, 10).await.unwrap().is_none());
+        assert!(final_read_bytes(&path, 11).await.is_err());
+        tokio::fs::remove_file(&path).await.unwrap();
+        assert!(final_read_bytes(&path, 5).await.is_err());
+    }
 
     #[tokio::test]
     async fn shared_file_download_rejects_a_short_body() {

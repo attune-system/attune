@@ -1273,6 +1273,22 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     let settled = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
         .await?
         .unwrap();
+    let staged_provider_version = settled.staged_provider_version.as_deref().unwrap();
+    assert!(pending.provider_version.is_none());
+    assert_eq!(
+        app.clone()
+            .oneshot(upload(path, &credential, true)?)
+            .await?
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let replay = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    assert_eq!(
+        replay.staged_provider_version.as_deref(),
+        Some(staged_provider_version)
+    );
     let claims =
         attune_common::sensor_file_delivery::validate_token(&credential, &ctx.state.jwt_config)?;
     assert_eq!(settled.expires_at, previous_grant.expires_at);
@@ -1388,6 +1404,7 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         .await?
         .unwrap();
     assert_eq!(ready.body_state, Some(ArtifactBodyState::Ready));
+    assert_eq!(ready.provider_version, refreshed.staged_provider_version);
     let residual = std::path::Path::new(&ctx.state.config.artifacts_dir).join(path);
     let mut pool_config = ctx.state.config.database.clone();
     pool_config.max_connections = 1;

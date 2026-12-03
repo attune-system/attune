@@ -169,35 +169,47 @@ mod freshness_tests {
             .await
             .expect("test database")
             .with_cleanup_on_drop();
-        let mut conn = database.pool().acquire().await.unwrap();
-        let mut transaction = conn.begin().await.unwrap();
-        sqlx::query("CREATE TEMP TABLE sensor_delivery_commit_probe (id BIGINT)")
-            .execute(&mut *transaction)
+        use futures::FutureExt;
+        let probe = std::panic::AssertUnwindSafe(async {
+            let mut conn = database.pool().acquire().await.unwrap();
+            let mut transaction = conn.begin().await.unwrap();
+            sqlx::query("CREATE TEMP TABLE sensor_delivery_commit_probe (id BIGINT)")
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            let proof = super::FileMutationProof {
+                log_delivery: None,
+                workflow_log: None,
+                credential_deadline: i64::MAX,
+                sensor_deadline: Some(std::time::Instant::now()),
+                process: None,
+                process_delivery: None,
+                worker: None,
+                file_origin_budget: None,
+            };
+            assert!(matches!(
+                proof.commit(transaction).await,
+                Err(crate::middleware::ApiError::Forbidden(_))
+            ));
+            let committed: bool = sqlx::query_scalar(
+                "SELECT to_regclass('pg_temp.sensor_delivery_commit_probe') IS NOT NULL",
+            )
+            .fetch_one(&mut *conn)
             .await
             .unwrap();
-        let proof = super::FileMutationProof {
-            log_delivery: None,
-            workflow_log: None,
-            credential_deadline: i64::MAX,
-            sensor_deadline: Some(std::time::Instant::now()),
-            process: None,
-            process_delivery: None,
-            worker: None,
-            file_origin_budget: None,
-        };
-        assert!(matches!(
-            proof.commit(transaction).await,
-            Err(crate::middleware::ApiError::Forbidden(_))
-        ));
-        let committed: bool = sqlx::query_scalar(
-            "SELECT to_regclass('pg_temp.sensor_delivery_commit_probe') IS NOT NULL",
-        )
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap();
-        assert!(!committed);
-        drop(conn);
-        database.cleanup().await.unwrap();
+            assert!(!committed);
+            drop(conn);
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = database.cleanup().await;
+        if let Err(error) = &cleanup {
+            eprintln!("Sensor delivery rollback fixture cleanup failed: {error}");
+        }
+        if let Err(panic) = probe {
+            std::panic::resume_unwind(panic);
+        }
+        cleanup.unwrap();
     }
 }
 pub(crate) async fn authorize_body_mutation(

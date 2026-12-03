@@ -179,6 +179,23 @@ impl ArtifactUploadGrantRepository {
         .await?)
     }
 
+    pub async fn record_staged_version(
+        pool: &PgPool,
+        id: i64,
+        provider_version: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE artifact_upload_grant SET staged_provider_version = $2
+             WHERE id = $1 AND segment_sequence IS NULL
+               AND state = 'issued' AND settle_until > clock_timestamp()",
+        )
+        .bind(id)
+        .bind(provider_version)
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn mark_completed(
         tx: &mut Transaction<'_, Postgres>,
         id: i64,
