@@ -385,6 +385,7 @@ async fn reconcile_retained_teardowns<F>(
     use futures::stream::FuturesUnordered;
 
     const MAX_REPORTS: usize = 4;
+    let mut expired_in_flight = 0;
     let mut reports = FuturesUnordered::new();
     let mut in_flight = HashSet::new();
     let mut retry_at = HashMap::new();
@@ -401,7 +402,17 @@ async fn reconcile_retained_teardowns<F>(
                 in_flight.contains(&sensor) || retry_at.contains_key(&sensor)
             })
             .await;
-        for (sensor, settlement) in ready.into_iter().take(MAX_REPORTS - reports.len()) {
+        for (sensor, settlement) in ready {
+            if reports.len() == MAX_REPORTS {
+                break;
+            }
+            let expired = Instant::now() >= settlement.lease_expires;
+            // Reserve capacity for a retained child that exits while the
+            // sweep is checking receipts for older generations.
+            if expired && expired_in_flight == MAX_REPORTS - 1 {
+                continue;
+            }
+            expired_in_flight += usize::from(expired);
             in_flight.insert(sensor);
             reports.push(async move {
                 let retry = settle_sensor(
@@ -413,7 +424,7 @@ async fn reconcile_retained_teardowns<F>(
                     stop_normal_sweep,
                 )
                 .await;
-                (sensor, retry)
+                (sensor, expired, retry)
             });
         }
         let next_retry = retry_at.values().copied().min();
@@ -427,7 +438,8 @@ async fn reconcile_retained_teardowns<F>(
             biased;
             _ = async { if let Some(stop) = stop_normal_sweep { stop.cancelled().await } }, if stop_normal_sweep.is_some() => return,
             _ = tokio::time::sleep_until(shutdown_deadline.unwrap_or_else(Instant::now)), if shutdown_deadline.is_some() => return,
-            Some((sensor, retry)) = reports.next(), if !reports.is_empty() => {
+            Some((sensor, expired, retry)) = reports.next(), if !reports.is_empty() => {
+                expired_in_flight -= usize::from(expired);
                 in_flight.remove(&sensor);
                 if retry {
                     retry_at.insert(sensor, Instant::now() + SETTLEMENT_RETRY_DELAY);
@@ -2502,15 +2514,20 @@ mod tests {
 
     #[tokio::test]
     async fn retained_child_exit_is_observed_while_a_report_is_waiting() {
-        observe_retained_child_exit(true).await;
+        observe_retained_child_exit(1, false).await;
     }
 
     #[tokio::test]
     async fn retained_child_exit_is_observed_with_no_reports_in_flight() {
-        observe_retained_child_exit(false).await;
+        observe_retained_child_exit(0, false).await;
     }
 
-    async fn observe_retained_child_exit(block_other_report: bool) {
+    #[tokio::test]
+    async fn retained_child_reports_while_expired_receipt_checks_are_waiting() {
+        observe_retained_child_exit(3, true).await;
+    }
+
+    async fn observe_retained_child_exit(blocked_reports: usize, expired: bool) {
         let pending = PendingTeardowns::default();
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "read -r line || exit 0"])
@@ -2532,7 +2549,12 @@ mod tests {
             ..blocked
         };
         let operation = SensorSettlementOperation::Report(SensorProcessReport::Stopped);
-        let lease_expires = Instant::now() + Duration::from_secs(2);
+        let lease_expires = Instant::now()
+            + if expired {
+                Duration::from_millis(750)
+            } else {
+                Duration::from_secs(2)
+            };
         pending.sensors.lock().await.extend([
             (
                 1,
@@ -2570,21 +2592,41 @@ mod tests {
                 },
             ),
         ]);
-        if !block_other_report {
+        if expired {
+            let mut sensors = pending.sensors.lock().await;
+            sensors.remove(&1);
+            for sensor in 3..7 {
+                sensors.insert(
+                    sensor,
+                    DeferredSensorTeardown {
+                        process: None,
+                        settlement: SensorSettlement {
+                            fence: SensorWorkloadFence {
+                                workload_id: sensor,
+                                ..blocked
+                            },
+                            operation,
+                            lease_expires: Instant::now(),
+                            report_attempted: true,
+                        },
+                        initial_report: std::sync::Weak::new(),
+                    },
+                );
+            }
+        } else if blocked_reports == 0 {
             pending.sensors.lock().await.remove(&1);
         }
-        let started = Notify::new();
+        let started = tokio::sync::Semaphore::new(0);
         let reported = Notify::new();
         let stop = CancellationToken::new();
         let settle = |fence, _| {
             let started = &started;
             let reported = &reported;
             async move {
-                if fence == blocked {
-                    started.notify_one();
+                if fence != exiting {
+                    started.add_permits(1);
                     return std::future::pending().await;
                 }
-                assert_eq!(fence, exiting);
                 reported.notify_one();
                 Ok(())
             }
@@ -2592,11 +2634,11 @@ mod tests {
         let ((), (started, reported)) = tokio::join!(
             reconcile_retained_teardowns(&pending, settle, None, Some(&stop)),
             async {
-                let started = if block_other_report {
-                    timeout(Duration::from_secs(1), started.notified()).await
-                } else {
-                    Ok(())
-                };
+                let started = timeout(
+                    Duration::from_secs(1),
+                    started.acquire_many(blocked_reports as u32),
+                )
+                .await;
                 // EOF lets the child exit without a segment-writer notification.
                 drop(input);
                 let reported = tokio::time::timeout_at(lease_expires, reported.notified()).await;
@@ -2616,7 +2658,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
-        started.expect("the first terminal report must enter its RPC");
+        started
+            .expect("the blocked reports must enter their RPCs")
+            .unwrap()
+            .forget();
         reported.expect("the later exit must be reported before its lease cutoff");
     }
 

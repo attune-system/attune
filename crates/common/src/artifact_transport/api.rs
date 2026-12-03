@@ -24,7 +24,7 @@ use crate::blob_store::{encode_digest, hash_body, hash_file, BlobStoreError};
 use crate::error::{Error, Result};
 use crate::sensor_file_delivery::{
     SensorFileDelivery, STAGED_RESERVATION_REMAINING_HEADER, STAGED_UPLOAD_HEADER,
-    STAGED_UPLOAD_RENEW_INTERVAL, TOKEN_TTL,
+    STAGED_UPLOAD_RECEIPT_REQUIRED, STAGED_UPLOAD_RENEW_INTERVAL, TOKEN_TTL,
 };
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -94,6 +94,62 @@ impl ApiTransport {
             .map(Some)
     }
 
+    /// Resume a staged delivery with this local file's exact fingerprint.
+    /// Only a missing or expired receipt requires another PUT.
+    pub async fn recover_staged_file(
+        &self,
+        file_path: &str,
+        content_type: Option<&str>,
+    ) -> Result<bool> {
+        let Some(mut source) = self.staged_local_source(file_path).await? else {
+            return Ok(false);
+        };
+        let (size, digest) = self.fingerprint_staged_file(&mut source).await?;
+        let url = self.file_route_url("internal/artifacts/complete-staged", file_path)?;
+        let digest_hex = encode_digest(&digest);
+        let complete = || async {
+            let response = send_file_completion(
+                &self.client,
+                &self.auth_token_source,
+                |client, token| {
+                    client
+                        .post(&url)
+                        .bearer_auth(token)
+                        .header(STAGED_UPLOAD_HEADER, "1")
+                        .header("x-attune-size", size)
+                        .header("x-attune-sha256", &digest_hex)
+                },
+                "API staged completion request failed",
+            )
+            .await?;
+            if response.status() == reqwest::StatusCode::CONFLICT {
+                let body = response
+                    .text()
+                    .await
+                    .map_err(|error| Error::Io(error.to_string()))?;
+                if body == STAGED_UPLOAD_RECEIPT_REQUIRED {
+                    return Ok(false);
+                }
+                return Err(Error::Io(format!("API staged completion conflict: {body}")));
+            }
+            if file_completion_size(response, file_path).await? != size {
+                return Err(Error::Io("Completed staged artifact size changed".into()));
+            }
+            Ok(true)
+        };
+        if complete().await? {
+            return Ok(true);
+        }
+        self.send_verified_staged_file(file_path, source, content_type, size, digest)
+            .await?;
+        if !complete().await? {
+            return Err(Error::Io(
+                "API did not acknowledge the staged upload receipt".into(),
+            ));
+        }
+        Ok(true)
+    }
+
     async fn staged_local_source(&self, file_path: &str) -> Result<Option<tokio::fs::File>> {
         let (_, idle_timeout) = self
             .file_recovery
@@ -155,9 +211,22 @@ impl ApiTransport {
         mut source: tokio::fs::File,
         content_type: Option<&str>,
     ) -> Result<u64> {
+        let (size, digest) = self.fingerprint_staged_file(&mut source).await?;
+        self.send_verified_staged_file(file_path, source, content_type, size, digest)
+            .await?;
+        Ok(size)
+    }
+
+    async fn send_verified_staged_file(
+        &self,
+        file_path: &str,
+        mut source: tokio::fs::File,
+        content_type: Option<&str>,
+        size: u64,
+        digest: [u8; 32],
+    ) -> Result<()> {
         use tokio::io::AsyncSeekExt;
 
-        let (size, digest) = self.fingerprint_staged_file(&mut source).await?;
         let (_, idle_timeout) = self.file_recovery.as_ref().expect("staged transport");
         tokio::time::timeout(*idle_timeout, source.rewind())
             .await
@@ -178,8 +247,7 @@ impl ApiTransport {
                     .await
             }
         })
-        .await?;
-        Ok(size)
+        .await
     }
 
     async fn seal_with_manifest(
@@ -766,6 +834,26 @@ where
     send_with_auth_retry(client, auth, build_request, error_context).await
 }
 
+async fn file_completion_size(response: reqwest::Response, file_path: &str) -> Result<u64> {
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(Error::Io(format!(
+            "API complete_file failed for {file_path}: HTTP {status} - {body}"
+        )));
+    }
+    response
+        .headers()
+        .get("x-attune-size")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            Error::Io(format!(
+                "API complete_file returned no size for {file_path}"
+            ))
+        })
+}
+
 fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::REQUEST_TIMEOUT
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -1223,23 +1311,7 @@ impl ArtifactFileTransport for ApiTransport {
             &request_error,
         )
         .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(Error::Io(format!(
-                "API complete_file failed for {file_path}: HTTP {status} - {body}"
-            )));
-        }
-        resp.headers()
-            .get("x-attune-size")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Some)
-            .ok_or_else(|| {
-                Error::Io(format!(
-                    "API complete_file returned no size for {file_path}"
-                ))
-            })
+        file_completion_size(resp, file_path).await.map(Some)
     }
 
     async fn delete_file(&self, file_path: &str) -> Result<()> {

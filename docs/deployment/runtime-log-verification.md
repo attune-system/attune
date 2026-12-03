@@ -143,7 +143,8 @@ Direct HTTPS uploads to object storage honor the configured HTTP proxy
 independently of loopback API requests.
 Before upgrading a database-connected sensor manager, upgrade every API replica
 on its delivery route. During a mixed-fleet rollout, route upgraded managers
-only to replicas that support both staged upload acceptance and completion.
+only to replicas that support staged upload acceptance, renewal, and
+fingerprint-checked completion retries.
 Keep that route compatible until delivery drains. For a rollback to an API
 version without staged delivery, roll back the managers first and preserve
 unfinished staging for retry. A dedicated JWT audience confines the new

@@ -1766,6 +1766,27 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
             .header(STAGED_UPLOAD_HEADER, "1")
             .body(Body::empty())
     };
+    let resume = |digest: &str| {
+        Request::post(format!("/api/v1/internal/artifacts/complete-staged/{path}"))
+            .header("authorization", format!("Bearer {credential}"))
+            .header("x-attune-size", bytes.len())
+            .header("x-attune-sha256", digest)
+            .body(Body::empty())
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(resume(&"0".repeat(64))?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
+            .await?
+            .unwrap()
+            .body_state,
+        Some(ArtifactBodyState::Pending)
+    );
     let (expired_signature, expired_settlement) =
         sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>(
             "UPDATE artifact_upload_grant
@@ -1867,6 +1888,23 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         panic!("sensor staging fixture must use filesystem storage");
     };
     let object_path = root.join(&refreshed.object_key);
+    std::fs::remove_file(&object_path)?;
+    let missing = app.clone().oneshot(resume(&digest)?).await?;
+    assert_eq!(missing.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        axum::body::to_bytes(missing.into_body(), 1024).await?,
+        attune_common::sensor_file_delivery::STAGED_UPLOAD_RECEIPT_REQUIRED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(upload(path, &credential, true)?)
+            .await?
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let refreshed = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
+        .await?
+        .unwrap();
     let file = std::fs::File::options().write(true).open(&object_path)?;
     let modified = file.metadata()?.modified()?;
     std::fs::write(&object_path, vec![0; bytes.len()])?;
@@ -1889,7 +1927,7 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     std::fs::write(&object_path, bytes)?;
     file.set_modified(modified)?;
     assert_eq!(
-        app.clone().oneshot(complete()?).await?.status(),
+        app.clone().oneshot(resume(&digest)?).await?.status(),
         StatusCode::OK
     );
     let ready = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)

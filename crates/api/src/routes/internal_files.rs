@@ -49,7 +49,7 @@ use attune_common::repositories::{
     SensorRepository, SensorWorkloadRepository,
 };
 use attune_common::sensor_file_delivery::{
-    self, STAGED_RESERVATION_REMAINING_HEADER, STAGED_UPLOAD_HEADER,
+    self, STAGED_RESERVATION_REMAINING_HEADER, STAGED_UPLOAD_HEADER, STAGED_UPLOAD_RECEIPT_REQUIRED,
 };
 
 use crate::{
@@ -659,7 +659,73 @@ async fn complete_file(
     Path(file_path): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let staged = headers.contains_key(STAGED_UPLOAD_HEADER);
+    complete_file_with_fingerprint(
+        state,
+        user,
+        file_path,
+        headers.contains_key(STAGED_UPLOAD_HEADER),
+        None,
+    )
+    .await
+}
+
+async fn complete_staged_file(
+    State(state): State<Arc<AppState>>,
+    RequireAuth(user): RequireAuth,
+    Path(file_path): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_sensor_file_delivery(&user)?;
+    let size = headers
+        .get("x-attune-size")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Staged file size is required".into(),
+            )
+        })?;
+    let digest = headers
+        .get("x-attune-sha256")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| decode_hex_digest_blob(value).ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Staged file SHA-256 is required".into(),
+            )
+        })?;
+    complete_file_with_fingerprint(state, user, file_path, true, Some((size, digest))).await
+}
+
+type FileFingerprint = (u64, [u8; 32]);
+
+fn require_completion_fingerprint(
+    expected: Option<FileFingerprint>,
+    size: Option<i64>,
+    digest: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    if let Some((expected_size, expected_digest)) = expected {
+        if size.and_then(|size| u64::try_from(size).ok()) != Some(expected_size)
+            || digest.and_then(|sha| decode_hex_digest_blob(sha).ok()) != Some(expected_digest)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "Staged file does not match the completion receipt".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn complete_file_with_fingerprint(
+    state: Arc<AppState>,
+    user: AuthenticatedUser,
+    file_path: String,
+    staged: bool,
+    expected: Option<FileFingerprint>,
+) -> Result<(StatusCode, HeaderMap), (StatusCode, String)> {
     require_staged_delivery_mode(&user, staged)?;
     authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
     let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
@@ -691,14 +757,14 @@ async fn complete_file(
                 ArtifactUploadGrantRepository::find_by_artifact_version(&state.db, version.id)
                     .await
                     .map_err(map_repository_error)?
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::CONFLICT,
-                            "Staged artifact upload is unavailable".into(),
-                        )
-                    })?;
-            complete_artifact_upload(&state, &user, grant.token, ArtifactUploadCompletion::Staged)
-                .await?;
+                    .ok_or_else(|| (StatusCode::CONFLICT, STAGED_UPLOAD_RECEIPT_REQUIRED.into()))?;
+            complete_artifact_upload(
+                &state,
+                &user,
+                grant.token,
+                ArtifactUploadCompletion::Staged(expected),
+            )
+            .await?;
         } else {
             let relative = ValidatedRelativePath::new(&file_path).map_err(map_transport_error)?;
             let staged_path = attune_common::artifact_transport::resolve_checked_path(
@@ -712,6 +778,7 @@ async fn complete_file(
     }
 
     let ready_pin = if staged && version.body_state == Some(ArtifactBodyState::Ready) {
+        require_completion_fingerprint(expected, version.size_bytes, version.sha256.as_deref())?;
         let key = ObjectKey::new(version.object_key.as_deref().unwrap_or_default())
             .map_err(map_blob_error)?;
         let provider = version.provider_version.as_deref().ok_or_else(|| {
@@ -736,7 +803,7 @@ async fn complete_file(
             size,
             sha256: digest,
         };
-        let proof = verify_mutable_staged_object(&state, &expected).await?;
+        let proof = verify_mutable_staged_object(&state, &expected, false).await?;
         Some((expected, proof))
     } else {
         None
@@ -763,6 +830,7 @@ async fn complete_file(
             "Artifact body is not ready".to_string(),
         ));
     }
+    require_completion_fingerprint(expected, locked.size_bytes, locked.sha256.as_deref())?;
     if LogStreamRepository::find_by_artifact_version_with_conn(&mut tx, locked.id)
         .await
         .map_err(map_repository_error)?
@@ -794,7 +862,7 @@ async fn complete_file(
         .await
         .map_err(map_api_error)?;
     if let Some((stored, _)) = &ready_pin {
-        require_stored_upload_version(&state, &stored.key, stored).await?;
+        require_stored_upload_version(&state, &stored.key, stored, false).await?;
     }
     clean_completed_staging_file(&state, &file_path, locked.id).await;
     if let Some((_, proof)) = &ready_pin {
@@ -1316,7 +1384,7 @@ async fn complete_direct_artifact_upload(
 }
 
 enum ArtifactUploadCompletion<'a> {
-    Staged,
+    Staged(Option<FileFingerprint>),
     Direct(Option<&'a str>),
 }
 
@@ -1361,9 +1429,13 @@ async fn complete_artifact_upload(
             "Upload grant has an invalid size".into(),
         )
     })?;
-    let staged = matches!(completion, ArtifactUploadCompletion::Staged);
+    let staged = matches!(completion, ArtifactUploadCompletion::Staged(_));
+    let refresh_receipt = version.body_state == Some(ArtifactBodyState::Pending)
+        && matches!(completion, ArtifactUploadCompletion::Staged(Some(_)));
     let settlement_expired = || {
-        let message = if staged {
+        let message = if matches!(completion, ArtifactUploadCompletion::Staged(Some(_))) {
+            STAGED_UPLOAD_RECEIPT_REQUIRED
+        } else if staged {
             "Artifact upload grant has expired"
         } else {
             DIRECT_UPLOAD_SETTLEMENT_EXPIRED
@@ -1372,22 +1444,26 @@ async fn complete_artifact_upload(
     };
     let mut staged_verification = None;
     let stored = match completion {
-        ArtifactUploadCompletion::Staged => {
-            let provider_version = grant.staged_provider_version.as_deref().ok_or_else(|| {
-                (
-                    StatusCode::CONFLICT,
-                    "Artifact has no verified staged body".into(),
-                )
-            })?;
+        ArtifactUploadCompletion::Staged(expected) => {
+            let provider_version = grant
+                .staged_provider_version
+                .as_deref()
+                .ok_or_else(|| (StatusCode::CONFLICT, STAGED_UPLOAD_RECEIPT_REQUIRED.into()))?;
             let provider_version =
                 ProviderVersion::from_stored(provider_version).map_err(map_blob_error)?;
+            require_completion_fingerprint(
+                expected,
+                Some(grant.expected_size),
+                Some(&grant.expected_sha256),
+            )?;
             let expected = StoredObject {
                 key: key.clone(),
                 provider_version,
                 size: expected_size,
                 sha256: expected_digest,
             };
-            staged_verification = verify_mutable_staged_object(state, &expected).await?;
+            staged_verification =
+                verify_mutable_staged_object(state, &expected, refresh_receipt).await?;
             expected
         }
         ArtifactUploadCompletion::Direct(provider_version) => {
@@ -1456,7 +1532,7 @@ async fn complete_artifact_upload(
             == Some(stored.provider_version.as_stored())
         {
             if staged {
-                require_stored_upload_version(state, &key, &stored).await?;
+                require_stored_upload_version(state, &key, &stored, false).await?;
                 recheck_staged_verification(staged_verification.as_deref()).await?;
             }
             effect
@@ -1488,7 +1564,7 @@ async fn complete_artifact_upload(
             "Artifact body changed before upload completion".to_string(),
         ));
     }
-    require_stored_upload_version(state, &key, &stored).await?;
+    require_stored_upload_version(state, &key, &stored, refresh_receipt).await?;
     ObjectMaintenanceRepository::record_uploaded(
         &mut *transaction,
         &locked_grant.object_key,
@@ -1538,22 +1614,30 @@ async fn complete_artifact_upload(
 async fn verify_mutable_staged_object(
     state: &AppState,
     expected: &StoredObject,
+    refresh_receipt: bool,
 ) -> Result<Option<Arc<StagedObjectVerification>>, (StatusCode, String)> {
     if state.blob_store.has_immutable_versions() {
         return Ok(None);
     }
     // A mutable provider version locates the file. Only a verified digest and
     // the retained filesystem observation can confirm the bytes.
+    let unavailable = || {
+        let message = if refresh_receipt {
+            STAGED_UPLOAD_RECEIPT_REQUIRED
+        } else {
+            "Verified staged object is unavailable or contains different bytes"
+        };
+        (StatusCode::CONFLICT, message.into())
+    };
     let proof = state
         .file_transfers
         .verify_staged_object(state.blob_store.clone(), expected)
         .await
         .map_err(|error| match error {
             StagedVerificationError::Storage(
-                BlobStoreError::NotFound
-                | BlobStoreError::VersionMismatch
-                | BlobStoreError::DigestMismatch,
-            ) => (
+                BlobStoreError::NotFound | BlobStoreError::VersionMismatch,
+            ) => unavailable(),
+            StagedVerificationError::Storage(BlobStoreError::DigestMismatch) => (
                 StatusCode::CONFLICT,
                 "Verified staged object is unavailable or contains different bytes".into(),
             ),
@@ -1563,13 +1647,13 @@ async fn verify_mutable_staged_object(
                 "Staged object verification did not finish; retry completion".into(),
             ),
         })?
-        .filter(|proof| proof.object == *expected)
-        .ok_or_else(|| {
-            (
-                StatusCode::CONFLICT,
-                "Verified staged object is unavailable or contains different bytes".into(),
-            )
-        })?;
+        .ok_or_else(unavailable)?;
+    if proof.object != *expected {
+        return Err((
+            StatusCode::CONFLICT,
+            "Verified staged object is unavailable or contains different bytes".into(),
+        ));
+    }
     Ok(Some(proof))
 }
 
@@ -3853,7 +3937,7 @@ async fn publish_stream_owned(
             ));
         }
     }
-    require_stored_upload_version(state, &key, &stored).await?;
+    require_stored_upload_version(state, &key, &stored, false).await?;
     ObjectMaintenanceRepository::record_uploaded(
         &mut *transaction,
         key.as_str(),
@@ -4461,6 +4545,7 @@ async fn require_stored_upload_version(
     state: &AppState,
     key: &ObjectKey,
     stored: &attune_common::blob_store::StoredObject,
+    refresh_receipt: bool,
 ) -> Result<(), (StatusCode, String)> {
     let current_size = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -4474,13 +4559,18 @@ async fn require_stored_upload_version(
             StatusCode::SERVICE_UNAVAILABLE,
             "Upload confirmation timed out".into(),
         )
-    })?
-    .map_err(map_blob_error)?;
+    })?;
+    let current_size = match current_size {
+        Err(BlobStoreError::NotFound | BlobStoreError::VersionMismatch) if refresh_receipt => None,
+        result => result.map_err(map_blob_error)?,
+    };
     if current_size != Some(stored.size) {
-        return Err((
-            StatusCode::CONFLICT,
-            "Uploaded object version is unavailable".into(),
-        ));
+        let message = if refresh_receipt && current_size.is_none() {
+            STAGED_UPLOAD_RECEIPT_REQUIRED
+        } else {
+            "Uploaded object version is unavailable"
+        };
+        return Err((StatusCode::CONFLICT, message.into()));
     }
     Ok(())
 }
@@ -4744,6 +4834,10 @@ pub fn routes() -> Router<Arc<AppState>> {
                 .layer::<_, std::convert::Infallible>(delivery)
                 .layer::<_, std::convert::Infallible>(sensor_delivery)
                 .layer(recorded),
+        )
+        .route(
+            "/internal/artifacts/complete-staged/{*file_path}",
+            post(complete_staged_file).layer(sensor_delivery),
         )
         .route(
             "/internal/artifacts/renew-staged/{*file_path}",

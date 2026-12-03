@@ -10,6 +10,7 @@ use serde_json::Value;
 
 pub const SCOPE: &str = "sensor_file_delivery";
 pub const STAGED_UPLOAD_HEADER: &str = "x-attune-sensor-staged-upload";
+pub const STAGED_UPLOAD_RECEIPT_REQUIRED: &str = "A verified staged upload receipt is required";
 /// Whole seconds remaining on a committed, extendable staging reservation.
 pub const STAGED_RESERVATION_REMAINING_HEADER: &str = "x-attune-staged-reservation-seconds";
 pub const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
