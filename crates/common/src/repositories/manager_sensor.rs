@@ -32,6 +32,28 @@ fn denied() -> Error {
 }
 
 impl ManagerSensorRepository {
+    async fn lock_start_request(
+        tx: &mut Transaction<'_, Postgres>,
+        manager: &ManagerSessionRecord,
+        request: Uuid,
+    ) -> Result<Id> {
+        if manager.role != WorkerRole::Sensor || request.is_nil() {
+            return Err(denied());
+        }
+        let worker = ManagerRuntimeRepository::lock_worker(tx, manager).await?;
+        // A cancellation can arrive before the original start. Serialize the
+        // two even when there is no generation receipt to row-lock yet.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended(
+                 'manager_sensor_start:' || $1::bigint::text || ':' || $2::uuid::text, 0))",
+        )
+        .bind(manager.id)
+        .bind(request)
+        .execute(&mut **tx)
+        .await?;
+        Ok(worker)
+    }
+
     pub async fn start(
         tx: &mut Transaction<'_, Postgres>,
         manager: &ManagerSessionRecord,
@@ -39,10 +61,18 @@ impl ManagerSensorRepository {
         request: Uuid,
         encryption_key: Option<&str>,
     ) -> Result<SensorWorkloadFence> {
-        if manager.role != WorkerRole::Sensor || request.is_nil() {
+        let worker = Self::lock_start_request(tx, manager, request).await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM manager_sensor_start_cancellation
+                            WHERE manager_session = $1 AND request = $2)",
+        )
+        .bind(manager.id)
+        .bind(request)
+        .fetch_one(&mut **tx)
+        .await?
+        {
             return Err(denied());
         }
-        let worker = ManagerRuntimeRepository::lock_worker(tx, manager).await?;
         if !SensorAdmissionRepository::worker_is_eligible_for_active_workload(tx, sensor, worker)
             .await?
         {
@@ -112,6 +142,46 @@ impl ManagerSensorRepository {
             return Err(denied());
         }
         Ok(fence)
+    }
+
+    /// Settle a start whose caller has stopped trying to launch the child.
+    pub async fn cancel_start(
+        tx: &mut Transaction<'_, Postgres>,
+        manager: &ManagerSessionRecord,
+        request: Uuid,
+    ) -> Result<()> {
+        let worker = Self::lock_start_request(tx, manager, request).await?;
+        sqlx::query(
+            "INSERT INTO manager_sensor_start_cancellation (manager_session, request)
+             VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(manager.id)
+        .bind(request)
+        .execute(&mut **tx)
+        .await?;
+        let prior = sqlx::query_as::<_, (Id, i64)>(
+            "SELECT workload, generation FROM manager_sensor_generation
+             WHERE manager_session = $1 AND request = $2 AND worker = $3 AND instance = $4",
+        )
+        .bind(manager.id)
+        .bind(request)
+        .bind(worker)
+        .bind(manager.instance)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some((workload_id, generation)) = prior {
+            SensorWorkloadRepository::release_with_conn(
+                &mut **tx,
+                SensorWorkloadFence {
+                    workload_id,
+                    generation,
+                    worker_id: worker,
+                    worker_instance: manager.instance,
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn renew(

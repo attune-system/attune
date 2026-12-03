@@ -1861,10 +1861,13 @@ impl SensorManager {
             if !retrying && active.is_some_and(|active| active.end <= end) {
                 return false;
             }
-            *active = Some(SensorShutdownDeadline {
-                drain: end - reserve,
-                end,
-            });
+            let mut drain = end - reserve;
+            if !retrying {
+                if let Some(previous) = active {
+                    drain = drain.min(previous.drain);
+                }
+            }
+            *active = Some(SensorShutdownDeadline { drain, end });
             true
         });
     }
@@ -4808,6 +4811,8 @@ impl SensorManager {
         created_before: Option<DateTime<Utc>>,
         draining: bool,
     ) -> Result<bool> {
+        use sqlx::Connection;
+
         const PAGE_SIZE: i64 = 64;
         let last_attempt = self
             .inner
@@ -4823,20 +4828,30 @@ impl SensorManager {
         for (mut after_id, through_id) in [(last_attempt, Id::MAX), (0, last_attempt)] {
             while after_id < through_id {
                 let versions = timeout(SENSOR_FILE_LOOKUP_TIMEOUT, async {
-                    if !SensorWorkloadRepository::is_current_fence(&self.inner.db, workload.fence())
+                    // A timed-out read owns no committed effects. Dispose its
+                    // checkout immediately so shutdown can use the pool slot.
+                    let mut session =
+                        attune_common::db::SessionLease::acquire_autocommit(&self.inner.db).await?;
+                    let mut tx = session.begin().await?;
+                    let current =
+                        SensorWorkloadRepository::is_current_fence_in(&mut tx, workload.fence())
+                            .await?;
+                    tx.commit().await?;
+                    let versions = if current {
+                        ArtifactVersionRepository::find_sensor_file_delivery_candidates(
+                            &mut *session,
+                            &sensor.r#ref,
+                            created_before,
+                            after_id,
+                            through_id,
+                            PAGE_SIZE,
+                        )
                         .await?
-                    {
-                        return Ok(Vec::new());
-                    }
-                    ArtifactVersionRepository::find_sensor_file_delivery_candidates(
-                        &self.inner.db,
-                        &sensor.r#ref,
-                        created_before,
-                        after_id,
-                        through_id,
-                        PAGE_SIZE,
-                    )
-                    .await
+                    } else {
+                        Vec::new()
+                    };
+                    session.release_clean();
+                    Ok::<_, attune_common::Error>(versions)
                 })
                 .await
                 .context("Timed out listing staged files")??;
@@ -8668,6 +8683,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shorter_shutdown_keeps_the_earlier_drain_cutoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = test_file_manager(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+                .unwrap(),
+            "http://127.0.0.1:1".into(),
+            directory.path().to_str().unwrap(),
+            None,
+        );
+        let start = Instant::now();
+        manager.begin_shutdown(start + Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_secs(24)).await;
+        let earlier_end = start + Duration::from_secs(29);
+        manager.begin_shutdown(earlier_end);
+        let budget = manager.inner.shutdown_deadline.borrow().unwrap();
+        assert_eq!(budget.end, earlier_end);
+        assert_eq!(budget.drain, start + Duration::from_secs(25));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn active_stop_observes_a_shorter_cleanup_deadline() {
         let directory = tempfile::tempdir().unwrap();
         let manager = test_file_manager(
@@ -11523,9 +11559,38 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_rejects_a_released_fence_before_lease_expiry() {
+        use attune_common::repositories::{
+            runtime::UpdateWorkerInput, trigger::UpdateSensorInput, Update,
+        };
+
         let fixture = shutdown_fixture(2, 1).await;
         let pool = fixture.database.pool();
         let (id, fence) = fixture.assignments[0];
+        enable_fixture_callback_demand(&fixture, id).await;
+        let set_worker_zone = |zone| {
+            WorkerRepository::update(
+                pool,
+                fence.worker_id,
+                UpdateWorkerInput {
+                    capabilities: Some(serde_json::json!({
+                        "runtimes": ["shutdown-fixture"],
+                        "labels": { "zone": zone }
+                    })),
+                    ..Default::default()
+                },
+            )
+        };
+        set_worker_zone("east").await.unwrap();
+        SensorRepository::update(
+            pool,
+            id,
+            UpdateSensorInput {
+                worker_selector: Some(serde_json::json!({"zone": "east"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let sensor = fixture.manager.inner.sensors.read().await[&id]
             .sensor
             .clone();
@@ -11545,6 +11610,14 @@ mod tests {
                 .await
                 .unwrap();
         tx.rollback().await.unwrap();
+        set_worker_zone("west").await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let misplaced =
+            SensorWorkloadRepository::retain_launch_fence(&mut tx, fence, &sensor.r#ref, pack)
+                .await
+                .unwrap();
+        tx.rollback().await.unwrap();
+        set_worker_zone("east").await.unwrap();
         WorkerRepository::set_cordoned(pool, fence.worker_id, true, None, None)
             .await
             .unwrap();
@@ -11591,6 +11664,7 @@ mod tests {
             available.is_some(),
             "the fixture starts with an eligible worker"
         );
+        assert!(misplaced.is_none(), "changed placement invalidates launch");
         assert!(
             cordoned.is_none(),
             "a cordoned worker cannot retain launch authority"
@@ -11948,7 +12022,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stopped_and_failed_state_writes_preserve_a_replacement_workload() {
-        use attune_common::repositories::sensor_workload::AcquireSensorWorkloadOutcome;
+        use attune_common::{
+            models::{WorkerRole, WorkerType},
+            repositories::{
+                runtime::CreateWorkerInput, sensor_workload::AcquireSensorWorkloadOutcome,
+            },
+        };
 
         let fixture = shutdown_fixture(1, 1).await;
         let pool = fixture.database.pool();
@@ -12064,6 +12143,67 @@ mod tests {
         assert_eq!(process.status, SensorProcessStatus::Running);
         assert_eq!(process.pid, Some(replacement_pid as i32));
         assert_eq!(process.last_alerted_failure_count, 0);
+        assert!(SensorWorkloadRepository::release(pool, replacement.fence())
+            .await
+            .unwrap());
+        let worker_instance = uuid::Uuid::new_v4();
+        let other_worker = WorkerRepository::register_incarnation(
+            pool,
+            CreateWorkerInput {
+                name: "shutdown-other-worker".into(),
+                worker_type: WorkerType::Local,
+                runtime: None,
+                host: None,
+                port: None,
+                status: None,
+                capabilities: None,
+                meta: None,
+            },
+            WorkerRole::Sensor,
+            worker_instance,
+        )
+        .await
+        .unwrap();
+        let AcquireSensorWorkloadOutcome::Acquired(lease) =
+            SensorWorkloadRepository::acquire_or_renew(
+                pool,
+                AcquireSensorWorkloadInput {
+                    sensor_id: sensor,
+                    worker_id: other_worker.id,
+                    worker_instance,
+                    lease_seconds: 60,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("other worker did not acquire the released workload");
+        };
+        let takeover = SensorWorkloadRepository::begin_process(pool, lease)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            fixture
+                .manager
+                .persist_sensor_process_stopped(&instance.sensor, replacement.fence(), None)
+                .await
+        );
+        let departed =
+            SensorProcessRepository::find_by_sensor_and_worker(pool, sensor, fixture.worker_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(departed.status, SensorProcessStatus::Stopped);
+        assert_eq!(departed.pid, None);
+        assert!(
+            SensorWorkloadRepository::is_current_fence(pool, takeover.fence())
+                .await
+                .unwrap()
+        );
+        SensorWorkloadRepository::release(pool, takeover.fence())
+            .await
+            .unwrap();
         fixture.database.cleanup().await.unwrap();
     }
 
@@ -12088,6 +12228,47 @@ mod tests {
             }
         })
         .await?
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_staged_file_lookup_returns_the_only_pool_slot() {
+        use sqlx::Connection;
+
+        let fixture = shutdown_fixture(1, 1).await;
+        let manager = &fixture.manager;
+        let pool = fixture.database.pool();
+        let (id, _) = fixture.assignments[0];
+        let (sensor, workload) = {
+            let sensors = manager.inner.sensors.read().await;
+            (sensors[&id].sensor.clone(), sensors[&id].workload.clone())
+        };
+        let options = (*pool.connect_options()).clone().options([(
+            "search_path",
+            format!("{},public", fixture.database.schema()),
+        )]);
+        let mut blocker = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        let mut locked = blocker.begin().await.unwrap();
+        sqlx::query("LOCK TABLE artifact_version IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locked)
+            .await
+            .unwrap();
+        let mut lookup =
+            Box::pin(manager.attempt_staged_sensor_files(&sensor, &workload, None, true));
+        let blocked = tokio::select! {
+            result = &mut lookup => Err(anyhow!("Staged file lookup returned before blocking: {result:?}")),
+            ready = wait_for_blocked_shutdown_query(&mut locked) => ready,
+        };
+        drop(lookup);
+        let slot = timeout(Duration::from_secs(2), pool.acquire()).await;
+        locked.rollback().await.unwrap();
+        blocker.close().await.unwrap();
+        let available = slot.is_ok_and(|acquired| acquired.is_ok());
+        let stopped = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+        blocked.unwrap();
+        assert!(available, "dropping the lookup must free its pool slot");
+        stopped.unwrap();
     }
 
     #[cfg(unix)]

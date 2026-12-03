@@ -725,6 +725,32 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .available_sensors(&sensor)
             .await?
             .contains(&fixture.sensor.id));
+        let cancelled_before_start = Uuid::new_v4();
+        assert!(control
+            .cancel_sensor_start(&action, cancelled_before_start)
+            .await
+            .is_err());
+        control.cancel_sensor_start(&sensor, cancelled_before_start).await?;
+        assert!(control
+            .start_sensor(&sensor, fixture.sensor.id, cancelled_before_start)
+            .await
+            .is_err());
+        let racing_request = Uuid::new_v4();
+        let (racing_start, cancelled) = tokio::join!(
+            control.start_sensor(&sensor, fixture.sensor.id, racing_request),
+            control.cancel_sensor_start(&sensor, racing_request),
+        );
+        cancelled?;
+        match racing_start {
+            Ok(launch) => assert!(
+                !attune_common::repositories::SensorWorkloadRepository::is_current_fence(
+                    pool, launch.fence,
+                )
+                .await?
+            ),
+            Err(attune_common::Error::PermissionDenied(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
         let database_now = || {
             sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT clock_timestamp()")
                 .fetch_one(pool)
@@ -836,7 +862,7 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .await?
             .expires
             .is_none());
-        control.release_sensor(&sensor, first.fence).await?;
+        control.cancel_sensor_start(&sensor, request).await?;
         assert!(control
             .start_sensor(&sensor, fixture.sensor.id, request)
             .await
@@ -845,6 +871,7 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())
             .await?;
         assert!(next.fence.generation > first.fence.generation);
+        control.cancel_sensor_start(&sensor, request).await?;
         assert!(control
             .renew_sensor(&sensor, next.fence)
             .await?

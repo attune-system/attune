@@ -717,6 +717,17 @@ impl ManagerControlClient {
         Ok(launch)
     }
 
+    pub async fn cancel_sensor_start(&self, session: &ManagerSession, request: Uuid) -> Result<()> {
+        checked_response(
+            self.client
+                .post(format!("{}/sensors/start-cancellations", self.base_url))
+                .bearer_auth(&session.token)
+                .json(&ClaimWork { request }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn report_sensor_process(
         &self,
         session: &ManagerSession,

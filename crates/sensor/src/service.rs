@@ -352,7 +352,7 @@ impl SensorService {
     pub async fn start(&self) -> Result<()> {
         let result = self.start_with_shutdown(CancellationToken::new()).await;
         if result.is_err() {
-            self.stop_worker_heartbeat().await;
+            self.stop_worker_heartbeat(HEARTBEAT_STOP_TIMEOUT).await;
         }
         result
     }
@@ -477,23 +477,25 @@ impl SensorService {
     /// Keep the worker active through the bounded child and artifact drain,
     /// then withdraw it and close the service connections.
     pub async fn stop(&self) -> Result<()> {
-        let deadline = self.begin_drain();
-        let manager_result = self.drain_until(deadline).await;
+        let (drain, deadline) = self.begin_drain();
+        let manager_result = self.drain_until(drain).await;
         let shutdown_result = self.finish_shutdown(deadline).await;
         manager_result.and(shutdown_result)
     }
 
-    pub(crate) fn begin_drain(&self) -> tokio::time::Instant {
-        let shutdown_timeout = self
-            .inner
-            .config
-            .sensor
-            .as_ref()
-            .map(|s| s.shutdown_timeout)
-            .unwrap_or(30);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(shutdown_timeout);
-        self.inner.sensor_manager.begin_shutdown(deadline);
-        deadline
+    pub(crate) fn begin_drain(&self) -> (tokio::time::Instant, tokio::time::Instant) {
+        let shutdown_timeout = Duration::from_secs(
+            self.inner
+                .config
+                .sensor
+                .as_ref()
+                .map(|s| s.shutdown_timeout)
+                .unwrap_or(30),
+        );
+        let deadline = tokio::time::Instant::now() + shutdown_timeout;
+        let drain = deadline - (shutdown_timeout / 4).min(HEARTBEAT_STOP_TIMEOUT);
+        self.inner.sensor_manager.begin_shutdown(drain);
+        (drain, deadline)
     }
 
     pub(crate) async fn drain_until(&self, deadline: tokio::time::Instant) -> Result<()> {
@@ -505,24 +507,27 @@ impl SensorService {
         result
     }
 
-    async fn stop_worker_heartbeat(&self) {
-        let heartbeat = self.inner.heartbeat_task.lock().await.take();
-        if let Some(task) = heartbeat {
-            stop_heartbeat_task(task, HEARTBEAT_STOP_TIMEOUT).await;
+    async fn stop_worker_heartbeat(&self, wait: Duration) {
+        let mut heartbeat = self.inner.heartbeat_task.lock().await;
+        if let Some(task) = heartbeat.as_mut() {
+            stop_heartbeat_task(task, wait).await;
+            *heartbeat = None;
         }
     }
 
     pub(crate) async fn finish_shutdown(&self, deadline: tokio::time::Instant) -> Result<()> {
-        let shutdown = tokio::time::timeout_at(deadline, self.finish_service_tasks())
+        let shutdown = tokio::time::timeout_at(deadline, self.finish_service_tasks(deadline))
             .await
             .context("Sensor service tasks reached the shutdown deadline")
             .and_then(|result| result);
         info!("Closing database connection...");
-        let pool = self.inner.db.clone();
-        // Closing marks the pool closed synchronously. Keep the wait owned by
-        // a task so checked-out connections can return after our deadline.
-        drop(pool.close());
-        let close = tokio::spawn(async move { pool.close().await });
+        // A cutoff can interrupt the heartbeat join. Keep its handle owned
+        // until the task has stopped and the pool can be closed.
+        let service = self.clone();
+        let close = tokio::spawn(async move {
+            service.stop_worker_heartbeat(Duration::ZERO).await;
+            service.inner.db.close().await;
+        });
         let closed = tokio::time::timeout_at(deadline, close)
             .await
             .context("Sensor database pool did not close before the shutdown deadline")
@@ -533,8 +538,10 @@ impl SensorService {
         shutdown.and(closed)
     }
 
-    async fn finish_service_tasks(&self) -> Result<()> {
-        self.stop_worker_heartbeat().await;
+    async fn finish_service_tasks(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let heartbeat_wait = deadline.saturating_duration_since(tokio::time::Instant::now()) / 3;
+        self.stop_worker_heartbeat(heartbeat_wait.min(HEARTBEAT_STOP_TIMEOUT))
+            .await;
         let deregister = async {
             self.inner
                 .sensor_worker_registration
@@ -604,17 +611,16 @@ impl SensorService {
     }
 }
 
-async fn stop_heartbeat_task(task: HeartbeatTask, wait: Duration) {
+async fn stop_heartbeat_task(task: &mut HeartbeatTask, wait: Duration) {
     task.cancellation.cancel();
-    let mut handle = task.handle;
-    match tokio::time::timeout(wait, &mut handle).await {
+    match tokio::time::timeout(wait, &mut task.handle).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) if error.is_cancelled() => {}
         Ok(Err(error)) => error!("Heartbeat task failed during shutdown: {}", error),
         Err(_) => {
             warn!("Heartbeat task did not stop within {:?}; aborting", wait);
-            handle.abort();
-            let _ = handle.await;
+            task.handle.abort();
+            let _ = (&mut task.handle).await;
         }
     }
 }
@@ -789,7 +795,7 @@ mod tests {
 
         let dropped = Arc::new(AtomicBool::new(false));
         let task_dropped = dropped.clone();
-        let task = HeartbeatTask {
+        let mut task = HeartbeatTask {
             cancellation: CancellationToken::new(),
             handle: tokio::spawn(async move {
                 let _dropped = Dropped(task_dropped);
@@ -798,7 +804,13 @@ mod tests {
         };
         tokio::task::yield_now().await;
 
-        stop_heartbeat_task(task, Duration::ZERO).await;
+        let first_join = tokio::time::timeout(
+            Duration::ZERO,
+            stop_heartbeat_task(&mut task, Duration::from_secs(5)),
+        )
+        .await;
+        assert!(first_join.is_err());
+        stop_heartbeat_task(&mut task, Duration::ZERO).await;
 
         assert!(dropped.load(Ordering::SeqCst));
     }

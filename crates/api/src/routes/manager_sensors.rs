@@ -164,6 +164,19 @@ pub(crate) async fn start(
     ))
 }
 
+pub(crate) async fn cancel_start(
+    State(state): State<SharedState>,
+    RequireAuth(auth): RequireAuth<ManagerSessionAuthorization>,
+    Json(request): Json<ClaimWork>,
+) -> Result<StatusCode, ApiError> {
+    let mut tx = state.db.begin().await?;
+    let manager = auth.live_record(&state, &mut tx).await?;
+    ManagerSensorRepository::cancel_start(&mut tx, &manager, request.request).await?;
+    ManagerRuntimeRepository::check_deadline(&mut tx, &manager, auth.bearer_expires_at()).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(crate) async fn renew(
     State(state): State<SharedState>,
     RequireAuth(auth): RequireAuth<ManagerSessionAuthorization>,

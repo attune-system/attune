@@ -643,12 +643,12 @@ async fn settle_teardowns_before_shutdown<F>(
     }
 }
 
-async fn recover_pending_admissions<F>(
+async fn cancel_pending_admissions<F>(
     pending: &PendingTeardowns,
-    replay: impl Fn(Id, Uuid) -> F,
+    cancel: impl Fn(Uuid) -> F,
     deadline: Instant,
 ) where
-    F: Future<Output = attune_common::Result<(SensorWorkloadFence, u64)>>,
+    F: Future<Output = attune_common::Result<()>>,
 {
     let admissions: Vec<_> = pending
         .admissions
@@ -657,47 +657,27 @@ async fn recover_pending_admissions<F>(
         .iter()
         .map(|(&sensor, &request)| (sensor, request))
         .collect();
-    // Leave part of the shutdown allowance for release of the recovered fence.
-    let cutoff = deadline
-        - deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(250));
-    let replay = &replay;
+    let cancel = &cancel;
     futures::stream::iter(admissions)
         .for_each_concurrent(4, |(sensor, request)| async move {
             loop {
-                let started = Instant::now();
-                if started >= cutoff {
+                if Instant::now() >= deadline {
                     return;
                 }
-                match tokio::time::timeout_at(cutoff, replay(sensor, request)).await {
-                    Ok(Ok((fence, remaining))) => {
-                        let mut sensors = pending.sensors.lock().await;
-                        sensors.insert(
-                            sensor,
-                            DeferredSensorTeardown {
-                                process: None,
-                                settlement: SensorSettlement {
-                                    fence,
-                                    operation: SensorSettlementOperation::Release,
-                                    lease_expires: lease_deadline(started, remaining),
-                                    report_attempted: false,
-                                },
-                                initial_report: std::sync::Weak::new(),
-                            },
-                        );
+                match tokio::time::timeout_at(deadline, cancel(request)).await {
+                    Ok(Ok(())) => {
                         pending.admissions.lock().unwrap().remove(&sensor);
                         pending.settlement_ready.notify_one();
                         return;
                     }
                     Ok(Err(Error::RetryableTransport(_))) => {
                         tokio::time::sleep_until(
-                            (Instant::now() + Duration::from_millis(100)).min(cutoff),
+                            (Instant::now() + Duration::from_millis(100)).min(deadline),
                         )
                         .await;
                     }
                     Ok(Err(error)) => {
-                        warn!(sensor, %error, "Could not recover unacknowledged sensor admission");
+                        warn!(sensor, %error, "Could not cancel unacknowledged sensor admission");
                         return;
                     }
                     Err(_) => return,
@@ -826,12 +806,11 @@ async fn run_with_database(
         let api = &api;
         let session = &session;
         tokio::join!(
-            recover_pending_admissions(
+            cancel_pending_admissions(
                 &unconfirmed_teardown,
-                |sensor, request| async move {
+                |request| async move {
                     let current = session.borrow().clone();
-                    let launch = api.start_sensor(&current, sensor, request).await?;
-                    Ok((launch.fence, launch.lease_remaining_ms))
+                    api.cancel_sensor_start(&current, request).await
                 },
                 deadline
             ),
@@ -1655,8 +1634,13 @@ async fn launch_sensor(
             result = tokio::time::timeout_at(log_deadline, joined) => result.is_ok(),
         };
         if !logs_joined {
-            teardowns.log_drain_failed.store(true, Ordering::Release);
-            output.shutdown().await;
+            while let Some(result) = output.try_join_next() {
+                teardowns.record_log_result(result);
+            }
+            if !output.is_empty() {
+                teardowns.log_drain_failed.store(true, Ordering::Release);
+                output.shutdown().await;
+            }
         }
         let writer_deadline = *lease_cutoff.borrow();
         let writers_closed = process.join_segment_writers(teardowns);
@@ -2659,39 +2643,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_replays_an_unacknowledged_admission_and_releases_its_fence() {
+    async fn shutdown_retries_cancellation_of_an_unacknowledged_admission() {
         let pending = PendingTeardowns::default();
         let request = Uuid::new_v4();
-        let fence = SensorWorkloadFence {
-            workload_id: 7,
-            generation: 11,
-            worker_id: 3,
-            worker_instance: Uuid::new_v4(),
-        };
         pending.admissions.lock().unwrap().insert(1, request);
         let deadline = Instant::now() + Duration::from_secs(2);
-        let released = AtomicBool::new(false);
-        tokio::join!(
-            recover_pending_admissions(
-                &pending,
-                |sensor, actual| {
-                    assert_eq!((sensor, actual), (1, request));
-                    std::future::ready(Ok((fence, 30_000)))
-                },
-                deadline
-            ),
-            settle_teardowns_before_shutdown(
-                &pending,
-                |actual, operation| {
-                    assert_eq!(actual, fence);
-                    assert!(matches!(operation, SensorSettlementOperation::Release));
-                    released.store(true, Ordering::Release);
-                    std::future::ready(Ok(()))
-                },
-                deadline
-            ),
-        );
-        assert!(released.load(Ordering::Acquire));
+        let attempted = AtomicBool::new(false);
+        cancel_pending_admissions(
+            &pending,
+            |actual| {
+                assert_eq!(actual, request);
+                let result = if attempted.swap(true, Ordering::AcqRel) {
+                    Ok(())
+                } else {
+                    Err(Error::RetryableTransport("lost acknowledgement".into()))
+                };
+                std::future::ready(result)
+            },
+            deadline,
+        )
+        .await;
         assert!(!pending.has_pending_teardown().await);
     }
 

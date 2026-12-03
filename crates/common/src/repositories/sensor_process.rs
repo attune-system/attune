@@ -24,8 +24,9 @@ pub const SELECT_COLUMNS: &str = "id, sensor, sensor_ref, worker, worker_name, s
      next_restart_at, stderr_excerpt, log_artifact_ref, active_rule_count, \
      last_alerted_failure_count, last_alerted_at, meta, created, updated";
 
-// Terminal state can be persisted after fenced release. A released assignment
-// retains its generation, but only that generation may still change its row.
+// Terminal state can be persisted after fenced release. A stopped process may
+// also clear its exact row once a different worker owns the assignment or a
+// later generation has released it. Failure accounting stays generation-bound.
 // Retain the assignment while touching process state. The key-share lock
 // excludes the explicit FOR UPDATE used to admit an owner or generation,
 // while letting a non-key lease renewal or release proceed independently.
@@ -35,10 +36,17 @@ const RETAIN_PROCESS_GENERATION: &str = "SELECT 1
       ON assignment.workload = (target.fence->>'workload_id')::bigint
     JOIN sensor_workload AS workload ON workload.id = assignment.workload
     WHERE workload.sensor = target.sensor
-      AND assignment.generation = (target.fence->>'generation')::bigint
-      AND ((assignment.worker IS NULL AND assignment.worker_instance IS NULL)
-           OR (assignment.worker = (target.fence->>'worker_id')::bigint
-               AND assignment.worker_instance = (target.fence->>'worker_instance')::uuid))
+      AND (
+          (assignment.generation = (target.fence->>'generation')::bigint
+           AND ((assignment.worker IS NULL AND assignment.worker_instance IS NULL)
+                OR (assignment.worker = (target.fence->>'worker_id')::bigint
+                    AND assignment.worker_instance = (target.fence->>'worker_instance')::uuid)))
+          OR (target.stopping
+              AND ((assignment.generation >= (target.fence->>'generation')::bigint
+                    AND assignment.worker <> (target.fence->>'worker_id')::bigint)
+                   OR (assignment.generation > (target.fence->>'generation')::bigint
+                       AND assignment.worker IS NULL)))
+      )
     FOR KEY SHARE OF assignment";
 
 #[derive(Debug, Clone)]
@@ -204,7 +212,7 @@ impl SensorProcessRepository {
         E: Executor<'e, Database = Postgres> + 'e,
     {
         let process = sqlx::query_as::<_, SensorProcess>(&format!(
-            "WITH target_fence AS (SELECT $4::bigint AS sensor, $6::jsonb AS fence),
+            "WITH target_fence AS (SELECT $4::bigint AS sensor, $6::jsonb AS fence, TRUE AS stopping),
                   retained AS MATERIALIZED ({RETAIN_PROCESS_GENERATION})
              UPDATE sensor_process
              SET status = $1,
@@ -267,7 +275,7 @@ impl SensorProcessRepository {
         }
 
         let process = sqlx::query_as::<_, SensorProcess>(&format!(
-            "WITH target_fence AS (SELECT $8::bigint AS sensor, $10::jsonb AS fence),
+            "WITH target_fence AS (SELECT $8::bigint AS sensor, $10::jsonb AS fence, FALSE AS stopping),
                   retained AS MATERIALIZED ({RETAIN_PROCESS_GENERATION}),
                   original AS MATERIALIZED (
                     SELECT {SELECT_COLUMNS} FROM sensor_process

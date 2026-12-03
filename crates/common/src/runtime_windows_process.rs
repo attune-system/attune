@@ -1,13 +1,18 @@
 //! Windows job ownership for runtime subprocesses.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::{io, sync::OnceLock, time::Duration};
+use std::{io, sync::Mutex, time::Duration};
 use tokio::{process::Command, time::timeout};
 use tracing::warn;
 
 pub struct WindowsProcessTree {
     job: OwnedHandle,
-    stopping_members: OnceLock<io::Result<Vec<OwnedHandle>>>,
+    stopping_members: Mutex<Option<io::Result<StoppingMembers>>>,
+}
+
+struct StoppingMembers {
+    pending: Vec<u32>,
+    handles: Vec<OwnedHandle>,
 }
 
 impl WindowsProcessTree {
@@ -46,7 +51,7 @@ impl WindowsProcessTree {
         }
         Ok(Self {
             job,
-            stopping_members: OnceLock::new(),
+            stopping_members: Mutex::new(None),
         })
     }
 
@@ -74,7 +79,7 @@ impl WindowsProcessTree {
 
     pub fn terminate(&self) {
         // Capture once, before termination can retire job accounting entries.
-        let _ = self.stopping_members.get_or_init(|| self.process_handles());
+        self.capture_stopping_members();
         if let Err(error) = self.request_termination() {
             warn!(%error, "Failed to terminate Windows process tree");
         }
@@ -106,14 +111,19 @@ impl WindowsProcessTree {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
+        let mut snapshot = self.stopping_members.lock().unwrap();
         if self.active_processes()? != 0 {
             return Ok(false);
         }
-        if let Some(processes) = self.stopping_members.get() {
-            let processes = processes
-                .as_ref()
+        if let Some(members) = snapshot.as_mut() {
+            let members = members
+                .as_mut()
                 .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
-            for process in processes {
+            self.capture_missing_handles(members);
+            if !members.pending.is_empty() {
+                return Ok(false);
+            }
+            for process in &members.handles {
                 match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
                     WAIT_OBJECT_0 => {}
                     WAIT_TIMEOUT => return Ok(false),
@@ -177,53 +187,74 @@ impl WindowsProcessTree {
         }
     }
 
-    fn process_handles(&self) -> io::Result<Vec<OwnedHandle>> {
+    fn capture_stopping_members(&self) {
+        let mut snapshot = self.stopping_members.lock().unwrap();
+        if let Ok(members) = snapshot.get_or_insert_with(|| {
+            self.process_ids().map(|pending| StoppingMembers {
+                pending,
+                handles: Vec::new(),
+            })
+        }) {
+            self.capture_missing_handles(members);
+        }
+    }
+
+    fn capture_missing_handles(&self, members: &mut StoppingMembers) {
+        members
+            .pending
+            .retain(|&pid| match self.open_job_member(pid) {
+                Ok(Some(process)) => {
+                    members.handles.push(process);
+                    false
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            });
+    }
+
+    fn open_job_member(&self, pid: u32) -> io::Result<Option<OwnedHandle>> {
         use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
         use windows_sys::Win32::System::JobObjects::IsProcessInJob;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         };
 
-        let mut processes = Vec::new();
-        for pid in self.process_ids()? {
-            let process = unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                    0,
-                    pid,
-                )
-            };
-            if process.is_null() {
-                let error = io::Error::last_os_error();
-                // A process can exit and lose its PID after the job query.
-                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                    continue;
-                }
-                return Err(error);
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            let error = io::Error::last_os_error();
+            // A nonzero PID from the job can disappear when its process exits.
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(None);
             }
-            let process = unsafe { OwnedHandle::from_raw_handle(process) };
-            let mut belongs_to_job = 0;
-            if unsafe {
-                IsProcessInJob(
-                    process.as_raw_handle(),
-                    self.job.as_raw_handle(),
-                    &mut belongs_to_job,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if belongs_to_job != 0 {
-                processes.push(process);
-            }
+            return Err(error);
         }
-        Ok(processes)
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut belongs_to_job = 0;
+        if unsafe {
+            IsProcessInJob(
+                process.as_raw_handle(),
+                self.job.as_raw_handle(),
+                &mut belongs_to_job,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // Job membership cannot be removed. A reused PID that now identifies
+        // a nonmember proves the original process has exited.
+        Ok((belongs_to_job != 0).then_some(process))
     }
 
     pub async fn stop_setup(&self) -> io::Result<()> {
         // Job accounting can retire a process before its handle is signaled.
         // Keep handles to job members before requesting termination.
-        let _ = self.stopping_members.get_or_init(|| self.process_handles());
+        self.capture_stopping_members();
         if !self.is_stopped().is_ok_and(|stopped| stopped) {
             self.request_termination()?;
         }

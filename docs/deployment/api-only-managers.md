@@ -177,7 +177,8 @@ commits the generation, pinned schema, restored bootstrap authority, and
 idempotency receipt together. Admission and renewal return the database lease
 deadline and the remaining milliseconds measured by PostgreSQL. The manager
 charges the request time against that duration on its monotonic clock. Upgrade
-the API fleet before installing sensor managers that require this field. The
+the API fleet before installing sensor managers that require the lease budget
+and admission cancellation. The
 scoped sensor token can ingest only admitted trigger events. Lease renewal
 rechecks placement, demand, and changes to the sensor definition or installed
 release. The manager stops the process and joins
@@ -188,9 +189,10 @@ replacement. Once it confirms teardown, it retries the terminal report for
 that exact generation within the remaining workload lease, even if launch
 demand has disappeared. The final shutdown sweep keeps the session active and
 retries transient report failures within a five-second shared budget. If
-shutdown interrupted an admission response, the sweep reuses the same request
-ID and releases the recovered assignment without starting a child. An
-unacknowledged recovery leaves shutdown incomplete. A stale
+shutdown interrupted an admission response, the sweep cancels the original
+request ID. The API releases any generation that request admitted and rejects
+a delayed start with the same ID. An unacknowledged cancellation leaves
+shutdown incomplete. A stale
 process cannot ingest events or write the replacement's
 logs. Sensor log rotation and provenance use existing private sensor artifacts.
 Session expiry or withdrawal revokes API authority immediately. The workload

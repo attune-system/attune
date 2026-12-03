@@ -385,7 +385,16 @@ impl SensorWorkloadRepository {
 
     pub async fn is_current_fence(pool: &PgPool, fence: SensorWorkloadFence) -> Result<bool> {
         let mut tx = pool.begin().await?;
-        super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
+        let current = Self::is_current_fence_in(&mut tx, fence).await?;
+        tx.commit().await?;
+        Ok(current)
+    }
+
+    pub async fn is_current_fence_in(
+        tx: &mut Transaction<'_, Postgres>,
+        fence: SensorWorkloadFence,
+    ) -> Result<bool> {
+        super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
         let current = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS ( \
                  SELECT 1 FROM sensor_workload_assignment \
@@ -397,23 +406,22 @@ impl SensorWorkloadRepository {
         .bind(fence.worker_id)
         .bind(fence.worker_instance)
         .bind(fence.generation)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if current {
             super::manager_sensor::ManagerSensorRepository::retain_owner(
-                &mut tx,
+                tx,
                 fence.workload_id,
                 fence.generation,
             )
             .await?;
             super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
-                &mut tx,
+                tx,
                 fence.workload_id,
                 fence.generation,
             )
             .await?;
         }
-        tx.commit().await?;
         Ok(current)
     }
 
@@ -486,6 +494,7 @@ impl SensorWorkloadRepository {
         use crate::models::enums::WorkerStatus;
 
         super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
+        super::sensor_admission::SensorAdmissionRepository::lock_workload_checks(tx).await?;
         // Match the admission lock order. Hold the worker row through spawn
         // so a concurrent cordon is ordered against the retained launch.
         let worker =
@@ -499,6 +508,21 @@ impl SensorWorkloadRepository {
                     fence.worker_instance,
                 )
         }) {
+            return Ok(None);
+        }
+        let sensor =
+            sqlx::query_scalar::<_, Id>("SELECT sensor FROM sensor_workload WHERE id = $1")
+                .bind(fence.workload_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        let Some(sensor) = sensor else {
+            return Ok(None);
+        };
+        if !super::sensor_admission::SensorAdmissionRepository::worker_is_eligible_for_active_workload(
+            tx, sensor, fence.worker_id,
+        )
+        .await?
+        {
             return Ok(None);
         }
         Self::retain_scoped_fence_deadline(tx, fence, sensor_ref, pack_ref, true).await

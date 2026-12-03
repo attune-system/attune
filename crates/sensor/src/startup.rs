@@ -97,13 +97,13 @@ pub async fn run_sensor_service(
     let started = tokio::select! {
         biased;
         _ = &mut shutdown_signal => {
-            let deadline = service.begin_drain();
+            let (drain, deadline) = service.begin_drain();
             shutdown.cancel();
             // A possibly committed admission retains its exact fence and
             // uses this same budget while the service pool is still open.
             let (started, stopped) = tokio::join!(
-                tokio::time::timeout_at(deadline, &mut startup),
-                service.drain_until(deadline),
+                tokio::time::timeout_at(drain, &mut startup),
+                service.drain_until(drain),
             );
             drop(startup);
             let finished = service.finish_shutdown(deadline).await;
