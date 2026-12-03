@@ -245,12 +245,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     };
     use attune_common::blob_store::{body_from_bytes, sha256, ObjectKey};
     use attune_common::repositories::{
-        artifact::ArtifactVersionRepository,
-        identity::{
-            CreatePermissionAssignmentInput, CreatePermissionSetInput,
-            PermissionAssignmentRepository, PermissionSetRepository,
-        },
-        log_stream::LogStreamRepository,
+        artifact::ArtifactVersionRepository, log_stream::LogStreamRepository,
         sensor_schema::SensorSchemaRepository,
     };
     let SensorLogFixture {
@@ -385,33 +380,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         "/api/v1/artifacts/{}/versions/{}/download",
         artifact.id, log.version
     );
-    let permission = PermissionSetRepository::create(
-        &ctx.pool,
-        CreatePermissionSetInput {
-            r#ref: format!("{}.fixture_log_reader", pack.r#ref),
-            pack: None,
-            pack_ref: None,
-            label: None,
-            description: None,
-            grants: json!([
-                {"resource":"artifacts","actions":["read"],"constraints":{"refs":[artifact.r#ref]}},
-                {"resource":"triggers","actions":["update","decrypt"],"constraints":{"refs":[sensor.r#ref]}},
-                {"resource":"packs","actions":["read"],"constraints":{"refs":[pack.r#ref]}}
-            ]),
-        },
-    )
-    .await?;
-    let identity = ctx.user.as_ref().unwrap().id;
-    PermissionAssignmentRepository::create(
-        &ctx.pool,
-        CreatePermissionAssignmentInput {
-            identity,
-            permset: permission.id,
-        },
-    )
-    .await?;
-    attune_api::authz::AuthorizationService::invalidate_identity_authz_cache(identity).await;
-    attune_api::authz::AuthorizationService::invalidate_permission_set_caches().await;
+    grant_fixture_log_read(fixture).await?;
     // Pack-scoped diagnostics require a retained identity with decrypt authority.
     let owner_log = ctx.get(&download, ctx.token()).await?;
     let status = owner_log.status();
@@ -869,11 +838,50 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     Ok(())
 }
 
+async fn grant_fixture_log_read(fixture: &SensorLogFixture) -> helpers::Result<()> {
+    let SensorLogFixture {
+        ctx,
+        pack,
+        sensor,
+        artifact,
+        ..
+    } = fixture;
+    let permission = PermissionSetRepository::create(
+        &ctx.pool,
+        CreatePermissionSetInput {
+            r#ref: format!("{}.fixture_log_reader", pack.r#ref),
+            pack: None,
+            pack_ref: None,
+            label: None,
+            description: None,
+            grants: json!([
+                {"resource":"artifacts","actions":["read"],"constraints":{"refs":[artifact.r#ref]}},
+                {"resource":"triggers","actions":["update","decrypt"],"constraints":{"refs":[sensor.r#ref]}},
+                {"resource":"packs","actions":["read"],"constraints":{"refs":[pack.r#ref]}}
+            ]),
+        },
+    )
+    .await?;
+    let identity = ctx.user.as_ref().unwrap().id;
+    PermissionAssignmentRepository::create(
+        &ctx.pool,
+        CreatePermissionAssignmentInput {
+            identity,
+            permset: permission.id,
+        },
+    )
+    .await?;
+    attune_api::authz::AuthorizationService::invalidate_identity_authz_cache(identity).await;
+    attune_api::authz::AuthorizationService::invalidate_permission_set_caches().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn shared_log_stays_open_until_sealed() -> helpers::Result<()> {
     use attune_common::auth::jwt::generate_sensor_token_with_cache_authority_and_workload_fence;
     let fixture = sensor_log_fixture().await?;
     let result = AssertUnwindSafe(async {
+        grant_fixture_log_read(&fixture).await?;
         let token = generate_sensor_token_with_cache_authority_and_workload_fence(
             fixture.ctx.user.as_ref().unwrap().id,
             &fixture.sensor.r#ref,
