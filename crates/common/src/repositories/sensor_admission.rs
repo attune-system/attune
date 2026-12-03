@@ -65,8 +65,8 @@ impl SensorAdmissionRepository {
             "SELECT (SELECT COUNT(*) FROM rule r JOIN trigger t ON r.trigger = t.id
                      WHERE t.sensor = s.id AND r.effective_enabled AND t.effective_enabled
                        AND r.retired_at IS NULL AND t.retired_at IS NULL),
-                    CASE WHEN s.effective_enabled THEN s.config END
-             FROM sensor s WHERE s.id = $1",
+                    s.config
+             FROM sensor s WHERE s.id = $1 AND s.effective_enabled AND s.retired_at IS NULL",
         )
         .bind(sensor_id)
         .fetch_optional(connection)

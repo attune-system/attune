@@ -1842,6 +1842,7 @@ async fn complete_direct_log_segment_upload(
                 .await
                 .map_err(map_api_error)?;
             effect.commit(transaction).await.map_err(map_api_error)?;
+            effect.ensure_fresh().map_err(map_api_error)?;
             return Ok(StatusCode::OK);
         }
         return Err((
@@ -1907,6 +1908,7 @@ async fn complete_direct_log_segment_upload(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
+    effect.ensure_fresh().map_err(map_api_error)?;
     Ok(StatusCode::OK)
 }
 
@@ -2123,6 +2125,7 @@ async fn commit_log_segment(
                 .await
                 .map_err(map_api_error)?;
             effect.commit(transaction).await.map_err(map_api_error)?;
+            effect.ensure_fresh().map_err(map_api_error)?;
             return Ok(StatusCode::OK);
         }
         LogSegmentCommitDecision::Commit => {}
@@ -2160,6 +2163,7 @@ async fn commit_log_segment(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
+    effect.ensure_fresh().map_err(map_api_error)?;
     debug!(
         artifact_version = version.id,
         stream_id = stream.id,

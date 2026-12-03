@@ -1094,7 +1094,10 @@ mod artifact_authz_tests {
     #[tokio::test]
     async fn artifact_update_only_responses_omit_payload_and_existing_description(
     ) -> helpers::Result<()> {
+        use futures::FutureExt;
+
         let ctx = TestContext::new().await?;
+        let outcome = std::panic::AssertUnwindSafe(async {
         let artifact = ArtifactRepository::create(
             &ctx.pool,
             CreateArtifactInput {
@@ -1160,8 +1163,16 @@ mod artifact_authz_tests {
                 );
             }
         }
-        ctx.cleanup().await?;
-        Ok(())
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }).catch_unwind().await;
+        let cleanup = ctx.cleanup().await;
+        if let Err(error) = &cleanup {
+            eprintln!("Artifact redaction fixture cleanup failed: {error}");
+        }
+        match outcome {
+            Ok(result) => result.and(cleanup),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     #[tokio::test]

@@ -520,6 +520,9 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         &ctx.pool,
         &sensor.r#ref,
         None,
+        0,
+        i64::MAX,
+        10,
     )
     .await?;
     assert_eq!(staged.len(), 1);
@@ -589,6 +592,9 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         &ctx.pool,
         &sensor.r#ref,
         None,
+        0,
+        i64::MAX,
+        10,
     )
     .await?;
     assert_eq!(candidates.len(), 1);
@@ -639,6 +645,9 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         &ctx.pool,
         &sensor.r#ref,
         Some(later.created),
+        0,
+        i64::MAX,
+        10,
     )
     .await?;
     assert_eq!(
@@ -647,6 +656,32 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
             .map(|version| version.id)
             .collect::<Vec<_>>(),
         [staged[0].id]
+    );
+    let page = ArtifactVersionRepository::find_sensor_file_delivery_candidates(
+        &ctx.pool,
+        &sensor.r#ref,
+        None,
+        0,
+        i64::MAX,
+        1,
+    )
+    .await?;
+    assert_eq!(
+        page.iter().map(|version| version.id).collect::<Vec<_>>(),
+        [staged[0].id]
+    );
+    let page = ArtifactVersionRepository::find_sensor_file_delivery_candidates(
+        &ctx.pool,
+        &sensor.r#ref,
+        None,
+        staged[0].id,
+        i64::MAX,
+        1,
+    )
+    .await?;
+    assert_eq!(
+        page.iter().map(|version| version.id).collect::<Vec<_>>(),
+        [later.id]
     );
     let reused_artifact = ArtifactRepository::find_by_id(&ctx.pool, published.id)
         .await?
@@ -929,6 +964,9 @@ async fn sensor_allocation_commit_case(fixture: &SensorLogFixture) -> helpers::R
         &ctx.pool,
         &sensor.r#ref,
         None,
+        0,
+        i64::MAX,
+        10,
     )
     .await?;
     assert_eq!(staged.len(), 1);

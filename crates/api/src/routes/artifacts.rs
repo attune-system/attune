@@ -4482,7 +4482,11 @@ async fn serve_file_from_disk(
             .unwrap(),
     );
     insert_range_headers(&mut headers, range, size);
-    let body = tokio_util::io::ReaderStream::with_capacity(reader.take(range.len()), 64 * 1024);
+    use futures::StreamExt;
+    let reader = tokio_util::io::ReaderStream::with_capacity(reader.take(range.len()), 64 * 1024)
+        .map_err(|error| attune_common::blob_store::BlobStoreError::Interrupted(error.to_string()))
+        .boxed();
+    let body = attune_common::blob_store::verify_reader(reader, range.len(), None);
     Ok((range_status(range), headers, Body::from_stream(body)).into_response())
 }
 
@@ -5866,6 +5870,59 @@ fn emit_artifact_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_file_download_rejects_a_short_body() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sensor.log");
+        for (requested_range, expected_status, expected) in [
+            (None, StatusCode::OK, b"abcdef".as_slice()),
+            (
+                Some("bytes=1-4"),
+                StatusCode::PARTIAL_CONTENT,
+                b"bcde".as_slice(),
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(range) = requested_range {
+                headers.insert(header::RANGE, axum::http::HeaderValue::from_static(range));
+            }
+            tokio::fs::write(&path, b"abcdef").await.unwrap();
+            let download = || {
+                serve_file_from_disk(
+                    root.path().to_str().unwrap(),
+                    "sensor.log",
+                    "fixture.sensor",
+                    1,
+                    Some("text/plain"),
+                    &headers,
+                )
+            };
+            let complete = download().await.unwrap();
+            assert_eq!(complete.status(), expected_status);
+            assert_eq!(
+                axum::body::to_bytes(complete.into_body(), 32)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                expected
+            );
+
+            let truncated = download().await.unwrap();
+            assert_eq!(truncated.status(), expected_status);
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .await
+                .unwrap()
+                .set_len(3)
+                .await
+                .unwrap();
+            assert!(axum::body::to_bytes(truncated.into_body(), 32)
+                .await
+                .is_err());
+        }
+    }
 
     #[tokio::test]
     async fn verified_stream_normalizes_crlf_even_when_split_between_frames() {

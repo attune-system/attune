@@ -573,7 +573,9 @@ pub fn verify_reader(
                     size = size
                         .checked_add(chunk.len() as u64)
                         .ok_or_else(|| BlobStoreError::Backend("blob size overflow".into()))?;
-                    hasher.update(&chunk);
+                    if expected_digest.is_some() {
+                        hasher.update(&chunk);
+                    }
                     Ok(Some((chunk, (source, hasher, size, false))))
                 }
                 Some(Err(error)) => Err(error),

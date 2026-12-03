@@ -692,12 +692,14 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
     let (mut config, db, scratch) = work::setup().await?;
     config.message_queue = None;
     let pool = db.pool();
-    let state = AppState::new(pool.clone(), config);
-    let fixture = seed(&state, scratch.path()).await?;
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();
-    let (url, api) = serve(state, stop.clone()).await?;
+    let mut api = None;
     let outcome = AssertUnwindSafe(async {
+        let state = AppState::new(pool.clone(), config);
+        let fixture = seed(&state, scratch.path()).await?;
+        let (url, server) = serve(state, stop.clone()).await?;
+        api = Some(server);
         let control = ManagerControlClient::new(&url, true)?;
         let root = scratch.path().join("runtime");
         tokio::fs::create_dir(&root).await?;
@@ -807,6 +809,10 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             event(first.token, fixture.trigger.clone()).await?.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ));
+        assert_eq!(
+            event(next.token.clone(), fixture.trigger.clone()).await?.status(),
+            StatusCode::CREATED
+        );
         sqlx::query("UPDATE manager_session SET expires_at = clock_timestamp() WHERE id = $1")
             .bind(sensor.id)
             .execute(pool)
@@ -881,10 +887,13 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
     .catch_unwind()
     .await;
     stop.cancel();
-    let server = api
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result.map_err(Into::into));
+    let server = match api {
+        Some(server) => server
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result.map_err(Into::into)),
+        None => Ok(()),
+    };
     let database = db.cleanup().await;
     if let Err(error) = &server {
         eprintln!("Manager session fixture server cleanup failed: {error}");

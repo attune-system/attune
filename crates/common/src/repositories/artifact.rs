@@ -9,6 +9,7 @@ use crate::models::{
     enums::{
         ArtifactClassification, ArtifactType, ArtifactVisibility, OwnerType, RetentionPolicyType,
     },
+    Id,
 };
 use crate::rbac::{Action, ExecutionScopeConstraint, Grant, OwnerConstraint, Resource};
 use crate::Result;
@@ -2817,12 +2818,15 @@ impl ArtifactVersionRepository {
             .map_err(Into::into)
     }
 
-    /// Find the sensor's pending files and durable versions with staging paths.
+    /// Find one page of the sensor's pending files and durable versions with staging paths.
     /// Including durable versions lets the manager retry interrupted staging cleanup.
     pub async fn find_sensor_file_delivery_candidates<'e, E>(
         executor: E,
         owner: &str,
         created_before: Option<chrono::DateTime<chrono::Utc>>,
+        after_id: Id,
+        through_id: Id,
+        limit: i64,
     ) -> Result<Vec<ArtifactVersion>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -2839,12 +2843,16 @@ impl ArtifactVersionRepository {
                AND a.scope = 'sensor' \
                AND a.owner = $1 \
                AND a.classification = 'general'
-             ORDER BY av.id",
+               AND av.id > $3 AND av.id <= $4
+             ORDER BY av.id LIMIT $5",
             Self::select_columns_with_alias("av")
         );
         sqlx::query_as::<_, ArtifactVersion>(&query)
             .bind(owner)
             .bind(created_before)
+            .bind(after_id)
+            .bind(through_id)
+            .bind(limit)
             .fetch_all(executor)
             .await
             .map_err(Into::into)

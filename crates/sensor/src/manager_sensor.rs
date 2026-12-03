@@ -35,7 +35,7 @@ use tokio::{
     task::JoinSet,
     time::Instant,
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -44,7 +44,7 @@ use crate::sensor_manager::{
     configure_sensor_process, deliver_sensor_bootstrap, parse_sensor_token_expiry,
     resolve_sensor_script, sandbox_sensor_command, sensor_restart_backoff_delay,
     sensor_token_rotation_delay, terminate_sensor_child_with_grace, SensorManager,
-    SensorProcessGroup, StartupProcessGuard,
+    SensorProcessGroup, StartupProcessGuard, StoppedSensorCleanup,
 };
 
 type Session = watch::Receiver<Arc<ManagerSession>>;
@@ -57,8 +57,7 @@ struct PendingTeardowns {
     sensors: Mutex<HashMap<Id, DeferredSensorTeardown>>,
     spawned: std::sync::Mutex<HashSet<(Id, i64)>>,
     settlement_ready: Notify,
-    runtime_cleanup: TaskTracker,
-    runtime_cleanup_failed: Arc<AtomicBool>,
+    runtime_cleanup: StoppedSensorCleanup,
     settlement_failed: AtomicBool,
     log_drain_failed: AtomicBool,
     shutdown_deadline: OnceLock<Instant>,
@@ -85,8 +84,8 @@ impl PendingTeardowns {
     }
 
     fn schedule_runtime_cleanup(&self, sensor: Id, target: PreparedTarget) {
-        let failed = self.runtime_cleanup_failed.clone();
-        self.runtime_cleanup.spawn(async move {
+        let failed = self.runtime_cleanup.failed.clone();
+        self.runtime_cleanup.tasks.spawn(async move {
             if let Err(error) = target.cleanup().await {
                 failed.store(true, Ordering::Release);
                 warn!(sensor, %error, "Could not clean up the previous sensor runtime");
@@ -161,7 +160,10 @@ async fn reconcile_retained_teardowns<F>(
             confirmed.push((sensor, teardown));
         }
     }
-    confirmed.sort_unstable_by_key(|(_, settlement)| settlement.lease_expires);
+    let now = Instant::now();
+    confirmed.sort_unstable_by_key(|(_, settlement)| {
+        (settlement.lease_expires <= now, settlement.lease_expires)
+    });
     futures::stream::iter(confirmed)
         .for_each_concurrent(4, |(sensor, settlement)| {
             let settle = &settle;
@@ -373,8 +375,8 @@ async fn run_with_database(
             ));
         }
     }
-    unconfirmed_teardown.runtime_cleanup.close();
-    if tokio::time::timeout_at(deadline, unconfirmed_teardown.runtime_cleanup.wait())
+    unconfirmed_teardown.runtime_cleanup.tasks.close();
+    if tokio::time::timeout_at(deadline, unconfirmed_teardown.runtime_cleanup.tasks.wait())
         .await
         .is_err()
     {
@@ -384,7 +386,8 @@ async fn run_with_database(
         ));
     }
     if unconfirmed_teardown
-        .runtime_cleanup_failed
+        .runtime_cleanup
+        .failed
         .load(Ordering::Acquire)
     {
         result?;
@@ -926,7 +929,7 @@ async fn launch_sensor(
             let dir = cache.path(&local.runtimes);
             tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
-                result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &local.runtimes, &cache, pack_ref, None) => result?,
+                result = SensorManager::ensure_runtime_environment(&environment, &config, &pack, &local.runtimes, &cache, pack_ref, Some(&teardowns.runtime_cleanup)) => result?,
             };
             attune_common::runtime_paths::validate_environment_path(&local.runtimes, &dir)?;
             if cache.is_ready(&dir) {
@@ -1307,6 +1310,56 @@ mod tests {
         assert!(!attempted.load(Ordering::Acquire));
         assert!(pending.sensors.lock().await.is_empty());
         assert!(pending.settlement_failed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_terminal_report_precedes_expired_receipt_checks() {
+        let pending = PendingTeardowns::default();
+        let now = Instant::now();
+        let live = 5;
+        for id in 1..=live {
+            pending.sensors.lock().await.insert(
+                id,
+                DeferredSensorTeardown {
+                    process: None,
+                    settlement: SensorSettlement {
+                        fence: SensorWorkloadFence {
+                            workload_id: id,
+                            generation: 1,
+                            worker_id: 3,
+                            worker_instance: Uuid::new_v4(),
+                        },
+                        report: SensorProcessReport::Stopped,
+                        lease_expires: if id == live {
+                            now + Duration::from_millis(500)
+                        } else {
+                            now
+                        },
+                        report_attempted: id != live,
+                    },
+                },
+            );
+        }
+        let reported = AtomicBool::new(false);
+        reconcile_retained_teardowns(
+            &pending,
+            |fence, _| {
+                let reported = &reported;
+                async move {
+                    if fence.workload_id == live {
+                        reported.store(true, Ordering::Release);
+                        Ok(())
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+            },
+            None,
+            None,
+        )
+        .await;
+        assert!(reported.load(Ordering::Acquire));
+        assert!(!pending.sensors.lock().await.contains_key(&live));
     }
 
     #[tokio::test(start_paused = true)]
