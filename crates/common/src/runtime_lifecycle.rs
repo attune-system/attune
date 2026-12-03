@@ -1165,10 +1165,11 @@ async fn collect(
             None => std::future::pending().await,
         }
     };
+    let command_deadline = tokio::time::Instant::now() + deadline;
     let result = tokio::select! {
         biased;
         _ = cancelled => Err(Error::PreparationCancelled),
-        result = tokio::time::timeout(deadline, work) => {
+        result = tokio::time::timeout_at(command_deadline, work) => {
             result.map_err(|_| invalid("Runtime command timed out")).and_then(|result| result)
         }
     };
@@ -1225,6 +1226,9 @@ async fn collect(
             }
         }
     };
+    if tokio::time::Instant::now() >= command_deadline {
+        return Err(invalid("Runtime command timed out"));
+    }
     if !exit_status.is_some_and(|status| status.success()) {
         return Err(invalid("Runtime command failed"));
     }

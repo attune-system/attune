@@ -236,6 +236,22 @@ impl SensorWorkloadRepository {
         lease: SensorWorkloadLease,
     ) -> Result<Option<OwnedSensorWorkload>> {
         super::schema_type::SchemaTypeRepository::lock_selection(connection).await?;
+        // Generation changes need a stronger lock than ordinary lease changes
+        // so terminal process writes can fence admission without blocking release.
+        let retained = sqlx::query_scalar::<_, Id>(
+            "SELECT workload FROM sensor_workload_assignment
+             WHERE workload = $1 AND worker = $2 AND worker_instance = $3 AND generation = $4
+             FOR UPDATE",
+        )
+        .bind(lease.workload_id)
+        .bind(lease.worker_id)
+        .bind(lease.worker_instance)
+        .bind(lease.generation)
+        .fetch_optional(&mut *connection)
+        .await?;
+        if retained.is_none() {
+            return Ok(None);
+        }
         let mut owned = sqlx::query_as::<_, OwnedSensorWorkload>(
             "UPDATE sensor_workload_assignment AS assignment \
               SET generation = generation + 1, renewed_at = clock_timestamp() \

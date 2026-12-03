@@ -5024,27 +5024,40 @@ fn tail_extent(local_size: u64, sealed_bytes: Option<i64>) -> std::io::Result<(u
         })
 }
 
-async fn shared_tail_extent(
+async fn shared_tail_seal(
     db: &sqlx::PgPool,
     shared_stream: Option<i64>,
-    local_size: u64,
-) -> Result<(u64, bool), Event> {
-    let read_error = || {
-        artifact_stream_error_event(
-            "artifact_stream_read_failed",
-            "The shared log stream could not be read",
-            true,
-        )
+) -> Result<Option<i64>, Event> {
+    let Some(id) = shared_stream else {
+        return Ok(None);
     };
-    let sealed_bytes = if let Some(id) = shared_stream {
-        let stream = LogStreamRepository::find_by_id_in_pool(db, id)
-            .await
-            .map_err(|_| read_error())?;
-        stream.sealed.then_some(stream.total_bytes)
-    } else {
-        None
-    };
-    tail_extent(local_size, sealed_bytes).map_err(|_| read_error())
+    let stream = LogStreamRepository::find_by_id_in_pool(db, id)
+        .await
+        .map_err(|_| {
+            artifact_stream_error_event(
+                "artifact_stream_read_failed",
+                "The shared log stream could not be read",
+                true,
+            )
+        })?;
+    Ok(stream.sealed.then_some(stream.total_bytes))
+}
+
+async fn tail_snapshot<E>(
+    file: &tokio::fs::File,
+    read_seal: impl std::future::Future<Output = Result<Option<i64>, E>>,
+) -> Result<(Option<i64>, std::io::Result<std::fs::Metadata>), E> {
+    // An append followed by a seal may complete during the database lookup.
+    let sealed_bytes = read_seal.await?;
+    Ok((sealed_bytes, file.metadata().await))
+}
+
+fn invalid_sealed_tail_extent() -> Event {
+    artifact_stream_error_event(
+        "artifact_stream_read_failed",
+        "The shared log is shorter than its sealed byte count",
+        true,
+    )
 }
 
 async fn read_tail_chunk(
@@ -5513,7 +5526,14 @@ pub async fn stream_artifact(
                     };
                     match tokio::fs::File::open(&full_path).await {
                         Ok(file) => {
-                            let metadata = match file.metadata().await {
+                            let (sealed_bytes, metadata) =
+                                match tail_snapshot(&file, shared_tail_seal(&db, shared_stream))
+                                    .await
+                                {
+                                    Ok(snapshot) => snapshot,
+                                    Err(event) => return Some((Ok(event), TailState::Finished)),
+                                };
+                            let metadata = match metadata {
                                 Ok(metadata) => metadata,
                                 Err(_) => {
                                     return Some((
@@ -5536,15 +5556,14 @@ pub async fn stream_artifact(
                                     TailState::Finished,
                                 ));
                             }
-                            let (end, sealed) = match shared_tail_extent(
-                                &db,
-                                shared_stream,
-                                metadata.len(),
-                            )
-                            .await
-                            {
+                            let (end, sealed) = match tail_extent(metadata.len(), sealed_bytes) {
                                 Ok(extent) => extent,
-                                Err(event) => return Some((Ok(event), TailState::Finished)),
+                                Err(_) => {
+                                    return Some((
+                                        Ok(invalid_sealed_tail_extent()),
+                                        TailState::Finished,
+                                    ))
+                                }
                             };
                             match read_tail_chunk(file, end, sealed).await {
                                 Ok(buf) => {
@@ -5629,7 +5648,12 @@ pub async fn stream_artifact(
                         }
                     };
 
-                    let meta = match file.metadata().await {
+                    let (sealed_bytes, meta) =
+                        match tail_snapshot(&file, shared_tail_seal(&db, shared_stream)).await {
+                            Ok(snapshot) => snapshot,
+                            Err(event) => return Some((Ok(event), TailState::Finished)),
+                        };
+                    let meta = match meta {
                         Ok(m) => m,
                         Err(_) => {
                             // Transient metadata error — keep going.
@@ -5656,11 +5680,12 @@ pub async fn stream_artifact(
                         ));
                     }
 
-                    let (file_len, sealed) =
-                        match shared_tail_extent(&db, shared_stream, meta.len()).await {
-                            Ok(extent) => extent,
-                            Err(event) => return Some((Ok(event), TailState::Finished)),
-                        };
+                    let (file_len, sealed) = match tail_extent(meta.len(), sealed_bytes) {
+                        Ok(extent) => extent,
+                        Err(_) => {
+                            return Some((Ok(invalid_sealed_tail_extent()), TailState::Finished))
+                        }
+                    };
 
                     if sealed && offset >= file_len {
                         let event = if offset == file_len {
@@ -6066,6 +6091,32 @@ fn emit_artifact_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_tail_measures_the_file_after_the_seal_lookup() {
+        use tokio::io::AsyncWriteExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sensor.log");
+        tokio::fs::write(&path, b"first ").await.unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let (sealed, metadata) = tail_snapshot(&file, async {
+            let mut producer = tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .await?;
+            producer.write_all(b"last").await?;
+            producer.flush().await?;
+            Ok::<_, std::io::Error>(Some(10))
+        })
+        .await
+        .unwrap();
+        let (end, sealed) = tail_extent(metadata.unwrap().len(), sealed).unwrap();
+        assert_eq!(
+            read_tail_chunk(file, end, sealed).await.unwrap(),
+            b"first last"
+        );
+    }
 
     #[tokio::test]
     async fn final_shared_log_read_distinguishes_eof_from_read_failure() {

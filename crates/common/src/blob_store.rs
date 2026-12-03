@@ -776,7 +776,7 @@ impl ObjectStoreBlobStore {
         // A filesystem delete moves the final key to quarantine. Coordinate
         // with it after validating the body. While waiting, the multipart
         // upload still owns its temporary file and removes it if dropped.
-        let _publication = publication_lock.await;
+        let publication = publication_lock.await;
         if let Err(error) = upload.complete().await {
             let _ = upload.abort().await;
             return Err(map_backend_error(error));
@@ -792,9 +792,40 @@ impl ObjectStoreBlobStore {
                 },
             )
             .await;
+        // A successful create-only copy installs the staged bytes. The body
+        // was already hashed, so capture only the installed identity and size
+        // while publication is serialized.
+        let installed = if copy_result.is_ok() {
+            self.store
+                .head(&path)
+                .await
+                .map_err(map_backend_error)
+                .and_then(|metadata| {
+                    if metadata.size != size {
+                        return Err(BlobStoreError::VersionMismatch);
+                    }
+                    let provider_version =
+                        provider_version(&metadata, self.require_provider_version).ok_or_else(
+                            || {
+                                BlobStoreError::Backend(
+                                    "provider did not return an object version or ETag".into(),
+                                )
+                            },
+                        )?;
+                    Ok(StoredObject {
+                        key: key.clone(),
+                        provider_version,
+                        size,
+                        sha256: actual_sha256,
+                    })
+                })
+        } else {
+            Err(BlobStoreError::NotFound)
+        };
+        drop(publication);
         let _ = self.store.delete(&staging_path).await;
         match copy_result {
-            Ok(()) => self.head(key).await?.ok_or(BlobStoreError::NotFound),
+            Ok(()) => installed,
             Err(object_store::Error::AlreadyExists { .. })
             | Err(object_store::Error::Precondition { .. }) => Err(BlobStoreError::Conflict),
             Err(error) => self
@@ -1327,7 +1358,17 @@ impl BlobStore for FilesystemBlobStore {
         let path = self.root.join(key.as_str());
         let open_path = path.clone();
         let mut file = match tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(open_path)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+                // Keep the name and bytes bound to the verified handle until
+                // the publication transaction releases it.
+                options.share_mode(FILE_SHARE_READ);
+            }
+            let file = options.open(open_path)?;
             file.try_lock_shared().map_err(std::io::Error::from)?;
             Ok::<_, std::io::Error>(file)
         })
@@ -3276,14 +3317,22 @@ mod tests {
         assert_eq!(verified.object, stored);
         verified.ensure_unchanged().await.unwrap();
         let path = directory.path().join(key.as_str());
-        // Use a distinct write time even on filesystems with coarse timestamps.
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
-            .unwrap();
-        assert!(matches!(
-            verified.ensure_unchanged().await,
-            Err(BlobStoreError::VersionMismatch)
-        ));
+        #[cfg(windows)]
+        {
+            assert!(std::fs::rename(&path, path.with_extension("replacement")).is_err());
+            verified.ensure_unchanged().await.unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            // Use a distinct write time on filesystems with coarse timestamps.
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+            assert!(matches!(
+                verified.ensure_unchanged().await,
+                Err(BlobStoreError::VersionMismatch)
+            ));
+        }
     }
 
     #[tokio::test]

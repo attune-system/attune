@@ -1603,17 +1603,6 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
             body["data"]["file_path"].as_str().unwrap().to_owned(),
         ));
     }
-    let disabled = SensorRepository::update(
-        &ctx.pool,
-        sensor.id,
-        UpdateSensorInput {
-            enabled: Some(false),
-            ..Default::default()
-        },
-    )
-    .await?;
-    assert!(!disabled.enabled);
-
     let (id, path) = &staged[0];
     let credential = manager.sensor_file_delivery(&SensorFileDelivery {
         sensor_id: sensor.id,
@@ -1626,6 +1615,34 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     let app = attune_api::server::Server::new(ctx.state.clone()).router();
     let bytes = b"staged sensor file";
     let digest = attune_common::runtime_cache::sha256_bytes(bytes);
+    let upload = |path: &str, token: &str, staged: bool| {
+        let mut request = Request::put(format!("/api/v1/internal/files/{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-length", bytes.len())
+            .header("x-attune-sha256", &digest);
+        if staged {
+            request = request.header(STAGED_UPLOAD_HEADER, "1");
+        }
+        request.body(Body::from(bytes.as_slice()))
+    };
+    let ordinary_sensor = app.clone().oneshot(upload(path, &own_token, true)?).await?;
+    assert_eq!(ordinary_sensor.status(), StatusCode::FORBIDDEN);
+    let denial = axum::body::to_bytes(ordinary_sensor.into_body(), 1024).await?;
+    assert_eq!(
+        denial,
+        "Sensor file delivery credentials require staged upload and completion"
+    );
+    let disabled = SensorRepository::update(
+        &ctx.pool,
+        sensor.id,
+        UpdateSensorInput {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(!disabled.enabled);
+
     let grant = ctx
         .post(
             &format!("/api/v1/internal/artifacts/direct-upload/{path}"),
@@ -1658,16 +1675,6 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     )
     .await?;
     let ordinary_worker = manager.token()?;
-    let upload = |path: &str, token: &str, staged: bool| {
-        let mut request = Request::put(format!("/api/v1/internal/files/{path}"))
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-length", bytes.len())
-            .header("x-attune-sha256", &digest);
-        if staged {
-            request = request.header(STAGED_UPLOAD_HEADER, "1");
-        }
-        request.body(Body::from(bytes.as_slice()))
-    };
     assert_eq!(
         app.clone()
             .oneshot(upload(path, &credential, false)?)
@@ -1676,7 +1683,6 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         StatusCode::FORBIDDEN
     );
     for (path, token, expected) in [
-        (path, &own_token, StatusCode::UNAUTHORIZED),
         (path, &ordinary_worker, StatusCode::FORBIDDEN),
         (other_path, &credential, StatusCode::FORBIDDEN),
         (path, &credential, StatusCode::ACCEPTED),

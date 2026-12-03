@@ -24,6 +24,23 @@ pub const SELECT_COLUMNS: &str = "id, sensor, sensor_ref, worker, worker_name, s
      next_restart_at, stderr_excerpt, log_artifact_ref, active_rule_count, \
      last_alerted_failure_count, last_alerted_at, meta, created, updated";
 
+// Terminal state can be persisted after fenced release. A released assignment
+// retains its generation, but only that generation may still change its row.
+// Retain the assignment while touching process state. The key-share lock
+// excludes the explicit FOR UPDATE used to admit an owner or generation,
+// while letting a non-key lease renewal or release proceed independently.
+const RETAIN_PROCESS_GENERATION: &str = "SELECT 1
+    FROM target_fence AS target
+    JOIN sensor_workload_assignment AS assignment
+      ON assignment.workload = (target.fence->>'workload_id')::bigint
+    JOIN sensor_workload AS workload ON workload.id = assignment.workload
+    WHERE workload.sensor = target.sensor
+      AND assignment.generation = (target.fence->>'generation')::bigint
+      AND ((assignment.worker IS NULL AND assignment.worker_instance IS NULL)
+           OR (assignment.worker = (target.fence->>'worker_id')::bigint
+               AND assignment.worker_instance = (target.fence->>'worker_instance')::uuid))
+    FOR KEY SHARE OF assignment";
+
 #[derive(Debug, Clone)]
 pub struct UpsertSensorProcessStartInput {
     pub sensor: Id,
@@ -187,7 +204,9 @@ impl SensorProcessRepository {
         E: Executor<'e, Database = Postgres> + 'e,
     {
         let process = sqlx::query_as::<_, SensorProcess>(&format!(
-            "UPDATE sensor_process
+            "WITH target_fence AS (SELECT $4::bigint AS sensor, $6::jsonb AS fence),
+                  retained AS MATERIALIZED ({RETAIN_PROCESS_GENERATION})
+             UPDATE sensor_process
              SET status = $1,
                  pid = NULL,
                  last_stopped_at = COALESCE($2, NOW()),
@@ -195,7 +214,7 @@ impl SensorProcessRepository {
                  active_rule_count = COALESCE($3, active_rule_count),
                  updated = NOW()
              WHERE sensor = $4 AND worker = $5
-               AND ($6::jsonb IS NULL OR meta->'workload_fence' = $6)
+               AND ($6::jsonb IS NULL OR (meta->'workload_fence' = $6 AND EXISTS (SELECT 1 FROM retained)))
              RETURNING {SELECT_COLUMNS}"
         ))
         .bind(SensorProcessStatus::Stopped)
@@ -248,12 +267,18 @@ impl SensorProcessRepository {
         }
 
         let process = sqlx::query_as::<_, SensorProcess>(&format!(
-            "UPDATE sensor_process
+            "WITH target_fence AS (SELECT $8::bigint AS sensor, $10::jsonb AS fence),
+                  retained AS MATERIALIZED ({RETAIN_PROCESS_GENERATION}),
+                  original AS MATERIALIZED (
+                    SELECT {SELECT_COLUMNS} FROM sensor_process
+                    WHERE sensor = $8 AND worker = $9
+                      AND ($10::jsonb IS NULL OR (meta->'workload_fence' = $10 AND EXISTS (SELECT 1 FROM retained)))
+                    FOR UPDATE
+                  ), changed AS (
+             UPDATE sensor_process
              SET status = $1,
                  pid = NULL,
-                 consecutive_failures = consecutive_failures + CASE
-                    WHEN $11::text IS NOT NULL AND meta->>'restart_failure_attempt' = $11
-                    THEN 0 ELSE 1 END,
+                 consecutive_failures = consecutive_failures + 1,
                  last_exit_code = $2,
                  last_signal = $3,
                  last_stopped_at = COALESCE($4, NOW()),
@@ -263,9 +288,13 @@ impl SensorProcessRepository {
                  meta = CASE WHEN $11::text IS NULL THEN meta
                      ELSE jsonb_set(meta, '{{restart_failure_attempt}}', to_jsonb($11::text)) END,
                  updated = NOW()
-             WHERE sensor = $8 AND worker = $9
-               AND ($10::jsonb IS NULL OR meta->'workload_fence' = $10)
-             RETURNING {SELECT_COLUMNS}"
+             WHERE id = (SELECT id FROM original
+                         WHERE $11::text IS NULL OR meta->>'restart_failure_attempt' IS DISTINCT FROM $11)
+             RETURNING {SELECT_COLUMNS}
+             )
+             SELECT {SELECT_COLUMNS} FROM changed
+             UNION ALL
+             SELECT {SELECT_COLUMNS} FROM original WHERE $11::text IS NOT NULL AND meta->>'restart_failure_attempt' = $11"
         ))
         .bind(input.status)
         .bind(input.exit_code)

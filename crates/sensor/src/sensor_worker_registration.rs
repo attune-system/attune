@@ -965,10 +965,12 @@ mod tests {
 
         let _lock = AGENT_ENV_LOCK.lock().await;
         let (config, fixture_pool, database) = isolated_test_context().await;
-        let options = fixture_pool.connect_options();
+        let options = (*fixture_pool.connect_options())
+            .clone()
+            .options([("search_path", format!("{},public", database.schema()))]);
         let pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect_with((*options).clone())
+            .connect_with(options.clone())
             .await
             .unwrap();
         let mut registration = SensorWorkerRegistration::new(pool.clone(), &config);

@@ -46,6 +46,17 @@ pub fn log_config_details(config: &Config) {
     }
 }
 
+/// The service owns its bounded drain. Process exit must not wait again for
+/// background filesystem calls that outlived their async deadlines.
+pub fn run_with_sensor_runtime<T>(
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(future);
+    runtime.shutdown_background();
+    result
+}
+
 pub async fn run_sensor_service(
     mut service: SensorService,
     detected_runtimes: Option<Vec<DetectedRuntime>>,
@@ -95,7 +106,7 @@ pub async fn run_sensor_service(
                 service.drain_until(deadline),
             );
             drop(startup);
-            let finished = service.finish_shutdown().await;
+            let finished = service.finish_shutdown(deadline).await;
             return started.context("Sensor startup did not finish before the shutdown deadline")?
                 .and(stopped)
                 .and(finished);
@@ -150,6 +161,32 @@ pub fn mask_connection_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensor_runtime_returns_with_a_blocked_filesystem_task() {
+        use std::{sync::mpsc, time::Duration};
+
+        let (unblock, blocked) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let process = std::thread::spawn(move || {
+            let result = run_with_sensor_runtime(async {
+                let (started, running) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                running.await?;
+                Ok(())
+            });
+            done.send(result).unwrap();
+        });
+        let result = finished.recv_timeout(Duration::from_secs(5));
+        let _ = unblock.send(());
+        process.join().unwrap();
+        result
+            .expect("blocked filesystem work kept the runtime alive")
+            .unwrap();
+    }
 
     #[test]
     fn connection_url_log_value_removes_credentials_query_and_fragment() {

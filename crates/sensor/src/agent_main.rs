@@ -8,7 +8,8 @@ use attune_common::{
     observability,
 };
 use attune_sensor::startup::{
-    apply_sensor_name_override, log_config_details, run_sensor_service, set_config_path,
+    apply_sensor_name_override, log_config_details, run_sensor_service, run_with_sensor_runtime,
+    set_config_path,
 };
 use clap::Parser;
 use tracing::info;
@@ -50,9 +51,9 @@ fn main() -> Result<()> {
         return attune_common::manager_db_client::check_database_ready().map_err(Into::into);
     }
     if args.api_manager {
-        return tokio::runtime::Runtime::new()?.block_on(
-            attune_sensor::manager_sensor::run_from_environment(args.name, None),
-        );
+        return run_with_sensor_runtime(attune_sensor::manager_sensor::run_from_environment(
+            args.name, None,
+        ));
     }
 
     // Safe: no async runtime or worker threads are running yet.
@@ -109,8 +110,7 @@ fn main() -> Result<()> {
         env!("CARGO_PKG_VERSION")
     );
 
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async_main(args.name, config))
+    run_with_sensor_runtime(async_main(args.name, config))
 }
 
 /// Run the agent after configuring its process environment on the main thread.

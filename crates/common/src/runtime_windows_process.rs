@@ -1,12 +1,13 @@
 //! Windows job ownership for runtime subprocesses.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::{io, time::Duration};
+use std::{io, sync::OnceLock, time::Duration};
 use tokio::{process::Command, time::timeout};
 use tracing::warn;
 
 pub struct WindowsProcessTree {
     job: OwnedHandle,
+    stopping_members: OnceLock<io::Result<Vec<OwnedHandle>>>,
 }
 
 impl WindowsProcessTree {
@@ -43,7 +44,10 @@ impl WindowsProcessTree {
         if unsafe { AssignProcessToJobObject(handle, process) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { job })
+        Ok(Self {
+            job,
+            stopping_members: OnceLock::new(),
+        })
     }
 
     pub fn spawn_suspended_setup(
@@ -69,6 +73,8 @@ impl WindowsProcessTree {
     }
 
     pub fn terminate(&self) {
+        // Capture once, before termination can retire job accounting entries.
+        let _ = self.stopping_members.get_or_init(|| self.process_handles());
         if let Err(error) = self.request_termination() {
             warn!(%error, "Failed to terminate Windows process tree");
         }
@@ -97,7 +103,25 @@ impl WindowsProcessTree {
     }
 
     pub fn is_stopped(&self) -> io::Result<bool> {
-        Ok(self.active_processes()? == 0)
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        if self.active_processes()? != 0 {
+            return Ok(false);
+        }
+        if let Some(processes) = self.stopping_members.get() {
+            let processes = processes
+                .as_ref()
+                .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+            for process in processes {
+                match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+                    WAIT_OBJECT_0 => {}
+                    WAIT_TIMEOUT => return Ok(false),
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn process_ids(&self) -> io::Result<Vec<u32>> {
@@ -197,30 +221,15 @@ impl WindowsProcessTree {
     }
 
     pub async fn stop_setup(&self) -> io::Result<()> {
-        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows_sys::Win32::System::Threading::WaitForSingleObject;
-
         // Job accounting can retire a process before its handle is signaled.
         // Keep handles to job members before requesting termination.
-        let processes = self.process_handles();
+        let _ = self.stopping_members.get_or_init(|| self.process_handles());
         if !self.is_stopped().is_ok_and(|stopped| stopped) {
             self.request_termination()?;
         }
-        let processes = processes?;
         timeout(Duration::from_secs(1), async {
             loop {
-                let mut all_exited = true;
-                for process in &processes {
-                    match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
-                        WAIT_OBJECT_0 => {}
-                        WAIT_TIMEOUT => {
-                            all_exited = false;
-                            break;
-                        }
-                        _ => return Err(io::Error::last_os_error()),
-                    }
-                }
-                if all_exited && self.is_stopped()? {
+                if self.is_stopped()? {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

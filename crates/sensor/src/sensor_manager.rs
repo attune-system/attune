@@ -715,7 +715,7 @@ pub(crate) struct SensorProcessGroup {
     leader: Option<u32>,
     #[cfg(windows)]
     job: Option<attune_common::runtime_windows_process::WindowsProcessTree>,
-    termination_attempted: AtomicBool,
+    termination_attempted: std::sync::Mutex<bool>,
     confirmed: tokio::sync::OnceCell<()>,
 }
 
@@ -844,7 +844,7 @@ impl SensorProcessGroup {
             leader,
             #[cfg(windows)]
             job: None,
-            termination_attempted: AtomicBool::new(false),
+            termination_attempted: std::sync::Mutex::new(false),
             confirmed: tokio::sync::OnceCell::new(),
         }
     }
@@ -878,8 +878,29 @@ impl SensorProcessGroup {
             child.id() == self.leader
                 && child.id().is_some()
                 && attune_common::runtime_setup_process::unix_child_has_exited(child).is_ok()
-        }) && !self.termination_attempted.swap(true, Ordering::AcqRel)
+        }) {
+            self.force_owned_group();
+        } else {
+            *self.termination_attempted.lock().unwrap() = true;
+        }
+        #[cfg(windows)]
+        self.force_owned_group();
+        if let Some(child) = child {
+            let _ = child.start_kill();
+        }
+    }
+
+    fn force_owned_group(&self) {
+        #[cfg(unix)]
         {
+            // All normal reap paths retire signal authority under this lock
+            // before reaping the leader. The shutdown owner can signal even
+            // when it cannot access the map containing the child handle.
+            let mut attempted = self.termination_attempted.lock().unwrap();
+            if *attempted {
+                return;
+            }
+            *attempted = true;
             if let Some(leader) = self
                 .leader
                 .and_then(|pid| i32::try_from(pid).ok())
@@ -894,9 +915,6 @@ impl SensorProcessGroup {
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
-        }
-        if let Some(child) = child {
-            let _ = child.start_kill();
         }
     }
 
@@ -1251,6 +1269,7 @@ struct SensorManagerInner {
     child_environment: ChildProcessEnvironment,
     db: PgPool,
     sensors: Arc<RwLock<HashMap<Id, SensorInstance>>>,
+    shutdown_processes: std::sync::Mutex<ShutdownProcessGroups>,
     pending_restarts: Mutex<HashMap<Id, PendingSensorRestart>>,
     pending_targeted_stops: Mutex<HashMap<Id, PendingTargetedStop>>,
     running: Arc<RwLock<bool>>,
@@ -1293,6 +1312,12 @@ struct SensorManagerInner {
     /// when resolving `sensor.runtime_version_constraint`. Zero means unset.
     worker_id: AtomicI64,
     worker_instance: uuid::Uuid,
+}
+
+#[derive(Default)]
+struct ShutdownProcessGroups {
+    force_requested: bool,
+    groups: Vec<std::sync::Weak<SensorProcessGroup>>,
 }
 
 struct PendingSensorRestart {
@@ -1650,6 +1675,7 @@ impl SensorManager {
                 child_environment: config.child_environment,
                 db,
                 sensors: Arc::new(RwLock::new(HashMap::new())),
+                shutdown_processes: std::sync::Mutex::default(),
                 pending_restarts: Mutex::new(HashMap::new()),
                 pending_targeted_stops: Mutex::new(HashMap::new()),
                 running: Arc::new(RwLock::new(false)),
@@ -1734,6 +1760,11 @@ impl SensorManager {
             }
             cleanup.failed.store(false, Ordering::Release);
             cleanup.tasks.reopen();
+            self.inner
+                .shutdown_processes
+                .lock()
+                .unwrap()
+                .force_requested = false;
             *self.inner.shutdown.lock().await = shutdown.clone();
             self.inner.shutdown_deadline.send_replace(None);
             self.inner
@@ -1840,6 +1871,40 @@ impl SensorManager {
 
     /// Stop the sensor manager
     pub async fn stop(&self, deadline: Instant) -> Result<()> {
+        let result = self.stop_within_deadline(deadline).await;
+        if result.is_err() {
+            if let Ok(shutdown) = self.inner.shutdown.try_lock() {
+                shutdown.cancel();
+            }
+            let groups = {
+                let mut owned = self.inner.shutdown_processes.lock().unwrap();
+                owned.force_requested = true;
+                owned
+                    .groups
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                    .collect::<Vec<_>>()
+            };
+            for group in groups {
+                group.force_owned_group();
+            }
+        }
+        result
+    }
+
+    fn track_shutdown_process(&self, group: &Arc<SensorProcessGroup>) {
+        let force = {
+            let mut owned = self.inner.shutdown_processes.lock().unwrap();
+            owned.groups.retain(|group| group.strong_count() != 0);
+            owned.groups.push(Arc::downgrade(group));
+            owned.force_requested
+        };
+        if force {
+            group.force_owned_group();
+        }
+    }
+
+    async fn stop_within_deadline(&self, deadline: Instant) -> Result<()> {
         self.begin_shutdown(deadline);
         let _manager = self
             .wait_for_shutdown_until(
@@ -3526,6 +3591,7 @@ impl SensorManager {
             launch_revision,
         ));
         instance.process_group = Arc::new(process_group);
+        self.track_shutdown_process(&instance.process_group);
         instance.prepared_target = prepared_target.take();
         instance
             .token_rotation
@@ -4101,7 +4167,7 @@ impl SensorManager {
         if group.confirmed.get().is_some() {
             return;
         }
-        group.termination_attempted.store(true, Ordering::Release);
+        *group.termination_attempted.lock().unwrap() = true;
         unconfirmed
             .entry(sensor.id)
             .or_insert_with(|| PendingSensorTeardown {
@@ -8445,6 +8511,7 @@ mod tests {
                 launch_revision,
             );
             statuses.push(instance.status.clone());
+            manager.track_shutdown_process(&instance.process_group);
             manager.inner.sensors.write().await.insert(id, instance);
         }
         ShutdownFixture {
@@ -9771,7 +9838,7 @@ mod tests {
             .await
             .unwrap();
         // Model a write that committed while its acknowledgement was lost.
-        {
+        let accounted = {
             let mut conn = pool.acquire().await.unwrap();
             SensorProcessRepository::mark_restart_failure(
                 &mut conn,
@@ -9781,7 +9848,7 @@ mod tests {
                     status: SensorProcessStatus::Backoff,
                     exit_code: None,
                     signal: None,
-                    stopped_at: Some(queued.stopped_at),
+                    stopped_at: None,
                     stderr_excerpt: None,
                     active_rule_count: 1,
                     next_restart_at: None,
@@ -9791,8 +9858,8 @@ mod tests {
             )
             .await
             .unwrap()
-            .unwrap();
-        }
+            .unwrap()
+        };
         manager
             .attempt_sensor_restart(id, identity.clone(), &shutdown)
             .await;
@@ -9812,6 +9879,8 @@ mod tests {
         let process = process.unwrap().unwrap();
         assert_eq!(process.status, SensorProcessStatus::Backoff);
         assert_eq!(process.consecutive_failures, 1);
+        assert_eq!(process.last_stopped_at, accounted.last_stopped_at);
+        assert_eq!(process.updated, accounted.updated);
         stopped.unwrap();
     }
 
@@ -11124,6 +11193,32 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shutdown_signals_the_child_even_when_the_sensor_map_is_locked() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        let (sensor, _) = fixture.assignments[0];
+        let sensors = manager.inner.sensors.write().await;
+        let stopped = manager
+            .stop(Instant::now() + Duration::from_millis(100))
+            .await;
+        let exit = timeout(
+            Duration::from_secs(2),
+            attune_common::runtime_setup_process::wait_for_unix_child_exit(
+                sensors[&sensor].child_process.as_ref().unwrap(),
+            ),
+        )
+        .await;
+        drop(sensors);
+        let drained = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+        assert!(stopped.is_err());
+        exit.expect("the map lock must not prevent termination")
+            .unwrap();
+        drained.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shutdown_settles_a_forced_stop_after_the_drain_cutoff() {
         let fixture = shutdown_fixture(2, 1).await;
         let manager = &fixture.manager;
@@ -11901,16 +11996,6 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-        fixture
-            .manager
-            .persist_sensor_process_started(
-                &instance.sensor,
-                replacement.fence(),
-                Some(replacement_pid),
-                false,
-            )
-            .await
-            .unwrap();
         assert!(fixture
             .manager
             .persist_sensor_process_started(&instance.sensor, old_fence, Some(7), true)
@@ -11940,6 +12025,24 @@ mod tests {
         .await
         .unwrap()
         .is_none());
+        let process =
+            SensorProcessRepository::find_by_sensor_and_worker(pool, sensor, fixture.worker_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(process.status, previous_process.status);
+        assert_eq!(process.last_stopped_at, previous_process.last_stopped_at);
+        assert_eq!(process.updated, previous_process.updated);
+        fixture
+            .manager
+            .persist_sensor_process_started(
+                &instance.sensor,
+                replacement.fence(),
+                Some(replacement_pid),
+                false,
+            )
+            .await
+            .unwrap();
         assert!(SensorProcessRepository::record_alerted(
             pool,
             RecordSensorProcessAlertedInput {
@@ -11995,9 +12098,11 @@ mod tests {
         let fixture = shutdown_fixture(1, 1).await;
         let manager = &fixture.manager;
         let pool = fixture.database.pool();
-        let mut blocker = sqlx::PgConnection::connect_with(&pool.connect_options())
-            .await
-            .unwrap();
+        let options = (*pool.connect_options()).clone().options([(
+            "search_path",
+            format!("{},public", fixture.database.schema()),
+        )]);
+        let mut blocker = sqlx::PgConnection::connect_with(&options).await.unwrap();
         let mut lock = blocker.begin().await.unwrap();
         sqlx::query("LOCK TABLE rule IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *lock)

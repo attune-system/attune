@@ -2922,7 +2922,7 @@ async fn periodic_reconciliation_converges_when_one_replica_misses_pack_lifecycl
     // Replica B's periodic PostgreSQL reconciliation converges without a prompt.
     let owner_b = match SensorWorkloadAdmissionRepository::acquire(
         &pool,
-        acquire_input(sensor.id, worker_b.id, Uuid::new_v4()),
+        acquire_input(sensor.id, worker_b.id, sensor_worker_incarnation(&worker_b)),
     )
     .await
     .expect("replica b periodic reconciliation")
@@ -2938,6 +2938,17 @@ async fn periodic_reconciliation_converges_when_one_replica_misses_pack_lifecycl
         .expect("assignment exists");
     assert_eq!(assignment.worker, Some(worker_b.id));
     assert_eq!(assignment.generation, owner_b.generation);
+    let mut tx = pool.begin().await.unwrap();
+    assert!(SensorWorkloadRepository::retain_launch_fence(
+        &mut tx,
+        owner_b.fence(),
+        &sensor.r#ref,
+        sensor.pack_ref.as_deref().unwrap(),
+    )
+    .await
+    .unwrap()
+    .is_some());
+    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]

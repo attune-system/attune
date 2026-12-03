@@ -477,8 +477,9 @@ impl SensorService {
     /// Keep the worker active through the bounded child and artifact drain,
     /// then withdraw it and close the service connections.
     pub async fn stop(&self) -> Result<()> {
-        let manager_result = self.drain_until(self.begin_drain()).await;
-        let shutdown_result = self.finish_shutdown().await;
+        let deadline = self.begin_drain();
+        let manager_result = self.drain_until(deadline).await;
+        let shutdown_result = self.finish_shutdown(deadline).await;
         manager_result.and(shutdown_result)
     }
 
@@ -511,7 +512,28 @@ impl SensorService {
         }
     }
 
-    pub(crate) async fn finish_shutdown(&self) -> Result<()> {
+    pub(crate) async fn finish_shutdown(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let shutdown = tokio::time::timeout_at(deadline, self.finish_service_tasks())
+            .await
+            .context("Sensor service tasks reached the shutdown deadline")
+            .and_then(|result| result);
+        info!("Closing database connection...");
+        let pool = self.inner.db.clone();
+        // Closing marks the pool closed synchronously. Keep the wait owned by
+        // a task so checked-out connections can return after our deadline.
+        drop(pool.close());
+        let close = tokio::spawn(async move { pool.close().await });
+        let closed = tokio::time::timeout_at(deadline, close)
+            .await
+            .context("Sensor database pool did not close before the shutdown deadline")
+            .and_then(|result| result.context("Sensor database pool close task failed"));
+        if let Err(error) = &closed {
+            error!(%error, "Incomplete sensor database shutdown");
+        }
+        shutdown.and(closed)
+    }
+
+    async fn finish_service_tasks(&self) -> Result<()> {
         self.stop_worker_heartbeat().await;
         let deregister = async {
             self.inner
@@ -541,9 +563,6 @@ impl SensorService {
             warn!("Error closing message queue: {}", e);
         }
 
-        // 6. Close database connection
-        info!("Closing database connection...");
-        self.inner.db.close().await;
         deregistration
     }
 

@@ -784,6 +784,8 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
                 &mut *pool.acquire().await?, first.fence,
             ).await?;
             assert!(deadline > previous_deadline);
+            let lease = chrono::Duration::seconds(30);
+            assert!((before + lease..=after + lease).contains(&deadline));
             assert_eq!(Some(deadline), renewed.expires);
             assert_remaining(deadline, before, after,
               renewed.remaining_ms.context("Missing renewed budget")?);
