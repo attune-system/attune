@@ -1587,6 +1587,13 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     std::fs::write(&object_path, vec![0; bytes.len()])?;
     file.set_modified(modified)?;
     assert_eq!(
+        app.clone()
+            .oneshot(upload(path, &credential, true)?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
         app.clone().oneshot(complete()?).await?.status(),
         StatusCode::CONFLICT
     );

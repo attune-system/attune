@@ -1528,7 +1528,7 @@ pub mod trigger {
         pub updated: DateTime<Utc>,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     pub struct SensorWorkloadFence {
         pub workload_id: Id,
         pub worker_id: Id,

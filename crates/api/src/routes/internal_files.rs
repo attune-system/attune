@@ -3561,10 +3561,18 @@ async fn publish_stream_owned(
                 };
                 if let Some(stored) = existing {
                     if stored_object_matches(&stored, size, digest) {
-                        verify_reader(body, size, Some(digest))
-                            .try_for_each(|_| std::future::ready(Ok(())))
-                            .await
-                            .map_err(|_| (StatusCode::BAD_REQUEST, "Staged upload body failed verification".into()))?;
+                        let verify_request = async {
+                            verify_reader(body, size, Some(digest))
+                                .try_for_each(|_| std::future::ready(Ok(())))
+                                .await
+                                .map_err(|_| (StatusCode::BAD_REQUEST, "Staged upload body failed verification".into()))
+                        };
+                        // Consume the retry body while hashing mutable storage
+                        // so the client can keep making upload progress.
+                        tokio::try_join!(
+                            verify_request,
+                            verify_staged_replay_object(blob_store.as_ref(), &stored),
+                        )?;
                         return Ok(stored);
                     }
                     return Err((StatusCode::CONFLICT, "Staged object contains different bytes".into()));
@@ -4302,6 +4310,28 @@ async fn lookup_receipted_object(
         }
         Ok(_) | Err(BlobStoreError::NotFound | BlobStoreError::VersionMismatch) => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+async fn verify_staged_replay_object(
+    store: &dyn attune_common::blob_store::BlobStore,
+    expected: &attune_common::blob_store::StoredObject,
+) -> Result<(), (StatusCode, String)> {
+    if store.has_immutable_versions() {
+        return Ok(());
+    }
+    match store
+        .head_version(&expected.key, &expected.provider_version)
+        .await
+    {
+        Ok(Some(actual)) if stored_object_matches(&actual, expected.size, expected.sha256) => {
+            Ok(())
+        }
+        Ok(_) | Err(BlobStoreError::NotFound | BlobStoreError::VersionMismatch) => Err((
+            StatusCode::CONFLICT,
+            "Staged object is unavailable or contains different bytes".into(),
+        )),
+        Err(error) => Err(map_blob_error(error)),
     }
 }
 
@@ -6170,6 +6200,7 @@ mod tests {
         https: std::sync::atomic::AtomicBool,
         missing_pinned_version: std::sync::atomic::AtomicBool,
         reject_full_head: bool,
+        immutable_versions: bool,
     }
 
     impl std::fmt::Debug for DirectUploadTestStore {
@@ -6180,6 +6211,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BlobStore for DirectUploadTestStore {
+        fn has_immutable_versions(&self) -> bool {
+            self.immutable_versions
+        }
+
         async fn preflight(&self) -> Result<(), BlobStoreError> {
             self.inner.preflight().await
         }
@@ -6314,6 +6349,7 @@ mod tests {
             https: false.into(),
             missing_pinned_version: false.into(),
             reject_full_head: true,
+            immutable_versions: true,
         };
         let key = ObjectKey::new("artifacts/staged-replay").unwrap();
         let bytes = b"staged bytes";
@@ -6338,6 +6374,7 @@ mod tests {
         .unwrap();
         assert_eq!(replay.provider_version, stored.provider_version);
         assert!(stored_object_matches(&replay, stored.size, digest));
+        verify_staged_replay_object(&store, &replay).await.unwrap();
 
         store.reject_full_head = false;
         store.delete(&key, &stored.provider_version).await.unwrap();
@@ -6912,6 +6949,7 @@ mod tests {
         let store = Arc::new(DirectUploadTestStore {
             pause: None,
             reject_full_head: false,
+            immutable_versions: false,
             missing_pinned_version: std::sync::atomic::AtomicBool::new(false),
             https: std::sync::atomic::AtomicBool::new(false),
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
@@ -7726,6 +7764,7 @@ mod tests {
         let store = Arc::new(DirectUploadTestStore {
             missing_pinned_version: std::sync::atomic::AtomicBool::new(false),
             reject_full_head: false,
+            immutable_versions: false,
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
             pause: Some((entered.clone(), release.clone())),
             https: std::sync::atomic::AtomicBool::new(true),

@@ -3815,11 +3815,18 @@ async fn retain_sensor_artifact_workload(
     user: &AuthenticatedUser,
     allow_disabled: bool,
 ) -> ApiResult<attune_common::models::SensorWorkloadFence> {
-    use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
+    use attune_common::repositories::{
+        schema_type::SchemaTypeRepository, sensor_admission::SensorAdmissionRepository,
+        sensor_workload::SensorWorkloadRepository,
+    };
     let denied = || ApiError::Forbidden("Sensor artifact source unavailable".into());
     let reference = user.claims.sensor_ref().map_err(|_| denied())?;
     let pack_ref = user.claims.sensor_pack_ref().map_err(|_| denied())?;
     let fence = user.sensor_workload_fence().map_err(|_| denied())?;
+    if !allow_disabled {
+        SchemaTypeRepository::lock_selection(tx).await?;
+        SensorAdmissionRepository::lock_workload_checks(tx).await?;
+    }
     let sensor = SensorRepository::find_by_ref(&mut **tx, reference)
         .await?
         .filter(|sensor| {

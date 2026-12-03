@@ -165,30 +165,31 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
         result = &mut preparing => panic!("fixture build ended early: {:?}", result.err()),
         pid = started => match pid {
             Ok(pid) => pid,
-            Err(marker_error) => {
-                cancellation.cancel();
-                // Without the marker, the preparation still owns the child.
-                // Drive it to its cancellation or command timeout so it can reap.
-                let result = tokio::time::timeout(Duration::from_secs(4), &mut preparing).await;
-                match result {
-                    Ok(Ok(target)) => target.cleanup().await.unwrap(),
-                    Ok(Err(Error::PreparationCancelled)) => {}
-                    _ => {
-                        eprintln!("Retaining runtime fixture at {}", root.keep().display());
-                    }
-                }
-                panic!("fixture did not record its build PID: {marker_error}");
-            }
+            Err(marker_error) => abort_build_fixture(
+                root, &cancellation, &mut preparing,
+                format_args!("fixture did not record its build PID: {marker_error}"),
+            ).await,
         },
     };
     // A second writer in the build's group makes a leader-only kill fail.
     // Keep its Child here so the fixture can reap it independently.
-    let mut writer = tokio::process::Command::new("/bin/sleep")
+    let writer = tokio::process::Command::new("/bin/sleep")
         .arg("60")
         .process_group(pid)
         .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .spawn();
+    let mut writer = match writer {
+        Ok(writer) => writer,
+        Err(error) => {
+            abort_build_fixture(
+                root,
+                &cancellation,
+                &mut preparing,
+                format_args!("could not start fixture writer: {error}"),
+            )
+            .await
+        }
+    };
     if cancel {
         cancellation.cancel();
     }
@@ -245,6 +246,35 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
     );
+}
+
+async fn abort_build_fixture(
+    root: tempfile::TempDir,
+    cancellation: &tokio_util::sync::CancellationToken,
+    preparing: impl std::future::Future<
+        Output = attune_common::runtime_lifecycle::Result<
+            attune_common::runtime_lifecycle::PreparedTarget,
+        >,
+    >,
+    failure: std::fmt::Arguments<'_>,
+) -> ! {
+    use attune_common::runtime_lifecycle::Error;
+    use std::time::Duration;
+
+    cancellation.cancel();
+    // Preparation retains its command until cancellation or timeout settles.
+    match tokio::time::timeout(Duration::from_secs(4), preparing).await {
+        Ok(Ok(target)) => {
+            if let Err(error) = target.cleanup().await {
+                eprintln!("Could not remove the prepared fixture runtime: {error}");
+            }
+        }
+        Ok(Err(Error::UnconfirmedTeardown { .. })) | Err(_) => {
+            eprintln!("Retaining runtime fixture at {}", root.keep().display());
+        }
+        Ok(Err(_)) => {}
+    }
+    panic!("{failure}");
 }
 
 #[cfg(target_os = "linux")]

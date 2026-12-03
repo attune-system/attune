@@ -43,8 +43,9 @@ use crate::sensor_manager::{
     apply_notifier_env, apply_runtime_env_vars, build_recipe_sensor_command, build_sensor_command,
     deliver_sensor_bootstrap, parse_sensor_token_expiry, resolve_sensor_script,
     sandbox_sensor_command, sensor_restart_backoff_delay, sensor_token_rotation_delay,
-    spawn_sensor_process, terminate_sensor_child_with_grace, LegacyPreparation, SensorManager,
-    SensorProcessGroup, StoppedSensorCleanup,
+    spawn_sensor_process, terminate_sensor_child_with_grace, LegacyPreparation,
+    RecipePreparationOwner, SensorManager, SensorPreparationCleanup, SensorProcessGroup,
+    StoppedSensorCleanup,
 };
 
 type Session = watch::Receiver<Arc<ManagerSession>>;
@@ -90,32 +91,27 @@ impl PendingTeardowns {
         self.preparations.lock().unwrap().contains_key(&sensor)
     }
 
-    async fn prepare<T>(
+    async fn prepare<F, Fut>(
         &self,
         sensor: Id,
-        preparation: impl Future<Output = runtime_lifecycle::Result<T>>,
-    ) -> runtime_lifecycle::Result<T> {
-        // If the owning task is dropped, preparation has not acknowledged
-        // teardown. Keep the block and let the exact lease expire.
+        cancel: CancellationToken,
+        prepare: F,
+    ) -> runtime_lifecycle::Result<PreparedTarget>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = runtime_lifecycle::Result<PreparedTarget>> + Send + 'static,
+    {
+        let owner = RecipePreparationOwner::new(cancel);
         self.preparations.lock().unwrap().insert(
             sensor,
             PendingPreparation {
-                teardown: PreparationTeardown::Recipe(None),
+                teardown: owner.cleanup(),
                 settlement: None,
             },
         );
-        let result = preparation.await;
-        let mut preparations = self.preparations.lock().unwrap();
-        match &result {
-            Err(runtime_lifecycle::Error::UnconfirmedTeardown { group, .. }) => {
-                preparations
-                    .get_mut(&sensor)
-                    .expect("active preparation")
-                    .teardown = PreparationTeardown::Recipe(*group);
-            }
-            _ => {
-                preparations.remove(&sensor);
-            }
+        let result = owner.run(prepare).await;
+        if owner.has_confirmed_result() {
+            self.preparations.lock().unwrap().remove(&sensor);
         }
         result
     }
@@ -125,7 +121,7 @@ impl PendingTeardowns {
         self.preparations.lock().unwrap().insert(
             sensor,
             PendingPreparation {
-                teardown: PreparationTeardown::Legacy(preparation.0.clone()),
+                teardown: SensorPreparationCleanup::Legacy(preparation.0.clone()),
                 settlement: None,
             },
         );
@@ -168,22 +164,8 @@ impl PendingTeardowns {
 }
 
 struct PendingPreparation {
-    teardown: PreparationTeardown,
+    teardown: SensorPreparationCleanup,
     settlement: Option<SensorSettlement>,
-}
-
-enum PreparationTeardown {
-    Recipe(Option<u32>),
-    Legacy(StoppedSensorCleanup),
-}
-
-impl PreparationTeardown {
-    fn confirmed(&self, runtime_cleanup: &StoppedSensorCleanup) -> bool {
-        match self {
-            Self::Recipe(group) => group.is_some_and(runtime_lifecycle::process_group_absent),
-            Self::Legacy(cleanup) => cleanup.confirm_preparation(runtime_cleanup),
-        }
-    }
 }
 
 struct DeferredSensorTeardown {
@@ -228,6 +210,23 @@ struct GenerationChild<'a> {
 impl Drop for GenerationChild<'_> {
     fn drop(&mut self) {
         let Some(process) = self.process.take() else {
+            if let Some(preparation) = self
+                .teardowns
+                .preparations
+                .lock()
+                .unwrap()
+                .get_mut(&self.sensor)
+            {
+                preparation
+                    .settlement
+                    .get_or_insert_with(|| SensorSettlement {
+                        fence: self.fence,
+                        report: SensorProcessReport::Stopped,
+                        lease_expires: *self.lease.borrow(),
+                        report_attempted: false,
+                    });
+                self.teardowns.settlement_ready.notify_one();
+            }
             return;
         };
         // Cancellation transfers ownership. The next sweep still has to
@@ -302,7 +301,9 @@ async fn reconcile_retained_teardowns<F>(
             .lock()
             .unwrap()
             .retain(|sensor, preparation| {
-                if !preparation.teardown.confirmed(&pending.runtime_cleanup) {
+                if preparation.settlement.is_none()
+                    || !preparation.teardown.confirmed(&pending.runtime_cleanup)
+                {
                     return true;
                 }
                 if let Some(settlement) = preparation.settlement.take() {
@@ -1155,17 +1156,22 @@ async fn launch_sensor(
             }
             None => {
                 let generation_root = local.runtimes.join("lifecycle-generations");
+                let recipe = recipe.clone();
+                let recipe_pack = pack.clone();
+                let recipe_script = script.clone();
+                let recipe_environment = environment.clone();
                 match teardowns
-                    .prepare(
-                        sensor.id,
-                        recipe.prepare_with_cancellation(
-                            &pack,
-                            RuntimeSource::File(&script),
-                            &generation_root,
-                            &environment,
-                            Some(stop),
-                        ),
-                    )
+                    .prepare(sensor.id, stop.child_token(), move |cancel| async move {
+                        recipe
+                            .prepare_with_cancellation(
+                                &recipe_pack,
+                                RuntimeSource::File(&recipe_script),
+                                &generation_root,
+                                &recipe_environment,
+                                Some(&cancel),
+                            )
+                            .await
+                    })
                     .await
                 {
                     Ok(target) => target,
@@ -1377,17 +1383,14 @@ mod tests {
             .unwrap();
         let group = recipe.id().unwrap();
         let _ = pending
-            .prepare(
-                2,
-                std::future::ready(Err::<(), _>(
-                    runtime_lifecycle::Error::UnconfirmedTeardown {
-                        source: Box::new(runtime_lifecycle::Error::Invalid(
-                            "Fixture writers still live".into(),
-                        )),
-                        group: Some(group),
-                    },
-                )),
-            )
+            .prepare(2, CancellationToken::new(), move |_| {
+                std::future::ready(Err(runtime_lifecycle::Error::UnconfirmedTeardown {
+                    source: Box::new(runtime_lifecycle::Error::Invalid(
+                        "Fixture writers still live".into(),
+                    )),
+                    group: Some(group),
+                }))
+            })
             .await;
         let lease_expires = Instant::now() + Duration::from_secs(20);
         let (_, lease) = watch::channel(lease_expires);
@@ -1458,7 +1461,9 @@ mod tests {
                 }
             };
             assert!(pending
-                .prepare(1, std::future::ready(Err::<(), _>(failure)))
+                .prepare(1, CancellationToken::new(), |_| std::future::ready(Err(
+                    failure
+                )))
                 .await
                 .is_err());
             let reported = AtomicBool::new(false);
@@ -1489,25 +1494,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aborting_preparation_keeps_the_generation_quarantined() {
+    async fn aborting_preparation_settles_the_generation_after_tracked_teardown() {
         let pending = Arc::new(PendingTeardowns::default());
+        let fence = SensorWorkloadFence {
+            workload_id: 1,
+            generation: 2,
+            worker_id: 3,
+            worker_instance: Uuid::new_v4(),
+        };
         let (started, ready) = tokio::sync::oneshot::channel();
+        let (cancelled, observed) = tokio::sync::oneshot::channel();
+        let (allow_exit, exit) = tokio::sync::oneshot::channel();
         let task = {
             let pending = pending.clone();
             tokio::spawn(async move {
+                let (_, lease) = watch::channel(Instant::now() + Duration::from_secs(10));
+                let _generation = GenerationChild {
+                    teardowns: &pending,
+                    sensor: 1,
+                    fence,
+                    lease: &lease,
+                    process: None,
+                    confirmed: false,
+                };
                 pending
-                    .prepare(1, async {
+                    .prepare(1, CancellationToken::new(), |stop| async move {
                         started.send(()).unwrap();
-                        std::future::pending::<runtime_lifecycle::Result<()>>().await
+                        stop.cancelled().await;
+                        cancelled.send(()).unwrap();
+                        exit.await.unwrap();
+                        Err(runtime_lifecycle::Error::PreparationCancelled)
                     })
                     .await
             })
         };
-        ready.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), ready)
+            .await
+            .unwrap()
+            .unwrap();
         task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        tokio::time::timeout(Duration::from_secs(2), observed)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(pending.preparation_pending(1));
-        assert!(pending.has_pending_teardown().await);
+        let reports = std::sync::Mutex::new(Vec::new());
+        let settle = |fence, report| {
+            reports.lock().unwrap().push((fence, report));
+            std::future::ready(Ok(()))
+        };
+        reconcile_retained_teardowns(&pending, settle, None, None).await;
+        let before = reports.lock().unwrap().len();
+        allow_exit.send(()).unwrap();
+        settle_teardowns_before_shutdown(&pending, settle, Instant::now() + Duration::from_secs(2))
+            .await;
+        assert_eq!(before, 0);
+        assert!(matches!(
+            reports.into_inner().unwrap().as_slice(),
+            [(actual, SensorProcessReport::Stopped)] if *actual == fence
+        ));
+        assert!(!pending.has_pending_teardown().await);
     }
 
     #[tokio::test]

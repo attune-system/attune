@@ -1132,14 +1132,18 @@ impl SensorStartup {
             _ = self.shutdown.cancelled() => return Err(interrupted()),
             result = timeout_at(cutoff, authorize) => result.map_err(|_| timed_out())??,
         };
-        // Wait for the final process-start gate while the transaction still
-        // prevents release or replacement of the checked generation.
-        let running = running.read().await;
+        // Bound the final gate too, since the transaction holds both the
+        // assignment and worker registration until the child is spawned.
+        let cutoff = cutoff.min(retained_deadline - SENSOR_WORKLOAD_STOP_RESERVE);
+        let running = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return Err(interrupted()),
+            result = timeout_at(cutoff, running.read()) => result.map_err(|_| timed_out())?,
+        };
         if !*running || self.shutdown.is_cancelled() {
             return Err(interrupted());
         }
-        let child =
-            spawn_sensor_process(command, retained_deadline - SENSOR_WORKLOAD_STOP_RESERVE)?;
+        let child = spawn_sensor_process(command, cutoff)?;
         self.mark_spawned();
         Ok(child)
     }
@@ -1181,7 +1185,9 @@ struct SensorManagerInner {
     running: Arc<RwLock<bool>>,
     shutdown: Mutex<CancellationToken>,
     shutdown_deadline: tokio::sync::watch::Sender<Option<SensorShutdownDeadline>>,
+    shutdown_attempt_finished: AtomicBool,
     shutdown_handoffs: Mutex<ShutdownHandoffs>,
+    pending_shutdown_work: std::sync::Mutex<HashMap<SensorWorkloadFence, PendingShutdownWork>>,
     stopped_sensor_cleanup: StoppedSensorCleanup,
     pending_preparations: std::sync::Mutex<HashMap<Id, PendingSensorPreparation>>,
     stopping_sensors: std::sync::Mutex<HashSet<Id>>,
@@ -1273,32 +1279,107 @@ enum RecipePreparationState {
 }
 
 #[derive(Clone)]
-enum SensorPreparationCleanup {
+pub(crate) enum SensorPreparationCleanup {
     Legacy(StoppedSensorCleanup),
-    Recipe {
-        tasks: TaskTracker,
-        state: Arc<std::sync::Mutex<RecipePreparationState>>,
-    },
+    Recipe(RecipePreparationCleanup),
+}
+
+#[derive(Clone)]
+pub(crate) struct RecipePreparationCleanup {
+    tasks: TaskTracker,
+    state: Arc<std::sync::Mutex<RecipePreparationState>>,
+}
+
+pub(crate) struct RecipePreparationOwner {
+    cleanup: RecipePreparationCleanup,
+    cancel: CancellationToken,
+}
+
+impl RecipePreparationOwner {
+    pub(crate) fn new(cancel: CancellationToken) -> Self {
+        Self {
+            cleanup: RecipePreparationCleanup {
+                tasks: TaskTracker::new(),
+                state: Arc::new(std::sync::Mutex::new(RecipePreparationState::Running)),
+            },
+            cancel,
+        }
+    }
+
+    pub(crate) fn cleanup(&self) -> SensorPreparationCleanup {
+        SensorPreparationCleanup::Recipe(self.cleanup.clone())
+    }
+
+    pub(crate) fn has_confirmed_result(&self) -> bool {
+        matches!(
+            *self.cleanup.state.lock().unwrap(),
+            RecipePreparationState::Confirmed
+        )
+    }
+
+    pub(crate) async fn run<F, Fut>(&self, prepare: F) -> RecipeResult
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = RecipeResult> + Send + 'static,
+    {
+        use attune_common::runtime_lifecycle::Error;
+
+        let cancel = self.cancel.clone();
+        let state = self.cleanup.state.clone();
+        self.cleanup
+            .tasks
+            .spawn(async move {
+                let result = prepare(cancel).await.map(Box::new);
+                *state.lock().unwrap() = RecipePreparationState::Finished(result);
+            })
+            .await
+            .map_err(|error| Error::Invalid(format!("Runtime preparation task failed: {error}")))?;
+        let mut state = self.cleanup.state.lock().unwrap();
+        if let RecipePreparationState::Finished(Err(Error::UnconfirmedTeardown { source, group })) =
+            &*state
+        {
+            return Err(Error::UnconfirmedTeardown {
+                source: Box::new(Error::Invalid(source.to_string())),
+                group: *group,
+            });
+        }
+        let RecipePreparationState::Finished(result) =
+            std::mem::replace(&mut *state, RecipePreparationState::Confirmed)
+        else {
+            return Err(Error::Invalid(
+                "Sensor runtime preparation did not finish".into(),
+            ));
+        };
+        result.map(|target| *target)
+    }
+}
+
+impl Drop for RecipePreparationOwner {
+    fn drop(&mut self) {
+        // The registered cleanup outlives the caller and still owns the task.
+        self.cancel.cancel();
+        self.cleanup.tasks.close();
+    }
 }
 
 impl SensorPreparationCleanup {
     fn tasks(&self) -> &TaskTracker {
         match self {
             Self::Legacy(cleanup) => &cleanup.tasks,
-            Self::Recipe { tasks, .. } => tasks,
+            Self::Recipe(cleanup) => &cleanup.tasks,
         }
     }
 
-    fn confirmed(&self, runtime_cleanup: &StoppedSensorCleanup) -> bool {
+    pub(crate) fn confirmed(&self, runtime_cleanup: &StoppedSensorCleanup) -> bool {
         use attune_common::runtime_lifecycle::{process_group_absent, Error};
 
         match self {
             Self::Legacy(cleanup) => cleanup.confirm_preparation(runtime_cleanup),
-            Self::Recipe { tasks, state } => {
-                if !tasks.is_closed() || !tasks.is_empty() {
+            Self::Recipe(cleanup) => {
+                if !cleanup.tasks.is_closed() || !cleanup.tasks.is_empty() {
                     return false;
                 }
-                let mut state = state.lock().unwrap();
+                let mut state = cleanup.state.lock().unwrap();
                 match &*state {
                     RecipePreparationState::Running => return false,
                     RecipePreparationState::Finished(Err(Error::UnconfirmedTeardown {
@@ -1329,10 +1410,30 @@ struct ShutdownHandoffs {
     cleanup: Option<Arc<ShutdownDbBudget>>,
 }
 
+#[derive(Clone)]
+struct PendingShutdownWork {
+    sensor_ref: String,
+    stopped_state: Option<Sensor>,
+    release_pending: bool,
+}
+
+enum ShutdownOperation {
+    StoppedState,
+    Release,
+}
+
 #[derive(Clone, Copy)]
 struct SensorShutdownDeadline {
     drain: Instant,
     end: Instant,
+}
+
+struct ShutdownAttempt<'a>(&'a AtomicBool);
+
+impl Drop for ShutdownAttempt<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 struct ShutdownDbBudget {
@@ -1437,7 +1538,9 @@ impl SensorManager {
                 running: Arc::new(RwLock::new(false)),
                 shutdown: Mutex::new(CancellationToken::new()),
                 shutdown_deadline: tokio::sync::watch::Sender::new(None),
+                shutdown_attempt_finished: AtomicBool::new(false),
                 shutdown_handoffs: Mutex::new(ShutdownHandoffs::default()),
+                pending_shutdown_work: std::sync::Mutex::default(),
                 stopped_sensor_cleanup: StoppedSensorCleanup::default(),
                 pending_preparations: std::sync::Mutex::default(),
                 stopping_sensors: std::sync::Mutex::new(HashSet::new()),
@@ -1516,6 +1619,9 @@ impl SensorManager {
             cleanup.tasks.reopen();
             *self.inner.shutdown.lock().await = shutdown.clone();
             self.inner.shutdown_deadline.send_replace(None);
+            self.inner
+                .shutdown_attempt_finished
+                .store(false, Ordering::Release);
             self.inner.shutdown_handoffs.lock().await.cleanup = None;
             *self.inner.running.write().await = true;
         }
@@ -1600,7 +1706,11 @@ impl SensorManager {
         let reserve =
             (end.saturating_duration_since(Instant::now()) / 5).min(Duration::from_secs(5));
         self.inner.shutdown_deadline.send_if_modified(|active| {
-            if active.is_some_and(|active| active.end <= end) {
+            let retrying = self
+                .inner
+                .shutdown_attempt_finished
+                .swap(false, Ordering::AcqRel);
+            if !retrying && active.is_some_and(|active| active.end <= end) {
                 return false;
             }
             *active = Some(SensorShutdownDeadline {
@@ -1618,6 +1728,7 @@ impl SensorManager {
             .await
             .context("Sensor manager lifecycle transition timed out")?;
         self.begin_shutdown(deadline);
+        let _attempt = ShutdownAttempt(&self.inner.shutdown_attempt_finished);
         let SensorShutdownDeadline {
             drain: drain_deadline,
             end: deadline,
@@ -1714,10 +1825,15 @@ impl SensorManager {
                 }
             }
         }
-        let pending_restarts: Vec<_> =
-            std::mem::take(&mut *self.inner.pending_restarts.lock().await)
-                .into_values()
-                .collect();
+        for pending in std::mem::take(&mut *self.inner.pending_restarts.lock().await).into_values()
+        {
+            self.remember_shutdown_work(
+                pending.fence,
+                pending.sensor.r#ref.clone(),
+                Some(pending.sensor),
+                pending.release_pending,
+            );
+        }
         let budget = Arc::new(ShutdownDbBudget::new(
             deadline,
             drain_deadline,
@@ -1729,12 +1845,14 @@ impl SensorManager {
             instances.append(&mut handoffs.stopped);
             std::mem::take(&mut handoffs.unstarted)
         };
+        for (sensor_ref, workload) in unstarted {
+            self.remember_shutdown_work(workload.fence(), sensor_ref, None, true);
+        }
 
         self.drain_shutdown_sensor_files(&instances[already_drained..], drain_deadline)
             .await;
 
-        let cleanup =
-            self.finish_sensor_shutdown(&instances, &unstarted, &pending_restarts, &budget, true);
+        let cleanup = self.finish_sensor_shutdown(&instances, &budget, true);
         let finished = if shutdown_guard.is_err() {
             // Keep the pool available for late handoffs while the collected
             // batch finishes its database work.
@@ -1794,6 +1912,7 @@ impl SensorManager {
 
         incomplete |= budget.incomplete.load(Ordering::Acquire)
             || !self.inner.unconfirmed_teardown.lock().await.is_empty()
+            || !self.inner.pending_shutdown_work.lock().unwrap().is_empty()
             || !self.inner.pending_preparations.lock().unwrap().is_empty();
         incomplete |= self
             .inner
@@ -1811,8 +1930,6 @@ impl SensorManager {
     async fn finish_sensor_shutdown(
         &self,
         instances: &[SensorInstance],
-        unstarted: &[(String, OwnedSensorWorkload)],
-        pending_restarts: &[PendingSensorRestart],
         budget: &ShutdownDbBudget,
         is_batch: bool,
     ) -> bool {
@@ -1835,38 +1952,37 @@ impl SensorManager {
         } else {
             budget.deadline
         };
-        let mut releases = Vec::with_capacity(instances.len() + unstarted.len());
-        let mut writes = Vec::with_capacity(instances.len() + pending_restarts.len());
         for instance in instances {
-            releases.push(self.release_shutdown_workload(
-                &instance.sensor.r#ref,
+            self.remember_shutdown_work(
                 instance.workload.fence(),
-                budget,
-            ));
-            writes.push(self.persist_shutdown_sensor(
-                &instance.sensor,
-                instance.workload.fence(),
-                budget,
-                write_deadline,
-            ));
+                instance.sensor.r#ref.clone(),
+                Some(instance.sensor.clone()),
+                true,
+            );
         }
-        for (sensor_ref, workload) in unstarted {
-            releases.push(self.release_shutdown_workload(sensor_ref, workload.fence(), budget));
-        }
-        for pending in pending_restarts {
-            if pending.release_pending {
-                releases.push(self.release_shutdown_workload(
-                    &pending.sensor.r#ref,
-                    pending.fence,
-                    budget,
-                ));
+        let work: Vec<_> = self
+            .inner
+            .pending_shutdown_work
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(fence, _)| {
+                is_batch
+                    || instances
+                        .iter()
+                        .any(|instance| instance.workload.fence() == **fence)
+            })
+            .map(|(fence, work)| (*fence, work.clone()))
+            .collect();
+        let mut releases = Vec::with_capacity(work.len());
+        let mut writes = Vec::with_capacity(work.len());
+        for (fence, job) in &work {
+            if job.release_pending {
+                releases.push(self.release_shutdown_workload(&job.sensor_ref, *fence, budget));
             }
-            writes.push(self.persist_shutdown_sensor(
-                &pending.sensor,
-                pending.fence,
-                budget,
-                write_deadline,
-            ));
+            if let Some(sensor) = &job.stopped_state {
+                writes.push(self.persist_shutdown_sensor(sensor, *fence, budget, write_deadline));
+            }
         }
         let write_states = futures::stream::iter(writes)
             .buffer_unordered(SENSOR_SHUTDOWN_DB_CONCURRENCY)
@@ -1889,6 +2005,38 @@ impl SensorManager {
             budget.incomplete.store(true, Ordering::Release);
         }
         persisted && released && !drained.contains(&false)
+    }
+
+    fn remember_shutdown_work(
+        &self,
+        fence: SensorWorkloadFence,
+        sensor_ref: String,
+        stopped_state: Option<Sensor>,
+        release_pending: bool,
+    ) {
+        self.inner
+            .pending_shutdown_work
+            .lock()
+            .unwrap()
+            .entry(fence)
+            .or_insert(PendingShutdownWork {
+                sensor_ref,
+                stopped_state,
+                release_pending,
+            });
+    }
+
+    fn acknowledge_shutdown_work(&self, fence: SensorWorkloadFence, operation: ShutdownOperation) {
+        let mut pending = self.inner.pending_shutdown_work.lock().unwrap();
+        if let Some(job) = pending.get_mut(&fence) {
+            match operation {
+                ShutdownOperation::StoppedState => job.stopped_state = None,
+                ShutdownOperation::Release => job.release_pending = false,
+            }
+            if job.stopped_state.is_none() && !job.release_pending {
+                pending.remove(&fence);
+            }
+        }
     }
 
     async fn release_shutdown_workload(
@@ -1914,7 +2062,9 @@ impl SensorManager {
         })
         .await
         .unwrap_or(false);
-        if !released {
+        if released {
+            self.acknowledge_shutdown_work(fence, ShutdownOperation::Release);
+        } else {
             budget.incomplete.store(true, Ordering::Release);
         }
         released
@@ -2003,6 +2153,9 @@ impl SensorManager {
             })
             .await
             {
+                if persisted {
+                    self.acknowledge_shutdown_work(fence, ShutdownOperation::StoppedState);
+                }
                 return persisted;
             }
         }
@@ -3994,8 +4147,7 @@ impl SensorManager {
         let instances = std::slice::from_ref(&instance);
         self.drain_shutdown_sensor_files(instances, budget.log_deadline)
             .await;
-        self.finish_sensor_shutdown(instances, &[], &[], &budget, false)
-            .await;
+        self.finish_sensor_shutdown(instances, &budget, false).await;
     }
 
     async fn handoff_unstarted_sensor(&self, sensor_ref: String, workload: OwnedSensorWorkload) {
@@ -4007,7 +4159,9 @@ impl SensorManager {
             };
             budget
         };
-        self.release_shutdown_workload(&sensor_ref, workload.fence(), &budget)
+        let fence = workload.fence();
+        self.remember_shutdown_work(fence, sensor_ref.clone(), None, true);
+        self.release_shutdown_workload(&sensor_ref, fence, &budget)
             .await;
     }
 
@@ -4070,49 +4224,24 @@ impl SensorManager {
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = RecipeResult> + Send + 'static,
     {
-        let preparation = self.inner.stopped_sensor_cleanup.track_preparation();
-        let state = Arc::new(std::sync::Mutex::new(RecipePreparationState::Running));
+        let preparation = RecipePreparationOwner::new(CancellationToken::new());
         self.inner.pending_preparations.lock().unwrap().insert(
             sensor.id,
             PendingSensorPreparation {
                 sensor_ref: sensor.r#ref.clone(),
                 fence,
-                cleanup: SensorPreparationCleanup::Recipe {
-                    tasks: preparation.0.tasks.clone(),
-                    state: state.clone(),
-                },
+                cleanup: preparation.cleanup(),
             },
         );
-        let cancel = CancellationToken::new();
-        let _cancel_if_dropped = cancel.clone().drop_guard();
-        preparation
-            .0
-            .tasks
-            .spawn({
-                let state = state.clone();
-                async move {
-                    let result = prepare(cancel).await.map(Box::new);
-                    *state.lock().unwrap() = RecipePreparationState::Finished(result);
-                }
-            })
-            .await?;
-        let mut pending = self.inner.pending_preparations.lock().unwrap();
-        let mut state = state.lock().unwrap();
-        if let RecipePreparationState::Finished(Err(
-            error @ attune_common::runtime_lifecycle::Error::UnconfirmedTeardown { .. },
-        )) = &*state
-        {
-            return Err(anyhow!("Sensor runtime preparation failed: {error}"));
+        let result = preparation.run(prepare).await;
+        if preparation.has_confirmed_result() {
+            self.inner
+                .pending_preparations
+                .lock()
+                .unwrap()
+                .remove(&sensor.id);
         }
-        let RecipePreparationState::Finished(result) =
-            std::mem::replace(&mut *state, RecipePreparationState::Confirmed)
-        else {
-            return Err(anyhow!("Sensor runtime preparation did not finish"));
-        };
-        pending.remove(&sensor.id);
-        result
-            .map(|target| *target)
-            .context("Sensor runtime preparation failed")
+        result.context("Sensor runtime preparation failed")
     }
 
     async fn drain_shutdown_sensor_files(&self, instances: &[SensorInstance], deadline: Instant) {
@@ -8014,13 +8143,8 @@ mod tests {
             1,
         ));
         manager.inner.shutdown_handoffs.lock().await.cleanup = Some(budget.clone());
-        let mut batch_cleanup = Box::pin(manager.finish_sensor_shutdown(
-            std::slice::from_ref(&batch),
-            &[],
-            &[],
-            &budget,
-            true,
-        ));
+        let mut batch_cleanup =
+            Box::pin(manager.finish_sensor_shutdown(std::slice::from_ref(&batch), &budget, true));
         tokio::select! {
             _ = &mut batch_cleanup => panic!("expected the first release to wait for its assignment"),
             observed = wait_for_blocked_shutdown_query(&mut blocked) => observed.unwrap(),
@@ -8088,12 +8212,27 @@ mod tests {
         }
         locked.rollback().await.unwrap();
         blocker.close().await.unwrap();
+        let retry_deadline = Instant::now() + Duration::from_secs(5);
+        let retried = manager.stop(retry_deadline).await;
+        let published_retry_deadline = manager.inner.shutdown_deadline.borrow().unwrap().end;
+        let row = SensorProcessRepository::find_by_sensor_and_worker(
+            pool,
+            blocked_sensor,
+            fixture.worker_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         fixture.database.cleanup().await.unwrap();
         assert!(
             stopped.is_err(),
             "the locked process row should remain incomplete"
         );
         assert!(released.into_iter().all(|current| !current.unwrap()));
+        retried.unwrap();
+        assert_eq!(published_retry_deadline, retry_deadline);
+        assert_eq!(row.status, SensorProcessStatus::Stopped);
+        assert_eq!(row.pid, None);
     }
 
     #[cfg(unix)]
@@ -10098,6 +10237,24 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let available =
+            SensorWorkloadRepository::retain_launch_fence(&mut tx, fence, &sensor.r#ref, pack)
+                .await
+                .unwrap();
+        tx.rollback().await.unwrap();
+        WorkerRepository::set_cordoned(pool, fence.worker_id, true, None, None)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let cordoned =
+            SensorWorkloadRepository::retain_launch_fence(&mut tx, fence, &sensor.r#ref, pack)
+                .await
+                .unwrap();
+        tx.rollback().await.unwrap();
+        WorkerRepository::set_cordoned(pool, fence.worker_id, false, None, None)
+            .await
+            .unwrap();
         assert!(SensorWorkloadRepository::release(pool, fence)
             .await
             .unwrap());
@@ -10128,6 +10285,14 @@ mod tests {
             .stop(Instant::now() + Duration::from_secs(5))
             .await;
         fixture.database.cleanup().await.unwrap();
+        assert!(
+            available.is_some(),
+            "the fixture starts with an eligible worker"
+        );
+        assert!(
+            cordoned.is_none(),
+            "a cordoned worker cannot retain launch authority"
+        );
         assert_eq!(
             result.err().unwrap().kind(),
             io::ErrorKind::PermissionDenied

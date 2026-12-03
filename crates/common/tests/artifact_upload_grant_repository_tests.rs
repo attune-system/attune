@@ -394,60 +394,76 @@ async fn grants_expire_after_the_settlement_window() {
 async fn settled_grant_can_be_renewed_without_replacing_its_identity() {
     let database = create_test_pool().await.expect("test database");
     let pool = database.pool();
-    let version = pending_version(pool).await;
-    let grant_token = Uuid::new_v4();
-    let now = Utc::now();
-    let original = ArtifactUploadGrantRepository::create(
-        pool,
-        CreateArtifactUploadGrantInput {
-            token: grant_token,
-            artifact_version: version.id,
-            segment_sequence: None,
-            object_key: version.object_key.unwrap(),
-            expected_size: 12,
-            expected_sha256: "c".repeat(64),
-            content_type: "application/octet-stream".to_string(),
-            expires_at: now - Duration::minutes(2),
-            settle_until: now - Duration::minutes(1),
-        },
-    )
-    .await
-    .unwrap();
-
-    let expires_at = now + Duration::minutes(10);
-    let settle_until = expires_at + Duration::minutes(5);
-    let mut tx = pool.begin().await.unwrap();
-    assert_eq!(
-        ArtifactUploadGrantRepository::extend_settlement(&mut tx, original.id, settle_until)
-            .await
-            .unwrap(),
-        None,
-    );
-    assert!(
-        !ArtifactUploadGrantRepository::mark_completed(&mut tx, original.id, "provider")
-            .await
-            .unwrap()
-    );
-    assert!(
-        ArtifactUploadGrantRepository::renew(&mut tx, original.id, expires_at, settle_until,)
-            .await
-            .unwrap()
-    );
-    tx.commit().await.unwrap();
-
-    let renewed = ArtifactUploadGrantRepository::find_by_token(pool, grant_token)
+    use futures::FutureExt;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let version = pending_version(pool).await;
+        let grant_token = Uuid::new_v4();
+        let now = Utc::now();
+        let original = ArtifactUploadGrantRepository::create(
+            pool,
+            CreateArtifactUploadGrantInput {
+                token: grant_token,
+                artifact_version: version.id,
+                segment_sequence: None,
+                object_key: version.object_key.unwrap(),
+                expected_size: 12,
+                expected_sha256: "c".repeat(64),
+                content_type: "application/octet-stream".to_string(),
+                expires_at: now - Duration::minutes(2),
+                settle_until: now - Duration::minutes(1),
+            },
+        )
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(renewed.state, ArtifactUploadGrantState::Issued);
-    assert_eq!(
-        renewed.expires_at.timestamp_micros(),
-        expires_at.timestamp_micros()
-    );
-    assert_eq!(
-        renewed.settle_until.timestamp_micros(),
-        settle_until.timestamp_micros()
-    );
+
+        let expires_at = now + Duration::minutes(10);
+        let settle_until = expires_at + Duration::minutes(5);
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            ArtifactUploadGrantRepository::extend_settlement(&mut tx, original.id, settle_until)
+                .await
+                .unwrap(),
+            None,
+        );
+        assert!(
+            !ArtifactUploadGrantRepository::mark_completed(&mut tx, original.id, "provider")
+                .await
+                .unwrap()
+        );
+        assert!(ArtifactUploadGrantRepository::renew(
+            &mut tx,
+            original.id,
+            expires_at,
+            settle_until,
+        )
+        .await
+        .unwrap());
+        tx.commit().await.unwrap();
+
+        let renewed = ArtifactUploadGrantRepository::find_by_token(pool, grant_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(renewed.state, ArtifactUploadGrantState::Issued);
+        assert_eq!(
+            renewed.expires_at.timestamp_micros(),
+            expires_at.timestamp_micros()
+        );
+        assert_eq!(
+            renewed.settle_until.timestamp_micros(),
+            settle_until.timestamp_micros()
+        );
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = database.cleanup().await;
+    if let Err(error) = &cleanup {
+        eprintln!("Settled upload grant fixture cleanup failed: {error}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
 }
 
 #[tokio::test]
