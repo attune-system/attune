@@ -79,6 +79,7 @@ pub struct RotatingLogWriter {
     versioning: SensorLogVersioning,
     writer: Option<attune_common::log_stream::SegmentedLogWriter>,
     active_version: Option<i64>,
+    active_truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +127,7 @@ impl RotatingLogWriter {
             versioning: SensorLogVersioning::Local { pool, target },
             writer: None,
             active_version: None,
+            active_truncated: false,
         }
     }
 
@@ -151,6 +153,7 @@ impl RotatingLogWriter {
             },
             writer: None,
             active_version: None,
+            active_truncated: false,
         }
     }
 
@@ -186,23 +189,31 @@ impl RotatingLogWriter {
             } else {
                 bytes.len()
             };
-            if let (SensorLogVersioning::Local { pool, .. }, Some(generation), Some(version)) = (
-                &self.versioning,
-                self.config.generation_binding_id,
-                self.active_version,
-            ) {
-                let mut connection = pool.acquire().await?;
-                attune_common::repositories::sensor_schema::SensorSchemaRepository::attach_current_log_deliveries(
-                    &mut connection, version, generation).await?;
+            if let Err(error) = self.write_active(&bytes[..take]).await {
+                self.active_truncated = true;
+                return Err(error);
             }
-            self.writer
-                .as_ref()
-                .expect("writer allocated")
-                .write_all(&bytes[..take])
-                .await?;
             self.current_size = self.current_size.saturating_add(take as u64);
             bytes = &bytes[take..];
         }
+        Ok(())
+    }
+
+    async fn write_active(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        if let (SensorLogVersioning::Local { pool, .. }, Some(generation), Some(version)) = (
+            &self.versioning,
+            self.config.generation_binding_id,
+            self.active_version,
+        ) {
+            let mut connection = pool.acquire().await?;
+            attune_common::repositories::sensor_schema::SensorSchemaRepository::attach_current_log_deliveries(
+                &mut connection, version, generation).await?;
+        }
+        self.writer
+            .as_ref()
+            .expect("writer allocated")
+            .write_all(bytes)
+            .await?;
         Ok(())
     }
 
@@ -251,6 +262,7 @@ impl RotatingLogWriter {
                     cfg,
                 )?);
                 self.active_version = Some(log.version);
+                self.active_truncated = false;
                 self.current_size = 0;
                 *request = uuid::Uuid::new_v4();
                 return Ok(());
@@ -305,6 +317,7 @@ impl RotatingLogWriter {
         )?);
         self.relative_path = file_path;
         self.active_version = Some(version.id);
+        self.active_truncated = false;
         self.current_size = 0;
         Ok(())
     }
@@ -314,7 +327,7 @@ impl RotatingLogWriter {
         let Some(writer) = self.writer.take() else {
             return Ok(());
         };
-        writer.seal(truncated).await?;
+        writer.seal(truncated || self.active_truncated).await?;
         self.active_version = None;
         Ok(())
     }
@@ -379,12 +392,14 @@ async fn drain_sensor_log(
 ) -> anyhow::Result<()> {
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut failure = None;
+    let mut interrupted = false;
     loop {
         let read = match reader.read(&mut buffer).await {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) => {
                 warn!(%error, sensor_ref, stream, "Failed to read sensor log");
+                interrupted = true;
                 failure.get_or_insert(error.into());
                 break;
             }
@@ -406,7 +421,7 @@ async fn drain_sensor_log(
             warn!(%error, sensor_ref, stream, "Failed to finish mirrored sensor log");
         }
     }
-    let sealed = writer.close(failure.is_some()).await;
+    let sealed = writer.close(interrupted).await;
     if let Err(error) = &sealed {
         warn!(%error, sensor_ref, stream, "Failed to seal sensor log");
     }

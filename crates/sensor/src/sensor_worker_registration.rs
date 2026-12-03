@@ -44,6 +44,7 @@ pub struct SensorWorkerRegistration {
     child_environment: ChildProcessEnvironment,
     pool: PgPool,
     worker_id: Option<i64>,
+    registration_pending: bool,
     incarnation: Uuid,
     worker_name: String,
     host: Option<String>,
@@ -277,6 +278,7 @@ impl SensorWorkerRegistration {
             child_environment: Default::default(),
             pool,
             worker_id: None,
+            registration_pending: false,
             incarnation: Uuid::new_v4(),
             worker_name,
             host,
@@ -291,25 +293,32 @@ impl SensorWorkerRegistration {
 
         info!("Registering sensor worker: {}", self.worker_name);
 
+        let input = CreateWorkerInput {
+            name: self.worker_name.clone(),
+            worker_type: WorkerType::Local,
+            runtime: None,
+            host: self.host.clone(),
+            port: None,
+            status: None,
+            capabilities: Some(serde_json::to_value(&self.capabilities)?),
+            meta: None,
+        };
+        let mut session = attune_common::db::SessionLease::acquire(&self.pool).await?;
+        session.begin_transaction().await?;
+        WorkerRepository::lock_registration(&mut session, &self.worker_name).await?;
+        self.registration_pending = true;
         let worker = WorkerRepository::register_incarnation(
-            &self.pool,
-            CreateWorkerInput {
-                name: self.worker_name.clone(),
-                worker_type: WorkerType::Local,
-                runtime: None,
-                host: self.host.clone(),
-                port: None,
-                status: None,
-                capabilities: Some(serde_json::to_value(&self.capabilities)?),
-                meta: None,
-            },
+            &mut *session,
+            input,
             WorkerRole::Sensor,
             self.incarnation,
         )
         .await?;
         let worker_id = worker.id;
-
+        session.commit_transaction().await?;
+        session.release_clean();
         self.worker_id = Some(worker_id);
+        self.registration_pending = false;
         Ok(worker_id)
     }
 
@@ -327,6 +336,16 @@ impl SensorWorkerRegistration {
 
     /// Mark sensor worker as inactive
     pub async fn deregister(&self) -> Result<()> {
+        if self.registration_pending {
+            WorkerRepository::deregister_unacknowledged_incarnation(
+                &self.pool,
+                &self.worker_name,
+                WorkerRole::Sensor,
+                self.incarnation,
+            )
+            .await?;
+            return Ok(());
+        }
         if let Some(worker_id) = self.worker_id {
             info!("Deregistering sensor worker: {}", self.worker_name);
 
@@ -881,6 +900,19 @@ mod tests {
         assert_eq!(observed.last_heartbeat, current.last_heartbeat);
         assert_eq!(observed.status, Some(WorkerStatus::Active));
         assert_eq!(observed.capabilities.unwrap()["replacement"], json!(true));
+        // Exercise cleanup using only the identity retained before COMMIT.
+        registration.worker_id = None;
+        registration.registration_pending = true;
+        registration.deregister().await.unwrap();
+        assert_eq!(
+            WorkerRepository::get_by_id(&pool, worker_id)
+                .await
+                .unwrap()
+                .status,
+            Some(WorkerStatus::Active)
+        );
+        replacement.worker_id = None;
+        replacement.registration_pending = true;
         replacement.deregister().await.unwrap();
         assert_eq!(
             WorkerRepository::get_by_id(&pool, worker_id)

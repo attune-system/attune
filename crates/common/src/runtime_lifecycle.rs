@@ -1106,13 +1106,15 @@ async fn collect(
     let readers = async { tokio::try_join!(read_bounded(stdout), read_bounded(stderr)) };
     tokio::pin!(readers);
     let mut captured = None;
+    let mut exit_status = None;
+    let mut confirmed = false;
     let work = async {
-        let status = loop {
+        exit_status = Some(loop {
             tokio::select! {
                 result = child.wait() => break result?,
                 result = &mut readers, if captured.is_none() => captured = Some(result?),
             }
-        };
+        });
         group.kill().map_err(|error| Error::UnconfirmedTeardown {
             source: Box::new(error),
             group: owned_group,
@@ -1124,18 +1126,11 @@ async fn collect(
                 source: Box::new(error),
                 group: owned_group,
             })?;
-        let (out, err) = match captured.take() {
-            Some(value) => value,
-            None => readers.await?,
-        };
-        if !status.success() {
-            return Err(invalid("Runtime command failed"));
+        confirmed = true;
+        match captured.take() {
+            Some(value) => Ok(value),
+            None => readers.as_mut().await,
         }
-        Ok(format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out),
-            String::from_utf8_lossy(&err)
-        ))
     };
     let cancelled = async {
         match cancellation {
@@ -1150,27 +1145,63 @@ async fn collect(
             result.map_err(|_| invalid("Runtime command timed out")).and_then(|result| result)
         }
     };
-    if result.is_err() {
-        let teardown = async {
-            group.kill()?;
-            let _ = child.start_kill();
-            child.wait().await?;
-            #[cfg(unix)]
-            wait_for_group_absence(owned_group).await?;
-            Ok::<_, Error>(())
-        };
-        let confirmed = tokio::time::timeout(COMMAND_TEARDOWN_BUDGET, teardown)
-            .await
-            .map_err(|_| invalid("Runtime command teardown timed out"))
-            .and_then(|result| result);
-        if let Err(error) = confirmed {
-            return Err(Error::UnconfirmedTeardown {
-                source: Box::new(error),
-                group: owned_group,
-            });
+    let (out, err) = match result {
+        Ok(output) => output,
+        Err(error) if confirmed => return Err(error),
+        Err(original) => {
+            let cutoff = tokio::time::Instant::now() + COMMAND_TEARDOWN_BUDGET;
+            let teardown = async {
+                // Let the reaped leader's result survive a transient signal error
+                // if observation can still confirm that the whole group is gone.
+                let signal = group.kill();
+                if exit_status.is_none() {
+                    let _ = child.start_kill();
+                    child.wait().await?;
+                }
+                #[cfg(unix)]
+                if let Err(observation) = wait_for_group_absence(owned_group).await {
+                    return Err(signal.err().unwrap_or(observation));
+                }
+                #[cfg(not(unix))]
+                signal?;
+                Ok::<_, Error>(())
+            };
+            let confirmation = tokio::time::timeout_at(cutoff, teardown)
+                .await
+                .map_err(|_| invalid("Runtime command teardown timed out"))
+                .and_then(|result| result);
+            if let Err(error) = confirmation {
+                return Err(Error::UnconfirmedTeardown {
+                    source: Box::new(error),
+                    group: owned_group,
+                });
+            }
+            // Observation also resolves an earlier signal error. Disarm Drop so
+            // it does not signal a numeric group whose owner has already exited.
+            group.0.store(0, std::sync::atomic::Ordering::Release);
+            if !matches!(original, Error::UnconfirmedTeardown { .. }) {
+                return Err(original);
+            }
+            check_preparation_cancelled(cancellation)?;
+            if !exit_status.is_some_and(|status| status.success()) {
+                return Err(invalid("Runtime command failed"));
+            }
+            match captured.take() {
+                Some(output) => output,
+                None => tokio::time::timeout_at(cutoff, readers.as_mut())
+                    .await
+                    .map_err(|_| invalid("Runtime command output collection timed out"))??,
+            }
         }
+    };
+    if !exit_status.is_some_and(|status| status.success()) {
+        return Err(invalid("Runtime command failed"));
     }
-    result
+    Ok(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    ))
 }
 
 async fn read_bounded(reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {

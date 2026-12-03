@@ -617,6 +617,23 @@ async fn run_with_database(
             "Sensor manager shutdown reached its runtime cleanup deadline"
         ));
     }
+    if unconfirmed_teardown.has_pending_teardown().await {
+        result?;
+        return Err(anyhow!(
+            "Sensor manager shutdown has pending teardown or settlement"
+        ));
+    }
+    let current = session.borrow().clone();
+    match tokio::time::timeout_at(deadline, api.withdraw(&current)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(%error, "Sensor manager withdrawal failed"),
+        Err(_) => {
+            result?;
+            return Err(anyhow!(
+                "Sensor manager withdrawal exceeded the shutdown deadline"
+            ));
+        }
+    }
     if unconfirmed_teardown
         .runtime_cleanup
         .failed
@@ -635,23 +652,6 @@ async fn run_with_database(
         return Err(anyhow!(
             "Sensor manager shutdown has incomplete runtime logs"
         ));
-    }
-    if unconfirmed_teardown.has_pending_teardown().await {
-        result?;
-        return Err(anyhow!(
-            "Sensor manager shutdown has pending teardown or settlement"
-        ));
-    }
-    let current = session.borrow().clone();
-    match tokio::time::timeout_at(deadline, api.withdraw(&current)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => warn!(%error, "Sensor manager withdrawal failed"),
-        Err(_) => {
-            result?;
-            return Err(anyhow!(
-                "Sensor manager withdrawal exceeded the shutdown deadline"
-            ));
-        }
     }
     if unconfirmed_teardown
         .settlement_failed
@@ -1343,6 +1343,7 @@ async fn forward_log(
 ) -> Result<()> {
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut failure = None;
+    let mut interrupted = false;
     loop {
         match output.read(&mut buffer).await {
             Ok(0) => break,
@@ -1355,12 +1356,13 @@ async fn forward_log(
                 }
             }
             Err(error) => {
+                interrupted = true;
                 failure.get_or_insert(error.into());
                 break;
             }
         }
     }
-    let sealed = writer.close(failure.is_some()).await;
+    let sealed = writer.close(interrupted).await;
     failure.map_or(sealed, Err)
 }
 

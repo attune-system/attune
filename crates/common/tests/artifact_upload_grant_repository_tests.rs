@@ -86,14 +86,17 @@ async fn staged_receipts_preserve_the_active_reservation_and_observed_version() 
         };
         assert!(record("v:first", grant.expires_at, None).await.unwrap());
         assert!(record("v:first", grant.expires_at, None).await.unwrap());
-        assert!(!record("v:second", grant.expires_at, None).await.unwrap());
-        assert!(!record(
-            "v:second",
-            grant.expires_at - Duration::seconds(1),
-            Some("v:first")
-        )
-        .await
-        .unwrap());
+        for (expiry, previous) in [
+            (grant.expires_at, None),
+            (grant.expires_at - Duration::seconds(1), Some("v:first")),
+        ] {
+            assert!(!record("v:second", expiry, previous).await.unwrap());
+            let retained = ArtifactUploadGrantRepository::find_by_token(pool, grant.token)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.staged_provider_version.as_deref(), Some("v:first"));
+        }
         assert!(record("v:second", grant.expires_at, Some("v:first"))
             .await
             .unwrap());
@@ -444,6 +447,7 @@ async fn settled_grant_can_be_renewed_without_replacing_its_identity() {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(renewed.id, original.id);
         assert_eq!(renewed.state, ArtifactUploadGrantState::Issued);
         assert_eq!(
             renewed.expires_at.timestamp_micros(),

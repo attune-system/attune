@@ -787,6 +787,34 @@ impl WorkerRepository {
         Ok(())
     }
 
+    /// Co-ordinate a registration transaction with cleanup after an uncertain
+    /// commit, including the first registration when the worker row is invisible.
+    pub async fn lock_registration(conn: &mut sqlx::PgConnection, name: &str) -> Result<()> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':worker-registration:' || $1, 0))")
+            .bind(name)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn deregister_unacknowledged_incarnation(
+        pool: &sqlx::PgPool,
+        name: &str,
+        role: crate::models::WorkerRole,
+        incarnation: uuid::Uuid,
+    ) -> Result<()> {
+        let mut tx = pool.begin().await?;
+        Self::lock_registration(&mut tx, name).await?;
+        sqlx::query("UPDATE worker SET status = 'inactive', updated = NOW() WHERE name = $1 AND worker_role = $2 AND meta->>'registration_incarnation' = $3")
+            .bind(name)
+            .bind(role)
+            .bind(incarnation.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn heartbeat_incarnation(
         pool: &sqlx::PgPool,
         id: Id,

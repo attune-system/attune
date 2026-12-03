@@ -770,7 +770,11 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             let before = database_now().await?;
             let renewed = control.renew_sensor(&sensor, first.fence).await?;
             let after = database_now().await?;
-            assert_remaining(renewed.expires.context("Missing renewed deadline")?, before, after,
+            let deadline = attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
+                &mut *pool.acquire().await?, first.fence,
+            ).await?;
+            assert_eq!(Some(deadline), renewed.expires);
+            assert_remaining(deadline, before, after,
               renewed.remaining_ms.context("Missing renewed budget")?);
         }
         assert!(control

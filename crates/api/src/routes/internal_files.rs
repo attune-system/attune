@@ -610,7 +610,11 @@ async fn stream_volume_download(
         .open_reader(file_path, range.start)
         .await
         .map_err(map_transport_error)?;
-    let body = tokio_util::io::ReaderStream::with_capacity(reader.take(range.len()), 64 * 1024);
+    use futures::{StreamExt, TryStreamExt};
+    let reader = tokio_util::io::ReaderStream::with_capacity(reader.take(range.len()), 64 * 1024)
+        .map_err(|error| BlobStoreError::Interrupted(error.to_string()))
+        .boxed();
+    let body = verify_reader(reader, range.len(), None);
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -4445,8 +4449,14 @@ pub(crate) async fn check_file(
             &HeaderMap::new(),
         )
         .await
-        .map_err(|_| StatusCode::FORBIDDEN)?
-        {
+        .map_err(|error| match error {
+            crate::middleware::ApiError::Conflict(_)
+                if version.body_state == Some(ArtifactBodyState::Pending) =>
+            {
+                StatusCode::CONFLICT
+            }
+            _ => StatusCode::FORBIDDEN,
+        })? {
             use futures::TryStreamExt;
             let (mut parts, body) = response.into_parts();
             let proof = attune_common::repositories::file_origin::FileOriginRepository::body(
@@ -6214,6 +6224,27 @@ mod tests {
     use attune_common::test_database::TestDatabase;
     use chrono::{Duration, Utc};
     use std::io::Write;
+
+    #[tokio::test]
+    async fn internal_volume_download_rejects_a_short_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("selected.txt");
+        tokio::fs::write(&file, b"six123").await.unwrap();
+        let root = directory.path().to_str().unwrap();
+        let response = stream_volume_download(root, "selected.txt", &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 6).await.unwrap(),
+            &b"six123"[..]
+        );
+
+        let response = stream_volume_download(root, "selected.txt", &HeaderMap::new())
+            .await
+            .unwrap();
+        tokio::fs::write(&file, b"six").await.unwrap();
+        assert!(axum::body::to_bytes(response.into_body(), 6).await.is_err());
+    }
 
     struct DirectUploadTestStore {
         inner: FilesystemBlobStore,
