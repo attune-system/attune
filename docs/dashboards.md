@@ -91,6 +91,70 @@ caches can precede a source change until the next query. See
 - Field mapping UI for (`x_field`, `y_field`, `series_field`, `value_field`) based on source shape
 - Per-card options for core visualization types (table/stat/timeseries/gauge)
 
+### Action launchers
+
+In the dashboard editor, choose **Add card → Action launcher** and select an
+installed action or workflow. Launcher cards use the same grid and breakpoint
+positions as reports. Choose a layout and whether to prompt for confirmation.
+
+- **Primary** inputs are available immediately in the launch form. The author
+  can save an editable default or let the action supply its own default.
+- **Advanced** inputs start with a saved default and can be changed for one run.
+  Inline and dialog layouts keep them collapsed initially. **Visible presets**
+  starts with them expanded.
+- **Fixed** inputs always use the dashboard's saved value. Operators can review
+  them in a collapsed, read-only section. A credential Key reference can be fixed
+  when the action declares that reference as an ordinary input.
+
+Unconfigured inputs use the action's defaults, if any. Saved launcher values are
+part of the dashboard spec and readable by users who can read the dashboard.
+Secret-bearing inputs can be entered at launch as primary fields. Attune handles
+those values using normal execution input protection.
+
+Launches use the saved dashboard revision and the caller's normal action
+execution permissions. The server supplies the fixed values and rejects override
+attempts. When a dashboard revision changes, reload it before launching. The
+editor's preview renders the card with execution disabled. Report previews and
+edits can proceed when an unchanged launcher's action is unavailable. Saving a
+new or changed launcher, re-enabling a dashboard, or changing its visibility
+or access scope validates the affected launcher configurations.
+
+Execution admission is recorded before the API publishes the queue request. If
+dispatch cannot be confirmed after admission, the card links to the saved
+execution and displays its dispatch warning. If the launch response is unavailable,
+check execution history before retrying. Submitting the same dashboard revision
+again creates a new execution.
+
+When removing an action from a pack, remove or retarget any launcher in that
+pack that still references it, or remove its dashboard from the pack. This
+applies to disabled dashboards too.
+
+Upgrade all API instances before saving launcher cards. To downgrade to an API
+version that predates launchers, remove the launcher cards from saved dashboard
+specs first so report data requests on those dashboards still work.
+
+An action launcher replaces the report card's `source` and `visualization`
+fields with `launcher`. For example, with an installed
+`salesforce.refresh_sandbox` action that accepts these inputs:
+
+```yaml
+cards:
+  - id: refresh_sandbox
+    title: Refresh Salesforce sandbox
+    position:
+      lg: { x: 6, y: 0, w: 6, h: 6 }
+      sm: { x: 0, y: 6, w: 4, h: 6 }
+    launcher:
+      action_ref: salesforce.refresh_sandbox
+      layout: inline
+      confirm: true
+      inputs:
+        sandbox_name: { mode: primary, value: uat }
+        sandbox_type: { mode: advanced, value: Developer }
+        auto_activate: { mode: advanced, value: false }
+        org_credential_key: { mode: fixed, value: salesforce.ops }
+```
+
 ## 4. Data source editor
 - Add/edit/remove `data_sources`
 - Source-type-specific parameter forms (prefer typed forms over raw JSON)

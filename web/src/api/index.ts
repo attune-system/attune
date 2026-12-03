@@ -181,6 +181,8 @@ export type { DashboardDataResponse } from "./models/DashboardDataResponse";
 export type { DashboardDescriptionPatch } from "./models/DashboardDescriptionPatch";
 export type { DashboardEffectiveTimeRange } from "./models/DashboardEffectiveTimeRange";
 export { DashboardFreshnessMode } from "./models/DashboardFreshnessMode";
+export type { DashboardLauncherSchemaResponse } from "./models/DashboardLauncherSchemaResponse";
+export type { DashboardLaunchRequest } from "./models/DashboardLaunchRequest";
 export type { DashboardListItemResponse } from "./models/DashboardListItemResponse";
 export type { DashboardMetadataResponse } from "./models/DashboardMetadataResponse";
 export { DashboardScopeType } from "./models/DashboardScopeType";

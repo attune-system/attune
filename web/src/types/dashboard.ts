@@ -91,13 +91,42 @@ export interface DashboardCardVisualization {
   bands?: DashboardGaugeBand[];
 }
 
-export interface DashboardCardSpec {
+interface DashboardCardPlacement {
   id: string;
   title: string;
   subtitle?: string;
+  position: Record<string, DashboardGridRect>;
+}
+
+export interface DashboardCardSpec extends DashboardCardPlacement {
   source: string;
   visualization: DashboardCardVisualization;
-  position: Record<string, DashboardGridRect>;
+}
+
+export type DashboardLauncherLayout = "inline" | "dialog" | "presets";
+export type DashboardLauncherInputMode = "primary" | "advanced" | "fixed";
+
+export interface DashboardLauncherInput {
+  mode: DashboardLauncherInputMode;
+  value?: unknown;
+}
+
+export interface DashboardLauncherCardSpec extends DashboardCardPlacement {
+  launcher: {
+    action_ref: string;
+    layout: DashboardLauncherLayout;
+    confirm?: boolean;
+    inputs: Record<string, DashboardLauncherInput>;
+  };
+}
+
+export type DashboardGridCardSpec =
+  DashboardCardSpec | DashboardLauncherCardSpec;
+
+export function isDashboardLauncherCard(
+  card: DashboardGridCardSpec,
+): card is DashboardLauncherCardSpec {
+  return "launcher" in card;
 }
 
 export interface DashboardSpec {
@@ -111,7 +140,7 @@ export interface DashboardSpec {
   layout: DashboardLayout;
   filters?: DashboardFilterSpec[];
   data_sources: Record<string, DashboardDataSource>;
-  cards: DashboardCardSpec[];
+  cards: DashboardGridCardSpec[];
   revision?: number;
 }
 

@@ -352,6 +352,21 @@ impl Delete for DashboardRepository {
 }
 
 impl DashboardRepository {
+    /// Hold the dashboard revision and access metadata until admission commits.
+    pub async fn find_by_id_for_share(
+        connection: &mut sqlx::PgConnection,
+        id: Id,
+    ) -> Result<Option<Dashboard>> {
+        let query = format!(
+            "SELECT {} FROM dashboard WHERE id = $1 AND retired_at IS NULL FOR SHARE",
+            DASHBOARD_SELECT_COLUMNS
+        );
+        Ok(sqlx::query_as::<_, Dashboard>(&query)
+            .bind(id)
+            .fetch_optional(connection)
+            .await?)
+    }
+
     fn resolve_update(
         current: &Dashboard,
         input: UpdateDashboardInput,

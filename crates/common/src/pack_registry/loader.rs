@@ -45,7 +45,7 @@ use crate::action_visibility::{
     collect_workflow_action_refs, ensure_action_reference_allowed, ensure_trigger_reference_allowed,
 };
 use crate::config::CacheAdmissionConfig;
-use crate::dashboard_spec::validate_dashboard_spec;
+use crate::dashboard_spec::{dashboard_launchers, validate_dashboard_spec, DashboardLauncher};
 use crate::error::{Error, Result};
 use crate::models::ManagementOrigin;
 use crate::models::{
@@ -1960,7 +1960,83 @@ impl TransactionalPackComponentLoader<'_> {
         Ok(loaded_refs)
     }
 
-    /// Load work queue definitions from `pack_dir/queues/*.yaml`.
+    async fn validate_dashboard_launcher(&mut self, launcher: &DashboardLauncher) -> Result<()> {
+        use crate::{
+            repositories::{
+                executable_snapshot::ExecutableSnapshotRepository,
+                schema_contract::SchemaContractRepository,
+            },
+            value_schema::{compile, Limits, SchemaContext, SourceIdentity},
+        };
+
+        let action = ActionRepository::find_by_ref(&mut *self.connection, &launcher.action_ref)
+            .await?
+            .ok_or_else(|| {
+                Error::validation(format!(
+                    "Launcher action '{}' is unavailable",
+                    launcher.action_ref
+                ))
+            })?;
+        ensure_action_reference_allowed(
+            &action,
+            Some(&self.pack_ref),
+            "dashboard",
+            &self.pack_ref,
+        )?;
+        let contract = if action.pack == self.pack_id {
+            let empty = serde_json::json!({});
+            let workflow = if let Some(workflow_id) = action.workflow_def {
+                WorkflowDefinitionRepository::find_by_id(&mut *self.connection, workflow_id).await?
+            } else {
+                None
+            };
+            let schema = action
+                .param_schema
+                .as_ref()
+                .or_else(|| {
+                    workflow
+                        .as_ref()
+                        .and_then(|workflow| workflow.param_schema.as_ref())
+                })
+                .or_else(|| {
+                    workflow
+                        .as_ref()
+                        .and_then(|workflow| workflow.definition.get("parameters"))
+                        .filter(|value| !value.is_null())
+                })
+                .unwrap_or(&empty);
+            let cleaned;
+            let schema = if action.launch.is_some() {
+                cleaned = crate::action_cli::schema_for_binding(schema)
+                    .map_err(|error| Error::validation(error.to_string()))?;
+                &cleaned
+            } else {
+                schema
+            };
+            compile(
+                SourceIdentity::Authoring {
+                    component_ref: action.r#ref.clone(),
+                },
+                SchemaContext::FlatDocument,
+                schema,
+                &self.candidate_schema_registry,
+                Limits::default(),
+            )
+            .map_err(|error| Error::validation(error.to_string()))?
+        } else {
+            let snapshot =
+                ExecutableSnapshotRepository::resolve_for_action(&mut *self.connection, action.id)
+                    .await?;
+            SchemaContractRepository::materialize_action_pair(self.connection, &snapshot)
+                .await?
+                .input
+        };
+        launcher
+            .validate_inputs(&contract)
+            .map_err(Error::validation)
+    }
+
+    /// Load dashboard definitions from `pack_dir/dashboards/*.yaml`.
     async fn load_dashboards(
         &mut self,
         pack_dir: &Path,
@@ -2076,6 +2152,17 @@ impl TransactionalPackComponentLoader<'_> {
                 result.warnings.push(msg);
                 result.dashboards_skipped += 1;
                 continue;
+            }
+            for launcher in dashboard_launchers(&spec) {
+                self.validate_dashboard_launcher(&launcher.map_err(Error::validation)?)
+                    .await
+                    .map_err(|error| {
+                        super::diagnostics::located(
+                            error,
+                            &format!("dashboards/{filename}"),
+                            "/cards",
+                        )
+                    })?;
             }
 
             if let Some(existing) = DashboardRepository::find_by_ref_in_scope_including_retired(
@@ -3928,6 +4015,28 @@ impl TransactionalPackComponentLoader<'_> {
                     return Err(Error::validation(format!(
                         "Action '{}' references retired runtime {runtime_id}",
                         action.r#ref
+                    )));
+                }
+            }
+        }
+
+        for dashboard_id in &ids.dashboards {
+            let dashboard = DashboardRepository::find_by_id(&mut *self.connection, *dashboard_id)
+                .await?
+                .ok_or_else(|| {
+                    Error::invalid_state(format!(
+                        "Active pack projection dashboard {dashboard_id} was not found"
+                    ))
+                })?;
+            for launcher in dashboard_launchers(&dashboard.spec) {
+                let launcher = launcher.map_err(Error::validation)?;
+                if ActionRepository::find_by_ref(&mut *self.connection, &launcher.action_ref)
+                    .await?
+                    .is_none()
+                {
+                    return Err(Error::validation(format!(
+                        "Dashboard '{}' references retired action '{}'",
+                        dashboard.r#ref, launcher.action_ref
                     )));
                 }
             }

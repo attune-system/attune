@@ -124,6 +124,7 @@ pub mod event_type {
 
     pub mod execution {
         pub const REQUESTED: &str = "execution.requested";
+        pub const DASHBOARD_LAUNCH_ADMITTED: &str = "execution.dashboard_launch_admitted";
         pub const SCHEDULED: &str = "execution.scheduled";
         pub const STARTED: &str = "execution.started";
         pub const COMPLETED: &str = "execution.completed";

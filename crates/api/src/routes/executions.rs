@@ -22,6 +22,7 @@ use tokio::sync::broadcast;
 mod streams;
 
 use attune_common::blob_store::ByteRange;
+use attune_common::dashboard_spec::DashboardLauncher;
 use attune_common::models::enums::ActionReferenceVisibility;
 use attune_common::models::enums::ExecutionStatus;
 use attune_common::models::enums::LogStreamBackend;
@@ -36,6 +37,7 @@ use attune_common::observability::SharedGraphTransactionTrace;
 use attune_common::repositories::{
     action::ActionRepository,
     artifact::{ArtifactRepository, ArtifactVersionRepository},
+    dashboard::DashboardRepository,
     executable_snapshot::ExecutableSnapshotRepository,
     execution::{
         CreateExecutionInput, ExecutionRepository, ExecutionSearchFilters, ExecutionSearchResult,
@@ -111,6 +113,21 @@ pub async fn create_execution(
     RequireAuth(user): RequireAuth,
     Json(request): Json<CreateExecutionRequest>,
 ) -> ApiResult<impl IntoResponse> {
+    admit_execution(state, user, request, None).await
+}
+
+pub(super) struct DashboardLaunchAdmission {
+    pub dashboard: attune_common::models::Dashboard,
+    pub card_id: String,
+    pub launcher: DashboardLauncher,
+}
+
+pub(super) async fn admit_execution(
+    state: Arc<AppState>,
+    user: AuthenticatedUser,
+    request: CreateExecutionRequest,
+    dashboard_launch: Option<DashboardLaunchAdmission>,
+) -> ApiResult<(StatusCode, Json<ApiResponse<ExecutionResponse>>)> {
     if !matches!(
         user.claims.token_type,
         TokenType::Access | TokenType::Execution
@@ -190,6 +207,18 @@ pub async fn create_execution(
         trace.stage("selection_admission");
         attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx)
             .await?;
+        if let Some(launch) = &dashboard_launch {
+            let shown = &launch.dashboard;
+            let current = DashboardRepository::find_by_id_for_share(&mut tx, shown.id)
+                .await?
+                .filter(|dashboard| dashboard.enabled)
+                .ok_or_else(|| ApiError::NotFound("Dashboard is unavailable".into()))?;
+            if current.revision != shown.revision || current.updated != shown.updated {
+                return Err(ApiError::Conflict(
+                    "Dashboard changed. Reload it before launching.".into(),
+                ));
+            }
+        }
         trace.stage("authority");
         let recorded_authority = user.recorded_runtime_authority(&mut tx).await?;
         if let Some(authority) = &recorded_authority {
@@ -292,6 +321,12 @@ pub async fn create_execution(
         };
         let input_contract = attune_common::value_schema::CompiledContract::new(&binding.input)
             .map_err(|error| ApiError::BadRequest(format!("Invalid input contract: {error}")))?;
+        if let Some(launch) = &dashboard_launch {
+            launch
+                .launcher
+                .validate_inputs(&binding.input)
+                .map_err(ApiError::UnprocessableEntity)?;
+        }
         let permission_set_refs = request
             .permission_set_refs
             .clone()
@@ -604,6 +639,33 @@ pub async fn create_execution(
         for receipt in &input_receipts {
             receipt.ensure_fresh_on(&mut tx).await?;
         }
+        if let Some(launch) = &dashboard_launch {
+            use attune_common::audit::{
+                event_type::execution::DASHBOARD_LAUNCH_ADMITTED, AuditCategory, AuditEventBuilder,
+                AuditOutcome, AuditRepository,
+            };
+            let mut event = AuditEventBuilder::new(
+                AuditCategory::Execution,
+                DASHBOARD_LAUNCH_ADMITTED,
+                AuditOutcome::Success,
+            )
+            .resource("executions")
+            .resource_id(created_execution.id)
+            .resource_ref(created_execution.action_ref.clone())
+            .actor_login(user.login())
+            .actor_token_type("access")
+            .with_details(serde_json::json!({
+                "dashboard": {
+                    "id": launch.dashboard.id,
+                    "revision": launch.dashboard.revision,
+                    "card_id": launch.card_id,
+                },
+            }));
+            if let Some(identity) = executor_identity {
+                event = event.actor_identity(identity);
+            }
+            AuditRepository::insert(&mut *tx, event.build()).await?;
+        }
         trace.stage("commit");
         tx.commit().await?;
         trace.committed();
@@ -633,11 +695,24 @@ pub async fn create_execution(
             .with_source("api-service")
             .with_correlation_id(uuid::Uuid::new_v4());
 
-        if let Some(publisher) = state.get_publisher().await {
-            publisher.publish_envelope(&message).await.map_err(|e| {
-                ApiError::InternalServerError(format!("Failed to publish message: {}", e))
-            })?;
-        }
+        let published = if let Some(publisher) = state.get_publisher().await {
+            match publisher.publish_envelope(&message).await {
+                Ok(()) => true,
+                Err(error) if dashboard_launch.is_some() => {
+                    tracing::warn!(execution_id = created_execution.id, %error,
+                        "Could not confirm dispatch for admitted dashboard launch");
+                    false
+                }
+                Err(error) => {
+                    return Err(ApiError::InternalServerError(format!(
+                        "Failed to publish message: {}",
+                        error
+                    )))
+                }
+            }
+        } else {
+            false
+        };
 
         let mut response = ExecutionResponse::from(created_execution);
         response.schema_binding = Some(
@@ -682,7 +757,15 @@ pub async fn create_execution(
         if let Some(admission) = &admission {
             admission.effect_fence().ensure_fresh()?;
         }
-        Ok((StatusCode::CREATED, Json(ApiResponse::new(response))))
+        let response = if dashboard_launch.is_some() && !published {
+            ApiResponse::with_message(
+                response,
+                "Queue dispatch is unconfirmed. Check the execution status before trying again.",
+            )
+        } else {
+            ApiResponse::new(response)
+        };
+        Ok((StatusCode::CREATED, Json(response)))
     };
     let result: ApiResult<_> = trace.observe(operation).await;
     trace.operation_result(match &result {

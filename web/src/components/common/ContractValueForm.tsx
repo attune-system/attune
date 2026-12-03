@@ -2,55 +2,11 @@ import { useEffect, useState } from "react";
 import { SchemaTypesService } from "@/api/services/SchemaTypesService";
 import { SchemaPreviewContext } from "@/api/models/SchemaPreviewContext";
 
-function record(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? Object.fromEntries(Object.entries(value))
-    : undefined;
-}
-
-function resolve(
-  node: unknown,
-  definitions: Record<string, unknown>,
-  depth = 0,
-): Record<string, unknown> | undefined {
-  const schema = record(node);
-  if (!schema || depth > 32) return undefined;
-  if (typeof schema.$ref !== "string") return schema;
-  if (!schema.$ref.startsWith("#/$defs/")) return undefined;
-  const target = resolve(
-    definitions[schema.$ref.slice(8)],
-    definitions,
-    depth + 1,
-  );
-  return target
-    ? {
-        ...target,
-        ...Object.fromEntries(
-          Object.entries(schema).filter(([key]) => key !== "$ref"),
-        ),
-        ...(target.secret === true || schema.secret === true
-          ? { secret: true }
-          : {}),
-      }
-    : undefined;
-}
-
-function initial(schema: Record<string, unknown>): unknown {
-  if (Object.hasOwn(schema, "default")) return schema.default;
-  switch (schema.type) {
-    case "object":
-      return {};
-    case "array":
-      return [];
-    case "boolean":
-      return false;
-    case "integer":
-    case "number":
-      return 0;
-    default:
-      return "";
-  }
-}
+import {
+  schemaRecord as record,
+  resolveSchemaNode as resolve,
+  initialSchemaValue as initial,
+} from "@/lib/contract-value";
 
 function JsonInput({
   value,
@@ -604,6 +560,40 @@ function Node({
         }}
       />
     </div>
+  );
+}
+
+export function ContractFieldForm({
+  contract,
+  name,
+  label,
+  value,
+  onChange,
+  disabled = false,
+  required = false,
+}: {
+  contract: unknown;
+  name: string;
+  label: string;
+  value: unknown;
+  onChange: (value: unknown) => void;
+  disabled?: boolean;
+  required?: boolean;
+}) {
+  const root = record(record(contract)?.annotated_schema);
+  const properties = record(root?.properties);
+  if (!properties || !Object.hasOwn(properties, name)) return null;
+  return (
+    <Node
+      node={properties[name]}
+      definitions={record(root?.$defs) ?? {}}
+      path={label}
+      value={value}
+      onChange={onChange}
+      disabled={disabled}
+      templates={false}
+      required={required}
+    />
   );
 }
 

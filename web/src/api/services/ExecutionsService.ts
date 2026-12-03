@@ -303,7 +303,7 @@ export class ExecutionsService {
       /**
        * Execution configuration/parameters
        */
-      config: Record<string, any>;
+      config: Record<string, any> | null;
       /**
        * Creation timestamp
        */
@@ -339,7 +339,7 @@ export class ExecutionsService {
       /**
        * Execution result/output
        */
-      result: Record<string, any>;
+      result: Record<string, any> | null;
       /**
        * Explicitly requested original channel values, separate from public projections.
        */
@@ -450,7 +450,7 @@ export class ExecutionsService {
       /**
        * Execution configuration/parameters
        */
-      config: Record<string, any>;
+      config: Record<string, any> | null;
       /**
        * Creation timestamp
        */
@@ -486,7 +486,7 @@ export class ExecutionsService {
       /**
        * Execution result/output
        */
-      result: Record<string, any>;
+      result: Record<string, any> | null;
       /**
        * Explicitly requested original channel values, separate from public projections.
        */

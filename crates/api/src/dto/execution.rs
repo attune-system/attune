@@ -116,7 +116,7 @@ pub struct ExecutionResponse {
     pub action_ref: String,
 
     /// Execution configuration/parameters
-    #[schema(value_type = Object, example = json!({"channel": "#alerts", "message": "System error detected"}))]
+    #[schema(value_type = Object, nullable = true, example = json!({"channel": "#alerts", "message": "System error detected"}))]
     pub config: Option<JsonValue>,
 
     /// Parent execution ID (for nested/child executions)
@@ -180,7 +180,7 @@ pub struct ExecutionResponse {
     pub timeout_seconds: Option<i32>,
 
     /// Execution result/output
-    #[schema(value_type = Object, example = json!({"message_id": "1234567890.123456"}))]
+    #[schema(value_type = Object, nullable = true, example = json!({"message_id": "1234567890.123456"}))]
     pub result: Option<JsonValue>,
 
     /// Explicitly requested original channel values, separate from public projections.
