@@ -1052,16 +1052,21 @@ mod tests {
             .sum();
 
         assert_eq!(
-            path_count, 216,
+            path_count, 217,
             "Expected every mounted API path in the OpenAPI spec"
         );
 
         assert_eq!(
-            operation_count, 280,
+            operation_count, 281,
             "Expected every mounted API operation in the OpenAPI spec"
         );
 
         let spec = serde_json::to_value(&doc).unwrap();
+        let step = &spec["paths"]["/api/v1/queues/{ref}/step"]["post"];
+        assert_eq!(
+            step["responses"]["202"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/SuccessResponse"
+        );
         let reveal = &spec["paths"]["/api/v1/triggers/{ref}/webhooks/reveal"]["post"];
         assert!(
             reveal.is_object(),
