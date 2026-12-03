@@ -38,6 +38,7 @@ use attune_common::repositories::artifact::ArtifactVersionRepository;
 use attune_common::repositories::artifact_upload_grant::{
     ArtifactUploadGrantRepository, CreateArtifactUploadGrantInput,
 };
+use attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository;
 use attune_common::repositories::log_stream::LogStreamRepository;
 use attune_common::repositories::pack_install::PackInstallRepository;
 use attune_common::repositories::sensor_schema::SensorSchemaRepository;
@@ -2442,6 +2443,7 @@ async fn reserve_proxy_log_upload(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
+    require_fresh_log_acknowledgement(&effect)?;
     Ok(decision)
 }
 
@@ -3491,7 +3493,7 @@ async fn publish_stream_owned(
                 .await
                 .map_err(map_api_error)?;
             effect.commit(preparation).await.map_err(map_api_error)?;
-            return Ok(());
+            return effect.ensure_fresh().map_err(map_api_error);
         }
         let (ciphertext, manifest, authenticated) =
             match FileOriginRepository::pending_body(&mut preparation, version.id)
@@ -3548,6 +3550,7 @@ async fn publish_stream_owned(
         .await
         .map_err(map_api_error)?;
     effect.commit(preparation).await.map_err(map_api_error)?;
+    effect.ensure_fresh().map_err(map_api_error)?;
     let key = ObjectKey::new(version.object_key.clone().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3854,6 +3857,24 @@ struct ProxyArtifactReservation {
     retention_put: Option<uuid::Uuid>,
 }
 
+async fn check_proxy_reservation_handoff(
+    state: &AppState,
+    effect: &crate::recorded_files::FileMutationProof,
+    reservation: ProxyArtifactReservation,
+) -> Result<ProxyArtifactReservation, (StatusCode, String)> {
+    if let Err(error) = effect.ensure_fresh() {
+        if let Some(attempt) = reservation.retention_put {
+            if let Err(cleanup) =
+                FileEvidenceRetentionRepository::cancel_unsubmitted_put(&state.db, attempt).await
+            {
+                warn!(%cleanup, "Could not retire an unused file upload reservation");
+            }
+        }
+        return Err(map_api_error(error));
+    }
+    Ok(reservation)
+}
+
 async fn reserve_proxy_artifact_upload(
     state: &AppState,
     user: &AuthenticatedUser,
@@ -3943,11 +3964,16 @@ async fn reserve_proxy_artifact_upload(
             )
         })?;
         effect.commit(transaction).await.map_err(map_api_error)?;
-        return Ok(ProxyArtifactReservation {
-            grant: None,
-            published_provider_version: Some(published_provider_version),
-            retention_put,
-        });
+        return check_proxy_reservation_handoff(
+            state,
+            &effect,
+            ProxyArtifactReservation {
+                grant: None,
+                published_provider_version: Some(published_provider_version),
+                retention_put,
+            },
+        )
+        .await;
     }
     if locked_version.body_state != Some(ArtifactBodyState::Pending)
         || locked_version.object_key.as_deref() != Some(object_key)
@@ -4036,11 +4062,16 @@ async fn reserve_proxy_artifact_upload(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
-    Ok(ProxyArtifactReservation {
-        grant: Some(grant),
-        published_provider_version: None,
-        retention_put,
-    })
+    check_proxy_reservation_handoff(
+        state,
+        &effect,
+        ProxyArtifactReservation {
+            grant: Some(grant),
+            published_provider_version: None,
+            retention_put,
+        },
+    )
+    .await
 }
 
 pub(crate) async fn stream_object_body(

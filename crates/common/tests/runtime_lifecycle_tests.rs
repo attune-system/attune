@@ -141,6 +141,9 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
     let pack = root.path().join("pack");
     let generations = root.path().join("generations");
     let environment = environment(&recipe);
+    if !cancel {
+        tokio::time::pause();
+    }
     let preparing = recipe.prepare_with_cancellation(
         &pack,
         RuntimeSource::Inline("fixture"),
@@ -151,16 +154,22 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
     use futures::FutureExt;
     let preparing = preparing.fuse();
     tokio::pin!(preparing);
-    let started = tokio::time::timeout(Duration::from_secs(5), async {
+    let started = async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Ok(contents) = tokio::fs::read_to_string(&marker).await {
+            if let Ok(contents) = std::fs::read_to_string(&marker) {
                 if let Ok(pid) = contents.trim().parse::<i32>() {
-                    break pid;
+                    break Some(pid);
                 }
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            // Keep this task runnable while the command timeout is frozen.
+            // The marker comes from a real child, outside Tokio's clock.
+            tokio::task::yield_now().await;
         }
-    });
+    };
     let pid = tokio::select! {
         result = &mut preparing => {
             if matches!(
@@ -173,11 +182,16 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
             panic!("fixture build ended early: {:?}", result.err());
         },
         pid = started => match pid {
-            Ok(pid) => pid,
-            Err(marker_error) => abort_build_fixture(
-                root, &cancellation, &mut preparing,
-                format_args!("fixture did not record its build PID: {marker_error}"),
-            ).await,
+            Some(pid) => pid,
+            None => {
+                if !cancel {
+                    tokio::time::resume();
+                }
+                abort_build_fixture(
+                    root, &cancellation, &mut preparing,
+                    format_args!("fixture did not record its build PID within five seconds"),
+                ).await
+            },
         },
     };
     // A second writer in the build's group makes a leader-only kill fail.
@@ -190,6 +204,9 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
     let mut writer = match writer {
         Ok(writer) => writer,
         Err(error) => {
+            if !cancel {
+                tokio::time::resume();
+            }
             abort_build_fixture(
                 root,
                 &cancellation,
@@ -201,6 +218,9 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
     };
     if cancel {
         cancellation.cancel();
+    } else {
+        tokio::time::advance(Duration::from_secs(recipe.prepare[0].timeout_seconds)).await;
+        tokio::time::resume();
     }
     let teardown = tokio::time::timeout(Duration::from_secs(5), async {
         if reap_writer {

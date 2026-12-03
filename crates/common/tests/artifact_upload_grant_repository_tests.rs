@@ -88,6 +88,7 @@ async fn staged_receipts_preserve_the_active_reservation_and_observed_version() 
         assert!(record("v:first", grant.expires_at, None).await.unwrap());
         for (expiry, previous) in [
             (grant.expires_at, None),
+            (grant.expires_at, Some("v:stale")),
             (grant.expires_at - Duration::seconds(1), Some("v:first")),
         ] {
             assert!(!record("v:second", expiry, previous).await.unwrap());

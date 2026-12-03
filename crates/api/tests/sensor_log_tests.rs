@@ -839,7 +839,21 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
     assert!(SensorWorkloadRepository::release(&ctx.pool, workload.fence()).await?);
     for body in opened {
-        assert!(axum::body::to_bytes(body, 1024).await.is_err());
+        use futures::StreamExt;
+        let denied = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut frames = body.into_data_stream();
+            while let Some(frame) = frames.next().await {
+                match frame {
+                    Ok(bytes) => {
+                        assert!(bytes.is_empty(), "Revoked download emitted artifact bytes")
+                    }
+                    Err(_) => return true,
+                }
+            }
+            false
+        })
+        .await?;
+        assert!(denied, "Revoked download must fail before serving data");
     }
     let range = app
         .clone()

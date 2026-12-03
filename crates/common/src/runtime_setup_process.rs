@@ -65,9 +65,7 @@ impl SetupExitObserver {
             return false;
         }
         #[cfg(unix)]
-        return self
-            .group
-            .is_some_and(|group| crate::runtime_lifecycle::process_group_absent(group as u32));
+        return unix_group_is_stopped(self.group).unwrap_or(false);
         #[cfg(windows)]
         return self.job.is_stopped().unwrap_or(false);
         #[cfg(not(any(unix, windows)))]

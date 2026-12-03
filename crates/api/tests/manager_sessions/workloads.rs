@@ -766,6 +766,7 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
                 first.fence,
             ).await?,
         );
+        let mut previous_deadline = shortened_deadline;
         for _ in 0..3 {
             let before = database_now().await?;
             let renewed = control.renew_sensor(&sensor, first.fence).await?;
@@ -773,10 +774,11 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             let deadline = attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
                 &mut *pool.acquire().await?, first.fence,
             ).await?;
-            assert!(deadline > shortened_deadline);
+            assert!(deadline > previous_deadline);
             assert_eq!(Some(deadline), renewed.expires);
             assert_remaining(deadline, before, after,
               renewed.remaining_ms.context("Missing renewed budget")?);
+            previous_deadline = deadline;
         }
         assert!(control
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())

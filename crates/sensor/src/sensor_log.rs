@@ -13,6 +13,7 @@ use tokio::process::ChildStdout;
 use tracing::{info, warn};
 
 use attune_common::artifact_transport::ArtifactFileTransport;
+use attune_common::log_stream::{LogWriterTask, SegmentedLogWriter};
 use attune_common::manager_control::{LogChannel, ManagerControlClient, ManagerSession, OpenLog};
 use attune_common::models::enums::{ArtifactClassification, RetentionPolicyType};
 use attune_common::models::SensorWorkloadFence;
@@ -77,9 +78,27 @@ pub struct RotatingLogWriter {
     current_size: u64,
     config: SensorLogConfig,
     versioning: SensorLogVersioning,
-    writer: Option<attune_common::log_stream::SegmentedLogWriter>,
+    writer: Option<SegmentedLogWriter>,
+    completion: SegmentWriterCompletion,
     active_version: Option<i64>,
     truncated: bool,
+}
+
+/// Retains the current writer while the pipe task allocates, rotates, or seals.
+#[derive(Clone, Default)]
+pub(crate) struct SegmentWriterCompletion(Arc<std::sync::Mutex<Option<LogWriterTask>>>);
+
+impl SegmentWriterCompletion {
+    /// Called only after the pipe task has been joined.
+    pub(crate) async fn abort_and_join(&self) -> anyhow::Result<()> {
+        let task = self.0.lock().unwrap().clone();
+        let Some(task) = task else {
+            return Ok(());
+        };
+        let result = task.abort_and_join().await;
+        self.0.lock().unwrap().take();
+        result.map_err(Into::into)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +145,7 @@ impl RotatingLogWriter {
             config,
             versioning: SensorLogVersioning::Local { pool, target },
             writer: None,
+            completion: Default::default(),
             active_version: None,
             truncated: false,
         }
@@ -152,6 +172,7 @@ impl RotatingLogWriter {
                 request: uuid::Uuid::new_v4(),
             },
             writer: None,
+            completion: Default::default(),
             active_version: None,
             truncated: false,
         }
@@ -160,6 +181,15 @@ impl RotatingLogWriter {
     /// Relative path within the artifacts directory.
     pub fn relative_path(&self) -> &str {
         &self.relative_path
+    }
+
+    pub(crate) fn completion(&self) -> SegmentWriterCompletion {
+        self.completion.clone()
+    }
+
+    fn install_writer(&mut self, writer: SegmentedLogWriter) {
+        *self.completion.0.lock().unwrap() = Some(writer.task_handle());
+        self.writer = Some(writer);
     }
 
     /// Write bytes to the log stream, rotating without buffering whole lines.
@@ -259,14 +289,11 @@ impl RotatingLogWriter {
                     max_segment_bytes: log.segment_bytes,
                     ..self.config.segment_writer
                 };
-                self.writer = Some(attune_common::log_stream::SegmentedLogWriter::new(
-                    self.transport.clone(),
-                    log.version,
-                    cfg,
-                )?);
+                let writer = SegmentedLogWriter::new(self.transport.clone(), log.version, cfg)?;
+                *request = uuid::Uuid::new_v4();
+                self.install_writer(writer);
                 self.active_version = Some(log.version);
                 self.current_size = 0;
-                *request = uuid::Uuid::new_v4();
                 return Ok(());
             }
             SensorLogVersioning::Local { pool, target } => (pool, target),
@@ -312,7 +339,7 @@ impl RotatingLogWriter {
             self.config.segment_writer.flush_interval_ms,
         )
         .await?;
-        self.writer = Some(attune_common::log_stream::SegmentedLogWriter::new(
+        self.install_writer(SegmentedLogWriter::new(
             self.transport.clone(),
             version.id,
             self.config.segment_writer,
@@ -328,7 +355,9 @@ impl RotatingLogWriter {
         let Some(writer) = self.writer.take() else {
             return Ok(());
         };
-        writer.seal(truncated || self.truncated).await?;
+        let sealed = writer.seal(truncated || self.truncated).await;
+        self.completion.0.lock().unwrap().take();
+        sealed?;
         self.truncated = false;
         self.active_version = None;
         Ok(())
@@ -336,7 +365,7 @@ impl RotatingLogWriter {
 }
 
 /// Spawn a task that reads a sensor's stdout and writes to a rotating log file.
-pub fn spawn_stdout_log_task(
+pub(crate) fn spawn_stdout_log_task(
     stdout: ChildStdout,
     sensor_ref: String,
     transport: Arc<dyn ArtifactFileTransport>,
@@ -344,24 +373,29 @@ pub fn spawn_stdout_log_task(
     pool: sqlx::PgPool,
     artifact_target: SensorLogArtifactTarget,
     mirror_source: Option<RuntimeLogSource>,
-) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    tokio::spawn(async move {
+) -> (
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    SegmentWriterCompletion,
+) {
+    let writer = RotatingLogWriter::new_versioned(
+        transport,
+        &sensor_ref,
+        "stdout",
+        log_config,
+        pool,
+        artifact_target,
+    );
+    let completion = writer.completion();
+    let pipe = tokio::spawn(async move {
         let mirror = mirror_source
             .map(|source| RuntimeLogMirror::new(source, RuntimeLogStream::Stdout, None));
-        let writer = RotatingLogWriter::new_versioned(
-            transport,
-            &sensor_ref,
-            "stdout",
-            log_config,
-            pool,
-            artifact_target,
-        );
         drain_sensor_log(stdout, writer, mirror, &sensor_ref, "stdout").await
-    })
+    });
+    (pipe, completion)
 }
 
 /// Spawn a task that reads a sensor's stderr and writes to a rotating log file.
-pub fn spawn_stderr_log_task(
+pub(crate) fn spawn_stderr_log_task(
     stderr: tokio::process::ChildStderr,
     sensor_ref: String,
     transport: Arc<dyn ArtifactFileTransport>,
@@ -369,20 +403,25 @@ pub fn spawn_stderr_log_task(
     pool: sqlx::PgPool,
     artifact_target: SensorLogArtifactTarget,
     mirror_source: Option<RuntimeLogSource>,
-) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    tokio::spawn(async move {
+) -> (
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    SegmentWriterCompletion,
+) {
+    let writer = RotatingLogWriter::new_versioned(
+        transport,
+        &sensor_ref,
+        "stderr",
+        log_config,
+        pool,
+        artifact_target,
+    );
+    let completion = writer.completion();
+    let pipe = tokio::spawn(async move {
         let mirror = mirror_source
             .map(|source| RuntimeLogMirror::new(source, RuntimeLogStream::Stderr, None));
-        let writer = RotatingLogWriter::new_versioned(
-            transport,
-            &sensor_ref,
-            "stderr",
-            log_config,
-            pool,
-            artifact_target,
-        );
         drain_sensor_log(stderr, writer, mirror, &sensor_ref, "stderr").await
-    })
+    });
+    (pipe, completion)
 }
 
 async fn drain_sensor_log(
@@ -554,6 +593,47 @@ mod tests {
         assert!(writer.writer.is_none());
         writer.close(false).await.unwrap();
         assert!(writer.truncated);
+    }
+
+    #[tokio::test]
+    async fn aborted_seal_keeps_the_segment_task_joinable() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(attune_common::artifact_transport::VolumeTransport::new(
+            directory.path().to_str().unwrap(),
+        ));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let config = SensorLogConfig::default();
+        let segment = SegmentedLogWriter::new(transport.clone(), 1, config.segment_writer).unwrap();
+        let mut writer = RotatingLogWriter::new_versioned(
+            transport,
+            "fixture.sensor",
+            "stdout",
+            config,
+            pool,
+            SensorLogArtifactTarget {
+                artifact_id: 1,
+                artifact_ref: "sensor.fixture.sensor.stdout".into(),
+                sensor_ref: "fixture.sensor".into(),
+                stream: "stdout".into(),
+            },
+        );
+        writer.install_writer(segment);
+        let completion = writer.completion();
+        {
+            let mut sealing = std::pin::pin!(writer.close(false));
+            assert!(futures::poll!(sealing.as_mut()).is_pending());
+        }
+        assert!(completion.0.lock().unwrap().is_some());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            completion.abort_and_join(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(completion.0.lock().unwrap().is_none());
     }
 
     #[test]

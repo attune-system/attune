@@ -1349,6 +1349,19 @@ impl FileEvidenceRetentionRepository {
         Ok(())
     }
 
+    /// Retire a reservation whose owner rejected the upload before submitting
+    /// any provider operation. A started or ambiguous PUT uses `finish_put`.
+    pub async fn cancel_unsubmitted_put(pool: &sqlx::PgPool, attempt: uuid::Uuid) -> Result<()> {
+        let mut tx = pool.begin().await?;
+        Self::lock_capture(&mut tx).await?;
+        sqlx::query("DELETE FROM file_evidence_put WHERE attempt=$1")
+            .bind(attempt)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Metadata reclamation has already closed publication. Recovery excludes
     /// legacy multipart operations whose remote staging identity is unknown.
     pub async fn recovery_candidates(
