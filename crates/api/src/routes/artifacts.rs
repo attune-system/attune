@@ -4960,11 +4960,24 @@ async fn is_execution_terminal(db: &sqlx::PgPool, execution_id: Option<i64>) -> 
 async fn final_read_bytes(
     full_path: &std::path::Path,
     offset: u64,
+    sealed_bytes: Option<i64>,
 ) -> std::io::Result<Option<(String, u64)>> {
     let mut file = tokio::fs::File::open(full_path).await?;
     let metadata = file.metadata().await?;
     reject_hard_linked_regular_file(full_path, &metadata).map_err(std::io::Error::other)?;
-    let remaining = metadata.len().checked_sub(offset).ok_or_else(|| {
+    let end = match sealed_bytes {
+        Some(total) => u64::try_from(total)
+            .ok()
+            .filter(|total| *total <= metadata.len())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Shared log is shorter than its sealed byte count",
+                )
+            })?,
+        None => metadata.len(),
+    };
+    let remaining = end.checked_sub(offset).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "Artifact shrank during streaming",
@@ -5636,10 +5649,13 @@ pub async fn stream_artifact(
                         idle_count += 1;
 
                         if idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE {
-                            let done = match shared_stream {
+                            let (done, sealed_bytes) = match shared_stream {
                                 Some(id) => {
                                     match LogStreamRepository::find_by_id_in_pool(&db, id).await {
-                                        Ok(stream) => stream.sealed,
+                                        Ok(stream) => (
+                                            stream.sealed,
+                                            stream.sealed.then_some(stream.total_bytes),
+                                        ),
                                         Err(_) => {
                                             return Some((
                                                 Ok(artifact_stream_error_event(
@@ -5653,14 +5669,16 @@ pub async fn stream_artifact(
                                     }
                                 }
                                 None if execution_id.is_some() => {
-                                    is_execution_terminal(&db, execution_id).await
+                                    (is_execution_terminal(&db, execution_id).await, None)
                                 }
-                                None => idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE * 4,
+                                None => (idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE * 4, None),
                             };
 
                             if done {
                                 // One final read to catch trailing bytes.
-                                return match final_read_bytes(&full_path, offset).await {
+                                return match final_read_bytes(&full_path, offset, sealed_bytes)
+                                    .await
+                                {
                                     Ok(Some((trailing, trailing_size))) => Some((
                                         Ok(Event::default()
                                             .event(if offset == 0 { "content" } else { "append" })
@@ -5993,13 +6011,22 @@ mod tests {
         let path = root.path().join("sensor.log");
         tokio::fs::write(&path, b"last bytes").await.unwrap();
         assert_eq!(
-            final_read_bytes(&path, 5).await.unwrap(),
+            final_read_bytes(&path, 5, None).await.unwrap(),
             Some(("bytes".into(), 5))
         );
-        assert!(final_read_bytes(&path, 10).await.unwrap().is_none());
-        assert!(final_read_bytes(&path, 11).await.is_err());
+        assert!(final_read_bytes(&path, 10, None).await.unwrap().is_none());
+        assert!(final_read_bytes(&path, 11, None).await.is_err());
+        assert!(final_read_bytes(&path, 10, Some(11)).await.is_err());
+        assert_eq!(
+            final_read_bytes(&path, 5, Some(8)).await.unwrap(),
+            Some(("byt".into(), 3))
+        );
+        assert!(final_read_bytes(&path, 10, Some(10))
+            .await
+            .unwrap()
+            .is_none());
         tokio::fs::remove_file(&path).await.unwrap();
-        assert!(final_read_bytes(&path, 5).await.is_err());
+        assert!(final_read_bytes(&path, 5, None).await.is_err());
     }
 
     #[tokio::test]

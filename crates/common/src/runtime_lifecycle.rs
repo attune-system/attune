@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -35,8 +36,14 @@ pub enum Error {
     #[error("Runtime preparation teardown is unconfirmed: {source}")]
     UnconfirmedTeardown {
         #[source]
-        source: Box<Error>,
+        source: Arc<Error>,
         group: Option<u32>,
+    },
+    #[error("{operation}; teardown failed: {cleanup}")]
+    PreparationTeardownFailed {
+        operation: Box<Error>,
+        #[source]
+        cleanup: Box<Error>,
     },
     #[error("Runtime filesystem/process operation failed: {0}")]
     Io(#[from] std::io::Error),
@@ -1116,14 +1123,14 @@ async fn collect(
             }
         });
         group.kill().map_err(|error| Error::UnconfirmedTeardown {
-            source: Box::new(error),
+            source: Arc::new(error),
             group: owned_group,
         })?;
         #[cfg(unix)]
         wait_for_group_absence(owned_group)
             .await
             .map_err(|error| Error::UnconfirmedTeardown {
-                source: Box::new(error),
+                source: Arc::new(error),
                 group: owned_group,
             })?;
         confirmed = true;
@@ -1172,7 +1179,10 @@ async fn collect(
                 .and_then(|result| result);
             if let Err(error) = confirmation {
                 return Err(Error::UnconfirmedTeardown {
-                    source: Box::new(error),
+                    source: Arc::new(Error::PreparationTeardownFailed {
+                        operation: Box::new(original),
+                        cleanup: Box::new(error),
+                    }),
                     group: owned_group,
                 });
             }

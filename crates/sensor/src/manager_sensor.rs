@@ -291,9 +291,11 @@ async fn confirmed_sensor_settlement(
             .map_or(log_deadline, |deadline| {
                 log_deadline.min(deadline - Duration::from_secs(2))
             });
-        if Instant::now() >= cutoff && !process.output.is_empty() {
+        while let Some(result) = process.output.try_join_next() {
+            pending.record_log_result(result);
+        }
+        if Instant::now() >= cutoff {
             process.output.abort_all();
-            pending.log_drain_failed.store(true, Ordering::Release);
         }
         if !process.observe_exit().await {
             return Err(anyhow!("Managed sensor teardown remains unconfirmed"));
@@ -331,7 +333,7 @@ async fn reconcile_retained_teardowns<F>(
         let mut sensors = pending.sensors.lock().await;
         for (sensor, mut teardown) in std::mem::take(&mut *pending.interrupted.lock().unwrap()) {
             if let Some(process) = &mut teardown.process {
-                process.group.force_stop(&mut process.child);
+                process.group.force_stop(Some(&mut process.child));
             }
             pending.transfer_spawned_teardown(teardown.settlement.fence);
             sensors.insert(sensor, teardown);
@@ -1423,6 +1425,7 @@ async fn forward_log(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn preparation_sweep_settles_after_legacy_cleanup_and_late_recipe_exit() {
@@ -1441,7 +1444,7 @@ mod tests {
         let _ = pending
             .prepare(2, CancellationToken::new(), move |_| {
                 std::future::ready(Err(runtime_lifecycle::Error::UnconfirmedTeardown {
-                    source: Box::new(runtime_lifecycle::Error::Invalid(
+                    source: Arc::new(runtime_lifecycle::Error::Invalid(
                         "Fixture writers still live".into(),
                     )),
                     group: Some(group),
@@ -1511,7 +1514,7 @@ mod tests {
                 runtime_lifecycle::Error::PreparationCancelled
             } else {
                 runtime_lifecycle::Error::UnconfirmedTeardown {
-                    source: Box::new(runtime_lifecycle::Error::Invalid(
+                    source: Arc::new(runtime_lifecycle::Error::Invalid(
                         "Build group still exists".into(),
                     )),
                     group: None,
@@ -1645,6 +1648,15 @@ mod tests {
 
     #[tokio::test]
     async fn retained_log_cutoff_joins_blocked_output_before_settlement() {
+        check_retained_log_cutoff(false).await;
+    }
+
+    #[tokio::test]
+    async fn retained_log_cutoff_preserves_successful_output_results() {
+        check_retained_log_cutoff(true).await;
+    }
+
+    async fn check_retained_log_cutoff(output_completed: bool) {
         let pending = PendingTeardowns::default();
         let fence = SensorWorkloadFence {
             workload_id: 1,
@@ -1663,15 +1675,31 @@ mod tests {
         let finished = CancellationToken::new();
         let (ready, started) = tokio::sync::oneshot::channel();
         let mut output = JoinSet::new();
-        output.spawn({
+        let writer = output.spawn({
             let finished = finished.clone();
             async move {
                 let _finished = finished.drop_guard();
                 ready.send(()).unwrap();
-                std::future::pending().await
+                if output_completed {
+                    Ok(())
+                } else {
+                    std::future::pending().await
+                }
             }
         });
-        started.await.unwrap();
+        timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+        if output_completed {
+            timeout(Duration::from_secs(2), async {
+                while !writer.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
         pending.sensors.lock().await.insert(
             1,
             DeferredSensorTeardown {
@@ -1706,7 +1734,10 @@ mod tests {
         )
         .await;
         assert!(reported.load(Ordering::Acquire));
-        assert!(pending.log_drain_failed.load(Ordering::Acquire));
+        assert_eq!(
+            pending.log_drain_failed.load(Ordering::Acquire),
+            !output_completed
+        );
         assert!(!pending.has_pending_teardown().await);
     }
     #[tokio::test]

@@ -1023,6 +1023,15 @@ async fn shared_log_case(fixture: &SensorLogFixture, sensor_token: &str) -> help
     let status = response.status();
     assert_eq!(status, StatusCode::OK);
     let mut frames = response.into_body().into_data_stream();
+    let short_response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/artifacts/{}/stream", artifact.id))
+                .header("authorization", format!("Bearer {}", ctx.token().unwrap()))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(short_response.status(), StatusCode::OK);
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut idle = 0;
         let mut initial = false;
@@ -1069,7 +1078,7 @@ async fn shared_log_case(fixture: &SensorLogFixture, sensor_token: &str) -> help
 
     let mut file = tokio::fs::OpenOptions::new()
         .append(true)
-        .open(path)
+        .open(&path)
         .await?;
     file.write_all(b"\ntrailing log bytes").await?;
     file.shutdown().await?;
@@ -1116,6 +1125,22 @@ async fn shared_log_case(fixture: &SensorLogFixture, sensor_token: &str) -> help
             }
         }
         panic!("sealed shared log ended without done");
+    })
+    .await??;
+    tokio::fs::rename(&path, path.with_extension("sealed-fixture")).await?;
+    tokio::fs::write(&path, b"short replica").await?;
+    let mut short_frames = short_response.into_body().into_data_stream();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(frame) = short_frames.next().await {
+            let frame = frame?;
+            let frame = std::str::from_utf8(&frame)?;
+            assert!(!frame.contains("event: done"), "{frame}");
+            if frame.contains("event: error") {
+                assert!(frame.contains("artifact_stream_read_failed"), "{frame}");
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+        }
+        panic!("short sealed shared log ended without a read error");
     })
     .await??;
     Ok(())

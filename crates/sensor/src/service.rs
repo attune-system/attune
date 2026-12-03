@@ -56,10 +56,9 @@ impl SensorService {
         budget: Duration,
     ) -> Result<()> {
         tokio::time::timeout(budget, async {
+            let mut registration = registration.write().await;
             let metrics = sensor_manager.activity_metrics().await?;
             registration
-                .write()
-                .await
                 .sync_capabilities([
                     (
                         "sensor_processes_monitored",

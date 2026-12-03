@@ -271,10 +271,21 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
     if reap_writer {
         assert!(matches!(error, Error::PreparationCancelled));
     } else {
-        assert!(
-            matches!(error, Error::UnconfirmedTeardown { group: Some(group), .. } if group == pid as u32),
-            "{error}"
-        );
+        let Error::UnconfirmedTeardown { group, source } = error else {
+            panic!("Expected unconfirmed teardown, got {error}");
+        };
+        assert_eq!(group, Some(pid as u32));
+        let Error::PreparationTeardownFailed { operation, .. } = source.as_ref() else {
+            panic!("Teardown failure lost the original operation error: {source}");
+        };
+        if cancel {
+            assert!(matches!(operation.as_ref(), Error::PreparationCancelled));
+        } else {
+            assert!(matches!(
+                operation.as_ref(),
+                Error::Invalid(message) if message == "Runtime command timed out"
+            ));
+        }
         assert!(std::fs::read_dir(&generations).unwrap().next().is_some());
     }
     assert!(!writer_status.unwrap().success());
