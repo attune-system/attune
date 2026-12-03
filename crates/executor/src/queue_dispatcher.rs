@@ -646,11 +646,9 @@ impl WorkQueueDispatcher {
     async fn prepare_managed_dispatch_context(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         queue: &WorkQueue,
-        identity: &RecordedConsumerIdentity,
         encryption_key: Option<&str>,
         through_item: Option<i64>,
     ) -> Result<Option<(WorkQueue, ResolvedQueueContext, i64)>> {
-        identity.require_current(tx, ConsumerRole::Executor).await?;
         let Some(anchor) =
             WorkQueueItemRepository::lock_next_dispatch_item(tx, queue.id, through_item).await?
         else {
@@ -736,12 +734,33 @@ impl WorkQueueDispatcher {
         if queue.retired_at.is_some() || queue.enabled == manual {
             return Ok(None);
         }
+        let managed_identity = if queue.is_adhoc {
+            None
+        } else {
+            let Some(identity) = self.recorded_identity.as_deref() else {
+                return Ok(None);
+            };
+            Some(identity)
+        };
+        let mut manual_boot = None;
         let through_item = if manual {
             let Some(through_item) =
                 WorkQueueRepository::manual_dispatch_item_limit(&mut *tx, queue_id).await?
             else {
                 return Ok(None);
             };
+            if let Some(identity) = managed_identity {
+                manual_boot = Some(identity.prove_executor_boot(&mut tx).await?);
+            }
+            if !WorkQueueRepository::manual_dispatch_consumer_available(
+                &mut tx,
+                self.manual_consumer_id,
+                manual_boot.as_ref(),
+            )
+            .await?
+            {
+                return Ok(None);
+            }
             if !WorkQueueItemRepository::has_ready_items(&mut tx, queue_id, through_item).await? {
                 WorkQueueRepository::consume_manual_dispatch(&mut tx, queue_id).await?;
                 tx.commit().await?;
@@ -751,16 +770,15 @@ impl WorkQueueDispatcher {
         } else {
             None
         };
-        let managed_identity = if queue.is_adhoc {
-            None
-        } else {
-            self.recorded_identity.as_deref()
-        };
         let (queue, context, anchor) = if let Some(identity) = managed_identity {
+            if !manual {
+                identity
+                    .require_current(&mut tx, ConsumerRole::Executor)
+                    .await?;
+            }
             let Some((queue, context, anchor)) = Self::prepare_managed_dispatch_context(
                 &mut tx,
                 &queue,
-                identity,
                 encryption_key,
                 through_item,
             )
@@ -769,8 +787,6 @@ impl WorkQueueDispatcher {
                 return Ok(None);
             };
             (queue, context, Some(anchor))
-        } else if !queue.is_adhoc {
-            return Ok(None);
         } else if manual {
             let context = Self::resolve_queue_context(&mut tx, encryption_key, &queue).await?;
             if !Self::dispatch_slot_available(&mut tx, queue_id, &context).await? {
@@ -1296,6 +1312,15 @@ impl WorkQueueDispatcher {
                 .await?;
         }
         if manual {
+            if !WorkQueueRepository::manual_dispatch_consumer_available(
+                &mut tx,
+                self.manual_consumer_id,
+                manual_boot.as_ref(),
+            )
+            .await?
+            {
+                return Ok(None);
+            }
             WorkQueueRepository::consume_manual_dispatch(&mut tx, queue_id).await?;
         }
         tx.commit().await?;

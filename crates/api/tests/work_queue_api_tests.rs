@@ -1581,7 +1581,10 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
         models::WorkQueueItemStatus,
         mq::{Connection, MessageQueueConfig, Publisher, PublisherConfig},
         repositories::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS,
-        repositories::work_queue::WorkQueueDispatchSearchFilters,
+        repositories::{
+            maintenance::MaintenanceRepository,
+            work_queue::{LeaseWorkQueueItemsInput, WorkQueueDispatchSearchFilters},
+        },
     };
     use attune_executor::queue_dispatcher::WorkQueueDispatcher;
 
@@ -1611,17 +1614,29 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
     .await?;
     // Without a retained admission this managed lease cannot be published.
     // Its retry must leave other queues free to dispatch.
-    let rejected_dispatch = WorkQueueDispatchRepository::create(
+    let rejected_item = create_trace_queue_item(&ctx, &rejected, json!({})).await;
+    WorkQueueItemRepository::lease_next_batch(
         &ctx.pool,
-        CreateWorkQueueDispatchInput {
-            id: None,
+        LeaseWorkQueueItemsInput {
             queue: rejected.id,
-            queue_ref: rejected.r#ref,
-            execution: execution.id,
-            status: WorkQueueDispatchStatus::Leased,
-            leased_item_count: 1,
+            ready_statuses: vec![WorkQueueItemStatus::Queued],
+            limit: 1,
+            batch_coalescing: None,
+            separate_requesters: false,
+            leased_execution: Some(execution.id),
+            lease_token: uuid::Uuid::new_v4(),
+            lease_expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(24),
         },
     )
+    .await?;
+    let rejected_dispatch: i64 = sqlx::query_scalar(
+        "INSERT INTO work_queue_dispatch (queue, queue_ref, execution, leased_item_count, updated)
+         VALUES ($1, $2, $3, 1, clock_timestamp() - INTERVAL '1 hour') RETURNING id",
+    )
+    .bind(rejected.id)
+    .bind(&rejected.r#ref)
+    .bind(execution.id)
+    .fetch_one(&ctx.pool)
     .await?;
     let consumer = uuid::Uuid::new_v4();
     let mut queues = Vec::new();
@@ -1827,16 +1842,37 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
         dispatcher.abort();
         assert!(dispatcher.await.unwrap_err().is_cancelled());
     }
-    assert_eq!(
-        WorkQueueDispatchRepository::find_by_id(&ctx.pool, rejected_dispatch.id)
+    let reconciliation = async {
+        assert_eq!(
+            WorkQueueDispatchRepository::find_by_id(&ctx.pool, rejected_dispatch)
+                .await?
+                .unwrap()
+                .status,
+            WorkQueueDispatchStatus::Leased
+        );
+        assert_eq!(
+            WorkQueueDispatchRepository::count_active_for_queue(&ctx.pool, rejected.id).await?,
+            1,
+        );
+        let corrected = MaintenanceRepository::remediate_work_queue_state(&ctx.pool, 1800).await?;
+        assert_eq!(corrected.dispatches_corrected, 1);
+        assert_eq!(corrected.items_corrected, 1);
+        assert_eq!(
+            WorkQueueDispatchRepository::count_active_for_queue(&ctx.pool, rejected.id).await?,
+            0,
+        );
+        let item = WorkQueueItemRepository::find_by_id(&ctx.pool, rejected_item.id)
             .await?
-            .unwrap()
-            .status,
-        WorkQueueDispatchStatus::Leased
-    );
+            .unwrap();
+        assert_eq!(item.status, WorkQueueItemStatus::Failed);
+        assert_eq!(item.leased_execution, None);
+        Ok::<_, attune_common::Error>(())
+    }
+    .await;
     connection.close().await?;
     ctx.cleanup().await?;
     result?;
+    reconciliation?;
     Ok(())
 }
 

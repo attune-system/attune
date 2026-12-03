@@ -54,7 +54,8 @@ step or for automatic processing.
 waiting. `manual_dispatch_waiting_for_rollout` reports missing aggregate rollout
 evidence for a pending pack-managed step. `manual_dispatch_waiting_for_executor`
 reports the absence of a compatible executor with fresh capability evidence.
-Pack-managed dispatch also requires the executor's current boot identity.
+An executor needs its own fresh report to claim a pending step. Pack-managed
+dispatch also requires its current recorded boot identity.
 A step returns `409 Conflict` if processing is enabled, no items are ready,
 another step is pending, or the required rollout or executor is unavailable.
 Re-enabling processing clears a pending step. If the executor finds no
@@ -63,7 +64,10 @@ Unclaimed steps survive an executor restart, rollback, or temporary loss of
 capability. Queue details show the blocker until a compatible executor
 returns. Once the executor leases the work, publication retries and
 stale-lease remediation follow the ordinary dispatch lifecycle. An unpublished
-lease occupies a dispatch slot until that lifecycle resolves it.
+lease occupies a dispatch slot until publication succeeds or the lease is
+resolved. The supervisor can release the slot once the dispatch reaches the
+configured stale threshold, even if publication was denied and the execution
+is still requested.
 
 ## Batch requester grouping
 

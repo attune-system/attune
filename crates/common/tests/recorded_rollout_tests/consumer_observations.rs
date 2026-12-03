@@ -674,6 +674,26 @@ async fn queue_sequence_privileges_gate_readiness_renewal_for_real_logins() {
                 )).execute(&mut *observer).await.unwrap();
                 assert!(WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
                     .await.unwrap());
+                assert!(WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, consumer, None)
+                    .await.unwrap());
+                assert!(!WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, Uuid::new_v4(), None)
+                    .await.unwrap());
+                assert!(!WorkQueueRepository::manual_dispatch_consumer_available(&mut observer, consumer, None)
+                    .await.unwrap());
+                sqlx::query(&format!(
+                    "REVOKE UPDATE ON \"{schema}\".work_queue_manual_dispatch_consumer FROM {role}"
+                )).execute(&mut *observer).await.unwrap();
+                assert!(WorkQueueRepository::manual_dispatch_access(&mut conn, &["SELECT", "DELETE"])
+                    .await.unwrap());
+                assert!(!WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                    .await.unwrap());
+                assert!(!WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, consumer, None)
+                    .await.unwrap());
+                sqlx::query(&format!(
+                    "GRANT UPDATE ON \"{schema}\".work_queue_manual_dispatch_consumer TO {role}"
+                )).execute(&mut *observer).await.unwrap();
+                assert!(WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, consumer, None)
+                    .await.unwrap());
             }
             sqlx::query(&format!(
                 "REVOKE SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch FROM {role}"
@@ -687,6 +707,8 @@ async fn queue_sequence_privileges_gate_readiness_renewal_for_real_logins() {
                 "GRANT SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch TO {role}"
             )).execute(&*fixture.db).await.unwrap();
             assert!(!WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                .await.unwrap());
+            assert!(!WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, consumer, None)
                 .await.unwrap());
             sqlx::query(&format!(
                 "REVOKE SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch FROM {role}"

@@ -315,6 +315,38 @@ impl WorkQueueRepository {
         connection: &mut PgConnection,
         recorded: Option<&RecordedRolloutReadiness>,
     ) -> Result<bool> {
+        Self::manual_dispatch_capability_available(
+            connection,
+            recorded.map(RecordedRolloutReadiness::executor_membership),
+            None,
+        )
+        .await
+    }
+
+    pub async fn manual_dispatch_consumer_available(
+        connection: &mut PgConnection,
+        consumer: Uuid,
+        recorded: Option<&RecordedExecutorBoot>,
+    ) -> Result<bool> {
+        Self::manual_dispatch_capability_available(
+            connection,
+            recorded.map(|proof| {
+                (
+                    proof.rollout,
+                    std::slice::from_ref(&proof.instance),
+                    std::slice::from_ref(&proof.boot),
+                )
+            }),
+            Some(consumer),
+        )
+        .await
+    }
+
+    async fn manual_dispatch_capability_available(
+        connection: &mut PgConnection,
+        membership: Option<(Uuid, &[Uuid], &[Uuid])>,
+        consumer: Option<Uuid>,
+    ) -> Result<bool> {
         if !Self::manual_table_access(
             connection,
             "work_queue_manual_dispatch_consumer",
@@ -324,22 +356,26 @@ impl WorkQueueRepository {
         {
             return Ok(false);
         }
-        let (generation, instances, boots) =
-            recorded.map_or((None, [].as_slice(), [].as_slice()), |ready| {
-                let (generation, instances, boots) = ready.executor_membership();
-                (Some(generation), instances, boots)
-            });
+        let (generation, instances, boots) = membership.map_or(
+            (None, [].as_slice(), [].as_slice()),
+            |(generation, instances, boots)| (Some(generation), instances, boots),
+        );
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM work_queue_manual_dispatch_consumer consumer
                 JOIN pg_roles role ON role.oid = consumer.principal
                 WHERE consumer.expires_at > clock_timestamp()
+                  AND ($4::UUID IS NULL OR (consumer.consumer = $4 AND role.oid = current_user::regrole))
                   AND has_schema_privilege(role.oid, (
                     SELECT relnamespace FROM pg_class
                     WHERE oid = to_regclass('work_queue_manual_dispatch')
                   ), 'USAGE')
                   AND has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch'), 'SELECT')
                   AND has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch'), 'DELETE')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS required(privilege)
+                    WHERE NOT has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch_consumer'), required.privilege)
+                  )
                   AND CASE WHEN $1::UUID IS NULL THEN
                     has_table_privilege(role.oid, to_regclass('work_queue_item_ad_hoc_dispatch'), 'SELECT')
                     AND has_any_column_privilege(role.oid, to_regclass('work_queue_item_ad_hoc_dispatch'), 'UPDATE')
@@ -352,6 +388,7 @@ impl WorkQueueRepository {
         .bind(generation)
         .bind(instances)
         .bind(boots)
+        .bind(consumer)
         .fetch_one(connection)
         .await?)
     }
