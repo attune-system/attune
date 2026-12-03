@@ -6577,14 +6577,24 @@ impl SensorManager {
                 incomplete = true;
             }
         }
+        // Shutdown retains unconfirmed children before removing their
+        // stopping marker. Check both in that handoff's observation order.
+        let stopping = self
+            .inner
+            .stopping_sensors
+            .lock()
+            .unwrap()
+            .values()
+            .any(|pack| pack.as_deref() == Some(pack_ref));
         if incomplete
+            || stopping
             || self
                 .inner
-                .stopping_sensors
+                .unconfirmed_teardown
                 .lock()
-                .unwrap()
+                .await
                 .values()
-                .any(|pack| pack.as_deref() == Some(pack_ref))
+                .any(|pending| pending.pack_ref.as_deref() == Some(pack_ref))
             || self
                 .inner
                 .pending_preparations

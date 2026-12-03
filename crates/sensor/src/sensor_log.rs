@@ -79,7 +79,7 @@ pub struct RotatingLogWriter {
     versioning: SensorLogVersioning,
     writer: Option<attune_common::log_stream::SegmentedLogWriter>,
     active_version: Option<i64>,
-    active_truncated: bool,
+    truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -127,7 +127,7 @@ impl RotatingLogWriter {
             versioning: SensorLogVersioning::Local { pool, target },
             writer: None,
             active_version: None,
-            active_truncated: false,
+            truncated: false,
         }
     }
 
@@ -153,7 +153,7 @@ impl RotatingLogWriter {
             },
             writer: None,
             active_version: None,
-            active_truncated: false,
+            truncated: false,
         }
     }
 
@@ -162,19 +162,22 @@ impl RotatingLogWriter {
         &self.relative_path
     }
 
-    async fn ensure_writer(&mut self) -> anyhow::Result<()> {
-        if self.writer.is_none() {
-            self.allocate_new_version_file().await?;
-        }
-        Ok(())
-    }
-
     /// Write bytes to the log stream, rotating without buffering whole lines.
     pub async fn write_bytes(&mut self, mut bytes: &[u8]) -> anyhow::Result<()> {
         while !bytes.is_empty() {
-            self.ensure_writer().await?;
-            if self.config.max_files > 0 && self.current_size >= self.config.max_bytes.max(1) {
-                self.rotate().await?;
+            let ready = match self.writer {
+                None => self.allocate_new_version_file().await,
+                Some(_)
+                    if self.config.max_files > 0
+                        && self.current_size >= self.config.max_bytes.max(1) =>
+                {
+                    self.rotate().await
+                }
+                Some(_) => Ok(()),
+            };
+            if let Err(error) = ready {
+                self.truncated = true;
+                return Err(error);
             }
 
             let take = if self.config.max_files > 0 {
@@ -190,7 +193,7 @@ impl RotatingLogWriter {
                 bytes.len()
             };
             if let Err(error) = self.write_active(&bytes[..take]).await {
-                self.active_truncated = true;
+                self.truncated = true;
                 return Err(error);
             }
             self.current_size = self.current_size.saturating_add(take as u64);
@@ -262,7 +265,6 @@ impl RotatingLogWriter {
                     cfg,
                 )?);
                 self.active_version = Some(log.version);
-                self.active_truncated = false;
                 self.current_size = 0;
                 *request = uuid::Uuid::new_v4();
                 return Ok(());
@@ -317,7 +319,6 @@ impl RotatingLogWriter {
         )?);
         self.relative_path = file_path;
         self.active_version = Some(version.id);
-        self.active_truncated = false;
         self.current_size = 0;
         Ok(())
     }
@@ -327,7 +328,8 @@ impl RotatingLogWriter {
         let Some(writer) = self.writer.take() else {
             return Ok(());
         };
-        writer.seal(truncated || self.active_truncated).await?;
+        writer.seal(truncated || self.truncated).await?;
+        self.truncated = false;
         self.active_version = None;
         Ok(())
     }
@@ -524,6 +526,35 @@ pub async fn register_sensor_log_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_allocation_failure_retains_truncation() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+            .unwrap();
+        pool.close().await;
+        let transport = Arc::new(attune_common::artifact_transport::VolumeTransport::new(
+            directory.path().to_str().unwrap(),
+        ));
+        let mut writer = RotatingLogWriter::new_versioned(
+            transport,
+            "fixture.sensor",
+            "stdout",
+            SensorLogConfig::default(),
+            pool,
+            SensorLogArtifactTarget {
+                artifact_id: 1,
+                artifact_ref: "sensor.fixture.sensor.stdout".into(),
+                sensor_ref: "fixture.sensor".into(),
+                stream: "stdout".into(),
+            },
+        );
+        assert!(writer.write_bytes(b"lost opening bytes").await.is_err());
+        assert!(writer.writer.is_none());
+        writer.close(false).await.unwrap();
+        assert!(writer.truncated);
+    }
 
     #[test]
     fn sensor_log_defaults_keep_four_versions() {

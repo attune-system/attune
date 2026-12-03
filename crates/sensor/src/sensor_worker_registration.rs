@@ -45,6 +45,7 @@ pub struct SensorWorkerRegistration {
     pool: PgPool,
     worker_id: Option<i64>,
     registration_pending: bool,
+    capabilities_sync_pending: bool,
     incarnation: Uuid,
     worker_name: String,
     host: Option<String>,
@@ -279,6 +280,7 @@ impl SensorWorkerRegistration {
             pool,
             worker_id: None,
             registration_pending: false,
+            capabilities_sync_pending: false,
             incarnation: Uuid::new_v4(),
             worker_name,
             host,
@@ -319,6 +321,7 @@ impl SensorWorkerRegistration {
         session.release_clean();
         self.worker_id = Some(worker_id);
         self.registration_pending = false;
+        self.capabilities_sync_pending = false;
         Ok(worker_id)
     }
 
@@ -388,9 +391,12 @@ impl SensorWorkerRegistration {
     ) -> Result<()> {
         let mut capabilities = self.capabilities.clone();
         capabilities.extend(updates.into_iter().map(|(key, value)| (key.into(), value)));
-        if capabilities != self.capabilities {
+        if self.capabilities_sync_pending || capabilities != self.capabilities {
+            // A cancelled write can commit without acknowledgement.
+            self.capabilities_sync_pending = true;
             self.persist_capabilities(&capabilities).await?;
             self.capabilities = capabilities;
+            self.capabilities_sync_pending = false;
         }
         Ok(())
     }
@@ -944,6 +950,51 @@ mod tests {
         drop(registration);
         drop(replacement);
         database.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_metrics_write_retries_even_when_metrics_revert() {
+        use attune_common::repositories::FindById;
+
+        let _lock = AGENT_ENV_LOCK.lock().await;
+        let (config, pool, database) = isolated_test_context().await;
+        let mut registration = SensorWorkerRegistration::new(pool.clone(), &config);
+        registration.add_capability("sensor_processes_running".into(), json!(1));
+        let worker = registration.register(&config).await.unwrap();
+
+        let mut blocked = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM worker WHERE id = $1 FOR UPDATE")
+            .bind(worker)
+            .execute(&mut *blocked)
+            .await
+            .unwrap();
+        let interrupted = {
+            let mut write = std::pin::pin!(
+                registration.sync_capabilities([("sensor_processes_running", json!(0))])
+            );
+            futures::poll!(write.as_mut()).is_pending()
+        };
+        // Model a database write that committed without acknowledgement.
+        sqlx::query("UPDATE worker SET capabilities = jsonb_set(capabilities, '{sensor_processes_running}', '0') WHERE id = $1")
+            .bind(worker)
+            .execute(&mut *blocked)
+            .await
+            .unwrap();
+        blocked.commit().await.unwrap();
+
+        let synced = registration
+            .sync_capabilities([("sensor_processes_running", json!(1))])
+            .await;
+        let observed = WorkerRepository::get_by_id(&pool, worker).await;
+        drop(registration);
+        database.cleanup().await.unwrap();
+
+        assert!(interrupted);
+        synced.unwrap();
+        assert_eq!(
+            observed.unwrap().capabilities.unwrap()["sensor_processes_running"],
+            json!(1)
+        );
     }
 
     #[tokio::test]

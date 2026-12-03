@@ -82,9 +82,12 @@ impl PendingTeardowns {
     }
 
     async fn has_pending_teardown(&self) -> bool {
-        let spawned = !self.spawned.lock().unwrap().is_empty();
-        let preparing = !self.preparations.lock().unwrap().is_empty();
-        spawned || preparing || !self.sensors.lock().await.is_empty()
+        // Reconciliation moves interrupted ownership under this map's lock.
+        let sensors = self.sensors.lock().await;
+        !sensors.is_empty()
+            || !self.interrupted.lock().unwrap().is_empty()
+            || !self.spawned.lock().unwrap().is_empty()
+            || !self.preparations.lock().unwrap().is_empty()
     }
 
     fn preparation_pending(&self, sensor: Id) -> bool {
@@ -205,11 +208,24 @@ struct GenerationChild<'a> {
     lease: &'a watch::Receiver<Instant>,
     process: Option<UnconfirmedSensorTeardown>,
     confirmed: bool,
+    owns_settlement: bool,
 }
 
 impl Drop for GenerationChild<'_> {
     fn drop(&mut self) {
-        let Some(process) = self.process.take() else {
+        if !self.owns_settlement {
+            return;
+        }
+        let process = self.process.take();
+        let settlement = SensorSettlement {
+            fence: self.fence,
+            report: process
+                .as_ref()
+                .map_or(SensorProcessReport::Stopped, |process| process.report),
+            lease_expires: *self.lease.borrow(),
+            report_attempted: false,
+        };
+        if process.is_none() {
             if let Some(preparation) = self
                 .teardowns
                 .preparations
@@ -217,30 +233,18 @@ impl Drop for GenerationChild<'_> {
                 .unwrap()
                 .get_mut(&self.sensor)
             {
-                preparation
-                    .settlement
-                    .get_or_insert_with(|| SensorSettlement {
-                        fence: self.fence,
-                        report: SensorProcessReport::Stopped,
-                        lease_expires: *self.lease.borrow(),
-                        report_attempted: false,
-                    });
+                preparation.settlement.get_or_insert(settlement);
                 self.teardowns.settlement_ready.notify_one();
+                return;
             }
-            return;
-        };
+        }
         // Cancellation transfers ownership. The next sweep still has to
         // confirm teardown and join the writers before sending a terminal report.
         self.teardowns.interrupted.lock().unwrap().push((
             self.sensor,
             DeferredSensorTeardown {
-                settlement: SensorSettlement {
-                    fence: self.fence,
-                    report: process.report,
-                    lease_expires: *self.lease.borrow(),
-                    report_attempted: false,
-                },
-                process: Some(process),
+                settlement,
+                process,
                 initial_report: std::sync::Weak::new(),
             },
         ));
@@ -416,6 +420,7 @@ async fn queue_sensor_settlement<F>(
     let pending = generation.teardowns;
     let sensor = generation.sensor;
     if pending.defer_preparation_settlement(sensor, settlement) {
+        generation.owns_settlement = false;
         return;
     }
     let first_report = {
@@ -438,6 +443,7 @@ async fn queue_sensor_settlement<F>(
                     .unwrap_or_default(),
             },
         );
+        generation.owns_settlement = false;
         first_report
     };
     pending.transfer_spawned_teardown(settlement.fence);
@@ -922,6 +928,16 @@ async fn run_generation(
     let fence = launch.fence;
     let child_stop = stop.child_token();
     let mut lease_expires = lease_deadline(admission_started, launch.lease_remaining_ms);
+    let (lease_deadlines, lease_cutoff) = watch::channel(lease_expires);
+    let mut generation = GenerationChild {
+        teardowns: unconfirmed_teardown,
+        sensor,
+        fence,
+        lease: &lease_cutoff,
+        process: None,
+        confirmed: false,
+        owns_settlement: true,
+    };
     if lease_expires.saturating_duration_since(Instant::now()) <= LEASE_TEARDOWN_RESERVE
         && !stop.is_cancelled()
     {
@@ -938,6 +954,7 @@ async fn run_generation(
         if let Some(Ok(Ok(lease))) = renewed {
             if let Some(remaining) = lease.remaining_ms {
                 lease_expires = lease_deadline(started, remaining);
+                lease_deadlines.send_replace(lease_expires);
             }
         }
     }
@@ -945,14 +962,14 @@ async fn run_generation(
         || stop.is_cancelled()
     {
         let current = session.borrow().clone();
-        if let Err(error) = api.release_sensor(&current, fence).await {
-            warn!(sensor, %error, "Could not release unstarted sensor lease");
+        match api.release_sensor(&current, fence).await {
+            Ok(()) => generation.owns_settlement = false,
+            Err(error) => warn!(sensor, %error, "Could not release unstarted sensor lease"),
         }
         return Err(anyhow!(
             "Admitted sensor workload lease expired before launch"
         ));
     }
-    let (lease_deadlines, lease_cutoff) = watch::channel(lease_expires);
     let lease = async {
         loop {
             let stop_by = lease_expires - LEASE_TEARDOWN_RESERVE;
@@ -977,14 +994,6 @@ async fn run_generation(
                 _ => return,
             }
         }
-    };
-    let mut generation = GenerationChild {
-        teardowns: unconfirmed_teardown,
-        sensor,
-        fence,
-        lease: &lease_cutoff,
-        process: None,
-        confirmed: false,
     };
     let result = {
         let process = launch_sensor(
@@ -1416,6 +1425,7 @@ mod tests {
                     lease: &lease,
                     process: None,
                     confirmed: false,
+                    owns_settlement: true,
                 },
                 SensorSettlement {
                     fence,
@@ -1477,6 +1487,7 @@ mod tests {
                     lease: &lease,
                     process: None,
                     confirmed: false,
+                    owns_settlement: true,
                 },
                 SensorSettlement {
                     fence,
@@ -1518,6 +1529,7 @@ mod tests {
                     lease: &lease,
                     process: None,
                     confirmed: false,
+                    owns_settlement: true,
                 };
                 pending
                     .prepare(1, CancellationToken::new(), |stop| async move {
@@ -1619,6 +1631,7 @@ mod tests {
                     fence,
                     lease: &lease,
                     confirmed: false,
+                    owns_settlement: true,
                     process: Some(UnconfirmedSensorTeardown {
                         child,
                         group,
@@ -2022,6 +2035,7 @@ mod tests {
                     lease: &lease,
                     process: None,
                     confirmed: true,
+                    owns_settlement: true,
                 };
                 queue_sensor_settlement(generation, completed, |fence, _| {
                     assert_eq!(fence.workload_id, 2);
@@ -2035,6 +2049,43 @@ mod tests {
                 assert!(!pending.sensors.lock().await.contains_key(&2));
             },
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_unstarted_generation_retains_its_exact_settlement() {
+        let pending = PendingTeardowns::default();
+        let fence = SensorWorkloadFence {
+            workload_id: 1,
+            generation: 2,
+            worker_id: 3,
+            worker_instance: Uuid::new_v4(),
+        };
+        let lease = watch::channel(Instant::now() + Duration::from_secs(10)).1;
+        drop(GenerationChild {
+            teardowns: &pending,
+            sensor: 1,
+            fence,
+            lease: &lease,
+            process: None,
+            confirmed: false,
+            owns_settlement: true,
+        });
+        assert!(pending.has_pending_teardown().await);
+        let reported = AtomicBool::new(false);
+        reconcile_retained_teardowns(
+            &pending,
+            |actual, report| {
+                assert_eq!(actual, fence);
+                assert!(matches!(report, SensorProcessReport::Stopped));
+                reported.store(true, Ordering::Release);
+                std::future::ready(Ok(()))
+            },
+            None,
+            None,
+        )
+        .await;
+        assert!(reported.load(Ordering::Acquire));
+        assert!(!pending.has_pending_teardown().await);
     }
 
     #[tokio::test]

@@ -1985,9 +1985,10 @@ async fn authorize_artifact_delivery_with_receipts(
         }
         _ => return Err(denied()),
     }
-    let guard = if let Some((binding, _)) =
-        SensorSchemaRepository::find_log_generation(&state.db, selected.id).await?
-    {
+    let log_generation =
+        SensorSchemaRepository::find_log_generation(&state.db, selected.id).await?;
+    let ordinary_sensor = log_generation.is_none() && user.claims.token_type == TokenType::Sensor;
+    let guard = if let Some((binding, _)) = log_generation {
         let sensor_ref = if user.claims.token_type == TokenType::Sensor {
             user.claims.sensor_ref().map_err(|_| denied())?.to_owned()
         } else {
@@ -2034,7 +2035,7 @@ async fn authorize_artifact_delivery_with_receipts(
         }
     };
     let mut held = guard.lock().await;
-    if user.claims.token_type == TokenType::Sensor {
+    if ordinary_sensor {
         let fence = user.sensor_workload_fence().map_err(|_| denied())?;
         held.retain_sensor_workload(fence).await?;
     }
