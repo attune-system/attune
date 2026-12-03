@@ -6837,15 +6837,17 @@ mod tests {
             handling,
         )
         .await;
+        let pool = fixture.database.pool();
+        // A timed-out write may still finish after PostgreSQL releases the
+        // blocking lock. Reconciliation must accept either outcome.
+        let held = SensorWorkloadRepository::is_current_fence(pool, fence).await;
         blocked.rollback().await.unwrap();
         blocker.close().await.unwrap();
-        let pool = fixture.database.pool();
         let process =
             SensorProcessRepository::find_by_sensor_and_worker(pool, sensor_id, fixture.worker_id)
                 .await
                 .unwrap()
                 .unwrap();
-        let held = SensorWorkloadRepository::is_current_fence(pool, fence).await;
         let release_pending = manager
             .inner
             .pending_restarts
