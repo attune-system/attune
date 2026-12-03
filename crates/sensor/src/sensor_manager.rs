@@ -758,7 +758,14 @@ impl RuntimeSetupProcess {
             std::future::ready(()),
         )
         .await?;
-        self.group.confirm_exit().await
+        #[cfg(unix)]
+        {
+            self.group.confirm_exit().await
+        }
+        #[cfg(not(unix))]
+        {
+            Err(anyhow!("Sensor setup process-tree teardown is unconfirmed"))
+        }
     }
 }
 
@@ -8603,6 +8610,34 @@ mod tests {
             assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
         }
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn interrupted_runtime_candidate_is_retained_without_process_tree_confirmation() {
+        let runtime_root = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(runtime_root.path()).unwrap();
+        let path = directory.path().to_path_buf();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let group = SensorProcessGroup::new(child.id());
+        assert!(child.wait().await.unwrap().success());
+        let cleanup = StoppedSensorCleanup::default();
+        drop(RuntimeCandidate {
+            directory: Some(directory),
+            runtime_root: runtime_root.path().to_path_buf(),
+            cleanup: Some(cleanup.clone()),
+            setup_process: Some(RuntimeSetupProcess { child, group }),
+        });
+        cleanup.tasks.close();
+        cleanup.tasks.wait().await;
+        assert!(cleanup.failed.load(Ordering::Acquire));
+        assert!(path.exists());
     }
 
     #[cfg(unix)]
