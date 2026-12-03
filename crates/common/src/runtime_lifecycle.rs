@@ -30,6 +30,10 @@ const MAX_WORKSPACE_FILES: usize = 20_000;
 pub enum Error {
     #[error("{0}")]
     Invalid(String),
+    #[error("Runtime preparation cancelled")]
+    PreparationCancelled,
+    #[error("Runtime preparation teardown is unconfirmed: {0}")]
+    UnconfirmedTeardown(#[source] Box<Error>),
     #[error("Runtime filesystem/process operation failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -469,11 +473,16 @@ impl RuntimeRecipe {
                     &[&probe_home],
                     &[(&executable, &identity)],
                 )?);
-                let Ok(output) = collect(command, Duration::from_secs(10), cancellation).await
-                else {
-                    check_preparation_cancelled(cancellation)?;
-                    all_probes_confirmed = false;
-                    continue;
+                let output = match collect(command, Duration::from_secs(10), cancellation).await {
+                    Ok(output) => output,
+                    Err(error @ (Error::UnconfirmedTeardown(_) | Error::PreparationCancelled)) => {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        check_preparation_cancelled(cancellation)?;
+                        all_probes_confirmed = false;
+                        continue;
+                    }
                 };
                 if let Some(version) = expression
                     .captures(&output)
@@ -947,7 +956,7 @@ async fn copy_install_workspace(
 
 fn check_preparation_cancelled(cancellation: Option<&CancellationToken>) -> Result<()> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return Err(invalid("Runtime preparation cancelled"));
+        return Err(Error::PreparationCancelled);
     }
     Ok(())
 }
@@ -1075,9 +1084,13 @@ async fn collect(
                 result = &mut readers, if captured.is_none() => captured = Some(result?),
             }
         };
-        group.kill()?;
+        group
+            .kill()
+            .map_err(|error| Error::UnconfirmedTeardown(Box::new(error)))?;
         #[cfg(unix)]
-        stop_owned_process_group(owned_group).await?;
+        stop_owned_process_group(owned_group)
+            .await
+            .map_err(|error| Error::UnconfirmedTeardown(Box::new(error)))?;
         let (out, err) = match captured.take() {
             Some(value) => value,
             None => readers.await?,
@@ -1099,18 +1112,24 @@ async fn collect(
     };
     let result = tokio::select! {
         biased;
-        _ = cancelled => Err(invalid("Runtime preparation cancelled")),
+        _ = cancelled => Err(Error::PreparationCancelled),
         result = tokio::time::timeout(deadline, work) => {
             result.map_err(|_| invalid("Runtime command timed out")).and_then(|result| result)
         }
     };
     if result.is_err() {
-        group.kill()?;
-        let _ = child.kill().await;
-        child.wait().await?;
-        #[cfg(unix)]
-        if cancellation.is_some() {
-            stop_owned_process_group(owned_group).await?;
+        let teardown = async {
+            group.kill()?;
+            let _ = child.kill().await;
+            child.wait().await?;
+            #[cfg(unix)]
+            if cancellation.is_some() {
+                stop_owned_process_group(owned_group).await?;
+            }
+            Ok::<_, Error>(())
+        };
+        if let Err(error) = teardown.await {
+            return Err(Error::UnconfirmedTeardown(Box::new(error)));
         }
     }
     result

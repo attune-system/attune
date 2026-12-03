@@ -108,6 +108,18 @@ async fn inline_recipe_owns_an_empty_input_root_when_no_pack_exists() {
 
 #[tokio::test]
 async fn cancelled_invocation_preparation_reaps_the_build_process() {
+    check_cancelled_build_teardown(true).await;
+}
+
+// This fixture keeps a zombie addressable by its process group on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_invocation_reports_unconfirmed_build_teardown() {
+    check_cancelled_build_teardown(false).await;
+}
+
+async fn check_cancelled_build_teardown(reap_writer: bool) {
+    use attune_common::runtime_lifecycle::Error;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -155,12 +167,24 @@ async fn cancelled_invocation_preparation_reaps_the_build_process() {
         .unwrap();
     cancellation.cancel();
     let (result, writer_status) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(preparing, writer.wait())
+        if reap_writer {
+            tokio::join!(preparing, writer.wait())
+        } else {
+            // Leave the group member unreaped until the preparation has
+            // reported that it could not confirm the group is gone.
+            let result = preparing.await;
+            (result, writer.wait().await)
+        }
     })
     .await
     .expect("cancellation should precede the command timeout");
     let error = result.err().expect("cancelled preparation should fail");
-    assert!(error.to_string().contains("Runtime preparation cancelled"));
+    if reap_writer {
+        assert!(matches!(error, Error::PreparationCancelled));
+    } else {
+        assert!(matches!(error, Error::UnconfirmedTeardown(_)), "{error}");
+        assert!(std::fs::read_dir(&generations).unwrap().next().is_some());
+    }
     assert!(!writer_status.unwrap().success());
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(

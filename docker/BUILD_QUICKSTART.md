@@ -45,7 +45,8 @@ make docker-up
 
 ```bash
 docker compose build api
-docker compose up -d api
+docker compose up -d --wait api
+docker compose up -d --force-recreate sensor sensor-secondary
 ```
 
 ⏱️ **Timing**: ~5-6 min first time, ~30-60 sec incremental
@@ -112,11 +113,22 @@ vim crates/api/src/routes/actions.rs
 # 2. Rebuild affected service
 docker compose build api
 
-# 3. Restart it
-docker compose up -d api
+# 3. Wait for the API, then recreate the sensors that share its network namespace
+docker compose up -d --wait api
+docker compose up -d --force-recreate sensor sensor-secondary
 
 # 4. Check logs
 docker compose logs -f api
+```
+
+Run the same startup and recreation commands after rebuilding a previous API
+revision for rollback. If you run the standalone overlay, use both Compose
+files for the API rebuild and startup, and include `sensor-standalone` in the
+recreation command:
+
+```bash
+docker compose -f docker-compose.yaml -f docker-compose.standalone.yaml up -d --wait api
+docker compose -f docker-compose.yaml -f docker-compose.standalone.yaml up -d --force-recreate sensor sensor-secondary sensor-standalone
 ```
 
 ### After Pulling Latest Code

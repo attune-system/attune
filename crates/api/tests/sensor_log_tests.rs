@@ -1292,6 +1292,12 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         .unwrap();
     let staged_provider_version = settled.staged_provider_version.as_deref().unwrap();
     assert!(pending.provider_version.is_none());
+    let mut corrupt_replay = upload(path, &credential, true)?;
+    *corrupt_replay.body_mut() = Body::from(vec![0; bytes.len()]);
+    assert_eq!(
+        app.clone().oneshot(corrupt_replay).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(
         app.clone()
             .oneshot(upload(path, &credential, true)?)

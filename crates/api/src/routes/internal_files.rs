@@ -3472,7 +3472,11 @@ async fn publish_stream_owned(
     let result = async {
         let result = async {
             if stage_only {
-                if let Some(stored) = blob_store.head(&put_key).await.map_err(map_blob_error)? {
+                let receipt = reservation.grant.as_ref()
+                    .and_then(|grant| grant.staged_provider_version.as_deref());
+                if let Some(stored) = lookup_staged_replay(
+                    blob_store.as_ref(), &put_key, receipt, size, digest,
+                ).await.map_err(map_blob_error)? {
                     if stored_object_matches(&stored, size, digest) {
                         verify_reader(body, size, Some(digest))
                             .try_for_each(|_| std::future::ready(Ok(())))
@@ -4169,6 +4173,34 @@ fn decode_hex_digest_blob(value: &str) -> Result<[u8; 32], BlobStoreError> {
 
 fn hex_digest(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+async fn lookup_staged_replay(
+    store: &dyn attune_common::blob_store::BlobStore,
+    key: &ObjectKey,
+    receipt: Option<&str>,
+    size: u64,
+    digest: [u8; 32],
+) -> Result<Option<attune_common::blob_store::StoredObject>, BlobStoreError> {
+    if let Some(receipt) = receipt {
+        let provider_version = ProviderVersion::from_stored(receipt)?;
+        // The receipt binds the exact provider version to the grant's digest
+        // and size. Check only metadata before consuming the retry body.
+        match store.head_version_size(key, &provider_version).await {
+            Ok(Some(current_size)) if current_size == size => {
+                return Ok(Some(attune_common::blob_store::StoredObject {
+                    key: key.clone(),
+                    provider_version,
+                    size,
+                    sha256: digest,
+                }));
+            }
+            // A missing or replaced version carries no usable receipt.
+            Ok(_) | Err(BlobStoreError::NotFound | BlobStoreError::VersionMismatch) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    store.head(key).await
 }
 
 // Run this check while holding the reclamation, artifact, version and grant
@@ -6035,6 +6067,7 @@ mod tests {
         pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         https: std::sync::atomic::AtomicBool,
         missing_pinned_version: std::sync::atomic::AtomicBool,
+        reject_full_head: bool,
     }
 
     impl std::fmt::Debug for DirectUploadTestStore {
@@ -6114,6 +6147,10 @@ mod tests {
         }
 
         async fn head(&self, key: &ObjectKey) -> Result<Option<StoredObject>, BlobStoreError> {
+            assert!(
+                !self.reject_full_head,
+                "A staged receipt should not rehash the object"
+            );
             self.inner.head(key).await
         }
 
@@ -6160,6 +6197,66 @@ mod tests {
                 metadata,
             },
         }
+    }
+
+    #[tokio::test]
+    async fn staged_replay_checks_only_metadata_for_a_verified_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = DirectUploadTestStore {
+            inner: FilesystemBlobStore::new(directory.path()).unwrap(),
+            pause: None,
+            https: false.into(),
+            missing_pinned_version: false.into(),
+            reject_full_head: true,
+        };
+        let key = ObjectKey::new("artifacts/staged-replay").unwrap();
+        let bytes = b"staged bytes";
+        let digest = sha256(bytes);
+        let stored = store
+            .put(
+                &key,
+                body_from_bytes(axum::body::Bytes::from_static(bytes)),
+                digest,
+            )
+            .await
+            .unwrap();
+        let replay = lookup_staged_replay(
+            &store,
+            &key,
+            Some(stored.provider_version.as_stored()),
+            bytes.len() as u64,
+            digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(replay.provider_version, stored.provider_version);
+        assert!(stored_object_matches(&replay, stored.size, digest));
+
+        store.reject_full_head = false;
+        store.delete(&key, &stored.provider_version).await.unwrap();
+        let replacement_bytes = b"changed bytes";
+        let replacement_digest = sha256(replacement_bytes);
+        let replacement = store
+            .put(
+                &key,
+                body_from_bytes(axum::body::Bytes::from_static(replacement_bytes)),
+                replacement_digest,
+            )
+            .await
+            .unwrap();
+        let replay = lookup_staged_replay(
+            &store,
+            &key,
+            Some(stored.provider_version.as_stored()),
+            bytes.len() as u64,
+            digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(replay.provider_version, replacement.provider_version);
+        assert!(!stored_object_matches(&replay, stored.size, digest));
     }
 
     fn assert_status_error<T>(result: Result<T, (StatusCode, String)>, expected: StatusCode) {
@@ -6698,6 +6795,7 @@ mod tests {
         };
         let store = Arc::new(DirectUploadTestStore {
             pause: None,
+            reject_full_head: false,
             missing_pinned_version: std::sync::atomic::AtomicBool::new(false),
             https: std::sync::atomic::AtomicBool::new(false),
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
@@ -7511,6 +7609,7 @@ mod tests {
         let release = Arc::new(tokio::sync::Notify::new());
         let store = Arc::new(DirectUploadTestStore {
             missing_pinned_version: std::sync::atomic::AtomicBool::new(false),
+            reject_full_head: false,
             inner: FilesystemBlobStore::new(directory.path().join("objects")).unwrap(),
             pause: Some((entered.clone(), release.clone())),
             https: std::sync::atomic::AtomicBool::new(true),

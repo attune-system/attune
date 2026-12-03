@@ -982,9 +982,15 @@ mod artifact_authz_tests {
             assert_eq!(response.status(), StatusCode::CREATED);
             let version = ArtifactVersionRepository::find_latest(&ctx.pool, artifact.id).await?.unwrap();
             assert_eq!(version.body_state, Some(attune_common::models::ArtifactBodyState::Ready));
-            let content = ctx.get(&format!("{path}/download"), Some(&token)).await?;
-            assert_eq!(content.status(), StatusCode::OK);
-            assert_eq!(content.bytes().await?.as_slice(), b"identity fixture bytes");
+            for download in [
+                format!("{path}/download"),
+                format!("{path}/versions/{}/download", version.version),
+            ] {
+                let content = ctx.get(&download, Some(&token)).await?;
+                assert_eq!(content.status(), StatusCode::OK);
+                assert_eq!(content.headers()["cache-control"], "private, no-store");
+                assert_eq!(content.bytes().await?.as_slice(), b"identity fixture bytes");
+            }
             Ok::<(), Box<dyn std::error::Error>>(())
         }).catch_unwind().await;
         let cleanup = ctx.cleanup().await;

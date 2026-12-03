@@ -2874,7 +2874,7 @@ pub(crate) fn guard_selected_log_download<'a>(
     user: &'a AuthenticatedUser,
     artifact: &'a attune_common::models::artifact::Artifact,
     selected: &'a attune_common::models::ArtifactVersion,
-    response: axum::response::Response,
+    mut response: axum::response::Response,
 ) -> futures::future::BoxFuture<'a, ApiResult<axum::response::Response>> {
     Box::pin(async move {
         use attune_common::repositories::sensor_schema::SensorSchemaRepository;
@@ -2884,6 +2884,12 @@ pub(crate) fn guard_selected_log_download<'a>(
                 .await?
                 .is_none()
         {
+            if artifact.visibility == ArtifactVisibility::Private {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+            }
             return Ok(response);
         }
         let audit = (

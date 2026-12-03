@@ -23,7 +23,7 @@ use attune_common::{
     pack_transport::PackFileTransport,
     runtime_cache::{sha256_bytes, RuntimeCacheKey},
     runtime_detection::{normalize_runtime_name, probe_manager_catalog},
-    runtime_lifecycle::{PreparedTarget, RuntimeSource},
+    runtime_lifecycle::{self, PreparedTarget, RuntimeSource},
     Error,
 };
 use chrono::Utc;
@@ -56,6 +56,7 @@ const TERMINAL_RECEIPT_GRACE: Duration = Duration::from_secs(5);
 struct PendingTeardowns {
     sensors: Mutex<HashMap<Id, DeferredSensorTeardown>>,
     spawned: std::sync::Mutex<HashSet<(Id, i64)>>,
+    preparations: std::sync::Mutex<HashSet<Id>>,
     interrupted: std::sync::Mutex<Vec<(Id, DeferredSensorTeardown)>>,
     settlement_ready: Notify,
     runtime_cleanup: StoppedSensorCleanup,
@@ -81,7 +82,30 @@ impl PendingTeardowns {
 
     async fn has_pending_teardown(&self) -> bool {
         let spawned = !self.spawned.lock().unwrap().is_empty();
-        spawned || !self.sensors.lock().await.is_empty()
+        let preparing = !self.preparations.lock().unwrap().is_empty();
+        spawned || preparing || !self.sensors.lock().await.is_empty()
+    }
+
+    fn preparation_pending(&self, sensor: Id) -> bool {
+        self.preparations.lock().unwrap().contains(&sensor)
+    }
+
+    async fn prepare<T>(
+        &self,
+        sensor: Id,
+        preparation: impl Future<Output = runtime_lifecycle::Result<T>>,
+    ) -> runtime_lifecycle::Result<T> {
+        // If the owning task is dropped, preparation has not acknowledged
+        // teardown. Keep the block and let the exact lease expire.
+        self.preparations.lock().unwrap().insert(sensor);
+        let result = preparation.await;
+        if !matches!(
+            &result,
+            Err(runtime_lifecycle::Error::UnconfirmedTeardown(_))
+        ) {
+            self.preparations.lock().unwrap().remove(&sensor);
+        }
+        result
     }
 
     fn record_log_result(&self, result: std::result::Result<Result<()>, tokio::task::JoinError>) {
@@ -313,6 +337,9 @@ async fn queue_sensor_settlement<F>(
 {
     let pending = generation.teardowns;
     let sensor = generation.sensor;
+    if pending.preparation_pending(sensor) {
+        return;
+    }
     let first_report = {
         let mut sensors = pending.sensors.lock().await;
         let mut process = generation.process.take();
@@ -764,7 +791,9 @@ async fn reconcile_loop(
                 let now = tokio::time::Instant::now();
                 for sensor in available {
                     if !failures.get(&sensor).is_some_and(|(_, until)| *until > now) && !running.contains(&sensor) {
-                        if unconfirmed_teardown.sensors.lock().await.contains_key(&sensor) {
+                        if unconfirmed_teardown.preparation_pending(sensor)
+                            || unconfirmed_teardown.sensors.lock().await.contains_key(&sensor)
+                        {
                             continue;
                         }
                         running.insert(sensor);
@@ -1027,18 +1056,22 @@ async fn launch_sensor(
                     .await?
             }
             None => {
-                match recipe
-                    .prepare_with_cancellation(
-                        &pack,
-                        RuntimeSource::File(&script),
-                        &local.runtimes.join("lifecycle-generations"),
-                        &environment,
-                        Some(stop),
+                let generation_root = local.runtimes.join("lifecycle-generations");
+                match teardowns
+                    .prepare(
+                        sensor.id,
+                        recipe.prepare_with_cancellation(
+                            &pack,
+                            RuntimeSource::File(&script),
+                            &generation_root,
+                            &environment,
+                            Some(stop),
+                        ),
                     )
                     .await
                 {
                     Ok(target) => target,
-                    Err(_) if stop.is_cancelled() => return Ok(()),
+                    Err(runtime_lifecycle::Error::PreparationCancelled) => return Ok(()),
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -1226,6 +1259,78 @@ async fn forward_log(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_settles_only_after_confirmed_preparation_cancellation() {
+        for confirmed in [true, false] {
+            let pending = PendingTeardowns::default();
+            let fence = SensorWorkloadFence {
+                workload_id: 1,
+                generation: 2,
+                worker_id: 3,
+                worker_instance: Uuid::new_v4(),
+            };
+            let lease_expires = Instant::now() + Duration::from_secs(10);
+            let (_, lease) = watch::channel(lease_expires);
+            let failure = if confirmed {
+                runtime_lifecycle::Error::PreparationCancelled
+            } else {
+                runtime_lifecycle::Error::UnconfirmedTeardown(Box::new(
+                    runtime_lifecycle::Error::Invalid("Build group still exists".into()),
+                ))
+            };
+            assert!(pending
+                .prepare(1, std::future::ready(Err::<(), _>(failure)))
+                .await
+                .is_err());
+            let reported = AtomicBool::new(false);
+            queue_sensor_settlement(
+                GenerationChild {
+                    teardowns: &pending,
+                    sensor: 1,
+                    fence,
+                    lease: &lease,
+                    process: None,
+                    confirmed: false,
+                },
+                SensorSettlement {
+                    fence,
+                    report: SensorProcessReport::Stopped,
+                    lease_expires,
+                    report_attempted: false,
+                },
+                |_, _| {
+                    reported.store(true, Ordering::Release);
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await;
+            assert_eq!(reported.load(Ordering::Acquire), confirmed);
+            assert_eq!(pending.has_pending_teardown().await, !confirmed);
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_preparation_keeps_the_generation_quarantined() {
+        let pending = Arc::new(PendingTeardowns::default());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = {
+            let pending = pending.clone();
+            tokio::spawn(async move {
+                pending
+                    .prepare(1, async {
+                        started.send(()).unwrap();
+                        std::future::pending::<runtime_lifecycle::Result<()>>().await
+                    })
+                    .await
+            })
+        };
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(pending.preparation_pending(1));
+        assert!(pending.has_pending_teardown().await);
+    }
 
     #[tokio::test]
     async fn aborted_generation_keeps_session_ineligible_for_withdrawal() {
