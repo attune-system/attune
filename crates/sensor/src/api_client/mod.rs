@@ -347,6 +347,14 @@ mod tests {
 
     #[test]
     fn artifact_bearers_require_https_or_the_exact_http_origin() {
+        assert!(
+            ApiClient::new("http://sensor-api.example.test:8080".into(), None, None)
+                .with_insecure_artifact_http_origin(Some(
+                    "http://sensor-api.example.test:8081".into()
+                ))
+                .artifact_transport("test-credential", "/tmp")
+                .is_err()
+        );
         let remote = ApiClient::new("http://sensor-api.example.test".into(), None, None);
         assert!(remote
             .artifact_transport("test-credential", "/tmp")

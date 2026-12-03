@@ -3782,17 +3782,20 @@ async fn reserve_sensor_file_by_ref(
         .file_path
         .as_deref()
         .ok_or_else(|| ApiError::InternalServerError("Missing file path".into()))?;
-    let deadline = SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?;
+    let deadline = tokio::time::Instant::from_std(
+        SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?,
+    );
     let transport = VolumeTransport::new(&state.config.artifacts_dir);
-    let setup_cutoff = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(1));
-    tokio::time::timeout_at(setup_cutoff.into(), transport.ensure_parent_dirs(path))
+    let setup_cutoff =
+        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+    tokio::time::timeout_at(setup_cutoff, transport.ensure_parent_dirs(path))
         .await
         .map_err(|_| {
             ApiError::InternalServerError("Sensor staging directory setup timed out".into())
         })?
         .map_err(|error| ApiError::InternalServerError(error.to_string()))?;
     let ensure_fresh = || {
-        if deadline <= std::time::Instant::now()
+        if deadline <= tokio::time::Instant::now()
             || user.claims.exp <= chrono::Utc::now().timestamp()
         {
             return Err(ApiError::Forbidden("Sensor file authority expired".into()));

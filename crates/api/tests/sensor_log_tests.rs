@@ -1210,14 +1210,6 @@ async fn sensor_allocation_commit_case(fixture: &SensorLogFixture) -> helpers::R
     sqlx::query("SELECT pg_advisory_xact_lock(741285)")
         .execute(&mut *blocker)
         .await?;
-    let lease_expires_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-        "UPDATE sensor_workload_assignment
-         SET lease_expires_at = clock_timestamp() + interval '15 seconds'
-         WHERE workload = $1 RETURNING lease_expires_at",
-    )
-    .bind(workload.workload_id)
-    .fetch_one(&ctx.pool)
-    .await?;
     let unblock = async {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -1235,10 +1227,11 @@ async fn sensor_allocation_commit_case(fixture: &SensorLogFixture) -> helpers::R
             }
         })
         .await??;
-        sqlx::query("SELECT pg_sleep_until($1)")
-            .bind(lease_expires_at)
-            .execute(&mut *blocker)
-            .await?;
+        // The route has sampled the full fixture lease and reached COMMIT.
+        // Advance its monotonic clock past that deadline while COMMIT is held.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(301)).await;
+        tokio::time::resume();
         blocker.commit().await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     };
@@ -1311,10 +1304,10 @@ async fn sensor_metadata_case(
     use attune_api::auth::middleware::RequireAuth;
     use attune_api::routes::artifacts::{get_artifact, get_artifact_by_ref};
     use axum::extract::{Path, State};
-    let by_id = || {
+    let by_id = |state| {
         Box::pin(get_artifact(
             RequireAuth(admitted.clone()),
-            State(ctx.state.clone()),
+            State(state),
             Path(artifact.id),
         ))
     };
@@ -1328,7 +1321,7 @@ async fn sensor_metadata_case(
     use axum::response::IntoResponse;
     assert!(ArtifactRepository::update_size_bytes(&ctx.pool, artifact.id, 10).await?);
     for response in [
-        by_id().await?.into_response(),
+        by_id(ctx.state.clone()).await?.into_response(),
         by_ref().await?.into_response(),
     ] {
         assert_eq!(response.status(), StatusCode::OK);
@@ -1341,7 +1334,7 @@ async fn sensor_metadata_case(
     if release_live {
         assert!(SensorWorkloadRepository::release(&ctx.pool, fence).await?);
         assert_eq!(
-            by_id().await.err().unwrap().status_code(),
+            by_id(ctx.state.clone()).await.err().unwrap().status_code(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
@@ -1350,76 +1343,104 @@ async fn sensor_metadata_case(
         );
         return Ok(());
     }
-    let mut barrier = ctx.pool.begin().await?;
-    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *barrier)
-        .await?;
-    // Take the fixture barrier before shortening the real lease. The
-    // observed read retains its assignment, so let its deadline elapse.
-    sqlx::query("LOCK TABLE managed_sensor_runtime_state IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *barrier)
-        .await?;
-    let shortened = sqlx::query(
-        "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp() + interval '12 seconds'
-         WHERE workload = $1 AND generation = $2",
+    // Only the pending request uses this database clock. The fixture's other
+    // connections and the real assignment deadline keep their ordinary time.
+    sqlx::raw_sql(
+        "CREATE TABLE test_sensor_clock (sample timestamptz NOT NULL);
+         INSERT INTO test_sensor_clock SELECT pg_catalog.clock_timestamp();
+         CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
+         AS $$ SELECT sample FROM test_sensor_clock $$",
     )
-    .bind(fence.workload_id)
-    .bind(fence.generation)
     .execute(&ctx.pool)
     .await?;
-    assert_eq!(shortened.rows_affected(), 1);
-    let mut pending = by_id();
-    let wait_for_validation = async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pid IS NOT NULL
-                 AND $1 = ANY(pg_blocking_pids(pid)))",
-            )
-            .bind(blocker)
-            .fetch_one(&ctx.pool)
+    let search_path = format!("{}, pg_catalog, public", ctx.schema);
+    let clock_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*ctx.pool.connect_options()).clone())
+        .await?;
+    let result = AssertUnwindSafe(async {
+        let mut state = ctx.state.as_ref().clone();
+        state.db = clock_pool.clone();
+        let mut barrier = ctx.pool.begin().await?;
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *barrier)
             .await?;
-            if waiting {
-                return Ok::<(), sqlx::Error>(());
+        sqlx::query("LOCK TABLE managed_sensor_runtime_state IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *barrier)
+            .await?;
+        let mut pending = by_id(std::sync::Arc::new(state));
+        let wait_for_validation = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pid IS NOT NULL
+                 AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(&ctx.pool)
+                .await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::select! {
+            _ = &mut pending => panic!("metadata read finished before the validation wait"),
+            result = timeout(Duration::from_secs(5), wait_for_validation) => result??,
         }
-    };
-    tokio::select! {
-        _ = &mut pending => panic!("metadata read finished before the validation wait"),
-        result = timeout(Duration::from_secs(5), wait_for_validation) => result??,
-    }
-    let mut sensor_write = ctx.pool.begin().await?;
-    let blocked = sqlx::query("SELECT id FROM sensor WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
-        .bind(sensor.id)
-        .execute(&mut *sensor_write)
-        .await
-        .expect_err("scope validation must retain the enabled sensor row");
-    sensor_write.rollback().await?;
-    assert_eq!(
-        blocked
-            .as_database_error()
-            .and_then(|error| error.code())
-            .as_deref(),
-        Some("55P03")
-    );
-    sqlx::query(
-        "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp())))
-         FROM sensor_workload_assignment WHERE workload = $1",
-    )
-    .bind(fence.workload_id)
-    .execute(&mut *barrier)
-    .await?;
-    barrier.rollback().await?;
-    assert_eq!(
-        timeout(Duration::from_secs(5), pending)
-            .await?
-            .err()
-            .unwrap()
-            .status_code(),
-        StatusCode::NOT_FOUND
-    );
+        let mut sensor_write = ctx.pool.begin().await?;
+        let blocked = sqlx::query("SELECT id FROM sensor WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
+            .bind(sensor.id)
+            .execute(&mut *sensor_write)
+            .await
+            .expect_err("scope validation must retain the enabled sensor row");
+        sensor_write.rollback().await?;
+        assert_eq!(
+            blocked
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("55P03")
+        );
+        let advanced = sqlx::query(
+            "UPDATE test_sensor_clock SET sample = assignment.lease_expires_at
+         FROM sensor_workload_assignment AS assignment
+         WHERE assignment.workload = $1 AND assignment.generation = $2",
+        )
+        .bind(fence.workload_id)
+        .bind(fence.generation)
+        .execute(&ctx.pool)
+        .await?;
+        assert_eq!(advanced.rows_affected(), 1);
+        barrier.rollback().await?;
+        assert_eq!(
+            timeout(Duration::from_secs(5), pending)
+                .await?
+                .err()
+                .unwrap()
+                .status_code(),
+            StatusCode::NOT_FOUND
+        );
 
-    Ok(())
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .catch_unwind()
+    .await;
+    clock_pool.close().await;
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 #[tokio::test]
@@ -1677,18 +1698,24 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         .bind(settled.id)
         .execute(&ctx.pool)
         .await?;
+    let before_renewal: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&ctx.pool)
+            .await?;
     let renewed = app.clone().oneshot(renew(path, &credential)?).await?;
     assert_eq!(renewed.status(), StatusCode::NO_CONTENT);
     let remaining: u64 = renewed.headers()
         [attune_common::sensor_file_delivery::STAGED_RESERVATION_REMAINING_HEADER]
         .to_str()?
         .parse()?;
-    assert!((1..=attune_common::sensor_file_delivery::TOKEN_TTL.as_secs()).contains(&remaining));
     let refreshed = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
         .await?
         .unwrap();
     assert_eq!(refreshed.expires_at, replacement_grant.expires_at);
+    assert!(refreshed.settle_until > replacement_grant.expires_at);
     assert_eq!(refreshed.settle_until.timestamp(), claims.exp);
+    let upper = u64::try_from((refreshed.settle_until - before_renewal).num_seconds())?;
+    assert!((1..=upper).contains(&remaining));
 
     let read = app
         .clone()

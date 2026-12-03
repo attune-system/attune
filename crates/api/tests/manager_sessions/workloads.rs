@@ -910,12 +910,22 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .await
             .is_err());
         assert_eq!(
-            event(started.token, fixture.trigger.clone())
+            event(started.token.clone(), fixture.trigger.clone())
                 .await?
                 .status(),
             StatusCode::CREATED
         );
-        control.release_sensor(&replacement, started.fence).await?;
+        control.withdraw(&replacement).await?;
+        assert!(matches!(
+            event(started.token, fixture.trigger.clone()).await?.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ));
+        attune_common::repositories::SensorWorkloadRepository::retained_assignment_deadline(
+            &mut *pool.acquire().await?,
+            started.fence,
+        )
+        .await
+        .context("Withdrawal should revoke the child credential while its assignment is live")?;
         Ok::<_, anyhow::Error>(())
     })
     .catch_unwind()

@@ -33,6 +33,8 @@ pub enum Error {
     Invalid(String),
     #[error("Runtime preparation cancelled")]
     PreparationCancelled,
+    #[error("Runtime preparation cancelled")]
+    CancelledGeneration { generation: PathBuf },
     #[error("Runtime preparation teardown is unconfirmed: {source}")]
     UnconfirmedTeardown {
         #[source]
@@ -562,6 +564,8 @@ impl RuntimeRecipe {
     }
 
     /// Cancel an invocation's preparation while retaining ownership of its commands.
+    /// `CancelledGeneration` transfers an unpublished generation to the caller
+    /// for cleanup after all of its preparation commands have been joined.
     pub async fn prepare_with_cancellation(
         &self,
         pack_dir: &Path,
@@ -573,11 +577,12 @@ impl RuntimeRecipe {
         let build = self
             .prepare_build(pack_dir, source, generation_root, environment, cancellation)
             .await?;
-        if let Err(error) = check_preparation_cancelled(cancellation) {
-            if let Err(cleanup) = tokio::fs::remove_dir_all(&build.generation).await {
-                tracing::warn!(%cleanup, "Could not remove cancelled sensor runtime preparation");
-            }
-            return Err(error);
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            // Preparation has joined its commands. The caller owns removal of
+            // this unpublished, nonreused generation independently of teardown.
+            return Err(Error::CancelledGeneration {
+                generation: build.generation,
+            });
         }
         if environment.uses_workload_sandbox() {
             return self.bind_private_invocation(&build, generation_root, environment);

@@ -89,6 +89,10 @@ pub struct RotatingLogWriter {
 pub(crate) struct SegmentWriterCompletion(Arc<std::sync::Mutex<Option<LogWriterTask>>>);
 
 impl SegmentWriterCompletion {
+    pub(crate) fn retain_task(&self, task: LogWriterTask) {
+        *self.0.lock().unwrap() = Some(task);
+    }
+
     /// Called only after the pipe task has been joined.
     pub(crate) async fn abort_and_join(&self) -> anyhow::Result<()> {
         let task = self.0.lock().unwrap().clone();
@@ -188,7 +192,7 @@ impl RotatingLogWriter {
     }
 
     fn install_writer(&mut self, writer: SegmentedLogWriter) {
-        *self.completion.0.lock().unwrap() = Some(writer.task_handle());
+        self.completion.retain_task(writer.task_handle());
         self.writer = Some(writer);
     }
 

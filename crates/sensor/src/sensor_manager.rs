@@ -1329,16 +1329,18 @@ pub(crate) struct RecipePreparationCleanup {
 
 pub(crate) struct RecipePreparationOwner {
     cleanup: RecipePreparationCleanup,
+    runtime_cleanup: StoppedSensorCleanup,
     cancel: CancellationToken,
 }
 
 impl RecipePreparationOwner {
-    pub(crate) fn new(cancel: CancellationToken) -> Self {
+    pub(crate) fn new(cancel: CancellationToken, runtime_cleanup: StoppedSensorCleanup) -> Self {
         Self {
             cleanup: RecipePreparationCleanup {
                 tasks: TaskTracker::new(),
                 state: Arc::new(std::sync::Mutex::new(RecipePreparationState::Running)),
             },
+            runtime_cleanup,
             cancel,
         }
     }
@@ -1363,10 +1365,17 @@ impl RecipePreparationOwner {
 
         let cancel = self.cancel.clone();
         let state = self.cleanup.state.clone();
+        let runtime_cleanup = self.runtime_cleanup.clone();
         self.cleanup
             .tasks
             .spawn(async move {
-                let result = prepare(cancel).await.map(Box::new);
+                let result = match prepare(cancel).await {
+                    Err(Error::CancelledGeneration { generation }) => {
+                        runtime_cleanup.clean_cancelled_generation(generation);
+                        Err(Error::PreparationCancelled)
+                    }
+                    result => result.map(Box::new),
+                };
                 *state.lock().unwrap() = RecipePreparationState::Finished(result);
             })
             .await
@@ -1500,6 +1509,23 @@ impl ShutdownDbBudget {
 }
 
 impl StoppedSensorCleanup {
+    fn clean_cancelled_generation(&self, generation: PathBuf) {
+        let failed = self.failed.clone();
+        self.tasks.spawn(async move {
+            for attempt in 1..=3 {
+                match tokio::fs::remove_dir_all(&generation).await {
+                    Ok(()) => return,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+                    Err(error) if attempt == 3 => {
+                        failed.store(true, Ordering::Release);
+                        warn!(%error, "Could not remove cancelled sensor runtime generation");
+                    }
+                    Err(_) => tokio::time::sleep(RUNTIME_ENVIRONMENT_CLEANUP_RETRY_DELAY).await,
+                }
+            }
+        });
+    }
+
     pub(crate) fn track_preparation(&self) -> LegacyPreparation {
         LegacyPreparation(Self {
             failed: self.failed.clone(),
@@ -3944,6 +3970,7 @@ impl SensorManager {
         has_child && status.running && !status.failed
     }
 
+    #[cfg(all(test, unix))]
     async fn pending_restart_fence(
         &self,
         sensor_id: Id,
@@ -4481,7 +4508,10 @@ impl SensorManager {
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = RecipeResult> + Send + 'static,
     {
-        let preparation = RecipePreparationOwner::new(CancellationToken::new());
+        let preparation = RecipePreparationOwner::new(
+            CancellationToken::new(),
+            self.inner.stopped_sensor_cleanup.clone(),
+        );
         self.inner.pending_preparations.lock().unwrap().insert(
             sensor.id,
             PendingSensorPreparation {
@@ -5485,6 +5515,7 @@ impl SensorManager {
                 return Ok(false);
             };
             restart.cancelled = true;
+            restart.deferred_failure = None;
             (
                 restart.sensor.clone(),
                 restart.fence,
@@ -6009,16 +6040,21 @@ impl SensorManager {
         identity: Arc<SensorTokenRotation>,
         process_write_fence: Option<SensorWorkloadFence>,
     ) {
-        let Some(fence) = self.pending_restart_fence(sensor.id, &identity).await else {
-            return;
+        let fence = {
+            let mut pending = self.inner.pending_restarts.lock().await;
+            let Some(restart) = pending
+                .get_mut(&sensor.id)
+                .filter(|restart| !restart.cancelled && Arc::ptr_eq(&restart.identity, &identity))
+            else {
+                return;
+            };
+            restart.deferred_failure = Some(PendingRestartFailure {
+                process_write_fence,
+            });
+            restart.fence
         };
         if let Err(error) = self.confirm_pending_sensor_teardown(sensor.id).await {
             debug!(sensor_ref = %sensor.r#ref, %error, "Waiting for teardown before settling restart failure");
-            if let Some(restart) = self.inner.pending_restarts.lock().await.get_mut(&sensor.id) {
-                restart.deferred_failure = Some(PendingRestartFailure {
-                    process_write_fence,
-                });
-            }
             self.schedule_sensor_restart(sensor.id, identity, sensor_restart_backoff_delay(1));
             return;
         }
@@ -6996,45 +7032,63 @@ impl SensorManager {
     }
 
     /// Get sensor activity metrics suitable for worker heartbeat/capability reporting.
-    pub async fn activity_metrics(&self) -> Result<SensorActivityMetrics> {
-        let (registered, running_sensors) = {
+    pub(crate) async fn activity_metrics(
+        &self,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<Option<SensorActivityMetrics>> {
+        let mut shutdown = self.inner.shutdown_deadline.subscribe();
+        let stopped = async {
+            let _ = shutdown.wait_for(Option::is_some).await;
+        };
+        tokio::pin!(stopped);
+        let snapshot = async {
             let sensors = self.inner.sensors.read().await;
-            (
+            let (registered, running) = (
                 sensors.keys().copied().collect(),
                 Self::count_active_sensors(&sensors).await as u64,
-            )
+            );
+            drop(sensors);
+            (self.include_pending_sensors(registered).await, running)
         };
-        let monitored_sensor_ids = self.include_pending_sensors(registered).await;
+        let (monitored_sensor_ids, running_sensors) = tokio::select! {
+            biased;
+            _ = &mut stopped => return Ok(None),
+            _ = cancellation.cancelled() => return Ok(None),
+            result = timeout_at(deadline, snapshot) => result.context("Sensor metrics snapshot timed out")?,
+        };
 
         if monitored_sensor_ids.is_empty() {
-            return Ok(SensorActivityMetrics {
+            return Ok(Some(SensorActivityMetrics {
                 monitored_sensors: 0,
                 running_sensors,
                 active_rules: 0,
-            });
+            }));
         }
 
-        let active_rules = sqlx::query_scalar::<_, i64>(
-            r#"
-            SELECT COUNT(DISTINCT rule.id)
-            FROM rule
-            JOIN trigger ON trigger.id = rule.trigger
-            WHERE trigger.sensor = ANY($1)
-              AND rule.effective_enabled
-              AND trigger.effective_enabled
-              AND rule.retired_at IS NULL
-              AND trigger.retired_at IS NULL
-            "#,
-        )
-        .bind(&monitored_sensor_ids)
-        .fetch_one(&self.inner.db)
-        .await?;
-
-        Ok(SensorActivityMetrics {
+        let query_stop = cancellation.child_token();
+        let query = self.reconciliation_query(&query_stop, Some(deadline), async |connection| {
+            SensorAdmissionRepository::count_monitored_sensor_rules(
+                connection,
+                &monitored_sensor_ids,
+            )
+            .await
+        });
+        tokio::pin!(query);
+        let active_rules = tokio::select! {
+            biased;
+            _ = &mut stopped => {
+                // Let the query owner discard its checkout promptly.
+                query_stop.cancel();
+                query.await?
+            }
+            result = &mut query => result?,
+        };
+        Ok(active_rules.map(|active_rules| SensorActivityMetrics {
             monitored_sensors: monitored_sensor_ids.len() as u64,
             running_sensors,
             active_rules: active_rules.max(0) as u64,
-        })
+        }))
     }
 }
 
@@ -9542,8 +9596,22 @@ mod tests {
                 deferred_failure: None,
             },
         );
+        let mut demand_blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE rule IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *demand_blocker)
+            .await
+            .unwrap();
         manager
             .handle_sensor_restart_failure(sensor, identity.clone(), Some(attempted))
+            .await;
+        let queued = manager.inner.pending_restarts.lock().await[&id]
+            .deferred_failure
+            .and_then(|failure| failure.process_write_fence);
+        demand_blocker.rollback().await.unwrap();
+        *manager.inner.running.write().await = true;
+        let shutdown = manager.inner.shutdown.lock().await.clone();
+        manager
+            .attempt_sensor_restart(id, identity.clone(), &shutdown)
             .await;
         let pending = manager.pending_restart_fence(id, &identity).await;
         let process =
@@ -9552,6 +9620,7 @@ mod tests {
         fixture.database.cleanup().await.unwrap();
 
         assert_ne!(attempted, old_fence);
+        assert_eq!(queued, Some(attempted));
         assert_eq!(pending, Some(attempted));
         let process = process.unwrap().unwrap();
         assert_eq!(process.status, SensorProcessStatus::Backoff);
@@ -11614,6 +11683,50 @@ mod tests {
             }
         })
         .await?
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_reclaims_the_pool_slot_from_a_blocked_metrics_query() {
+        use sqlx::Connection;
+
+        let fixture = shutdown_fixture(1, 1).await;
+        let manager = &fixture.manager;
+        let pool = fixture.database.pool();
+        let mut blocker = sqlx::PgConnection::connect_with(&pool.connect_options())
+            .await
+            .unwrap();
+        let mut lock = blocker.begin().await.unwrap();
+        sqlx::query("LOCK TABLE rule IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let outcome = {
+            let mut metrics = Box::pin(manager.activity_metrics(&cancellation, deadline));
+            tokio::select! {
+                _ = &mut metrics => Err(anyhow!("Metrics query finished before waiting for the table lock")),
+                waiting = wait_for_blocked_shutdown_query(&mut lock) => match waiting {
+                    Ok(()) => {
+                        manager.begin_shutdown(deadline);
+                        let metrics = timeout(Duration::from_secs(2), metrics).await;
+                        let slot = timeout(Duration::from_secs(2), sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(pool)).await;
+                        Ok((metrics, slot))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        lock.rollback().await.unwrap();
+        blocker.close().await.unwrap();
+        let stopped = manager.stop(deadline).await;
+        fixture.database.cleanup().await.unwrap();
+
+        let (metrics, slot) = outcome.unwrap();
+        assert!(metrics.unwrap().unwrap().is_none());
+        assert_eq!(slot.unwrap().unwrap(), 1);
+        stopped.unwrap();
     }
 
     #[cfg(unix)]

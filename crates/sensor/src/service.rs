@@ -53,11 +53,25 @@ impl SensorService {
     async fn sync_worker_metrics(
         sensor_manager: &SensorManager,
         registration: &RwLock<SensorWorkerRegistration>,
+        cancellation: &CancellationToken,
         budget: Duration,
     ) -> Result<()> {
-        tokio::time::timeout(budget, async {
-            let mut registration = registration.write().await;
-            let metrics = sensor_manager.activity_metrics().await?;
+        let deadline = tokio::time::Instant::now() + budget;
+        let Some(mut registration) = cancellation
+            .run_until_cancelled(tokio::time::timeout_at(deadline, registration.write()))
+            .await
+            .transpose()
+            .context("Sensor worker metrics registration lock timed out")?
+        else {
+            return Ok(());
+        };
+        let Some(metrics) = sensor_manager
+            .activity_metrics(cancellation, deadline)
+            .await?
+        else {
+            return Ok(());
+        };
+        let update = async {
             registration
                 .sync_capabilities([
                     (
@@ -69,9 +83,14 @@ impl SensorService {
                 ])
                 .await
                 .map_err(anyhow::Error::from)
-        })
-        .await
-        .context("Sensor worker metrics exceeded their time budget")?
+        };
+        if let Some(result) = cancellation
+            .run_until_cancelled(tokio::time::timeout_at(deadline, update))
+            .await
+        {
+            result.context("Sensor worker metrics write timed out")??;
+        }
+        Ok(())
     }
 
     /// Create a new sensor service
@@ -406,10 +425,13 @@ impl SensorService {
                     error!(%error, "Failed to send sensor worker heartbeat");
                 }
 
-                let metrics = tokio::select! {
-                    _ = task_cancellation.cancelled() => break,
-                    result = Self::sync_worker_metrics(&sensor_manager, &registration, heartbeat_io_budget) => result,
-                };
+                let metrics = Self::sync_worker_metrics(
+                    &sensor_manager,
+                    &registration,
+                    &task_cancellation,
+                    heartbeat_io_budget,
+                )
+                .await;
                 if let Err(error) = metrics {
                     warn!(%error, "Failed to sync sensor worker metrics");
                 }
@@ -434,13 +456,13 @@ impl SensorService {
         }
         info!("Sensor manager started");
 
-        if let Some(Err(e)) = shutdown
-            .run_until_cancelled(Self::sync_worker_metrics(
-                &self.inner.sensor_manager,
-                &self.inner.sensor_worker_registration,
-                heartbeat_io_budget,
-            ))
-            .await
+        if let Err(e) = Self::sync_worker_metrics(
+            &self.inner.sensor_manager,
+            &self.inner.sensor_worker_registration,
+            &shutdown,
+            heartbeat_io_budget,
+        )
+        .await
         {
             warn!("Failed to sync initial sensor worker metrics: {}", e);
         }

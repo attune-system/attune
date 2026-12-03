@@ -57,6 +57,20 @@ pub struct SensorWorkerEligibility {
 }
 
 impl SensorAdmissionRepository {
+    pub async fn count_monitored_sensor_rules(
+        connection: &mut PgConnection,
+        sensors: &[Id],
+    ) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rule r JOIN trigger t ON r.trigger = t.id
+             WHERE t.sensor = ANY($1) AND r.effective_enabled AND t.effective_enabled
+               AND r.retired_at IS NULL AND t.retired_at IS NULL",
+        )
+        .bind(sensors)
+        .fetch_one(connection)
+        .await?)
+    }
+
     pub async fn count_active_rules<'e>(
         executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
         sensor: Id,
