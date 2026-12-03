@@ -161,6 +161,11 @@ pub enum BlobStoreError {
 pub trait BlobStore: Send + Sync {
     async fn preflight(&self) -> Result<(), BlobStoreError>;
 
+    /// Whether a pinned provider version identifies immutable object contents.
+    fn has_immutable_versions(&self) -> bool {
+        false
+    }
+
     async fn put(
         &self,
         key: &ObjectKey,
@@ -821,6 +826,10 @@ impl ObjectStoreBlobStore {
 
 #[async_trait]
 impl BlobStore for ObjectStoreBlobStore {
+    fn has_immutable_versions(&self) -> bool {
+        self.require_provider_version
+    }
+
     async fn preflight(&self) -> Result<(), BlobStoreError> {
         preflight_exact_operations(
             self,
@@ -1288,6 +1297,10 @@ macro_rules! delegate_cloud_blob_store {
     ($store:ty) => {
         #[async_trait]
         impl BlobStore for $store {
+            fn has_immutable_versions(&self) -> bool {
+                self.inner.has_immutable_versions()
+            }
+
             async fn preflight(&self) -> Result<(), BlobStoreError> {
                 self.preflight_check().await
             }

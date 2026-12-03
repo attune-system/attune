@@ -753,6 +753,25 @@ async fn shared_log_stays_open_until_sealed(
     tokio::fs::write(&path, b"initial log bytes").await?;
     tx.commit().await?;
 
+    let unavailable = path.with_extension("unavailable-fixture");
+    tokio::fs::rename(&path, &unavailable).await?;
+    let downloads = async {
+        let mut statuses = Vec::new();
+        for url in [
+            format!("/api/v1/artifacts/{}/download", artifact.id),
+            format!(
+                "/api/v1/artifacts/{}/versions/{}/download",
+                artifact.id, version.version
+            ),
+        ] {
+            statuses.push(ctx.get(&url, ctx.token()).await?.status());
+        }
+        Ok::<_, Box<dyn std::error::Error>>(statuses)
+    }
+    .await;
+    tokio::fs::rename(unavailable, &path).await?;
+    assert_eq!(downloads?, [StatusCode::NOT_FOUND, StatusCode::NOT_FOUND]);
+
     let app = attune_api::server::Server::new(ctx.state.clone()).router();
     let response = app
         .clone()
@@ -1419,6 +1438,27 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         )
         .await?;
     assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
+    // A mutable blob can change after staging. Publication checks its bytes,
+    // even if the exact provider metadata still matches the staged receipt.
+    let attune_common::config::BlobStorageConfig::Filesystem { root } = &ctx.state.config.storage
+    else {
+        panic!("sensor staging fixture must use filesystem storage");
+    };
+    let object_path = root.join(&refreshed.object_key);
+    let file = std::fs::File::options().write(true).open(&object_path)?;
+    let modified = file.metadata()?.modified()?;
+    std::fs::write(&object_path, vec![0; bytes.len()])?;
+    file.set_modified(modified)?;
+    assert_eq!(
+        app.clone().oneshot(complete()?).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let still_pending = ArtifactVersionRepository::find_by_id(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    assert_eq!(still_pending.body_state, Some(ArtifactBodyState::Pending));
+    std::fs::write(&object_path, bytes)?;
+    file.set_modified(modified)?;
     assert_eq!(
         app.clone().oneshot(complete()?).await?.status(),
         StatusCode::OK

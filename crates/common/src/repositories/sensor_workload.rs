@@ -448,7 +448,36 @@ impl SensorWorkloadRepository {
         require_enabled: bool,
     ) -> Result<Option<Instant>> {
         let mut tx = pool.begin().await?;
-        super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
+        let deadline = Self::retain_scoped_fence_deadline(
+            &mut tx,
+            fence,
+            sensor_ref,
+            pack_ref,
+            require_enabled,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(deadline)
+    }
+
+    /// Retain the exact workload and its admission through process spawn.
+    pub async fn retain_launch_fence(
+        tx: &mut Transaction<'_, Postgres>,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+    ) -> Result<Option<Instant>> {
+        Self::retain_scoped_fence_deadline(tx, fence, sensor_ref, pack_ref, true).await
+    }
+
+    async fn retain_scoped_fence_deadline(
+        tx: &mut Transaction<'_, Postgres>,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+        require_enabled: bool,
+    ) -> Result<Option<Instant>> {
+        super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
         let lease_deadline = sqlx::query_scalar::<_, DateTime<Utc>>(
             "SELECT assignment.lease_expires_at
              FROM sensor_workload_assignment AS assignment
@@ -472,28 +501,26 @@ impl SensorWorkloadRepository {
         .bind(sensor_ref)
         .bind(pack_ref)
         .bind(require_enabled)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let Some(lease_deadline) = lease_deadline else {
-            tx.commit().await?;
             return Ok(None);
         };
         let session_deadline = super::manager_sensor::ManagerSensorRepository::retain_owner(
-            &mut tx,
+            tx,
             fence.workload_id,
             fence.generation,
         )
         .await?;
         super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
-            &mut tx,
+            tx,
             fence.workload_id,
             fence.generation,
         )
         .await?;
         let deadline =
             session_deadline.map_or(lease_deadline, |session| session.min(lease_deadline));
-        let deadline = sample_freshness_deadline(&mut tx, deadline).await?;
-        tx.commit().await?;
+        let deadline = sample_freshness_deadline(tx, deadline).await?;
         Ok(Some(deadline))
     }
 

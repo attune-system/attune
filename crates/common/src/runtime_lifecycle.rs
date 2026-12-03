@@ -32,8 +32,12 @@ pub enum Error {
     Invalid(String),
     #[error("Runtime preparation cancelled")]
     PreparationCancelled,
-    #[error("Runtime preparation teardown is unconfirmed: {0}")]
-    UnconfirmedTeardown(#[source] Box<Error>),
+    #[error("Runtime preparation teardown is unconfirmed: {source}")]
+    UnconfirmedTeardown {
+        #[source]
+        source: Box<Error>,
+        group: Option<u32>,
+    },
     #[error("Runtime filesystem/process operation failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -200,20 +204,7 @@ pub async fn stop_owned_process_group(group: Option<u32>) -> Result<()> {
             }
             return Err(error.into());
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        loop {
-            if unsafe { libc::kill(-(group as i32), 0) } != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ESRCH) {
-                    return Ok(());
-                }
-                return Err(error.into());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(invalid("Runtime process group has not finished teardown"));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_for_group_absence(Some(group)).await
     }
     #[cfg(not(unix))]
     {
@@ -221,6 +212,40 @@ pub async fn stop_owned_process_group(group: Option<u32>) -> Result<()> {
         Err(invalid(
             "Recipe process-tree teardown is unavailable on this platform",
         ))
+    }
+}
+
+/// Observe an already-signalled process group without acting on a reused ID.
+pub fn process_group_absent(group: u32) -> bool {
+    #[cfg(unix)]
+    {
+        group > 1
+            && i32::try_from(group).is_ok_and(|group| {
+                (unsafe { libc::kill(-group, 0) }) == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        false
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_group_absence(group: Option<u32>) -> Result<()> {
+    let group = group
+        .filter(|group| *group > 1 && i32::try_from(*group).is_ok())
+        .ok_or_else(|| invalid("Runtime process-group ownership is unconfirmed"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        if process_group_absent(group) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(invalid("Runtime process group has not finished teardown"));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -475,7 +500,9 @@ impl RuntimeRecipe {
                 )?);
                 let output = match collect(command, Duration::from_secs(10), cancellation).await {
                     Ok(output) => output,
-                    Err(error @ (Error::UnconfirmedTeardown(_) | Error::PreparationCancelled)) => {
+                    Err(
+                        error @ (Error::UnconfirmedTeardown { .. } | Error::PreparationCancelled),
+                    ) => {
                         return Err(error);
                     }
                     Err(_) => {
@@ -1084,13 +1111,17 @@ async fn collect(
                 result = &mut readers, if captured.is_none() => captured = Some(result?),
             }
         };
-        group
-            .kill()
-            .map_err(|error| Error::UnconfirmedTeardown(Box::new(error)))?;
+        group.kill().map_err(|error| Error::UnconfirmedTeardown {
+            source: Box::new(error),
+            group: owned_group,
+        })?;
         #[cfg(unix)]
-        stop_owned_process_group(owned_group)
+        wait_for_group_absence(owned_group)
             .await
-            .map_err(|error| Error::UnconfirmedTeardown(Box::new(error)))?;
+            .map_err(|error| Error::UnconfirmedTeardown {
+                source: Box::new(error),
+                group: owned_group,
+            })?;
         let (out, err) = match captured.take() {
             Some(value) => value,
             None => readers.await?,
@@ -1124,12 +1155,15 @@ async fn collect(
             child.wait().await?;
             #[cfg(unix)]
             if cancellation.is_some() {
-                stop_owned_process_group(owned_group).await?;
+                wait_for_group_absence(owned_group).await?;
             }
             Ok::<_, Error>(())
         };
         if let Err(error) = teardown.await {
-            return Err(Error::UnconfirmedTeardown(Box::new(error)));
+            return Err(Error::UnconfirmedTeardown {
+                source: Box::new(error),
+                group: owned_group,
+            });
         }
     }
     result

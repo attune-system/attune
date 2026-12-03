@@ -711,7 +711,10 @@ pub(crate) async fn terminate_sensor_child_with_grace(
 }
 
 pub(crate) struct SensorProcessGroup {
+    #[cfg(not(windows))]
     leader: Option<u32>,
+    #[cfg(windows)]
+    job: Option<attune_common::runtime_windows_process::WindowsProcessTree>,
     termination_attempted: AtomicBool,
     confirmed: tokio::sync::OnceCell<()>,
 }
@@ -785,11 +788,15 @@ impl RuntimeCandidate {
         self.directory.take().map(|directory| {
             let runtime_root = self.runtime_root.clone();
             let failed = self.cleanup.as_ref().map(|cleanup| cleanup.failed.clone());
+            let setup_unconfirmed = self.cleanup.as_ref().map(|cleanup| cleanup.setup_unconfirmed.clone());
             let setup_process = self.setup_process.take();
             let path = directory.keep();
             let deletion = async move {
                 if let Some(mut setup) = setup_process {
                     if let Err(error) = setup.stop().await {
+                        if let Some(unconfirmed) = setup_unconfirmed {
+                            unconfirmed.store(true, Ordering::Release);
+                        }
                         if let Some(failed) = failed {
                             failed.store(true, Ordering::Release);
                         }
@@ -825,8 +832,13 @@ impl Drop for RuntimeCandidate {
 
 impl SensorProcessGroup {
     pub(crate) fn new(leader: Option<u32>) -> Self {
+        #[cfg(windows)]
+        let _ = leader;
         Self {
+            #[cfg(not(windows))]
             leader,
+            #[cfg(windows)]
+            job: None,
             termination_attempted: AtomicBool::new(false),
             confirmed: tokio::sync::OnceCell::new(),
         }
@@ -835,10 +847,21 @@ impl SensorProcessGroup {
     pub(crate) async fn confirm_exit(&self) -> Result<()> {
         self.confirmed
             .get_or_try_init(|| async {
-                if self.termination_attempted.swap(true, Ordering::AcqRel) {
-                    return self.check_absence();
+                #[cfg(not(windows))]
+                {
+                    if self.termination_attempted.swap(true, Ordering::AcqRel) {
+                        return self.check_absence();
+                    }
+                    attune_common::runtime_lifecycle::stop_owned_process_group(self.leader).await?;
                 }
-                attune_common::runtime_lifecycle::stop_owned_process_group(self.leader).await?;
+                #[cfg(windows)]
+                {
+                    self.job
+                        .as_ref()
+                        .context("Sensor process job is unavailable")?
+                        .stop_setup()
+                        .await?;
+                }
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
@@ -858,6 +881,10 @@ impl SensorProcessGroup {
                     libc::kill(-leader, libc::SIGKILL);
                 }
             }
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
         }
         let _ = child.start_kill();
     }
@@ -887,11 +914,61 @@ impl SensorProcessGroup {
         Err(anyhow!("Sensor process group teardown remains unconfirmed"))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn check_absence(&self) -> Result<()> {
+        let job = self
+            .job
+            .as_ref()
+            .context("Sensor process job is unavailable")?;
+        if !job.is_stopped()? {
+            return Err(anyhow!("Sensor process job teardown remains unconfirmed"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn check_absence(&self) -> Result<()> {
         Err(anyhow!(
             "Sensor process-tree teardown is unsupported on this platform"
         ))
+    }
+}
+
+pub(crate) fn spawn_sensor_process(
+    command: &mut Command,
+    cutoff: Instant,
+) -> io::Result<(Child, SensorProcessGroup)> {
+    configure_sensor_process(command)?;
+    let timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Sensor workload lease has insufficient time to launch and stop",
+        )
+    };
+    if Instant::now() >= cutoff {
+        return Err(timed_out());
+    }
+    #[cfg(not(windows))]
+    {
+        let child = command.kill_on_drop(true).spawn()?;
+        let group = SensorProcessGroup::new(child.id());
+        Ok((child, group))
+    }
+    #[cfg(windows)]
+    {
+        use attune_common::runtime_windows_process::{
+            resume_suspended_setup_thread, WindowsProcessTree,
+        };
+        let (child, job) = WindowsProcessTree::spawn_suspended_setup(command)?;
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("No suspended sensor process ID"))?;
+        if !resume_suspended_setup_thread(pid, Some(cutoff))? {
+            return Err(timed_out());
+        }
+        let mut group = SensorProcessGroup::new(Some(pid));
+        group.job = Some(job);
+        Ok((child, group))
     }
 }
 
@@ -1018,26 +1095,45 @@ impl SensorStartup {
         }
     }
 
-    async fn spawn(
+    async fn spawn<T>(
         &self,
         running: &RwLock<bool>,
         command: &mut Command,
         lease_cutoff: std::time::Instant,
-    ) -> io::Result<Child> {
-        let running = running.read().await;
-        if !*running || self.shutdown.is_cancelled() {
-            return Err(io::Error::new(
+        authorize: impl Future<Output = io::Result<(Instant, T)>>,
+    ) -> io::Result<(Child, SensorProcessGroup)> {
+        let interrupted = || {
+            io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Sensor startup cancelled during shutdown",
-            ));
+            )
+        };
+        if !*running.read().await || self.shutdown.is_cancelled() {
+            return Err(interrupted());
         }
-        if Instant::now() >= Instant::from(lease_cutoff) - SENSOR_WORKLOAD_STOP_RESERVE {
-            return Err(io::Error::new(
+        let cutoff = Instant::from(lease_cutoff) - SENSOR_WORKLOAD_STOP_RESERVE;
+        let timed_out = || {
+            io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Sensor workload lease has insufficient time to launch and stop",
-            ));
+            )
+        };
+        if Instant::now() >= cutoff {
+            return Err(timed_out());
         }
-        let child = command.spawn()?;
+        let (retained_deadline, _fence_owner) = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return Err(interrupted()),
+            result = timeout_at(cutoff, authorize) => result.map_err(|_| timed_out())??,
+        };
+        // Wait for the final process-start gate while the transaction still
+        // prevents release or replacement of the checked generation.
+        let running = running.read().await;
+        if !*running || self.shutdown.is_cancelled() {
+            return Err(interrupted());
+        }
+        let child =
+            spawn_sensor_process(command, retained_deadline - SENSOR_WORKLOAD_STOP_RESERVE)?;
         self.mark_spawned();
         Ok(child)
     }
@@ -1138,6 +1234,7 @@ enum SensorExitDisposition {
 pub(crate) struct StoppedSensorCleanup {
     pub(crate) tasks: TaskTracker,
     pub(crate) failed: Arc<AtomicBool>,
+    pub(crate) setup_unconfirmed: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -2737,10 +2834,6 @@ impl SensorManager {
                 sandbox_sensor_command(cmd, &self.inner.child_environment, &pack_dir, env_dir_opt)?
             }
         };
-        configure_sensor_process(&mut cmd)
-            .map_err(|e| anyhow!("Failed to configure sensor process: {}", e))?;
-        cmd.kill_on_drop(true);
-
         // Preparation can consume the original lease. Renew the same live
         // assignment immediately before launch so bootstrap has a fresh lease.
         let RenewEligibleSensorWorkloadOutcome::Renewed(workload) =
@@ -2776,8 +2869,25 @@ impl SensorManager {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = startup
-            .spawn(&self.inner.running, &mut cmd, lease_cutoff)
+        let (mut child, process_group) = startup
+            .spawn(&self.inner.running, &mut cmd, lease_cutoff, async {
+                let mut tx = self.inner.db.begin().await.map_err(io::Error::other)?;
+                let deadline = SensorWorkloadRepository::retain_launch_fence(
+                    &mut tx,
+                    workload.fence(),
+                    &sensor.r#ref,
+                    pack_ref,
+                )
+                .await
+                .map_err(io::Error::other)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Sensor workload is no longer held for launch",
+                    )
+                })?;
+                Ok((deadline.into(), tx))
+            })
             .await
             .map_err(|e| {
                 anyhow!(
@@ -2798,6 +2908,7 @@ impl SensorManager {
             workload.clone(),
             launch_revision,
         ));
+        instance.process_group = Arc::new(process_group);
         instance.prepared_target = prepared_target.take();
         instance
             .token_rotation
@@ -7018,9 +7129,10 @@ mod tests {
                 &manager.inner.running,
                 &mut command,
                 std::time::Instant::now() + Duration::from_secs(5),
+                std::future::ready(Ok((Instant::now() + Duration::from_secs(5), ()))),
             )
             .await;
-        assert_eq!(rejected.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(rejected.err().unwrap().kind(), io::ErrorKind::Interrupted);
     }
 
     #[cfg(unix)]
@@ -7436,8 +7548,8 @@ mod tests {
         // fenced drain lookup and both shutdown writes then get the same pool.
         let pause_drain = pool.acquire().await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let stop = tokio::spawn(async move { manager.stop(deadline).await });
-        timeout(Duration::from_secs(3), async {
+        let mut stop = tokio::spawn(async move { manager.stop(deadline).await });
+        let reaped = timeout(Duration::from_secs(3), async {
             loop {
                 // Signal zero only checks whether a child is still present.
                 if child_pids.iter().all(|pid| unsafe { libc::kill(*pid, 0) } == -1
@@ -7448,14 +7560,24 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .expect("all children should be reaped while the drain is paused");
+        .await;
+        let mut all_stopped = true;
         for status in statuses {
-            assert!(!status.read().await.running);
+            all_stopped &= !status.read().await.running;
         }
-        assert!(!stop.is_finished());
+        let draining = !stop.is_finished();
         drop(pause_drain);
-        timeout_at(deadline, stop).await.unwrap().unwrap().unwrap();
+        match timeout_at(deadline, &mut stop).await {
+            Ok(result) => result.unwrap().unwrap(),
+            Err(error) => {
+                stop.abort();
+                let _ = stop.await;
+                panic!("Sensor fixture shutdown did not complete: {error}");
+            }
+        }
+        reaped.expect("all children should be reaped while the drain is paused");
+        assert!(all_stopped);
+        assert!(draining);
         assert!(handoff_renewal.is_cancelled());
         for (sensor, fence) in assignments {
             let assignment = SensorWorkloadRepository::find_assignment(pool, fence.workload_id)
@@ -9171,7 +9293,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn sensor_stop_keeps_teardown_unconfirmed_with_a_live_descendant() {
+    async fn windows_sensor_job_confirms_stop_and_allows_a_replacement() {
         let root = tempfile::tempdir().unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
@@ -9182,21 +9304,32 @@ mod tests {
             .env("ATTUNE_TEST_SETUP_TREE_ROOT", root.path())
             .env_remove("ATTUNE_TEST_SETUP_TREE_DESCENDANT")
             .kill_on_drop(true);
-        configure_sensor_process(&mut command).unwrap();
-        let mut child = command.spawn().unwrap();
-        let group = SensorProcessGroup::new(child.id());
+        let (mut child, group) =
+            spawn_sensor_process(&mut command, Instant::now() + Duration::from_secs(6)).unwrap();
         let leader = timeout(Duration::from_secs(6), child.wait()).await;
-        let initial = group.confirm_exit().await;
-        let retry = group.observe_exit().await;
+        let before_stop = group.observe_exit().await;
+        let stopped = group.confirm_exit().await;
         // Release the fixture helper before asserting. It also has a local deadline.
         fs::write(root.path().join("release"), b"release")
             .await
             .unwrap();
         assert!(leader.unwrap().unwrap().success());
         assert!(root.path().join("ready").is_file());
-        assert!(initial.is_err());
-        assert!(retry.is_err());
-        assert!(group.confirmed.get().is_none());
+        assert!(before_stop.is_err());
+        stopped.unwrap();
+        group.observe_exit().await.unwrap();
+
+        let mut replacement = Command::new(std::env::current_exe().unwrap());
+        replacement.arg("--list").stdout(Stdio::null());
+        let (mut child, group) =
+            spawn_sensor_process(&mut replacement, Instant::now() + Duration::from_secs(6))
+                .unwrap();
+        assert!(timeout(Duration::from_secs(6), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+        group.confirm_exit().await.unwrap();
     }
 
     #[cfg(any(unix, windows))]
@@ -9426,11 +9559,74 @@ mod tests {
         let running = RwLock::new(true);
         let mut command = Command::new("attune-unused-expired-startup-fixture");
         let error = startup
-            .spawn(&running, &mut command, std::time::Instant::now())
+            .spawn(
+                &running,
+                &mut command,
+                std::time::Instant::now(),
+                std::future::ready(Ok((Instant::now(), ()))),
+            )
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(!startup.spawned.load(Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_rejects_a_released_fence_before_lease_expiry() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let pool = fixture.database.pool();
+        let (id, fence) = fixture.assignments[0];
+        let sensor = fixture.manager.inner.sensors.read().await[&id]
+            .sensor
+            .clone();
+        let pack = sensor.pack_ref.as_deref().unwrap();
+        let cutoff = SensorWorkloadRepository::current_fence_deadline_for_sensor_scope(
+            pool,
+            fence,
+            &sensor.r#ref,
+            pack,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(SensorWorkloadRepository::release(pool, fence)
+            .await
+            .unwrap());
+        let startup = SensorStartup::new(CancellationToken::new(), cutoff.into());
+        let mut command = Command::new("/bin/true");
+        let result = startup
+            .spawn(&RwLock::new(true), &mut command, cutoff, async {
+                let mut tx = pool.begin().await.map_err(io::Error::other)?;
+                let deadline = SensorWorkloadRepository::retain_launch_fence(
+                    &mut tx,
+                    fence,
+                    &sensor.r#ref,
+                    pack,
+                )
+                .await
+                .map_err(io::Error::other)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Fixture's fence was released",
+                    )
+                })?;
+                Ok((deadline.into(), tx))
+            })
+            .await;
+        let stopped = fixture
+            .manager
+            .stop(Instant::now() + Duration::from_secs(5))
+            .await;
+        fixture.database.cleanup().await.unwrap();
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!startup.spawned.load(Ordering::Acquire));
+        stopped.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

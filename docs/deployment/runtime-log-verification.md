@@ -81,9 +81,10 @@ confirms the leader is reaped and its process group is gone, it resumes the
 original stop or crash handling. A failed rule-demand lookup leaves the crash
 pending for retry. A failed release after confirmed teardown is retried with
 the same fence before a restart or when reconciling a sensor with no demand.
-Windows sensor teardown remains unconfirmed because the manager cannot verify
-descendant exit on that platform. It retains the runtime and reports incomplete
-shutdown when it cannot confirm teardown.
+On Windows, the sensor starts inside a manager-owned job. The manager confirms
+that the job is empty before releasing the workload or cleaning the runtime.
+It retains the runtime and reports incomplete shutdown if the job cannot be
+confirmed empty.
 
 An API-only sensor manager keeps the log writers with each interrupted
 generation. It waits for them to stop before sending the terminal report. At

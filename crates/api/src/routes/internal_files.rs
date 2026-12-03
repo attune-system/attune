@@ -433,18 +433,33 @@ pub(crate) async fn download_file(
         .map_err(map_repository_error)?;
     match version {
         Some(version) => {
-            if let Some(response) = crate::routes::artifacts::protected_file_response(
+            let mask_pending_denial = |(status, message)| {
+                if version.body_state == Some(ArtifactBodyState::Pending)
+                    && matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+                {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "Version staging is not downloadable".into(),
+                    )
+                } else {
+                    (status, message)
+                }
+            };
+            let protected = crate::routes::artifacts::protected_file_response(
                 &state,
                 &user,
                 &version,
                 &request_headers,
             )
             .await
-            .map_err(map_api_error)?
-            {
+            .map_err(map_api_error)
+            .map_err(mask_pending_denial)?;
+            if let Some(response) = protected {
                 return Ok(response);
             }
-            authorize_file_transfer(&state, &user, &file_path, FileOperation::Read).await?;
+            authorize_file_transfer(&state, &user, &file_path, FileOperation::Read)
+                .await
+                .map_err(mask_pending_denial)?;
             let log = authorize_internal_log_read(&state, &user, &version).await?;
             if matches!(
                 version.body_state,
@@ -526,7 +541,7 @@ pub(crate) async fn download_file(
             {
                 return Err((
                     StatusCode::FORBIDDEN,
-                    "Unregistered version staging is not downloadable".into(),
+                    "Version staging is not downloadable".into(),
                 ));
             }
             drop(conn);
@@ -678,6 +693,42 @@ async fn complete_file(
         }
     }
 
+    let ready_pin = if staged && version.body_state == Some(ArtifactBodyState::Ready) {
+        let key = ObjectKey::new(version.object_key.as_deref().unwrap_or_default())
+            .map_err(map_blob_error)?;
+        let provider = version.provider_version.as_deref().ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "Published artifact version is unavailable".into(),
+            )
+        })?;
+        let size = version
+            .size_bytes
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    "Published artifact size is unavailable".into(),
+                )
+            })?;
+        let digest = decode_hex_digest(version.sha256.as_deref().unwrap_or_default())?;
+        let stored = if state.blob_store.has_immutable_versions() {
+            lookup_receipted_object(state.blob_store.as_ref(), &key, provider, size, digest).await
+        } else {
+            let provider = ProviderVersion::from_stored(provider).map_err(map_blob_error)?;
+            state.blob_store.head_version(&key, &provider).await
+        }
+        .map_err(map_blob_error)?;
+        if !stored.is_some_and(|stored| stored_object_matches(&stored, size, digest)) {
+            return Err((
+                StatusCode::CONFLICT,
+                "Published artifact body is unavailable or changed".into(),
+            ));
+        }
+        true
+    } else {
+        false
+    };
     let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
     let effect = authorize_version_mutation(&state, &mut tx, &user, &version).await?;
     let locked = ArtifactVersionRepository::find_by_id_for_update(&mut tx, version.id)
@@ -687,6 +738,11 @@ async fn complete_file(
             locked.artifact == version.artifact
                 && locked.execution == version.execution
                 && locked.file_path == version.file_path
+                && (!ready_pin
+                    || (locked.object_key == version.object_key
+                        && locked.provider_version == version.provider_version
+                        && locked.size_bytes == version.size_bytes
+                        && locked.sha256 == version.sha256))
         })
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Artifact version not found".into()))?;
     if locked.body_state != Some(ArtifactBodyState::Ready) {
@@ -1292,12 +1348,29 @@ async fn complete_artifact_upload(
                     "Artifact has no verified staged body".into(),
                 )
             })?;
-            attune_common::blob_store::StoredObject {
-                key: key.clone(),
-                provider_version: ProviderVersion::from_stored(provider_version)
-                    .map_err(map_blob_error)?,
-                size: expected_size,
-                sha256: expected_digest,
+            let provider_version =
+                ProviderVersion::from_stored(provider_version).map_err(map_blob_error)?;
+            // A mutable filesystem version is only a lookup condition. Hash
+            // its content before taking the publication transaction's locks.
+            if !state.blob_store.has_immutable_versions() {
+                state
+                    .blob_store
+                    .head_version(&key, &provider_version)
+                    .await
+                    .map_err(map_blob_error)?
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::CONFLICT,
+                            "Verified staged object is unavailable".into(),
+                        )
+                    })?
+            } else {
+                attune_common::blob_store::StoredObject {
+                    key: key.clone(),
+                    provider_version,
+                    size: expected_size,
+                    sha256: expected_digest,
+                }
             }
         }
         ArtifactUploadCompletion::Direct(provider_version) => {
@@ -3474,9 +3547,15 @@ async fn publish_stream_owned(
             if stage_only {
                 let receipt = reservation.grant.as_ref()
                     .and_then(|grant| grant.staged_provider_version.as_deref());
-                if let Some(stored) = lookup_staged_replay(
-                    blob_store.as_ref(), &put_key, receipt, size, digest,
-                ).await.map_err(map_blob_error)? {
+                let existing = if let Some(published) = reservation.published_provider_version.as_deref() {
+                    Some(lookup_receipted_object(blob_store.as_ref(), &put_key, published, size, digest)
+                        .await.map_err(map_blob_error)?
+                        .ok_or_else(|| (StatusCode::CONFLICT, "Published artifact version is unavailable".into()))?)
+                } else {
+                    lookup_staged_replay(blob_store.as_ref(), &put_key, receipt, size, digest)
+                        .await.map_err(map_blob_error)?
+                };
+                if let Some(stored) = existing {
                     if stored_object_matches(&stored, size, digest) {
                         verify_reader(body, size, Some(digest))
                             .try_for_each(|_| std::future::ready(Ok(())))
@@ -3631,7 +3710,7 @@ async fn publish_stream_owned(
             .await
             .map_err(map_api_error)?;
         effect.commit(transaction).await.map_err(map_api_error)?;
-        return Ok(());
+        return effect.ensure_fresh().map_err(map_api_error);
     }
     if locked_version.body_state != Some(ArtifactBodyState::Pending)
         || locked_version.object_key.as_deref() != Some(key.as_str())
@@ -3724,12 +3803,13 @@ async fn publish_stream_owned(
         .await
         .map_err(map_api_error)?;
     effect.commit(transaction).await.map_err(map_api_error)?;
-    Ok(())
+    effect.ensure_fresh().map_err(map_api_error)
 }
 
 #[derive(Debug)]
 struct ProxyArtifactReservation {
     grant: Option<attune_common::models::artifact_upload_grant::ArtifactUploadGrant>,
+    published_provider_version: Option<String>,
     retention_put: Option<uuid::Uuid>,
 }
 
@@ -3815,9 +3895,16 @@ async fn reserve_proxy_artifact_upload(
             .await
             .map_err(map_api_error)?;
         let retention_put=attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::begin_put(&mut transaction,version.id).await.map_err(map_transport_error)?;
+        let published_provider_version = locked_version.provider_version.ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "Published artifact version is unavailable".into(),
+            )
+        })?;
         effect.commit(transaction).await.map_err(map_api_error)?;
         return Ok(ProxyArtifactReservation {
             grant: None,
+            published_provider_version: Some(published_provider_version),
             retention_put,
         });
     }
@@ -3910,6 +3997,7 @@ async fn reserve_proxy_artifact_upload(
     effect.commit(transaction).await.map_err(map_api_error)?;
     Ok(ProxyArtifactReservation {
         grant: Some(grant),
+        published_provider_version: None,
         retention_put,
     })
 }
@@ -4183,24 +4271,34 @@ async fn lookup_staged_replay(
     digest: [u8; 32],
 ) -> Result<Option<attune_common::blob_store::StoredObject>, BlobStoreError> {
     if let Some(receipt) = receipt {
-        let provider_version = ProviderVersion::from_stored(receipt)?;
-        // The receipt binds the exact provider version to the grant's digest
-        // and size. Check only metadata before consuming the retry body.
-        match store.head_version_size(key, &provider_version).await {
-            Ok(Some(current_size)) if current_size == size => {
-                return Ok(Some(attune_common::blob_store::StoredObject {
-                    key: key.clone(),
-                    provider_version,
-                    size,
-                    sha256: digest,
-                }));
-            }
-            // A missing or replaced version carries no usable receipt.
-            Ok(_) | Err(BlobStoreError::NotFound | BlobStoreError::VersionMismatch) => {}
-            Err(error) => return Err(error),
+        if let Some(object) = lookup_receipted_object(store, key, receipt, size, digest).await? {
+            return Ok(Some(object));
         }
     }
     store.head(key).await
+}
+
+async fn lookup_receipted_object(
+    store: &dyn attune_common::blob_store::BlobStore,
+    key: &ObjectKey,
+    receipt: &str,
+    size: u64,
+    digest: [u8; 32],
+) -> Result<Option<attune_common::blob_store::StoredObject>, BlobStoreError> {
+    let provider_version = ProviderVersion::from_stored(receipt)?;
+    // Check metadata while the client is still streaming its retry body.
+    match store.head_version_size(key, &provider_version).await {
+        Ok(Some(current_size)) if current_size == size => {
+            Ok(Some(attune_common::blob_store::StoredObject {
+                key: key.clone(),
+                provider_version,
+                size,
+                sha256: digest,
+            }))
+        }
+        Ok(_) | Err(BlobStoreError::NotFound | BlobStoreError::VersionMismatch) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 // Run this check while holding the reclamation, artifact, version and grant
@@ -6159,6 +6257,10 @@ mod tests {
             key: &ObjectKey,
             version: &ProviderVersion,
         ) -> Result<Option<StoredObject>, BlobStoreError> {
+            assert!(
+                !self.reject_full_head,
+                "A staged receipt should not rehash the object"
+            );
             self.inner.head_version(key, version).await
         }
 
@@ -6245,6 +6347,16 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(lookup_receipted_object(
+            &store,
+            &key,
+            stored.provider_version.as_stored(),
+            bytes.len() as u64,
+            digest,
+        )
+        .await
+        .unwrap()
+        .is_none());
         let replay = lookup_staged_replay(
             &store,
             &key,

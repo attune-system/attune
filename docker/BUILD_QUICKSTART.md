@@ -121,10 +121,17 @@ docker compose up -d --force-recreate sensor sensor-secondary
 docker compose logs -f api
 ```
 
-Run the same startup and recreation commands after rebuilding a previous API
-revision for rollback. If you run the standalone overlay, use both Compose
-files for the API rebuild and startup, and include `sensor-standalone` in the
-recreation command:
+For a compatible API rollback, rebuild the previous API revision and repeat the
+startup and recreation commands. If the rollback target predates staged
+delivery, let current managers drain while the current API is available and
+preserve unfinished staging and its relative paths and ownership. Rebuild and
+downgrade the sensor managers before downgrading the API. After the replacement
+API is healthy, recreate the downgraded sensors so they join its namespace.
+See [runtime log verification](../docs/deployment/runtime-log-verification.md)
+for staging volume and rollback details.
+
+With the standalone overlay, use both Compose files for the rebuild and startup
+and include `sensor-standalone` in the recreation command:
 
 ```bash
 docker compose -f docker-compose.yaml -f docker-compose.standalone.yaml up -d --wait api

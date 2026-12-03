@@ -2601,10 +2601,10 @@ pub(crate) fn protected_file_response<'a>(
             }
             return Ok(None);
         };
-        if version.body_state == Some(ArtifactBodyState::Pending) {
-            return Err(ApiError::Conflict("Artifact file is not ready".into()));
-        }
-        if version.body_state != Some(ArtifactBodyState::Ready) {
+        if !matches!(
+            version.body_state,
+            Some(ArtifactBodyState::Pending | ArtifactBodyState::Ready)
+        ) {
             return Err(ApiError::Forbidden("Protected file is not Ready".into()));
         }
         let recorded = crate::recorded_consumers::is_recorded(user)?;
@@ -2636,6 +2636,9 @@ pub(crate) fn protected_file_response<'a>(
                 .await?;
             (artifact, None)
         };
+        if version.body_state == Some(ArtifactBodyState::Pending) {
+            return Err(ApiError::Conflict("Artifact file is not ready".into()));
+        }
         let proof = FileOriginRepository::body(&state.db, version.id)
             .await?
             .ok_or_else(|| ApiError::Forbidden("File body proof unavailable".into()))?;
@@ -4597,7 +4600,7 @@ async fn pending_sensor_log_response(
         Some(response)
     };
     if stream.backend == LogStreamBackend::SharedFile {
-        let response = match serve_file_from_disk(
+        let response = serve_file_from_disk(
             &state.config.artifacts_dir,
             file_path,
             &artifact.r#ref,
@@ -4605,11 +4608,7 @@ async fn pending_sensor_log_response(
             version.content_type.as_deref(),
             headers,
         )
-        .await
-        {
-            Err(ApiError::NotFound(_)) => serve_empty_sensor_log(&artifact.r#ref, headers)?,
-            result => result?,
-        };
+        .await?;
         return Ok(pin_response(response));
     }
     let size = u64::try_from(stream.total_bytes)

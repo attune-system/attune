@@ -182,7 +182,10 @@ async fn check_cancelled_build_teardown(reap_writer: bool) {
     if reap_writer {
         assert!(matches!(error, Error::PreparationCancelled));
     } else {
-        assert!(matches!(error, Error::UnconfirmedTeardown(_)), "{error}");
+        assert!(
+            matches!(error, Error::UnconfirmedTeardown { group: Some(group), .. } if group == pid as u32),
+            "{error}"
+        );
         assert!(std::fs::read_dir(&generations).unwrap().next().is_some());
     }
     assert!(!writer_status.unwrap().success());

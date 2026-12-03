@@ -330,12 +330,15 @@ async fn pending_destination_is_not_an_acquired_read_during_process_file_publica
     .await?;
     // A write permit does not make the Pending body readable. Keep the ordinary
     // reader denial while authorizing publication's original sources instead.
-    assert!(!fixture
-        .ctx
-        .get(&path, Some(&fixture.token))
-        .await?
-        .status()
-        .is_success());
+    for path in [
+        path.as_str(),
+        "/api/v1/internal/files/files/versions/unregistered-origin-fixture",
+    ] {
+        assert_eq!(
+            fixture.ctx.get(path, Some(&fixture.token)).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     let after = RuntimeReadRepository::references_for_executions(
         &fixture.ctx.pool,
         &[fixture.credential.execution_id],
