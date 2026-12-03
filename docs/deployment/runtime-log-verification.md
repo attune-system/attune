@@ -13,12 +13,12 @@ An approved HTTP `localhost` endpoint also works for same-host staging.
 The sensor client connects directly to IPv4 or IPv6 loopback addresses for
 that hostname.
 
-Other sensor API operations support an explicit private HTTP origin through
+The database-backed sensor service validates staged delivery at startup in both
+`api` and `volume` transport modes. For an explicit loopback HTTP endpoint, set
 `sensor.insecure_artifact_http_origin`
-(`ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN`). The operator is responsible for
-keeping the approved hostname and its DNS resolution inside the private
-network. Sensor API requests use a direct connection for approved HTTP origins.
-Both sensor log backends use the API to publish and seal immutable segments.
+(`ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN`) to the exact origin, including
+its port. Both sensor log backends use the API to publish and seal immutable
+segments.
 
 Client-facing presigned uploads require HTTPS. When object storage uses an HTTP
 endpoint, the API proxies the upload through its configured storage connection.

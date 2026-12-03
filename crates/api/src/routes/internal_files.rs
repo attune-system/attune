@@ -1178,8 +1178,12 @@ async fn authorize_direct_artifact_upload(
                         "Artifact upload grant could not be renewed".to_string(),
                     ));
                 }
-            } else if grant.state != ArtifactUploadGrantState::Issued
-                || grant.settle_until <= chrono::Utc::now()
+            } else if !ArtifactUploadGrantRepository::settlement_is_live(
+                &mut *transaction,
+                grant.id,
+            )
+            .await
+            .map_err(map_repository_error)?
             {
                 return Err((
                     StatusCode::CONFLICT,

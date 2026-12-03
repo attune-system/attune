@@ -647,9 +647,11 @@ async fn send_file_completion<F>(
 where
     F: Fn(&Client, &str) -> reqwest::RequestBuilder,
 {
+    let staged = matches!(auth, AuthTokenSource::SensorFileDelivery(..));
     match send_with_auth_retry(client, auth, &build_request, error_context).await {
         Ok(response) if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {}
-        Err(Error::Io(_)) if matches!(auth, AuthTokenSource::SensorFileDelivery(..)) => {}
+        Ok(response) if staged && response.status() == reqwest::StatusCode::GATEWAY_TIMEOUT => {}
+        Err(Error::Io(_)) if staged => {}
         result => return result,
     }
     // The exact version may already be committed. Retry completion with a
@@ -1884,6 +1886,10 @@ mod tests {
                 MockResponse::new(200, "")
                     .with_headers("x-attune-size: 4\r\n")
                     .for_staged_upload(),
+                MockResponse::new(504, "gateway timeout").for_staged_upload(),
+                MockResponse::new(200, "")
+                    .with_headers("x-attune-size: 4\r\n")
+                    .for_staged_upload(),
             ],
             Duration::from_secs(2),
         )
@@ -1942,9 +1948,13 @@ mod tests {
             transport.complete_file("staged.txt").await.unwrap(),
             Some(4)
         );
+        assert_eq!(
+            transport.complete_file("staged.txt").await.unwrap(),
+            Some(4)
+        );
         server.await.unwrap();
         let headers = headers.lock().await;
-        assert_eq!(headers.len(), 6);
+        assert_eq!(headers.len(), 8);
         for header in headers.iter() {
             let claims = crate::sensor_file_delivery::validate_token(
                 header.strip_prefix("Bearer ").unwrap(),

@@ -132,12 +132,10 @@ impl SensorService {
             TransportMode::Auto => detect_transport_mode(&config.artifacts_dir),
             mode => mode.clone(),
         };
-        if artifact_mode == TransportMode::Api {
-            ApiTransport::validate_staged_recovery_endpoint(
-                &api_url,
-                insecure_artifact_http_origin.as_deref(),
-            )?;
-        }
+        ApiTransport::validate_staged_recovery_endpoint(
+            &api_url,
+            insecure_artifact_http_origin.as_deref(),
+        )?;
 
         // Connect to database
         info!("Connecting to database...");

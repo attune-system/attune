@@ -163,7 +163,23 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
     });
     let pid = tokio::select! {
         result = &mut preparing => panic!("fixture build ended early: {:?}", result.err()),
-        pid = started => pid.expect("fixture build should start"),
+        pid = started => match pid {
+            Ok(pid) => pid,
+            Err(marker_error) => {
+                cancellation.cancel();
+                // Without the marker, the preparation still owns the child.
+                // Drive it to its cancellation or command timeout so it can reap.
+                let result = tokio::time::timeout(Duration::from_secs(4), &mut preparing).await;
+                match result {
+                    Ok(Ok(target)) => target.cleanup().await.unwrap(),
+                    Ok(Err(Error::PreparationCancelled)) => {}
+                    _ => {
+                        eprintln!("Retaining runtime fixture at {}", root.keep().display());
+                    }
+                }
+                panic!("fixture did not record its build PID: {marker_error}");
+            }
+        },
     };
     // A second writer in the build's group makes a leader-only kill fail.
     // Keep its Child here so the fixture can reap it independently.

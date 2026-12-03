@@ -490,26 +490,45 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     }
 
     let mut snapshots = Vec::new();
-    for uri in [
-        format!(
-            "/api/v1/artifacts/{}/versions/{}/download",
-            artifact.id, live.version
+    for (uri, range, content) in [
+        (
+            format!(
+                "/api/v1/artifacts/{}/versions/{}/download",
+                artifact.id, live.version
+            ),
+            Some("bytes=0-5"),
+            "sensor",
         ),
-        format!("/api/v1/artifacts/{}/download", artifact.id),
+        (
+            format!("/api/v1/artifacts/{}/download", artifact.id),
+            None,
+            CONTENT,
+        ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(uri)
-                    .header("authorization", format!("Bearer {}", ctx.token().unwrap()))
-                    .header("range", "bytes=0-5")
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let mut request =
+            Request::get(uri).header("authorization", format!("Bearer {}", ctx.token().unwrap()));
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+        let expected = if range.is_some() {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(response.status(), expected);
         assert_eq!(response.headers()["cache-control"], "private, no-store");
-        snapshots.push(response.into_body());
+        snapshots.push((response.into_body(), content));
     }
+    let appended = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/internal/logs/{}/segments/1", live.id))
+                .header("authorization", format!("Bearer {own_token}"))
+                .body(Body::from("later bytes"))?,
+        )
+        .await?;
+    assert_eq!(appended.status(), StatusCode::CREATED);
     let sealed = app
         .clone()
         .oneshot(
@@ -526,9 +545,41 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         "{}",
         String::from_utf8_lossy(&detail)
     );
-    for body in snapshots {
-        assert_eq!(&axum::body::to_bytes(body, 6).await?[..], b"sensor");
+    for (body, content) in snapshots {
+        assert_eq!(axum::body::to_bytes(body, content.len()).await?, content);
     }
+    use attune_common::audit::{
+        event_type,
+        repository::{AuditEventFilters, AuditRepository},
+    };
+    ctx.flush_audit().await?;
+    let audits = AuditRepository::search(
+        &ctx.pool,
+        &AuditEventFilters {
+            event_type: Some(event_type::artifact::DOWNLOADED.into()),
+            resource_type: Some("artifact".into()),
+            resource_id: Some(artifact.id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut snapshot_sizes = Vec::new();
+    for event in audits {
+        if let Some(details) = event.details.filter(|json| json["version_id"] == live.id) {
+            assert_eq!(details["delivery"], "live_snapshot");
+            snapshot_sizes.push(details["bytes_delivered"].as_u64().unwrap());
+        }
+    }
+    snapshot_sizes.sort_unstable();
+    assert_eq!(
+        snapshot_sizes,
+        [
+            6,
+            CONTENT.len() as u64,
+            CONTENT.len() as u64,
+            CONTENT.len() as u64
+        ]
+    );
     let endpoint = "/api/v1/artifacts/ref/sensor_file_fixture/versions/file";
     let denied = ctx
         .post(
@@ -695,6 +746,22 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     let frames = std::str::from_utf8(&frames)?;
     assert!(frames.contains("data: sensor file fixture"));
     assert!(frames.contains("event: done"));
+    let mut opened = Vec::new();
+    for uri in [
+        format!("{artifact_path}/versions/{}/download", staged[0].version),
+        format!("{artifact_path}/download"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("authorization", format!("Bearer {own_token}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        opened.push(response.into_body());
+    }
     let reuse = ctx
         .post(endpoint, invalid_retention, Some(&own_token))
         .await?;
@@ -765,7 +832,13 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
             .as_ref(),
         bytes
     );
-    shared_log_stays_open_until_sealed(fixture, &own_token).await
+    shared_log_stays_open_until_sealed(fixture, &own_token).await?;
+    use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
+    assert!(SensorWorkloadRepository::release(&ctx.pool, workload.fence()).await?);
+    for body in opened {
+        assert!(axum::body::to_bytes(body, 1024).await.is_err());
+    }
+    Ok(())
 }
 
 async fn shared_log_stays_open_until_sealed(

@@ -94,6 +94,7 @@ fn configure_pool(
     options: PgPoolOptions,
     schema: String,
     application_name: String,
+    bound_sensor_locks: bool,
 ) -> PgPoolOptions {
     options.after_connect(move |conn, _meta| {
         let schema = schema.clone();
@@ -105,6 +106,16 @@ fn configure_pool(
                 .bind(application_name)
                 .execute(&mut *conn)
                 .await?;
+            if bound_sensor_locks {
+                // The server bounds waits even if a cancelled sensor query
+                // disposes its socket before PostgreSQL reads from it again.
+                sqlx::query(
+                    "SELECT set_config('lock_timeout', LEAST(5000, COALESCE(NULLIF(setting::int, 0), 5000))::text, false)
+                     FROM pg_settings WHERE name = 'lock_timeout'",
+                )
+                .execute(&mut *conn)
+                .await?;
+            }
             Ok(())
         })
     })
@@ -216,9 +227,14 @@ impl Database {
             .acquire_timeout(Duration::from_secs(config.connect_timeout))
             .acquire_time_level(log::LevelFilter::Debug)
             .idle_timeout(Duration::from_secs(config.idle_timeout));
-        let pool = configure_pool(options, schema.clone(), identity.application_name())
-            .connect_with(identity.connect_options(&config.url)?)
-            .await?;
+        let pool = configure_pool(
+            options,
+            schema.clone(),
+            identity.application_name(),
+            identity.service == "sensor",
+        )
+        .connect_with(identity.connect_options(&config.url)?)
+        .await?;
 
         // Run a test query to verify connection
         sqlx::query("SELECT 1").execute(&pool).await.map_err(|e| {

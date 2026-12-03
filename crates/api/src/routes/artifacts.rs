@@ -2327,11 +2327,14 @@ type LogDownloadAudit = (
 fn audit_log_download_eof(
     audit: LogDownloadAudit,
     response: axum::response::Response,
+    live_snapshot: bool,
 ) -> axum::response::Response {
     use futures::TryStreamExt;
-    // Only a full successful response can prove delivery of the complete log.
-    // Range EOF and error-body EOF do not represent a full log download.
-    if response.status() != StatusCode::OK {
+    // A complete-log audit requires a full response. A live snapshot can
+    // record an authorized range as well as an unrestricted snapshot.
+    if response.status() != StatusCode::OK
+        && !(live_snapshot && response.status() == StatusCode::PARTIAL_CONTENT)
+    {
         return response;
     }
 
@@ -2340,10 +2343,13 @@ fn audit_log_download_eof(
     // Hyper stop before the reader's final authorization and this audit run.
     parts.headers.remove(header::CONTENT_LENGTH);
     let stream = futures::stream::try_unfold(
-        (body.into_data_stream(), audit),
-        |(mut body, audit)| async move {
+        (body.into_data_stream(), audit, 0_u64),
+        move |(mut body, audit, delivered)| async move {
             match body.try_next().await? {
-                Some(bytes) => Ok(Some((bytes, (body, audit)))),
+                Some(bytes) => {
+                    let delivered = delivered.saturating_add(bytes.len() as u64);
+                    Ok(Some((bytes, (body, audit, delivered))))
+                }
                 None => {
                     let (state, user, artifact, selected) = audit;
                     emit_artifact_audit(
@@ -2352,7 +2358,12 @@ fn audit_log_download_eof(
                         event_type::artifact::DOWNLOADED,
                         AuditOutcome::Success,
                         &artifact,
-                        serde_json::json!({"version":selected.version,"version_id":selected.id,"delivery":"verified_eof"}),
+                        serde_json::json!({
+                            "version": selected.version,
+                            "version_id": selected.id,
+                            "delivery": if live_snapshot { "live_snapshot" } else { "verified_eof" },
+                            "bytes_delivered": delivered,
+                        }),
                     );
                     Ok::<_, axum::Error>(None)
                 }
@@ -2486,6 +2497,7 @@ fn download_human_encrypted_log(
         Ok(audit_log_download_eof(
             audit,
             axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream)),
+            false,
         ))
     })
 }
@@ -2874,6 +2886,7 @@ async fn recorded_workflow_log_response(
     Ok(audit_log_download_eof(
         audit,
         axum::response::Response::from_parts(parts, Body::from_stream(guarded)),
+        false,
     ))
 }
 
@@ -2925,12 +2938,12 @@ pub(crate) fn guard_selected_log_download<'a>(
 ) -> futures::future::BoxFuture<'a, ApiResult<axum::response::Response>> {
     Box::pin(async move {
         use attune_common::repositories::sensor_schema::SensorSchemaRepository;
-        if artifact.classification != ArtifactClassification::RuntimeLog
-            && sensor_log_artifact_parts(&artifact.r#ref).is_none()
-            && SensorSchemaRepository::find_log_generation(&state.db, selected.id)
+        let runtime_log = artifact.classification == ArtifactClassification::RuntimeLog
+            || sensor_log_artifact_parts(&artifact.r#ref).is_some()
+            || SensorSchemaRepository::find_log_generation(&state.db, selected.id)
                 .await?
-                .is_none()
-        {
+                .is_some();
+        if !runtime_log && user.claims.token_type != TokenType::Sensor {
             if artifact.visibility == ArtifactVisibility::Private {
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
@@ -2960,7 +2973,7 @@ pub(crate) fn guard_selected_log_download<'a>(
                 let allowed = async {
                     if user.claims.exp <= chrono::Utc::now().timestamp() {
                         return Err(ApiError::Forbidden(
-                            "Log stream credentials have expired".into(),
+                            "Artifact download credentials have expired".into(),
                         ));
                     }
                     let artifact = ArtifactRepository::find_by_id(&state.db, opened_artifact.id)
@@ -2969,14 +2982,14 @@ pub(crate) fn guard_selected_log_download<'a>(
                             ApiError::Forbidden("Artifact source is unavailable".into())
                         })?;
                     if artifact.classification != opened_artifact.classification
-                        || (stream_pin.is_some()
+                        || ((stream_pin.is_some() || user.claims.token_type == TokenType::Sensor)
                             && (artifact.r#ref != opened_artifact.r#ref
                                 || artifact.scope != opened_artifact.scope
                                 || artifact.owner != opened_artifact.owner
                                 || artifact.r#type != opened_artifact.r#type))
                     {
                         return Err(ApiError::Forbidden(
-                            "Runtime log classification changed".into(),
+                            "Artifact download source changed".into(),
                         ));
                     }
                     let receipts = if let Some(pin) = stream_pin {
@@ -2992,27 +3005,31 @@ pub(crate) fn guard_selected_log_download<'a>(
                 }
                 .await;
                 let receipts = allowed.map_err(|_| {
-                    std::io::Error::other("Log disclosure authority is unavailable")
+                    std::io::Error::other("Artifact download authority is unavailable")
                 })?;
                 if user.claims.exp <= chrono::Utc::now().timestamp() {
-                    return Err(std::io::Error::other("Log credential expired"));
+                    return Err(std::io::Error::other(
+                        "Artifact download credential expired",
+                    ));
                 }
                 let receipts =
                     crate::receipt_disclosure::HumanReceiptGuard::finish_shared(receipts)
                         .await
-                        .map_err(|_| std::io::Error::other("Log receipt expired"))?;
+                        .map_err(|_| std::io::Error::other("Artifact receipt expired"))?;
                 receipts
                     .ensure_fresh()
-                    .map_err(|_| std::io::Error::other("Log receipt expired"))?;
+                    .map_err(|_| std::io::Error::other("Artifact receipt expired"))?;
                 if user.claims.exp <= chrono::Utc::now().timestamp() {
-                    return Err(std::io::Error::other("Log credential expired"));
+                    return Err(std::io::Error::other(
+                        "Artifact download credential expired",
+                    ));
                 }
                 Ok(())
             }
         };
         authorize()
             .await
-            .map_err(|_| ApiError::NotFound("Log disclosure authority is unavailable".into()))?;
+            .map_err(|_| ApiError::NotFound("Artifact download authority is unavailable".into()))?;
         parts.headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
@@ -3021,10 +3038,12 @@ pub(crate) fn guard_selected_log_download<'a>(
             return Ok(axum::response::Response::from_parts(parts, body));
         }
         let stream = crate::recorded_reads::guarded_chunks(body.into_data_stream(), authorize);
-        Ok(audit_log_download_eof(
-            audit,
-            axum::response::Response::from_parts(parts, Body::from_stream(stream)),
-        ))
+        let response = axum::response::Response::from_parts(parts, Body::from_stream(stream));
+        Ok(if runtime_log {
+            audit_log_download_eof(audit, response, stream_pin.is_some())
+        } else {
+            response
+        })
     })
 }
 

@@ -921,7 +921,28 @@ async fn run_generation(
     let fence = launch.fence;
     let child_stop = stop.child_token();
     let mut lease_expires = lease_deadline(admission_started, launch.lease_remaining_ms);
-    if lease_expires - LEASE_TEARDOWN_RESERVE <= Instant::now() {
+    if lease_expires.saturating_duration_since(Instant::now()) <= LEASE_TEARDOWN_RESERVE
+        && !stop.is_cancelled()
+    {
+        // Admission may replay an existing lease after a lost response. Renew
+        // this exact fence to establish a fresh, conservatively timed window.
+        let current = session.borrow().clone();
+        let started = Instant::now();
+        let renewed = stop
+            .run_until_cancelled(tokio::time::timeout(
+                Duration::from_secs(2),
+                api.renew_sensor(&current, fence),
+            ))
+            .await;
+        if let Some(Ok(Ok(lease))) = renewed {
+            if let Some(remaining) = lease.remaining_ms {
+                lease_expires = lease_deadline(started, remaining);
+            }
+        }
+    }
+    if lease_expires.saturating_duration_since(Instant::now()) <= LEASE_TEARDOWN_RESERVE
+        || stop.is_cancelled()
+    {
         let current = session.borrow().clone();
         if let Err(error) = api.release_sensor(&current, fence).await {
             warn!(sensor, %error, "Could not release unstarted sensor lease");
@@ -1321,7 +1342,10 @@ async fn forward_log(
             Ok(0) => break,
             Ok(n) => {
                 if let Err(error) = writer.write_bytes(&buffer[..n]).await {
-                    failure.get_or_insert(error);
+                    failure.get_or_insert_with(|| {
+                        warn!(%error, "Could not append managed sensor log output");
+                        error
+                    });
                 }
             }
             Err(error) => {

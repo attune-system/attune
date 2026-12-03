@@ -1256,7 +1256,70 @@ impl Drop for LegacyPreparation {
 struct PendingSensorPreparation {
     sensor_ref: String,
     fence: SensorWorkloadFence,
-    cleanup: StoppedSensorCleanup,
+    cleanup: SensorPreparationCleanup,
+}
+
+type RecipeResult =
+    attune_common::runtime_lifecycle::Result<attune_common::runtime_lifecycle::PreparedTarget>;
+
+enum RecipePreparationState {
+    Running,
+    Finished(
+        attune_common::runtime_lifecycle::Result<
+            Box<attune_common::runtime_lifecycle::PreparedTarget>,
+        >,
+    ),
+    Confirmed,
+}
+
+#[derive(Clone)]
+enum SensorPreparationCleanup {
+    Legacy(StoppedSensorCleanup),
+    Recipe {
+        tasks: TaskTracker,
+        state: Arc<std::sync::Mutex<RecipePreparationState>>,
+    },
+}
+
+impl SensorPreparationCleanup {
+    fn tasks(&self) -> &TaskTracker {
+        match self {
+            Self::Legacy(cleanup) => &cleanup.tasks,
+            Self::Recipe { tasks, .. } => tasks,
+        }
+    }
+
+    fn confirmed(&self, runtime_cleanup: &StoppedSensorCleanup) -> bool {
+        use attune_common::runtime_lifecycle::{process_group_absent, Error};
+
+        match self {
+            Self::Legacy(cleanup) => cleanup.confirm_preparation(runtime_cleanup),
+            Self::Recipe { tasks, state } => {
+                if !tasks.is_closed() || !tasks.is_empty() {
+                    return false;
+                }
+                let mut state = state.lock().unwrap();
+                match &*state {
+                    RecipePreparationState::Running => return false,
+                    RecipePreparationState::Finished(Err(Error::UnconfirmedTeardown {
+                        group,
+                        ..
+                    })) if !group.is_some_and(process_group_absent) => return false,
+                    _ => {}
+                }
+                if let RecipePreparationState::Finished(Ok(target)) =
+                    std::mem::replace(&mut *state, RecipePreparationState::Confirmed)
+                {
+                    runtime_cleanup.clean_runtime(PendingSensorRuntimeCleanup {
+                        target: *target,
+                        staged_recovery_stopped: None,
+                        log_tasks_closed: None,
+                    });
+                }
+                true
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1708,7 +1771,7 @@ impl SensorManager {
             .lock()
             .unwrap()
             .values()
-            .map(|pending| pending.cleanup.tasks.clone())
+            .map(|pending| pending.cleanup.tasks().clone())
             .collect();
         let _ = timeout_at(
             drain_deadline,
@@ -1766,6 +1829,12 @@ impl SensorManager {
         if drained.contains(&false) {
             budget.incomplete.store(true, Ordering::Release);
         }
+        let write_deadline = if budget.single_connection && is_batch {
+            let now = Instant::now();
+            now + budget.deadline.saturating_duration_since(now) / 2
+        } else {
+            budget.deadline
+        };
         let mut releases = Vec::with_capacity(instances.len() + unstarted.len());
         let mut writes = Vec::with_capacity(instances.len() + pending_restarts.len());
         for instance in instances {
@@ -1778,6 +1847,7 @@ impl SensorManager {
                 &instance.sensor,
                 instance.workload.fence(),
                 budget,
+                write_deadline,
             ));
         }
         for (sensor_ref, workload) in unstarted {
@@ -1791,7 +1861,12 @@ impl SensorManager {
                     budget,
                 ));
             }
-            writes.push(self.persist_shutdown_sensor(&pending.sensor, pending.fence, budget));
+            writes.push(self.persist_shutdown_sensor(
+                &pending.sensor,
+                pending.fence,
+                budget,
+                write_deadline,
+            ));
         }
         let write_states = futures::stream::iter(writes)
             .buffer_unordered(SENSOR_SHUTDOWN_DB_CONCURRENCY)
@@ -1914,11 +1989,17 @@ impl SensorManager {
         sensor: &Sensor,
         fence: attune_common::models::SensorWorkloadFence,
         budget: &ShutdownDbBudget,
+        deadline: Instant,
     ) -> bool {
-        if Instant::now() < budget.deadline {
-            if let Ok(persisted) = timeout_at(budget.deadline, async {
+        if Instant::now() < deadline {
+            if let Ok(persisted) = timeout_at(deadline, async {
                 let _slot = budget.writes.acquire().await.expect("shutdown write slots");
-                self.persist_sensor_process_stopped(sensor, fence).await
+                let lock_timeout = budget.single_connection.then(|| {
+                    (deadline.saturating_duration_since(Instant::now()) / 2)
+                        .min(Duration::from_millis(500))
+                });
+                self.persist_sensor_process_stopped(sensor, fence, lock_timeout)
+                    .await
             })
             .await
             {
@@ -2691,17 +2772,31 @@ impl SensorManager {
                 recipe
                     .open_installed(&ready, runtime_root, environment)
                     .await
+                    .context("Sensor runtime preparation failed")?
             } else {
-                recipe
-                    .prepare(
-                        &pack_dir,
-                        RuntimeSource::File(&sensor_script),
-                        &runtime_root.join("lifecycle-generations"),
-                        environment,
-                    )
-                    .await
+                let recipe = recipe.clone();
+                let pack = pack_dir.clone();
+                let script = sensor_script.clone();
+                let root = runtime_root.join("lifecycle-generations");
+                let environment = environment.clone();
+                self.prepare_tracked_sensor_recipe(
+                    &sensor,
+                    workload.fence(),
+                    move |cancel| async move {
+                        recipe
+                            .prepare_with_cancellation(
+                                &pack,
+                                RuntimeSource::File(&script),
+                                &root,
+                                &environment,
+                                Some(&cancel),
+                            )
+                            .await
+                    },
+                )
+                .await?
             };
-            Some(target.map_err(|error| anyhow!("Sensor runtime preparation failed: {error}"))?)
+            Some(target)
         } else {
             None
         };
@@ -2747,7 +2842,7 @@ impl SensorManager {
                 PendingSensorPreparation {
                     sensor_ref: sensor.r#ref.clone(),
                     fence: workload.fence(),
-                    cleanup: preparation.0.clone(),
+                    cleanup: SensorPreparationCleanup::Legacy(preparation.0.clone()),
                 },
             );
             let prepared = Self::ensure_runtime_environment(
@@ -3383,6 +3478,7 @@ impl SensorManager {
         &self,
         sensor: &Sensor,
         fence: attune_common::models::SensorWorkloadFence,
+        lock_timeout: Option<Duration>,
     ) -> bool {
         let worker_id = fence.worker_id;
         if worker_id <= 0 {
@@ -3393,32 +3489,54 @@ impl SensorManager {
             return false;
         }
 
-        let active_rule_count = match self.sensor_active_rule_count(sensor.id).await {
-            Ok(count) => Some(active_rule_count_i32(count)),
-            Err(e) => {
-                warn!(
+        let stopped = async {
+            let mut session = attune_common::db::SessionLease::acquire(&self.inner.db).await?;
+            if let Some(limit) = lock_timeout {
+                session.begin_transaction().await?;
+                sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                    .bind(format!("{}ms", limit.as_millis().max(1)))
+                    .execute(&mut *session)
+                    .await?;
+            }
+            let write = async {
+                let active_rule_count =
+                    match SensorAdmissionRepository::count_active_rules(&mut *session, sensor.id)
+                        .await
+                    {
+                        Ok(count) => Some(active_rule_count_i32(count)),
+                        Err(error) if lock_timeout.is_some() => return Err(error),
+                        Err(e) => {
+                            warn!(
                     "Failed to count active rules while persisting sensor_process stop for {}: {}",
                     sensor.r#ref, e
                 );
-                None
-            }
-        };
+                            None
+                        }
+                    };
 
-        let stopped = async {
-            let mut session = attune_common::db::SessionLease::acquire(&self.inner.db).await?;
-            SensorProcessRepository::mark_stopped(
-                &mut *session,
-                MarkSensorProcessStoppedInput {
-                    sensor: sensor.id,
-                    worker: worker_id,
-                    stopped_at: Some(Utc::now()),
-                    active_rule_count,
-                    workload_fence: Some(fence),
-                },
-            )
-            .await?;
+                SensorProcessRepository::mark_stopped(
+                    &mut *session,
+                    MarkSensorProcessStoppedInput {
+                        sensor: sensor.id,
+                        worker: worker_id,
+                        stopped_at: Some(Utc::now()),
+                        active_rule_count,
+                        workload_fence: Some(fence),
+                    },
+                )
+                .await?;
+                Ok::<(), attune_common::Error>(())
+            }
+            .await;
+            if lock_timeout.is_some() {
+                if write.is_ok() {
+                    session.commit_transaction().await?;
+                } else {
+                    session.rollback_transaction().await?;
+                }
+            }
             session.release_clean();
-            Ok::<(), attune_common::Error>(())
+            write
         }
         .await;
         if let Err(e) = stopped {
@@ -3698,7 +3816,7 @@ impl SensorManager {
     ) -> bool {
         match timeout(
             SENSOR_PROCESS_STATE_WRITE_TIMEOUT,
-            self.persist_sensor_process_stopped(sensor, fence),
+            self.persist_sensor_process_stopped(sensor, fence, None),
         )
         .await
         {
@@ -3909,7 +4027,7 @@ impl SensorManager {
             .filter(|(_, pending)| {
                 pending
                     .cleanup
-                    .confirm_preparation(&self.inner.stopped_sensor_cleanup)
+                    .confirmed(&self.inner.stopped_sensor_cleanup)
             })
             .map(|(sensor, pending)| (*sensor, pending.clone()))
             .collect();
@@ -3940,6 +4058,61 @@ impl SensorManager {
             .buffer_unordered(SENSOR_SHUTDOWN_DB_CONCURRENCY)
             .for_each(|()| std::future::ready(()));
         shutdown.run_until_cancelled(settle).await;
+    }
+
+    async fn prepare_tracked_sensor_recipe<F, Fut>(
+        &self,
+        sensor: &Sensor,
+        fence: SensorWorkloadFence,
+        prepare: F,
+    ) -> Result<attune_common::runtime_lifecycle::PreparedTarget>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = RecipeResult> + Send + 'static,
+    {
+        let preparation = self.inner.stopped_sensor_cleanup.track_preparation();
+        let state = Arc::new(std::sync::Mutex::new(RecipePreparationState::Running));
+        self.inner.pending_preparations.lock().unwrap().insert(
+            sensor.id,
+            PendingSensorPreparation {
+                sensor_ref: sensor.r#ref.clone(),
+                fence,
+                cleanup: SensorPreparationCleanup::Recipe {
+                    tasks: preparation.0.tasks.clone(),
+                    state: state.clone(),
+                },
+            },
+        );
+        let cancel = CancellationToken::new();
+        let _cancel_if_dropped = cancel.clone().drop_guard();
+        preparation
+            .0
+            .tasks
+            .spawn({
+                let state = state.clone();
+                async move {
+                    let result = prepare(cancel).await.map(Box::new);
+                    *state.lock().unwrap() = RecipePreparationState::Finished(result);
+                }
+            })
+            .await?;
+        let mut pending = self.inner.pending_preparations.lock().unwrap();
+        let mut state = state.lock().unwrap();
+        if let RecipePreparationState::Finished(Err(
+            error @ attune_common::runtime_lifecycle::Error::UnconfirmedTeardown { .. },
+        )) = &*state
+        {
+            return Err(anyhow!("Sensor runtime preparation failed: {error}"));
+        }
+        let RecipePreparationState::Finished(result) =
+            std::mem::replace(&mut *state, RecipePreparationState::Confirmed)
+        else {
+            return Err(anyhow!("Sensor runtime preparation did not finish"));
+        };
+        pending.remove(&sensor.id);
+        result
+            .map(|target| *target)
+            .context("Sensor runtime preparation failed")
     }
 
     async fn drain_shutdown_sensor_files(&self, instances: &[SensorInstance], deadline: Instant) {
@@ -4449,23 +4622,7 @@ impl SensorManager {
 
     /// Get count of active rules across all triggers for a sensor
     async fn sensor_active_rule_count(&self, sensor_id: Id) -> Result<i64> {
-        let count = sqlx::query_scalar::<_, i64>(
-            r#"
-            SELECT COUNT(*)
-            FROM rule r
-            JOIN trigger t ON r.trigger = t.id
-            WHERE t.sensor = $1
-              AND r.effective_enabled
-              AND t.effective_enabled
-              AND r.retired_at IS NULL
-              AND t.retired_at IS NULL
-            "#,
-        )
-        .bind(sensor_id)
-        .fetch_one(&self.inner.db)
-        .await?;
-
-        Ok(count)
+        Ok(SensorAdmissionRepository::count_active_rules(&self.inner.db, sensor_id).await?)
     }
 
     fn schedule_sensor_token_rotation(
@@ -7902,6 +8059,45 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shutdown_releases_leases_when_one_connection_cannot_write_stopped_state() {
+        use sqlx::Connection;
+
+        let fixture = shutdown_fixture(1, 2).await;
+        let manager = &fixture.manager;
+        let (blocked_sensor, _) = fixture.assignments[0];
+        let pool = fixture.database.pool();
+        let mut blocker = sqlx::PgConnection::connect(fixture.database.database_url())
+            .await
+            .unwrap();
+        let mut locked = blocker.begin().await.unwrap();
+        sqlx::query("SELECT set_config('search_path', quote_ident($1), true)")
+            .bind(fixture.database.schema())
+            .execute(&mut *locked)
+            .await
+            .unwrap();
+        sqlx::query("SELECT id FROM sensor_process WHERE sensor = $1 FOR UPDATE")
+            .bind(blocked_sensor)
+            .fetch_one(&mut *locked)
+            .await
+            .unwrap();
+
+        let stopped = manager.stop(Instant::now() + Duration::from_secs(4)).await;
+        let mut released = Vec::new();
+        for &(_, fence) in &fixture.assignments {
+            released.push(SensorWorkloadRepository::is_current_fence(pool, fence).await);
+        }
+        locked.rollback().await.unwrap();
+        blocker.close().await.unwrap();
+        fixture.database.cleanup().await.unwrap();
+        assert!(
+            stopped.is_err(),
+            "the locked process row should remain incomplete"
+        );
+        assert!(released.into_iter().all(|current| !current.unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn no_demand_exit_retries_release_in_reconciliation() {
         use sqlx::Connection;
 
@@ -9272,7 +9468,7 @@ mod tests {
             biased;
             _ = &mut late_release => panic!("late release reached a locked assignment"),
             _ = &mut batch_release => panic!("batch release reached a locked assignment"),
-            result = timeout(Duration::from_secs(3), manager.persist_shutdown_sensor(&batch.sensor, batch.workload.fence(), &budget)) => result,
+            result = timeout(Duration::from_secs(3), manager.persist_shutdown_sensor(&batch.sensor, batch.workload.fence(), &budget, budget.deadline)) => result,
         };
         blocked.rollback().await.unwrap();
         let (released, ()) = tokio::join!(batch_release, late_release);
@@ -9481,7 +9677,7 @@ mod tests {
             PendingSensorPreparation {
                 sensor_ref: instance.sensor_ref.clone(),
                 fence,
-                cleanup: cleanup.clone(),
+                cleanup: SensorPreparationCleanup::Legacy(cleanup.clone()),
             },
         );
         cleanup.tasks.wait().await;
@@ -9505,6 +9701,63 @@ mod tests {
         assert!(!released.unwrap());
         stopped.unwrap();
         assert!(removed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_recipe_startup_retains_its_fence_until_preparation_settles() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        let pool = fixture.database.pool();
+        let (sensor, fence) = fixture.assignments[0];
+        let mut instance = manager.inner.sensors.write().await.remove(&sensor).unwrap();
+        manager
+            .stop_owned_sensor(&mut instance, None)
+            .await
+            .unwrap();
+
+        let (task_started, started) = tokio::sync::oneshot::channel();
+        let (cancel_seen, cancelled) = tokio::sync::oneshot::channel();
+        let (allow_exit, exiting) = tokio::sync::oneshot::channel();
+        let mut preparation = Box::pin(manager.prepare_tracked_sensor_recipe(
+            &instance.sensor,
+            fence,
+            |stop| async move {
+                task_started.send(()).unwrap();
+                stop.cancelled().await;
+                cancel_seen.send(()).unwrap();
+                exiting.await.unwrap();
+                Err(attune_common::runtime_lifecycle::Error::PreparationCancelled)
+            },
+        ));
+        tokio::select! {
+            result = &mut preparation => panic!("preparation settled before cancellation: {:?}", result.err()),
+            outcome = timeout(Duration::from_secs(2), started) => outcome.unwrap().unwrap(),
+        }
+        drop(preparation);
+        timeout(Duration::from_secs(2), cancelled)
+            .await
+            .unwrap()
+            .unwrap();
+        let cleanup = manager.inner.pending_preparations.lock().unwrap()[&sensor]
+            .cleanup
+            .tasks()
+            .clone();
+        let shutdown = CancellationToken::new();
+        manager.retry_pending_preparations(&shutdown, None).await;
+        let still_current = SensorWorkloadRepository::is_current_fence(pool, fence).await;
+
+        allow_exit.send(()).unwrap();
+        timeout(Duration::from_secs(2), cleanup.wait())
+            .await
+            .unwrap();
+        manager.retry_pending_preparations(&shutdown, None).await;
+        let still_held = SensorWorkloadRepository::is_current_fence(pool, fence).await;
+        let stopped = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+        assert!(still_current.unwrap());
+        assert!(!still_held.unwrap());
+        stopped.unwrap();
     }
 
     #[cfg(any(unix, windows))]
@@ -10294,7 +10547,7 @@ mod tests {
         assert!(
             fixture
                 .manager
-                .persist_sensor_process_stopped(&instance.sensor, old_fence)
+                .persist_sensor_process_stopped(&instance.sensor, old_fence, None)
                 .await
         );
         assert!(SensorProcessRepository::mark_failed_or_backoff(

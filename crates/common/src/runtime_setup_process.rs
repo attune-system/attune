@@ -4,6 +4,10 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::process::{ExitStatus, Output, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
@@ -42,8 +46,9 @@ pub struct SetupProcessTree {
     #[cfg(unix)]
     group: Option<libc::pid_t>,
     #[cfg(windows)]
-    job: std::sync::Arc<crate::runtime_windows_process::WindowsProcessTree>,
+    job: Arc<crate::runtime_windows_process::WindowsProcessTree>,
     child: Child,
+    reaped_and_drained: Arc<AtomicBool>,
 }
 
 /// Retained observation of an owned setup tree after teardown has started.
@@ -52,11 +57,15 @@ pub struct SetupExitObserver {
     #[cfg(unix)]
     group: Option<libc::pid_t>,
     #[cfg(windows)]
-    job: std::sync::Arc<crate::runtime_windows_process::WindowsProcessTree>,
+    job: Arc<crate::runtime_windows_process::WindowsProcessTree>,
+    reaped_and_drained: Arc<AtomicBool>,
 }
 
 impl SetupExitObserver {
     pub fn is_stopped(&self) -> bool {
+        if !self.reaped_and_drained.load(Ordering::Acquire) {
+            return false;
+        }
         #[cfg(unix)]
         return self
             .group
@@ -99,8 +108,9 @@ impl SetupProcessTree {
                     .ok_or_else(|| io::Error::other("No setup process group"))?,
             ),
             #[cfg(windows)]
-            job: std::sync::Arc::new(job),
+            job: Arc::new(job),
             child,
+            reaped_and_drained: Arc::default(),
         })
     }
 
@@ -110,6 +120,7 @@ impl SetupProcessTree {
             group: self.group,
             #[cfg(windows)]
             job: self.job.clone(),
+            reaped_and_drained: self.reaped_and_drained.clone(),
         }
     }
 
@@ -259,11 +270,13 @@ impl SetupProcessTree {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let (report_read_error, mut read_errors) = mpsc::channel(2);
+        let mut pipes_drained = false;
         let mut capture = Box::pin(async {
-            tokio::join!(
+            let (out_drained, err_drained) = tokio::join!(
                 capture_setup_pipe(stdout.read_to_end(&mut out), &report_read_error),
                 capture_setup_pipe(stderr.read_to_end(&mut err), &report_read_error),
             );
+            pipes_drained = out_drained && err_drained;
         });
         let mut capture_finished = false;
         let leader = async {
@@ -314,11 +327,15 @@ impl SetupProcessTree {
             .await;
 
         if !capture_finished {
-            capture_finished = timeout(SHUTDOWN_BUDGET, capture.as_mut()).await.is_ok();
+            let _ = timeout(SHUTDOWN_BUDGET, capture.as_mut()).await;
         }
+        drop(capture);
         // A capture error fails setup. A pipe still awaiting completion can
         // also indicate a live process outside the group or job.
-        let shutdown_confirmed = status.is_ok() && stopped && capture_finished;
+        let reaped_and_drained = status.is_ok() && pipes_drained;
+        self.reaped_and_drained
+            .store(reaped_and_drained, Ordering::Release);
+        let shutdown_confirmed = reaped_and_drained && stopped;
         let exit = if !shutdown_confirmed {
             SetupProcessExit::Unconfirmed
         } else if completion.is_err() {
@@ -328,7 +345,6 @@ impl SetupProcessTree {
         } else {
             SetupProcessExit::Natural
         };
-        drop(capture);
         // Preserve a known installer exit code even if forced teardown had to
         // finish the job, but never turn a forced stop into a successful setup.
         let result = leader.and(status).and_then(|status| {
@@ -416,9 +432,13 @@ async fn observe_action_leader(
 async fn capture_setup_pipe(
     read: impl Future<Output = io::Result<usize>>,
     errors: &mpsc::Sender<io::Error>,
-) {
-    if let Err(error) = read.await {
-        let _ = errors.try_send(error);
+) -> bool {
+    match read.await {
+        Ok(_) => true,
+        Err(error) => {
+            let _ = errors.try_send(error);
+            false
+        }
     }
 }
 
