@@ -50,7 +50,7 @@ impl ObjectKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProviderVersion(String);
 
 impl ProviderVersion {
@@ -111,6 +111,11 @@ struct FilesystemUploadFence {
 }
 
 impl StagedObjectVerification {
+    /// Whether the verified digest can be reused after rechecking the file.
+    pub fn can_revalidate(&self) -> bool {
+        self.filesystem.is_some()
+    }
+
     pub async fn ensure_unchanged(&self) -> Result<(), BlobStoreError> {
         if let Some(fence) = &self.filesystem {
             let metadata = tokio::fs::metadata(&fence.path)
@@ -194,7 +199,7 @@ impl ByteRange {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum BlobStoreError {
     #[error("invalid blob object key: {0}")]
     InvalidKey(String),

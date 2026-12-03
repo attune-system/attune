@@ -2866,89 +2866,101 @@ async fn expired_lease_can_be_taken_over() {
 #[tokio::test]
 async fn periodic_reconciliation_converges_when_one_replica_misses_pack_lifecycle_prompt() {
     let (pool, sensor, worker_a, worker_b) = setup_fixture().await;
-    create_active_rule(&pool, &sensor).await;
-    sqlx::query("UPDATE worker SET capabilities = capabilities || $2::jsonb WHERE id = $1")
-        .bind(worker_a.id)
-        .bind(json!({"labels": {"replica": "a"}}))
-        .execute(&*pool)
-        .await
-        .expect("label replica a");
-    sqlx::query("UPDATE worker SET capabilities = capabilities || $2::jsonb WHERE id = $1")
-        .bind(worker_b.id)
-        .bind(json!({"labels": {"replica": "b"}}))
-        .execute(&*pool)
-        .await
-        .expect("label replica b");
+    let outcome = AssertUnwindSafe(async {
+        create_active_rule(&pool, &sensor).await;
+        sqlx::query("UPDATE worker SET capabilities = capabilities || $2::jsonb WHERE id = $1")
+            .bind(worker_a.id)
+            .bind(json!({"labels": {"replica": "a"}}))
+            .execute(&*pool)
+            .await
+            .expect("label replica a");
+        sqlx::query("UPDATE worker SET capabilities = capabilities || $2::jsonb WHERE id = $1")
+            .bind(worker_b.id)
+            .bind(json!({"labels": {"replica": "b"}}))
+            .execute(&*pool)
+            .await
+            .expect("label replica b");
 
-    let owner_a = match SensorWorkloadAdmissionRepository::acquire(
-        &pool,
-        acquire_input(sensor.id, worker_a.id, sensor_worker_incarnation(&worker_a)),
-    )
-    .await
-    .expect("replica a initial reconciliation")
-    {
-        AcquireEligibleSensorWorkloadOutcome::Acquired(workload) => workload,
-        outcome => panic!("replica a should own the initial workload: {outcome:?}"),
-    };
-
-    PackRepository::update_worker_placement(
-        &pool,
-        sensor.pack.expect("sensor pack"),
-        &json!({"replica": "b"}),
-        &json!([]),
-        &json!({}),
-    )
-    .await
-    .expect("request pack placement on replica b");
-
-    // Only replica A receives the prompt. Replica B deliberately misses it.
-    assert_eq!(
-        SensorWorkloadAdmissionRepository::renew(
+        let owner_a = match SensorWorkloadAdmissionRepository::acquire(
             &pool,
-            sensor.id,
-            SensorWorkloadLeaseInput {
-                fence: owner_a.fence(),
-                lease_seconds: LEASE_SECONDS,
-            },
+            acquire_input(sensor.id, worker_a.id, sensor_worker_incarnation(&worker_a)),
         )
         .await
-        .expect("prompted replica a reconciliation"),
-        RenewEligibleSensorWorkloadOutcome::Ineligible
-    );
-    assert!(SensorWorkloadRepository::release(&pool, owner_a.fence())
-        .await
-        .expect("old owner releases workload"));
+        .expect("replica a initial reconciliation")
+        {
+            AcquireEligibleSensorWorkloadOutcome::Acquired(workload) => workload,
+            outcome => panic!("replica a should own the initial workload: {outcome:?}"),
+        };
 
-    // Replica B's periodic PostgreSQL reconciliation converges without a prompt.
-    let owner_b = match SensorWorkloadAdmissionRepository::acquire(
-        &pool,
-        acquire_input(sensor.id, worker_b.id, sensor_worker_incarnation(&worker_b)),
-    )
-    .await
-    .expect("replica b periodic reconciliation")
-    {
-        AcquireEligibleSensorWorkloadOutcome::Acquired(workload) => workload,
-        outcome => panic!("replica b should acquire requested pack workload: {outcome:?}"),
-    };
-    assert_eq!(owner_b.worker_id, worker_b.id);
-    assert!(owner_b.generation > owner_a.generation);
-    let assignment = SensorWorkloadRepository::find_assignment(&pool, owner_b.workload_id)
+        PackRepository::update_worker_placement(
+            &pool,
+            sensor.pack.expect("sensor pack"),
+            &json!({"replica": "b"}),
+            &json!([]),
+            &json!({}),
+        )
         .await
-        .expect("load converged assignment")
-        .expect("assignment exists");
-    assert_eq!(assignment.worker, Some(worker_b.id));
-    assert_eq!(assignment.generation, owner_b.generation);
-    let mut tx = pool.begin().await.unwrap();
-    assert!(SensorWorkloadRepository::retain_launch_fence(
-        &mut tx,
-        owner_b.fence(),
-        &sensor.r#ref,
-        sensor.pack_ref.as_deref().unwrap(),
-    )
-    .await
-    .unwrap()
-    .is_some());
-    tx.rollback().await.unwrap();
+        .expect("request pack placement on replica b");
+
+        // Only replica A receives the prompt. Replica B deliberately misses it.
+        assert_eq!(
+            SensorWorkloadAdmissionRepository::renew(
+                &pool,
+                sensor.id,
+                SensorWorkloadLeaseInput {
+                    fence: owner_a.fence(),
+                    lease_seconds: LEASE_SECONDS,
+                },
+            )
+            .await
+            .expect("prompted replica a reconciliation"),
+            RenewEligibleSensorWorkloadOutcome::Ineligible
+        );
+        assert!(SensorWorkloadRepository::release(&pool, owner_a.fence())
+            .await
+            .expect("old owner releases workload"));
+
+        // Replica B's periodic PostgreSQL reconciliation converges without a prompt.
+        let owner_b = match SensorWorkloadAdmissionRepository::acquire(
+            &pool,
+            acquire_input(sensor.id, worker_b.id, sensor_worker_incarnation(&worker_b)),
+        )
+        .await
+        .expect("replica b periodic reconciliation")
+        {
+            AcquireEligibleSensorWorkloadOutcome::Acquired(workload) => workload,
+            outcome => panic!("replica b should acquire requested pack workload: {outcome:?}"),
+        };
+        assert_eq!(owner_b.worker_id, worker_b.id);
+        assert!(owner_b.generation > owner_a.generation);
+        let assignment = SensorWorkloadRepository::find_assignment(&pool, owner_b.workload_id)
+            .await
+            .expect("load converged assignment")
+            .expect("assignment exists");
+        assert_eq!(assignment.worker, Some(worker_b.id));
+        assert_eq!(assignment.generation, owner_b.generation);
+        let mut tx = pool.begin().await.unwrap();
+        assert!(SensorWorkloadRepository::retain_launch_fence(
+            &mut tx,
+            owner_b.fence(),
+            &sensor.r#ref,
+            sensor.pack_ref.as_deref().unwrap(),
+        )
+        .await
+        .unwrap()
+        .is_some());
+        tx.rollback().await.unwrap();
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = pool.cleanup().await;
+    if let Err(error) = &cleanup {
+        eprintln!("Sensor workload fixture cleanup failed: {error}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
 }
 
 #[tokio::test]

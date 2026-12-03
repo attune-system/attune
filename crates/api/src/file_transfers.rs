@@ -1,12 +1,17 @@
 //! Instance-owned resource admission and joined file-publication tasks.
 //! Cancellation stops a local task, never certifies provider settlement.
+use attune_common::blob_store::{
+    BlobStore, BlobStoreError, ObjectKey, ProviderVersion, StagedObjectVerification, StoredObject,
+};
 use std::{
+    collections::HashMap,
     future::Future,
-    sync::{Arc, Mutex},
+    hash::{Hash, Hasher},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
 };
 use tokio_util::{
@@ -15,6 +20,45 @@ use tokio_util::{
 };
 
 const UNIT: u64 = 1024 * 1024;
+// Leave time for the publication transaction before the client's 300s cutoff.
+const STAGED_VERIFICATION_WAIT: Duration = Duration::from_secs(240);
+const STAGED_VERIFICATION_REUSE: Duration = Duration::from_secs(300);
+const MAX_STAGED_VERIFICATIONS: usize = 32;
+
+#[derive(Debug, Clone)]
+pub(crate) enum StagedVerificationError {
+    Storage(BlobStoreError),
+    Unavailable,
+}
+
+#[derive(Clone)]
+struct VerificationKey {
+    store: Arc<dyn BlobStore>,
+    object: ObjectKey,
+    version: ProviderVersion,
+}
+
+impl PartialEq for VerificationKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
+            && self.object == other.object
+            && self.version == other.version
+    }
+}
+
+impl Eq for VerificationKey {}
+
+impl Hash for VerificationKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.store).cast::<()>().hash(state);
+        self.object.hash(state);
+        self.version.hash(state);
+    }
+}
+
+type VerificationResult = Result<Option<Arc<StagedObjectVerification>>, StagedVerificationError>;
+type VerificationReceiver = watch::Receiver<Option<VerificationResult>>;
+type StagedVerifications = Mutex<HashMap<VerificationKey, Arc<VerificationReceiver>>>;
 #[derive(Clone)]
 pub struct FileTransfers {
     closed: Arc<Mutex<bool>>,
@@ -23,6 +67,7 @@ pub struct FileTransfers {
     budget: u64,
     tasks: TaskTracker,
     cancel: CancellationToken,
+    staged_verifications: Arc<StagedVerifications>,
 }
 pub(crate) struct FileMemoryLease {
     _memory: OwnedSemaphorePermit,
@@ -48,6 +93,7 @@ impl FileTransfers {
             budget,
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
+            staged_verifications: Arc::default(),
         }
     }
     fn memory_lease(&self, plaintext: Option<u64>) -> Result<FileMemoryLease, String> {
@@ -123,6 +169,124 @@ impl FileTransfers {
             tokio::select! {value=work=>Some(value),_=cancel.cancelled()=>None}
         })
     }
+
+    pub(crate) async fn verify_staged_object(
+        &self,
+        store: Arc<dyn BlobStore>,
+        expected: &StoredObject,
+    ) -> VerificationResult {
+        let key = VerificationKey {
+            store: store.clone(),
+            object: expected.key.clone(),
+            version: expected.provider_version.clone(),
+        };
+        let expected = expected.clone();
+        self.verify_staged(key, async move {
+            let proof = store
+                .verify_staged_object(&expected.key, &expected.provider_version)
+                .await?;
+            if proof.as_ref().is_some_and(|proof| proof.object != expected) {
+                return Err(BlobStoreError::DigestMismatch);
+            }
+            Ok(proof)
+        })
+        .await
+    }
+
+    async fn verify_staged(
+        &self,
+        key: VerificationKey,
+        verify: impl Future<Output = Result<Option<StagedObjectVerification>, BlobStoreError>>
+            + Send
+            + 'static,
+    ) -> VerificationResult {
+        let job = {
+            let mut jobs = self.staged_verifications.lock().unwrap();
+            if let Some(job) = jobs.get(&key) {
+                job.clone()
+            } else {
+                if jobs.len() == MAX_STAGED_VERIFICATIONS {
+                    // A finished proof can be re-created. Leave active jobs
+                    // discoverable even when all HTTP waiters have left.
+                    let evict = jobs
+                        .iter()
+                        .find(|(_, job)| job.borrow().is_some())
+                        .map(|(key, _)| key.clone())
+                        .ok_or(StagedVerificationError::Unavailable)?;
+                    jobs.remove(&evict);
+                }
+                let lease = self
+                    .upload(None)
+                    .map_err(|_| StagedVerificationError::Unavailable)?;
+                let (tx, rx) = watch::channel(None);
+                let rx = Arc::new(rx);
+                jobs.insert(key.clone(), rx.clone());
+                let cancel = self.cancel.clone();
+                let jobs = Arc::downgrade(&self.staged_verifications);
+                let job_key = key.clone();
+                let finished = Arc::downgrade(&rx);
+                self.tasks.spawn(async move {
+                    let result = tokio::select! {
+                        _ = cancel.cancelled() => Err(StagedVerificationError::Unavailable),
+                        result = tokio::time::timeout(attune_common::sensor_file_delivery::TOKEN_TTL, verify) => {
+                            result.map_err(|_| StagedVerificationError::Unavailable)
+                                .and_then(|proof| proof.map(|proof| proof.map(Arc::new))
+                                    .map_err(StagedVerificationError::Storage))
+                        }
+                    };
+                    let reuse = matches!(&result, Ok(Some(proof)) if proof.can_revalidate());
+                    drop(lease);
+                    if !reuse {
+                        if let Some(jobs) = jobs.upgrade() {
+                            remove_verification(&jobs, &job_key, &finished);
+                        }
+                    }
+                    tx.send_replace(Some(result));
+                    if reuse {
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = tx.closed() => {}
+                                _ = tokio::time::sleep(STAGED_VERIFICATION_REUSE) => {
+                                    if let Some(jobs) = jobs.upgrade() {
+                                        remove_verification(&jobs, &job_key, &finished);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                rx
+            }
+        };
+        let result = {
+            let mut receiver = job.as_ref().clone();
+            let ready =
+                tokio::time::timeout(STAGED_VERIFICATION_WAIT, receiver.wait_for(Option::is_some))
+                    .await
+                    .map_err(|_| StagedVerificationError::Unavailable)?;
+            match ready {
+                Ok(value) => value
+                    .as_ref()
+                    .expect("verified result initialized")
+                    .clone()?,
+                Err(_) => {
+                    remove_verification(&self.staged_verifications, &key, &Arc::downgrade(&job));
+                    return Err(StagedVerificationError::Unavailable);
+                }
+            }
+        };
+        if let Some(verification) = &result {
+            if let Err(error) =
+                tokio::time::timeout(Duration::from_secs(5), verification.ensure_unchanged())
+                    .await
+                    .map_err(|_| StagedVerificationError::Unavailable)?
+            {
+                remove_verification(&self.staged_verifications, &key, &Arc::downgrade(&job));
+                return Err(StagedVerificationError::Storage(error));
+            }
+        }
+        Ok(result)
+    }
     /// Preparation can be canceled and joined; its lease can be handed to the
     /// non-cancelable acknowledged COMMIT owner without releasing admission.
     pub(crate) fn prepare_publication<F, W, T>(
@@ -161,6 +325,8 @@ impl FileTransfers {
         self.slots.close();
         self.memory.close();
         self.tasks.close();
+        drop(closed);
+        self.staged_verifications.lock().unwrap().clear();
     }
     /// Grace expiry cancels and JOINS local work; unresolved native operations
     /// stay durable for provider fencing. Critical COMMIT owners finish rather
@@ -176,9 +342,56 @@ impl FileTransfers {
     }
 }
 
+fn remove_verification(
+    jobs: &StagedVerifications,
+    key: &VerificationKey,
+    receiver: &Weak<VerificationReceiver>,
+) {
+    let mut jobs = jobs.lock().unwrap();
+    if jobs
+        .get(key)
+        .is_some_and(|job| Weak::ptr_eq(&Arc::downgrade(job), receiver))
+    {
+        jobs.remove(key);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_staged_verification_is_shared_by_the_next_waiter() {
+        let transfers = FileTransfers::new(128 * UNIT, 1);
+        let root = tempfile::tempdir().unwrap();
+        let key = VerificationKey {
+            store: Arc::new(
+                attune_common::blob_store::FilesystemBlobStore::new(root.path()).unwrap(),
+            ),
+            object: ObjectKey::new("files/example").unwrap(),
+            version: ProviderVersion::from_stored("e:example").unwrap(),
+        };
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = tokio::sync::oneshot::channel();
+        let first = transfers
+            .verify_staged(key.clone(), async {
+                entered.send(()).unwrap();
+                blocked.await.unwrap();
+                Ok(None)
+            })
+            .await;
+        assert!(matches!(first, Err(StagedVerificationError::Unavailable)));
+        ready.await.unwrap();
+        assert!(transfers.upload(None).is_err());
+
+        let (retried, ()) = tokio::join!(
+            transfers.verify_staged(key, async { panic!("verification restarted") }),
+            async { resume.send(()).unwrap() }
+        );
+        assert!(retried.unwrap().is_none());
+        assert!(transfers.drain(Duration::from_secs(1)).await);
+    }
+
     #[tokio::test]
     async fn maintenance_uses_shared_resource_slots_and_shutdown_joins_it() {
         let transfers = FileTransfers::new(256 * UNIT, 1);

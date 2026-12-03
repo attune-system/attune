@@ -27,6 +27,7 @@ use attune_common::artifact_transport::{
 use attune_common::blob_store::{
     body_from_bytes, body_from_file, hash_file, verify_reader, BlobBody, BlobReader,
     BlobStoreError, ByteRange, DirectUploadSpec, ObjectKey, ProviderVersion,
+    StagedObjectVerification, StoredObject,
 };
 use attune_common::models::{
     artifact_upload_grant::ArtifactUploadGrant,
@@ -53,6 +54,7 @@ use attune_common::sensor_file_delivery::{
 
 use crate::{
     auth::{jwt::TokenType, middleware::AuthenticatedUser, middleware::RequireAuth},
+    file_transfers::StagedVerificationError,
     http_range::{
         insert_range_headers, range_not_satisfiable, range_status, resolve_range, ResolvedRange,
     },
@@ -414,8 +416,9 @@ pub(crate) async fn upload_file(
         (status = 416, description = "Requested range is not satisfiable"),
         (status = 400, description = "Invalid file path"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "File access denied, including a protected Pending file without a published body proof"),
         (status = 404, description = "File not found"),
-        (status = 409, description = "File is awaiting publication"),
+        (status = 409, description = "Ordinary file is awaiting publication"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -727,22 +730,16 @@ async fn complete_file(
                 )
             })?;
         let digest = decode_hex_digest(version.sha256.as_deref().unwrap_or_default())?;
-        let stored = if state.blob_store.has_immutable_versions() {
-            lookup_receipted_object(state.blob_store.as_ref(), &key, provider, size, digest).await
-        } else {
-            let provider = ProviderVersion::from_stored(provider).map_err(map_blob_error)?;
-            state.blob_store.head_version(&key, &provider).await
-        }
-        .map_err(map_blob_error)?;
-        if !stored.is_some_and(|stored| stored_object_matches(&stored, size, digest)) {
-            return Err((
-                StatusCode::CONFLICT,
-                "Published artifact body is unavailable or changed".into(),
-            ));
-        }
-        true
+        let expected = StoredObject {
+            key,
+            provider_version: ProviderVersion::from_stored(provider).map_err(map_blob_error)?,
+            size,
+            sha256: digest,
+        };
+        let proof = verify_mutable_staged_object(&state, &expected).await?;
+        Some((expected, proof))
     } else {
-        false
+        None
     };
     let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
     let effect = authorize_version_mutation(&state, &mut tx, &user, &version).await?;
@@ -753,7 +750,7 @@ async fn complete_file(
             locked.artifact == version.artifact
                 && locked.execution == version.execution
                 && locked.file_path == version.file_path
-                && (!ready_pin
+                && (ready_pin.is_none()
                     || (locked.object_key == version.object_key
                         && locked.provider_version == version.provider_version
                         && locked.size_bytes == version.size_bytes
@@ -796,7 +793,13 @@ async fn complete_file(
         .ensure_fresh_on(&mut tx)
         .await
         .map_err(map_api_error)?;
+    if let Some((stored, _)) = &ready_pin {
+        require_stored_upload_version(&state, &stored.key, stored).await?;
+    }
     clean_completed_staging_file(&state, &file_path, locked.id).await;
+    if let Some((_, proof)) = &ready_pin {
+        recheck_staged_verification(proof.as_deref()).await?;
+    }
     effect.commit(tx).await.map_err(map_api_error)?;
     // A successful publication and disclosure of its size have separate
     // freshness requirements, including on the first completion request.
@@ -1378,31 +1381,14 @@ async fn complete_artifact_upload(
             })?;
             let provider_version =
                 ProviderVersion::from_stored(provider_version).map_err(map_blob_error)?;
-            // A mutable filesystem version is only a lookup condition. Hash
-            // its content before taking the publication transaction's locks.
-            if !state.blob_store.has_immutable_versions() {
-                let verified = state
-                    .blob_store
-                    .verify_staged_object(&key, &provider_version)
-                    .await
-                    .map_err(map_blob_error)?
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::CONFLICT,
-                            "Verified staged object is unavailable".into(),
-                        )
-                    })?;
-                let object = verified.object.clone();
-                staged_verification = Some(verified);
-                object
-            } else {
-                attune_common::blob_store::StoredObject {
-                    key: key.clone(),
-                    provider_version,
-                    size: expected_size,
-                    sha256: expected_digest,
-                }
-            }
+            let expected = StoredObject {
+                key: key.clone(),
+                provider_version,
+                size: expected_size,
+                sha256: expected_digest,
+            };
+            staged_verification = verify_mutable_staged_object(state, &expected).await?;
+            expected
         }
         ArtifactUploadCompletion::Direct(provider_version) => {
             let requested_version = provider_version
@@ -1469,6 +1455,10 @@ async fn complete_artifact_upload(
         if locked_grant.completed_provider_version.as_deref()
             == Some(stored.provider_version.as_stored())
         {
+            if staged {
+                require_stored_upload_version(state, &key, &stored).await?;
+                recheck_staged_verification(staged_verification.as_deref()).await?;
+            }
             effect
                 .ensure_fresh_on(&mut transaction)
                 .await
@@ -1537,7 +1527,56 @@ async fn complete_artifact_upload(
         .ensure_fresh_on(&mut transaction)
         .await
         .map_err(map_api_error)?;
-    if let Some(verified) = &staged_verification {
+    recheck_staged_verification(staged_verification.as_deref()).await?;
+    effect.commit(transaction).await.map_err(map_api_error)?;
+    effect.ensure_fresh().map_err(map_api_error)?;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-attune-size", stored.size.to_string().parse().unwrap());
+    Ok((StatusCode::OK, headers))
+}
+
+async fn verify_mutable_staged_object(
+    state: &AppState,
+    expected: &StoredObject,
+) -> Result<Option<Arc<StagedObjectVerification>>, (StatusCode, String)> {
+    if state.blob_store.has_immutable_versions() {
+        return Ok(None);
+    }
+    // A mutable provider version locates the file. Only a verified digest and
+    // the retained filesystem observation can confirm the bytes.
+    let proof = state
+        .file_transfers
+        .verify_staged_object(state.blob_store.clone(), expected)
+        .await
+        .map_err(|error| match error {
+            StagedVerificationError::Storage(
+                BlobStoreError::NotFound
+                | BlobStoreError::VersionMismatch
+                | BlobStoreError::DigestMismatch,
+            ) => (
+                StatusCode::CONFLICT,
+                "Verified staged object is unavailable or contains different bytes".into(),
+            ),
+            StagedVerificationError::Storage(error) => map_blob_error(error),
+            StagedVerificationError::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Staged object verification did not finish; retry completion".into(),
+            ),
+        })?
+        .filter(|proof| proof.object == *expected)
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "Verified staged object is unavailable or contains different bytes".into(),
+            )
+        })?;
+    Ok(Some(proof))
+}
+
+async fn recheck_staged_verification(
+    proof: Option<&StagedObjectVerification>,
+) -> Result<(), (StatusCode, String)> {
+    if let Some(verified) = proof {
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             verified.ensure_unchanged(),
@@ -1551,11 +1590,7 @@ async fn complete_artifact_upload(
         })?
         .map_err(map_blob_error)?;
     }
-    effect.commit(transaction).await.map_err(map_api_error)?;
-    effect.ensure_fresh().map_err(map_api_error)?;
-    let mut headers = HeaderMap::new();
-    headers.insert("x-attune-size", stored.size.to_string().parse().unwrap());
-    Ok((StatusCode::OK, headers))
+    Ok(())
 }
 
 async fn authorize_direct_log_segment_upload(
@@ -4483,8 +4518,9 @@ fn map_blob_error(error: BlobStoreError) -> (StatusCode, String) {
         (status = 200, description = "File exists; size is returned in Content-Length"),
         (status = 400, description = "Invalid file path"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "File access denied, including a protected Pending file without a published body proof"),
         (status = 404, description = "File not found"),
-        (status = 409, description = "File is awaiting publication"),
+        (status = 409, description = "Ordinary file is awaiting publication"),
     ),
     security(("bearer_auth" = []))
 )]

@@ -4045,7 +4045,7 @@ impl SensorManager {
                     }
                 };
 
-            SensorProcessRepository::mark_stopped(
+            let updated = SensorProcessRepository::mark_stopped(
                 &mut *session,
                 MarkSensorProcessStoppedInput {
                     sensor: sensor.id,
@@ -4056,6 +4056,25 @@ impl SensorManager {
                 },
             )
             .await?;
+            if updated.is_none() {
+                let observed = SensorProcessRepository::find_by_sensor_and_worker(
+                    &mut *session,
+                    sensor.id,
+                    worker_id,
+                )
+                .await?;
+                let fence = serde_json::to_value(fence)?;
+                if observed.is_some_and(|process| {
+                    process.meta.get("workload_fence") == Some(&fence)
+                        && (process.pid.is_some() || process.status != SensorProcessStatus::Stopped)
+                }) {
+                    // A newer assignment may exclude this write before its
+                    // start replaces the old process row. Retain the repair.
+                    return Err(attune_common::Error::invalid_state(
+                        "The departing sensor process row still needs stopped-state persistence",
+                    ));
+                }
+            }
             Ok::<(), attune_common::Error>(())
         }
         .await;
@@ -12276,11 +12295,11 @@ mod tests {
             .persist_sensor_process_started(&instance.sensor, old_fence, Some(7), true)
             .await
             .is_err());
-        fixture
+        assert!(fixture
             .manager
             .persist_sensor_process_stopped(&instance.sensor, old_fence, None)
             .await
-            .unwrap();
+            .is_err());
         assert!(SensorProcessRepository::mark_failed_or_backoff(
             pool,
             MarkSensorProcessFailedInput {
@@ -12315,6 +12334,11 @@ mod tests {
                 Some(replacement_pid),
                 false,
             )
+            .await
+            .unwrap();
+        fixture
+            .manager
+            .persist_sensor_process_stopped(&instance.sensor, old_fence, None)
             .await
             .unwrap();
         assert!(SensorProcessRepository::record_alerted(

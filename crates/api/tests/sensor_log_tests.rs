@@ -1897,6 +1897,17 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         .unwrap();
     assert_eq!(ready.body_state, Some(ArtifactBodyState::Ready));
     assert_eq!(ready.provider_version, refreshed.staged_provider_version);
+    #[cfg(unix)]
+    {
+        // A Ready retry can reuse the original verified handle. A same-size
+        // edit with a restored timestamp must still invalidate that proof.
+        std::fs::write(&object_path, vec![0; bytes.len()])?;
+        file.set_modified(modified)?;
+        let changed = app.clone().oneshot(complete()?).await?;
+        std::fs::write(&object_path, bytes)?;
+        file.set_modified(modified)?;
+        assert_eq!(changed.status(), StatusCode::CONFLICT);
+    }
     assert_eq!(
         app.clone()
             .oneshot(upload(path, &credential, true)?)

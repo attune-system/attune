@@ -516,26 +516,14 @@ impl SensorService {
     }
 
     pub(crate) async fn finish_shutdown(&self, deadline: tokio::time::Instant) -> Result<()> {
-        let shutdown = tokio::time::timeout_at(deadline, self.finish_service_tasks(deadline))
-            .await
-            .context("Sensor service tasks reached the shutdown deadline")
-            .and_then(|result| result);
-        info!("Closing database connection...");
-        // A cutoff can interrupt the heartbeat join. Keep its handle owned
-        // until the task has stopped and the pool can be closed.
         let service = self.clone();
-        let close = tokio::spawn(async move {
-            service.stop_worker_heartbeat(Duration::ZERO).await;
+        finish_shutdown_cleanup(deadline, async move {
+            let result = service.finish_service_tasks(deadline).await;
+            info!("Closing database connection...");
             service.inner.db.close().await;
-        });
-        let closed = tokio::time::timeout_at(deadline, close)
-            .await
-            .context("Sensor database pool did not close before the shutdown deadline")
-            .and_then(|result| result.context("Sensor database pool close task failed"));
-        if let Err(error) = &closed {
-            error!(%error, "Incomplete sensor database shutdown");
-        }
-        shutdown.and(closed)
+            result
+        })
+        .await
     }
 
     async fn finish_service_tasks(&self, deadline: tokio::time::Instant) -> Result<()> {
@@ -550,24 +538,28 @@ impl SensorService {
                 .deregister()
                 .await
         };
-        let deregistration = tokio::time::timeout(HEARTBEAT_STOP_TIMEOUT, deregister)
-            .await
-            .context("Sensor worker deregistration timed out")
-            .and_then(|result| result.map_err(Into::into));
+        let deregister_by = deadline.min(tokio::time::Instant::now() + HEARTBEAT_STOP_TIMEOUT);
+        let deregistration = async {
+            tokio::time::timeout_at(deregister_by, deregister)
+                .await
+                .context("Sensor worker deregistration timed out")?
+                .map_err(anyhow::Error::from)
+        };
+        // After the manager drain, the broker cleanup can proceed while the
+        // worker row is locked. Both finish before the database pool closes.
+        let broker = async {
+            info!("Stopping rule lifecycle listener...");
+            if let Err(error) = self.inner.rule_lifecycle_listener.stop().await {
+                error!(%error, "Failed to stop rule lifecycle listener");
+            }
+            info!("Closing message queue connection...");
+            if let Err(error) = self.inner.mq.close().await {
+                warn!(%error, "Error closing message queue");
+            }
+        };
+        let (deregistration, ()) = tokio::join!(deregistration, broker);
         if let Err(error) = &deregistration {
             error!(%error, "Failed to deregister sensor worker");
-        }
-
-        // 4. Stop rule lifecycle listener
-        info!("Stopping rule lifecycle listener...");
-        if let Err(e) = self.inner.rule_lifecycle_listener.stop().await {
-            error!("Failed to stop rule lifecycle listener: {}", e);
-        }
-
-        // 5. Close message queue connection
-        info!("Closing message queue connection...");
-        if let Err(e) = self.inner.mq.close().await {
-            warn!("Error closing message queue: {}", e);
         }
 
         deregistration
@@ -609,6 +601,18 @@ impl SensorService {
 
         HealthStatus::Healthy
     }
+}
+
+async fn finish_shutdown_cleanup(
+    deadline: tokio::time::Instant,
+    cleanup: impl std::future::Future<Output = Result<()>> + Send + 'static,
+) -> Result<()> {
+    // The task owns every connection until cleanup finishes, even if the
+    // caller's deadline expires before deregistration or listener shutdown.
+    tokio::time::timeout_at(deadline, tokio::spawn(cleanup))
+        .await
+        .context("Sensor service cleanup reached the shutdown deadline")?
+        .context("Sensor service cleanup task failed")?
 }
 
 async fn stop_heartbeat_task(task: &mut HeartbeatTask, wait: Duration) {
@@ -813,6 +817,30 @@ mod tests {
         stop_heartbeat_task(&mut task, Duration::ZERO).await;
 
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn service_cleanup_survives_the_callers_deadline() {
+        let (resume, blocked) = tokio::sync::oneshot::channel();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        let result = finish_shutdown_cleanup(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            async move {
+                blocked.await?;
+                finished.send(()).unwrap();
+                Ok(())
+            },
+        )
+        .await;
+        resume.send(()).expect("cleanup still owns the connections");
+        tokio::time::timeout(Duration::from_secs(1), done)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("shutdown deadline"));
     }
 
     #[tokio::test]

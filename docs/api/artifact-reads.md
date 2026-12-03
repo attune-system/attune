@@ -102,10 +102,17 @@ path in place of the general ID-based file allocation or multipart upload
 endpoints.
 
 To use Progress from a sensor, an authorized identity first calls
-`POST /api/v1/artifacts` with `type: progress`, `scope: sensor`, the sensor ref
-as `owner`, and `visibility: private`. The owning Sensor credential can then
-append entries through `POST /api/v1/artifacts/{id}/progress` while its workload
-is active. The sensor allocation endpoint provisions file artifacts only.
+`POST /api/v1/artifacts` with a unique artifact `ref`, `type: progress`,
+`scope: sensor`, the sensor ref as `owner`, and `visibility: private`.
+The owning Sensor credential can then append entries through
+`POST /api/v1/artifacts/{id}/progress` while its workload is active.
+The sensor allocation endpoint provisions file artifacts only.
+
+If the workload lease expires during commit, the append can persist and the
+API can return 403 when it checks the lease before acknowledging the write.
+Before retrying after an expiry denial, use a credential with artifact read
+access to check whether the entry was recorded. Repeating the POST can
+append a duplicate.
 
 The execution endpoint accepts an optional `type` filter. Progress discovery uses
 `?type=progress&per_page=1`, so it does not depend on where progress appears in an
