@@ -38,6 +38,7 @@ use crate::error::{Error, Result};
 
 /// A fresh PUT of the same bytes can reserve another proxy settlement window.
 pub const PROXY_UPLOAD_SETTLEMENT_EXPIRED: &str = "Proxy upload settlement expired";
+pub const DIRECT_UPLOAD_SETTLEMENT_EXPIRED: &str = "Direct artifact upload settlement expired";
 /// Retrying a log append can reserve this same sequence and body again.
 pub const LOG_UPLOAD_SETTLEMENT_EXPIRED: &str = "Log upload settlement expired";
 

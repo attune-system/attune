@@ -162,7 +162,16 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
         }
     });
     let pid = tokio::select! {
-        result = &mut preparing => panic!("fixture build ended early: {:?}", result.err()),
+        result = &mut preparing => {
+            if matches!(
+                &result,
+                Err(Error::UnconfirmedTeardown { group, .. }) if group.is_none_or(|pid|
+                    !attune_common::runtime_lifecycle::process_group_absent(pid))
+            ) {
+                eprintln!("Retaining runtime fixture at {}", root.keep().display());
+            }
+            panic!("fixture build ended early: {:?}", result.err());
+        },
         pid = started => match pid {
             Ok(pid) => pid,
             Err(marker_error) => abort_build_fixture(
@@ -230,6 +239,14 @@ async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
             panic!("failed preparation should return within its teardown budget");
         }
     };
+    if writer_status.is_err() || !attune_common::runtime_lifecycle::process_group_absent(pid as u32)
+    {
+        let path = root.keep();
+        panic!(
+            "Fixture teardown remains unconfirmed. Retaining {}",
+            path.display()
+        );
+    }
     let error = result.err().expect("cancelled preparation should fail");
     if reap_writer {
         assert!(matches!(error, Error::PreparationCancelled));

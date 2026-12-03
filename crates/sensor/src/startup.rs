@@ -95,9 +95,10 @@ pub async fn run_sensor_service(
                 service.drain_until(deadline),
             );
             drop(startup);
-            service.finish_shutdown().await;
+            let finished = service.finish_shutdown().await;
             return started.context("Sensor startup did not finish before the shutdown deadline")?
-                .and(stopped);
+                .and(stopped)
+                .and(finished);
         }
         result = &mut startup => {
             if result.is_ok() {

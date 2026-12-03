@@ -720,6 +720,20 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         format!("{artifact_path}/versions/{}/download", staged[0].version),
         format!("{artifact_path}/download"),
     ] {
+        let ranged = app
+            .clone()
+            .oneshot(
+                Request::get(&uri)
+                    .header("authorization", format!("Bearer {own_token}"))
+                    .header("range", "bytes=0-5")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            axum::body::to_bytes(ranged.into_body(), 1024).await?,
+            &bytes[..6]
+        );
         let response = app
             .clone()
             .oneshot(
@@ -835,6 +849,24 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     assert!(!range.headers().contains_key("content-range"));
     let head = app.oneshot(internal_read("HEAD", None)?).await?;
     assert_eq!(head.status(), StatusCode::UNAUTHORIZED);
+    ctx.flush_audit().await?;
+    let audits = AuditRepository::search(
+        &ctx.pool,
+        &AuditEventFilters {
+            event_type: Some(event_type::artifact::DOWNLOADED.into()),
+            resource_type: Some("artifact".into()),
+            resource_id: Some(published.id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let ranges: Vec<_> = audits
+        .iter()
+        .filter_map(|event| event.details.as_ref())
+        .filter(|details| details["delivery"] == "verified_range")
+        .collect();
+    assert_eq!(ranges.len(), 2);
+    assert!(ranges.iter().all(|details| details["bytes_delivered"] == 6));
     Ok(())
 }
 
@@ -1028,6 +1060,9 @@ async fn shared_log_case(fixture: &SensorLogFixture, sensor_token: &str) -> help
     file.write_all(b"\ntrailing log bytes").await?;
     file.shutdown().await?;
     drop(file);
+    let metadata_url = format!("/api/v1/artifacts/{}", artifact.id);
+    let enabled_read = ctx.get(&metadata_url, Some(sensor_token)).await?;
+    assert_eq!(enabled_read.status(), StatusCode::OK);
     SensorRepository::update(
         &ctx.pool,
         sensor.id,
@@ -1037,12 +1072,7 @@ async fn shared_log_case(fixture: &SensorLogFixture, sensor_token: &str) -> help
         },
     )
     .await?;
-    let disabled_read = ctx
-        .get(
-            &format!("/api/v1/artifacts/{}", artifact.id),
-            Some(sensor_token),
-        )
-        .await?;
+    let disabled_read = ctx.get(&metadata_url, Some(sensor_token)).await?;
     assert_eq!(disabled_read.status(), StatusCode::UNAUTHORIZED);
     let response = app
         .oneshot(

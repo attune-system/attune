@@ -2334,15 +2334,16 @@ fn audit_log_download_eof(
     audit: LogDownloadAudit,
     response: axum::response::Response,
     live_snapshot: bool,
+    audit_ranges: bool,
 ) -> axum::response::Response {
     use futures::TryStreamExt;
-    // A complete-log audit requires a full response. A live snapshot can
-    // record an authorized range as well as an unrestricted snapshot.
-    if response.status() != StatusCode::OK
-        && !(live_snapshot && response.status() == StatusCode::PARTIAL_CONTENT)
-    {
-        return response;
-    }
+    let delivery = match response.status() {
+        StatusCode::OK if live_snapshot => "live_snapshot",
+        StatusCode::PARTIAL_CONTENT if live_snapshot => "live_snapshot",
+        StatusCode::PARTIAL_CONTENT if audit_ranges => "verified_range",
+        StatusCode::OK => "verified_eof",
+        _ => return response,
+    };
 
     let (mut parts, body) = response.into_parts();
     // HTTP/1 must poll through EOF, even for an empty body. A fixed length lets
@@ -2367,7 +2368,7 @@ fn audit_log_download_eof(
                         serde_json::json!({
                             "version": selected.version,
                             "version_id": selected.id,
-                            "delivery": if live_snapshot { "live_snapshot" } else { "verified_eof" },
+                            "delivery": delivery,
                             "bytes_delivered": delivered,
                         }),
                     );
@@ -2503,6 +2504,7 @@ fn download_human_encrypted_log(
         Ok(audit_log_download_eof(
             audit,
             axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream)),
+            false,
             false,
         ))
     })
@@ -2893,6 +2895,7 @@ async fn recorded_workflow_log_response(
         audit,
         axum::response::Response::from_parts(parts, Body::from_stream(guarded)),
         false,
+        false,
     ))
 }
 
@@ -3047,7 +3050,7 @@ pub(crate) fn guard_selected_artifact_download<'a>(
         let stream = crate::recorded_reads::guarded_chunks(body.into_data_stream(), authorize);
         let response = axum::response::Response::from_parts(parts, Body::from_stream(stream));
         Ok(if runtime_log || audit_sensor {
-            audit_log_download_eof(audit, response, stream_pin.is_some())
+            audit_log_download_eof(audit, response, stream_pin.is_some(), audit_sensor)
         } else {
             response
         })

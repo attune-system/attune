@@ -22,6 +22,7 @@ use tracing::{debug, info, warn};
 use attune_common::artifact_transport::{
     ArtifactFileTransport, DirectLogSegmentRequest, DirectUploadCompletionRequest,
     DirectUploadRequest, DirectUploadResponse, ValidatedRelativePath, VolumeTransport,
+    DIRECT_UPLOAD_SETTLEMENT_EXPIRED,
 };
 use attune_common::blob_store::{
     body_from_bytes, body_from_file, hash_file, verify_reader, BlobBody, BlobReader,
@@ -1350,6 +1351,14 @@ async fn complete_artifact_upload(
         )
     })?;
     let staged = matches!(completion, ArtifactUploadCompletion::Staged);
+    let settlement_expired = || {
+        let message = if staged {
+            "Artifact upload grant has expired"
+        } else {
+            DIRECT_UPLOAD_SETTLEMENT_EXPIRED
+        };
+        (StatusCode::CONFLICT, message.into())
+    };
     let stored = match completion {
         ArtifactUploadCompletion::Staged => {
             let provider_version = grant.staged_provider_version.as_deref().ok_or_else(|| {
@@ -1467,10 +1476,7 @@ async fn complete_artifact_upload(
         .await
         .map_err(map_repository_error)?
     {
-        return Err((
-            StatusCode::CONFLICT,
-            "Artifact upload grant has expired".to_string(),
-        ));
+        return Err(settlement_expired());
     }
     if locked_version.body_state != Some(ArtifactBodyState::Pending)
         || locked_version.object_key.as_deref() != Some(locked_grant.object_key.as_str())
@@ -1512,10 +1518,8 @@ async fn complete_artifact_upload(
     .await
     .map_err(map_repository_error)?
     {
-        return Err((
-            StatusCode::CONFLICT,
-            "Upload grant changed during completion".to_string(),
-        ));
+        // This transaction still holds the Issued grant's lock.
+        return Err(settlement_expired());
     }
     effect
         .ensure_fresh_on(&mut transaction)
@@ -7178,7 +7182,7 @@ mod tests {
             assert_eq!(
                 error.1,
                 if expired {
-                    "Artifact upload grant has expired"
+                    DIRECT_UPLOAD_SETTLEMENT_EXPIRED
                 } else {
                     "Uploaded object version is unavailable"
                 }
@@ -7252,15 +7256,22 @@ mod tests {
                 attune_common::artifact_transport::PROXY_UPLOAD_SETTLEMENT_EXPIRED.into(),
             ),
         );
-        sqlx::query(
-            "UPDATE artifact_upload_grant SET expires_at = $2, settle_until = $3 WHERE token = $1",
+        let Json(renewed) = authorize_direct_artifact_upload(
+            State(state.clone()),
+            RequireAuth(worker.clone()),
+            Path(file_path.clone()),
+            Json(DirectUploadRequest {
+                size_bytes: content.len() as u64,
+                sha256: digest_hex.clone(),
+                content_type: "application/octet-stream".to_string(),
+            }),
         )
-        .bind(grant_token)
-        .bind(original.expires_at)
-        .bind(original.settle_until)
-        .execute(&state.db)
         .await
         .unwrap();
+        assert!(matches!(
+            renewed,
+            DirectUploadResponse::Upload { grant_token: renewed, .. } if renewed == grant_token
+        ));
         store
             .missing_pinned_version
             .store(false, std::sync::atomic::Ordering::Relaxed);

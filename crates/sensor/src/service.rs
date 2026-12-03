@@ -3,16 +3,13 @@
 //! Main service orchestrator that coordinates sensor management
 //! and rule lifecycle listening.
 //!
-//! Shutdown follows the same pattern as the worker service:
-//! 1. Deregister worker (mark inactive, stop receiving new work)
-//! 2. Stop heartbeat
-//! 3. Stop sensor processes with configurable timeout
-//! 4. Close MQ and DB connections
+//! Shutdown drains processes and staged files before withdrawing worker
+//! registration and closing the service connections.
 
 use crate::rule_lifecycle_listener::RuleLifecycleListener;
 use crate::sensor_manager::{SensorManager, SensorManagerConfig};
 use crate::sensor_worker_registration::SensorWorkerRegistration;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use attune_common::agent_runtime_detection::DetectedRuntime;
 use attune_common::auth::WorkerTokenProvider;
 use attune_common::config::Config;
@@ -53,23 +50,29 @@ struct HeartbeatTask {
 const HEARTBEAT_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl SensorService {
-    async fn sync_worker_metrics(&self) -> Result<()> {
-        let metrics = self.inner.sensor_manager.activity_metrics().await?;
-        let mut registration = self.inner.sensor_worker_registration.write().await;
-        let changed_monitored = registration.add_capability(
-            "sensor_processes_monitored".to_string(),
-            json!(metrics.monitored_sensors),
-        );
-        let changed_running = registration.add_capability(
-            "sensor_processes_running".to_string(),
-            json!(metrics.running_sensors),
-        );
-        let changed_rules =
-            registration.add_capability("active_rules".to_string(), json!(metrics.active_rules));
-        if changed_monitored || changed_running || changed_rules {
-            registration.update_capabilities().await?;
-        }
-        Ok(())
+    async fn sync_worker_metrics(
+        sensor_manager: &SensorManager,
+        registration: &RwLock<SensorWorkerRegistration>,
+        budget: Duration,
+    ) -> Result<()> {
+        tokio::time::timeout(budget, async {
+            let metrics = sensor_manager.activity_metrics().await?;
+            registration
+                .write()
+                .await
+                .sync_capabilities([
+                    (
+                        "sensor_processes_monitored",
+                        json!(metrics.monitored_sensors),
+                    ),
+                    ("sensor_processes_running", json!(metrics.running_sensors)),
+                    ("active_rules", json!(metrics.active_rules)),
+                ])
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await
+        .context("Sensor worker metrics exceeded their time budget")?
     }
 
     /// Create a new sensor service
@@ -329,7 +332,11 @@ impl SensorService {
     /// Spawns background tasks (heartbeat, rule listener, sensor manager) and returns.
     /// The caller is responsible for blocking on shutdown signals and calling `stop()`.
     pub async fn start(&self) -> Result<()> {
-        self.start_with_shutdown(CancellationToken::new()).await
+        let result = self.start_with_shutdown(CancellationToken::new()).await;
+        if result.is_err() {
+            self.stop_worker_heartbeat().await;
+        }
+        result
     }
 
     pub(crate) async fn start_with_shutdown(&self, shutdown: CancellationToken) -> Result<()> {
@@ -376,11 +383,13 @@ impl SensorService {
         // Keep the registration live while initial sensor launches prepare runtimes.
         let sensor_manager = self.inner.sensor_manager.clone();
         let registration = self.inner.sensor_worker_registration.clone();
-        let heartbeat_interval = self.inner.heartbeat_interval;
+        let heartbeat_interval = Duration::from_secs(self.inner.heartbeat_interval);
+        let heartbeat_io_budget = (heartbeat_interval / 2).min(HEARTBEAT_STOP_TIMEOUT);
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
         let handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(heartbeat_interval));
+            let mut ticker = tokio::time::interval(heartbeat_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 tokio::select! {
@@ -388,40 +397,22 @@ impl SensorService {
                     _ = ticker.tick() => {}
                 }
 
-                let metrics = tokio::select! {
-                    _ = task_cancellation.cancelled() => break,
-                    result = sensor_manager.activity_metrics() => result,
-                };
-                match metrics {
-                    Ok(metrics) => {
-                        let mut guard = registration.write().await;
-                        let changed_monitored = guard.add_capability(
-                            "sensor_processes_monitored".to_string(),
-                            json!(metrics.monitored_sensors),
-                        );
-                        let changed_running = guard.add_capability(
-                            "sensor_processes_running".to_string(),
-                            json!(metrics.running_sensors),
-                        );
-                        let changed_rules = guard.add_capability(
-                            "active_rules".to_string(),
-                            json!(metrics.active_rules),
-                        );
-                        if changed_monitored || changed_running || changed_rules {
-                            if let Err(e) = guard.update_capabilities().await {
-                                error!("Failed to update sensor worker metrics: {}", e);
-                            }
-                        }
-                    }
-                    Err(e) => error!("Failed to collect sensor worker metrics: {}", e),
-                }
-
                 let heartbeat = tokio::select! {
                     _ = task_cancellation.cancelled() => break,
-                    result = async { registration.read().await.heartbeat().await } => result,
+                    result = tokio::time::timeout(heartbeat_io_budget, async {
+                        registration.read().await.heartbeat().await
+                    }) => result.context("Sensor worker heartbeat exceeded its time budget").and_then(|result| result.map_err(Into::into)),
                 };
-                if let Err(e) = heartbeat {
-                    error!("Failed to send sensor worker heartbeat: {}", e);
+                if let Err(error) = heartbeat {
+                    error!(%error, "Failed to send sensor worker heartbeat");
+                }
+
+                let metrics = tokio::select! {
+                    _ = task_cancellation.cancelled() => break,
+                    result = Self::sync_worker_metrics(&sensor_manager, &registration, heartbeat_io_budget) => result,
+                };
+                if let Err(error) = metrics {
+                    warn!(%error, "Failed to sync sensor worker metrics");
                 }
             }
 
@@ -439,17 +430,17 @@ impl SensorService {
             .start_with_shutdown(shutdown.clone())
             .await
         {
-            let task = self.inner.heartbeat_task.lock().await.take();
-            if let Some(task) = task {
-                stop_heartbeat_task(task, HEARTBEAT_STOP_TIMEOUT).await;
-            }
             error!("Failed to start sensor manager: {}", error);
             return Err(error);
         }
         info!("Sensor manager started");
 
         if let Some(Err(e)) = shutdown
-            .run_until_cancelled(self.sync_worker_metrics())
+            .run_until_cancelled(Self::sync_worker_metrics(
+                &self.inner.sensor_manager,
+                &self.inner.sensor_worker_registration,
+                heartbeat_io_budget,
+            ))
             .await
         {
             warn!("Failed to sync initial sensor worker metrics: {}", e);
@@ -466,8 +457,8 @@ impl SensorService {
     /// then withdraw it and close the service connections.
     pub async fn stop(&self) -> Result<()> {
         let manager_result = self.drain_until(self.begin_drain()).await;
-        self.finish_shutdown().await;
-        manager_result
+        let shutdown_result = self.finish_shutdown().await;
+        manager_result.and(shutdown_result)
     }
 
     pub(crate) fn begin_drain(&self) -> tokio::time::Instant {
@@ -492,11 +483,15 @@ impl SensorService {
         result
     }
 
-    pub(crate) async fn finish_shutdown(&self) {
+    async fn stop_worker_heartbeat(&self) {
         let heartbeat = self.inner.heartbeat_task.lock().await.take();
         if let Some(task) = heartbeat {
             stop_heartbeat_task(task, HEARTBEAT_STOP_TIMEOUT).await;
         }
+    }
+
+    pub(crate) async fn finish_shutdown(&self) -> Result<()> {
+        self.stop_worker_heartbeat().await;
         let deregister = async {
             self.inner
                 .sensor_worker_registration
@@ -505,10 +500,12 @@ impl SensorService {
                 .deregister()
                 .await
         };
-        match tokio::time::timeout(HEARTBEAT_STOP_TIMEOUT, deregister).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => error!(%error, "Failed to deregister sensor worker"),
-            Err(_) => error!("Sensor worker deregistration timed out"),
+        let deregistration = tokio::time::timeout(HEARTBEAT_STOP_TIMEOUT, deregister)
+            .await
+            .context("Sensor worker deregistration timed out")
+            .and_then(|result| result.map_err(Into::into));
+        if let Err(error) = &deregistration {
+            error!(%error, "Failed to deregister sensor worker");
         }
 
         // 4. Stop rule lifecycle listener
@@ -526,6 +523,7 @@ impl SensorService {
         // 6. Close database connection
         info!("Closing database connection...");
         self.inner.db.close().await;
+        deregistration
     }
 
     /// Get database pool
@@ -629,8 +627,14 @@ fn select_sensor_api_endpoint(
     let trusted_http_origin = trusted_http_origin
         .map(str::to_owned)
         .or_else(|| configured.is_none().then(|| api_url.clone()));
-    attune_common::http_client::validate_sensor_api_url(&api_url, trusted_http_origin.as_deref())?;
-    Ok((api_url, trusted_http_origin))
+    let canonical = attune_common::http_client::validate_sensor_api_url(
+        &api_url,
+        trusted_http_origin.as_deref(),
+    )?;
+    Ok((
+        canonical.as_str().trim_end_matches('/').to_owned(),
+        trusted_http_origin,
+    ))
 }
 
 fn select_sensor_api_url(
@@ -800,6 +804,16 @@ mod tests {
         assert_eq!(
             select_sensor_api_url(Some("https://api.example.test"), &server).unwrap(),
             "https://api.example.test"
+        );
+        assert_eq!(
+            select_sensor_api_endpoint(
+                Some("https://API.EXAMPLE.TEST:443/gateway/ "),
+                &server,
+                None
+            )
+            .unwrap()
+            .0,
+            "https://api.example.test/gateway"
         );
     }
 

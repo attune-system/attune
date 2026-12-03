@@ -25,11 +25,13 @@ use attune_common::{
         Create, FindById, PackRepository,
     },
 };
+use futures::FutureExt;
 use helpers::{
     create_test_pool, ActionFixture, PackFixture, RuntimeFixture, SensorFixture, TriggerFixture,
 };
 use serde_json::json;
 use sqlx::PgPool;
+use std::panic::AssertUnwindSafe;
 use uuid::Uuid;
 
 const LEASE_SECONDS: i64 = 300;
@@ -2505,57 +2507,69 @@ async fn concurrent_eligibility_aware_acquisition_has_one_owner() {
 #[tokio::test]
 async fn eligibility_aware_renewal_stops_on_ineligibility_or_ownership_loss() {
     let (pool, sensor, worker, _) = setup_fixture().await;
-    let rule_id = create_active_rule(&pool, &sensor).await;
-    let acquired = SensorWorkloadAdmissionRepository::acquire(
-        &pool,
-        acquire_input(sensor.id, worker.id, Uuid::new_v4()),
-    )
-    .await
-    .expect("acquire workload");
-    let AcquireEligibleSensorWorkloadOutcome::Acquired(acquired) = acquired else {
-        panic!("eligible workload was not acquired");
-    };
-    let renewal_input = SensorWorkloadLeaseInput {
-        fence: acquired.fence(),
-        lease_seconds: LEASE_SECONDS * 2,
-    };
+    let outcome = AssertUnwindSafe(async {
+        let rule_id = create_active_rule(&pool, &sensor).await;
+        let acquired = SensorWorkloadAdmissionRepository::acquire(
+            &pool,
+            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+        )
+        .await
+        .expect("acquire workload");
+        let AcquireEligibleSensorWorkloadOutcome::Acquired(acquired) = acquired else {
+            panic!("eligible workload was not acquired");
+        };
+        let renewal_input = SensorWorkloadLeaseInput {
+            fence: acquired.fence(),
+            lease_seconds: LEASE_SECONDS * 2,
+        };
 
-    sqlx::query("UPDATE rule SET enabled = FALSE WHERE id = $1")
-        .bind(rule_id)
-        .execute(&*pool)
-        .await
-        .expect("disable active rule");
-    let ineligible = SensorWorkloadAdmissionRepository::renew(&pool, sensor.id, renewal_input)
-        .await
-        .expect("renew ineligible workload");
-    assert_eq!(ineligible, RenewEligibleSensorWorkloadOutcome::Ineligible);
+        sqlx::query("UPDATE rule SET enabled = FALSE WHERE id = $1")
+            .bind(rule_id)
+            .execute(&*pool)
+            .await
+            .expect("disable active rule");
+        let ineligible = SensorWorkloadAdmissionRepository::renew(&pool, sensor.id, renewal_input)
+            .await
+            .expect("renew ineligible workload");
+        assert_eq!(ineligible, RenewEligibleSensorWorkloadOutcome::Ineligible);
 
-    sqlx::query("UPDATE rule SET enabled = TRUE WHERE id = $1")
-        .bind(rule_id)
-        .execute(&*pool)
-        .await
-        .expect("enable active rule");
-    sqlx::query("UPDATE worker SET cordoned = TRUE WHERE id = $1")
-        .bind(worker.id)
-        .execute(&*pool)
-        .await
-        .expect("cordon assigned worker");
-    let cordoned = SensorWorkloadAdmissionRepository::renew(&pool, sensor.id, renewal_input)
-        .await
-        .expect("check launch eligibility after worker cordon");
-    assert_eq!(cordoned, RenewEligibleSensorWorkloadOutcome::Ineligible);
-    sqlx::query("UPDATE worker SET cordoned = FALSE WHERE id = $1")
-        .bind(worker.id)
-        .execute(&*pool)
-        .await
-        .expect("uncordon assigned worker");
-    assert!(SensorWorkloadRepository::release(&pool, acquired.fence())
-        .await
-        .expect("release workload"));
-    let lost = SensorWorkloadAdmissionRepository::renew(&pool, sensor.id, renewal_input)
-        .await
-        .expect("renew released workload");
-    assert_eq!(lost, RenewEligibleSensorWorkloadOutcome::OwnershipLost);
+        sqlx::query("UPDATE rule SET enabled = TRUE WHERE id = $1")
+            .bind(rule_id)
+            .execute(&*pool)
+            .await
+            .expect("enable active rule");
+        sqlx::query("UPDATE worker SET cordoned = TRUE WHERE id = $1")
+            .bind(worker.id)
+            .execute(&*pool)
+            .await
+            .expect("cordon assigned worker");
+        let cordoned = SensorWorkloadAdmissionRepository::renew(&pool, sensor.id, renewal_input)
+            .await
+            .expect("check launch eligibility after worker cordon");
+        assert_eq!(cordoned, RenewEligibleSensorWorkloadOutcome::Ineligible);
+        sqlx::query("UPDATE worker SET cordoned = FALSE WHERE id = $1")
+            .bind(worker.id)
+            .execute(&*pool)
+            .await
+            .expect("uncordon assigned worker");
+        assert!(SensorWorkloadRepository::release(&pool, acquired.fence())
+            .await
+            .expect("release workload"));
+        let lost = SensorWorkloadAdmissionRepository::renew(&pool, sensor.id, renewal_input)
+            .await
+            .expect("renew released workload");
+        assert_eq!(lost, RenewEligibleSensorWorkloadOutcome::OwnershipLost);
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = pool.cleanup().await;
+    if let Err(error) = &cleanup {
+        eprintln!("Sensor workload fixture cleanup failed: {error}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
 }
 
 #[tokio::test]
@@ -2764,46 +2778,58 @@ async fn released_workload_can_be_reacquired() {
 #[tokio::test]
 async fn expired_lease_can_be_taken_over() {
     let (pool, sensor, worker_a, worker_b) = setup_fixture().await;
-    let acquired = acquire(&pool, sensor.id, worker_a.id, Uuid::new_v4()).await;
-    let old_fence = lease_fence(&acquired);
+    let outcome = AssertUnwindSafe(async {
+        let acquired = acquire(&pool, sensor.id, worker_a.id, Uuid::new_v4()).await;
+        let old_fence = lease_fence(&acquired);
 
-    sqlx::query(
-        "UPDATE sensor_workload_assignment \
-         SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE workload = $1",
-    )
-    .bind(acquired.workload_id)
-    .execute(&*pool)
-    .await
-    .expect("expire lease");
+        sqlx::query(
+            "UPDATE sensor_workload_assignment \
+             SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE workload = $1",
+        )
+        .bind(acquired.workload_id)
+        .execute(&*pool)
+        .await
+        .expect("expire lease");
 
-    let expired = SensorWorkloadRepository::renew(
-        &pool,
-        SensorWorkloadLeaseInput {
-            fence: old_fence,
-            lease_seconds: LEASE_SECONDS,
-        },
-    )
-    .await
-    .expect("check expired lease before ownership changes");
-    assert!(expired.is_none());
+        let expired = SensorWorkloadRepository::renew(
+            &pool,
+            SensorWorkloadLeaseInput {
+                fence: old_fence,
+                lease_seconds: LEASE_SECONDS,
+            },
+        )
+        .await
+        .expect("check expired lease before ownership changes");
+        assert!(expired.is_none());
 
-    let instance_b = Uuid::new_v4();
-    let takeover = acquire(&pool, sensor.id, worker_b.id, instance_b).await;
-    assert_eq!(takeover.workload_id, acquired.workload_id);
-    assert_eq!(takeover.worker_id, worker_b.id);
-    assert_eq!(takeover.worker_instance, instance_b);
-    assert_eq!(takeover.generation, acquired.generation);
+        let instance_b = Uuid::new_v4();
+        let takeover = acquire(&pool, sensor.id, worker_b.id, instance_b).await;
+        assert_eq!(takeover.workload_id, acquired.workload_id);
+        assert_eq!(takeover.worker_id, worker_b.id);
+        assert_eq!(takeover.worker_instance, instance_b);
+        assert_eq!(takeover.generation, acquired.generation);
 
-    assert!(SensorWorkloadRepository::renew(
-        &pool,
-        SensorWorkloadLeaseInput {
-            fence: old_fence,
-            lease_seconds: LEASE_SECONDS,
-        },
-    )
-    .await
-    .expect("reject previous owner")
-    .is_none());
+        assert!(SensorWorkloadRepository::renew(
+            &pool,
+            SensorWorkloadLeaseInput {
+                fence: old_fence,
+                lease_seconds: LEASE_SECONDS,
+            },
+        )
+        .await
+        .expect("reject previous owner")
+        .is_none());
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = pool.cleanup().await;
+    if let Err(error) = &cleanup {
+        eprintln!("Sensor workload fixture cleanup failed: {error}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
 }
 
 #[tokio::test]

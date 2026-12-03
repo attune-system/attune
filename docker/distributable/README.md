@@ -67,10 +67,13 @@ ATTUNE_IMAGE_TAG=sha-xxxxxxxxxxxx docker compose up -d
 
 For updates and compatible rollbacks that replace the API container, recreate the sensor
 after the new API is healthy so its loopback endpoint uses the new container's
-network namespace. Apply the same image tag to the API, sensor and remaining
-services in this order:
+network namespace. Changing the image tag can refresh the shared agent binaries.
+Drain running executions and stop the workers and sensor with the current API
+still available before refreshing those binaries. Apply the same image tag to
+the API, sensor and remaining services in this order:
 
 ```bash
+docker compose stop worker-shell worker-python worker-node worker-full sensor && \
 ATTUNE_IMAGE_TAG=sha-xxxxxxxxxxxx docker compose up -d --wait api && \
   ATTUNE_IMAGE_TAG=sha-xxxxxxxxxxxx docker compose up -d --force-recreate sensor && \
   ATTUNE_IMAGE_TAG=sha-xxxxxxxxxxxx docker compose up -d

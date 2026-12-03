@@ -11,9 +11,7 @@
 //! - Monitoring sensor health and restarting failed sensors
 
 use anyhow::{anyhow, Context, Result};
-use attune_common::artifact_transport::{
-    sync_local_file_to_transport, ApiTransport, ArtifactFileTransport, VolumeTransport,
-};
+use attune_common::artifact_transport::{ApiTransport, ArtifactFileTransport, VolumeTransport};
 use attune_common::auth::WorkerTokenProvider;
 use attune_common::models::{
     runtime::RuntimeExecutionConfig, Id, OwnedSensorWorkload, Sensor, SensorProcess,
@@ -1774,18 +1772,23 @@ impl SensorManager {
         // Registration and spawn both hold the running read guard. Once it is
         // false, we can stop registered children while in-flight starts and
         // restarts finish handing over their remaining state.
-        let mut instances: Vec<_> = std::mem::take(
-            &mut *self
+        let mut instances: Vec<_> = {
+            let mut sensors = self
                 .wait_for_shutdown_until(
                     deadline,
                     |shutdown| shutdown.end,
                     self.inner.sensors.write(),
                 )
                 .await
-                .context("Could not collect sensor processes before shutdown")?,
-        )
-        .into_values()
-        .collect();
+                .context("Could not collect sensor processes before shutdown")?;
+            let mut stopping = self.inner.stopping_sensors.lock().unwrap();
+            stopping.extend(
+                sensors
+                    .values()
+                    .map(|instance| (instance.sensor.id, instance.sensor.pack_ref.clone())),
+            );
+            std::mem::take(&mut *sensors).into_values().collect()
+        };
         for instance in &instances {
             instance.cancel_token_rotation();
         }
@@ -1819,11 +1822,7 @@ impl SensorManager {
                     Some(Err(error)) => error,
                     None => {
                         if let Some(child) = instance.child_process.as_mut() {
-                            #[cfg(unix)]
-                            if let Some(pid) = child.id() {
-                                signal_process_group_or_process(pid, kill_signal());
-                            }
-                            let _ = child.start_kill();
+                            instance.process_group.force_stop(child);
                         }
                         anyhow!("Sensor stop reached its shutdown cutoff")
                     }
@@ -1833,11 +1832,17 @@ impl SensorManager {
             .await;
             let mut confirmed = Vec::with_capacity(instances.len());
             for (instance, error) in instances.into_iter().zip(stopped) {
+                let sensor_id = instance.sensor.id;
                 if let Some(error) = error {
                     self.retain_failed_stop(instance, &error).await;
                 } else {
                     confirmed.push(instance);
                 }
+                self.inner
+                    .stopping_sensors
+                    .lock()
+                    .unwrap()
+                    .remove(&sensor_id);
             }
 
             // The closed launch gate and the removed, confirmed instances
@@ -4506,7 +4511,6 @@ impl SensorManager {
         draining: bool,
     ) -> bool {
         let base_dir = self.inner.artifact_transport.base_dir();
-        let artifacts_dir = std::path::Path::new(base_dir);
         let staging = VolumeTransport::new(base_dir);
         let mut synced_count = 0usize;
         let mut retry_needed = false;
@@ -4536,7 +4540,13 @@ impl SensorManager {
                 return true;
             };
             let transfer = async {
-                match staging.file_exists(file_path).await {
+                let staging_exists = timeout(
+                    SENSOR_FILE_UPLOAD_IDLE_TIMEOUT,
+                    staging.file_exists(file_path),
+                )
+                .await
+                .context("Local staging check exceeded its idle timeout")?;
+                match staging_exists {
                     Ok(true) => {}
                     Ok(false) => return Ok(false),
                     Err(attune_common::Error::Io(message))
@@ -4574,15 +4584,11 @@ impl SensorManager {
                         return Ok(false);
                     }
                 } else {
-                    if sync_local_file_to_transport(
-                        artifacts_dir,
-                        &transport,
-                        file_path,
-                        version.content_type.as_deref(),
-                    )
-                    .await
-                    .context("Could not upload staged file")?
-                    .is_none()
+                    if transport
+                        .stage_local_file(file_path, version.content_type.as_deref())
+                        .await
+                        .context("Could not upload staged file")?
+                        .is_none()
                     {
                         return Ok(false);
                     }
@@ -4591,11 +4597,14 @@ impl SensorManager {
                         .await
                         .context("Could not complete delivery")?;
                 }
-                staging
-                    .delete_file(file_path)
-                    .await
-                    .context("Could not remove local staging")?;
-                Ok(true)
+                timeout(
+                    SENSOR_FILE_UPLOAD_IDLE_TIMEOUT,
+                    staging.delete_file(file_path),
+                )
+                .await
+                .context("Local staging cleanup exceeded its idle timeout")?
+                .context("Could not remove local staging")?;
+                Ok::<_, anyhow::Error>(true)
             };
             match transfer.await {
                 Ok(true) => synced_count += 1,
@@ -8286,13 +8295,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_writes_fifth_sensor_state_while_four_releases_are_blocked() {
+        use sqlx::Acquire;
+
         const BLOCKED_RELEASES: usize = 4;
-        // The lock holder, four release queries, and one available connection
-        // for state writes and observation all use this owned pool.
+        // Reserve a connection for the fifth write alongside the lock holder
+        // and four waiting releases.
         let fixture = shutdown_fixture(6, BLOCKED_RELEASES + 1).await;
         let pool = fixture.database.pool();
-        // Transfer already stopped children in a known order so the four
-        // blocked assignments are first in the shutdown release queue.
         fixture.manager.inner.shutdown.lock().await.cancel();
         for (sensor, _) in &fixture.assignments {
             fixture.manager.stop_sensor(*sensor).await.unwrap();
@@ -8309,10 +8318,37 @@ mod tests {
             .unwrap());
         }
 
+        let (fifth_sensor, _) = fixture.assignments[BLOCKED_RELEASES];
+        let mut fifth_lock = release_locks.begin().await.unwrap();
+        sqlx::query("SELECT id FROM sensor_process WHERE sensor = $1 AND worker = $2 FOR UPDATE")
+            .bind(fifth_sensor)
+            .bind(fixture.worker_id)
+            .execute(&mut *fifth_lock)
+            .await
+            .unwrap();
         let manager = fixture.manager.clone();
         let deadline = Instant::now() + Duration::from_secs(10);
         let stop = tokio::spawn(async move { manager.stop(deadline).await });
-        let (fifth_sensor, _) = fixture.assignments[BLOCKED_RELEASES];
+        let releases_waiting = timeout(Duration::from_secs(4), async {
+            loop {
+                sqlx::query("SELECT pg_stat_clear_snapshot()")
+                    .execute(&mut *fifth_lock)
+                    .await?;
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE query LIKE 'UPDATE sensor_workload_assignment%'
+                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                )
+                .fetch_one(&mut *fifth_lock)
+                .await?;
+                if count == BLOCKED_RELEASES as i64 {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let fifth_unlocked = fifth_lock.rollback().await;
         let observed = timeout(Duration::from_secs(3), async {
             loop {
                 let process = SensorProcessRepository::find_by_sensor_and_worker(
@@ -8330,23 +8366,31 @@ mod tests {
             }
         })
         .await;
-        let releases_waiting = !stop.is_finished();
         release_locks.rollback().await.unwrap();
         stop.await.unwrap().unwrap();
 
-        let process =
-            observed.expect("fifth sensor state should persist while releases are blocked");
-        assert!(releases_waiting);
-        assert_eq!(process.pid, None);
+        let mut assignments = Vec::new();
         for (_, fence) in &fixture.assignments {
-            let assignment = SensorWorkloadRepository::find_assignment(pool, fence.workload_id)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(assignment.generation, fence.generation);
-            assert_eq!(assignment.worker, None);
+            let assignment =
+                SensorWorkloadRepository::find_assignment(pool, fence.workload_id).await;
+            assignments.push((assignment, fence.generation));
         }
         fixture.database.cleanup().await.unwrap();
+        releases_waiting
+            .expect("four fenced releases should wait for the fixture locks")
+            .unwrap();
+        fifth_unlocked.unwrap();
+        assert_eq!(
+            observed
+                .expect("fifth sensor state should persist while releases are blocked")
+                .pid,
+            None
+        );
+        for (assignment, generation) in assignments {
+            let assignment = assignment.unwrap().unwrap();
+            assert_eq!(assignment.generation, generation);
+            assert_eq!(assignment.worker, None);
+        }
     }
 
     #[cfg(unix)]
@@ -10451,6 +10495,69 @@ mod tests {
         cleaned.unwrap();
         assert!(removed);
         stopped.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pack_deletion_sees_children_owned_by_shutdown() {
+        let fixture = shutdown_fixture(3, 1).await;
+        let manager = &fixture.manager;
+        let (id, _) = fixture.assignments[0];
+        let pid = fixture.child_pids[0];
+        let pack_ref = "deleted_fixture";
+        let runtime = std::path::Path::new(&manager.inner.runtime_envs_dir).join(pack_ref);
+        tokio::fs::create_dir_all(&runtime).await.unwrap();
+        manager
+            .inner
+            .sensors
+            .write()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .sensor
+            .pack_ref = Some(pack_ref.into());
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+
+        let mut catalog = fixture.database.pool().begin().await.unwrap();
+        PackRepository::acquire_mutation_lock(&mut catalog, pack_ref)
+            .await
+            .unwrap();
+        let deleting = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.handle_pack_deleted(0, pack_ref, &[], &[]).await })
+        };
+        let catalog_wait = wait_for_blocked_shutdown_query(&mut catalog).await;
+        let stop = {
+            let manager = manager.clone();
+            tokio::spawn(
+                async move { manager.stop(Instant::now() + Duration::from_secs(12)).await },
+            )
+        };
+        let removed = timeout(Duration::from_secs(2), async {
+            while manager.inner.sensors.read().await.contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let catalog_unlocked = catalog.rollback().await;
+        let deferred = deleting.await;
+        let preserved = runtime.exists();
+        // The batch still owns the leader. Resuming it delivers the TERM
+        // queued by shutdown so the fixture can finish without the full grace.
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+        let stopped = stop.await;
+        fixture.database.cleanup().await.unwrap();
+
+        catalog_wait.unwrap();
+        removed.unwrap();
+        catalog_unlocked.unwrap();
+        assert!(deferred
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("teardown pending"));
+        assert!(preserved);
+        stopped.unwrap().unwrap();
     }
 
     #[cfg(unix)]

@@ -379,12 +379,32 @@ impl SensorWorkerRegistration {
 
     /// Update sensor worker capabilities in the database
     pub async fn update_capabilities(&self) -> Result<()> {
+        self.persist_capabilities(&self.capabilities).await
+    }
+
+    pub(crate) async fn sync_capabilities<'a>(
+        &mut self,
+        updates: impl IntoIterator<Item = (&'a str, serde_json::Value)>,
+    ) -> Result<()> {
+        let mut capabilities = self.capabilities.clone();
+        capabilities.extend(updates.into_iter().map(|(key, value)| (key.into(), value)));
+        if capabilities != self.capabilities {
+            self.persist_capabilities(&capabilities).await?;
+            self.capabilities = capabilities;
+        }
+        Ok(())
+    }
+
+    async fn persist_capabilities(
+        &self,
+        capabilities: &HashMap<String, serde_json::Value>,
+    ) -> Result<()> {
         if let Some(worker_id) = self.worker_id {
             WorkerRepository::update_incarnation_capabilities(
                 &self.pool,
                 worker_id,
                 self.incarnation,
-                serde_json::to_value(&self.capabilities)?,
+                serde_json::to_value(capabilities)?,
             )
             .await?;
 

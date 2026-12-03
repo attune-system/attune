@@ -773,6 +773,7 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             let deadline = attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
                 &mut *pool.acquire().await?, first.fence,
             ).await?;
+            assert!(deadline > shortened_deadline);
             assert_eq!(Some(deadline), renewed.expires);
             assert_remaining(deadline, before, after,
               renewed.remaining_ms.context("Missing renewed budget")?);

@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     ArtifactFileTransport, BoxAsyncReader, DirectLogSegmentRequest, DirectUploadCompletionRequest,
     DirectUploadRequest, DirectUploadResponse, ValidatedRelativePath,
-    PROXY_UPLOAD_SETTLEMENT_EXPIRED,
+    DIRECT_UPLOAD_SETTLEMENT_EXPIRED, PROXY_UPLOAD_SETTLEMENT_EXPIRED,
 };
 use crate::auth::WorkerTokenProvider;
 use crate::blob_store::{encode_digest, hash_file, hash_file_with_progress};
@@ -80,6 +80,33 @@ pub struct ApiTransport {
 }
 
 impl ApiTransport {
+    /// Stage a local file for publication, including a bounded source lookup.
+    pub async fn stage_local_file(
+        &self,
+        file_path: &str,
+        content_type: Option<&str>,
+    ) -> Result<Option<u64>> {
+        let Some(source) = self.staged_local_source(file_path).await? else {
+            return Ok(None);
+        };
+        self.write_file_from_path(file_path, &source, content_type)
+            .await
+            .map(Some)
+    }
+
+    async fn staged_local_source(&self, file_path: &str) -> Result<Option<std::path::PathBuf>> {
+        let (_, idle_timeout) = self
+            .file_recovery
+            .as_ref()
+            .ok_or_else(|| Error::Configuration("Staged transport is required".into()))?;
+        tokio::time::timeout(
+            *idle_timeout,
+            super::local_artifact_file_path(Path::new(&self.artifacts_dir), file_path),
+        )
+        .await
+        .map_err(|_| Error::Io("Staged file lookup exceeded its idle timeout".into()))?
+    }
+
     /// Confirm a published staged file without resending its body. The manager
     /// may remove its local copy only after both byte checks succeed.
     pub async fn complete_ready_staged_file(
@@ -88,12 +115,7 @@ impl ApiTransport {
         size: u64,
         sha256: &str,
     ) -> Result<bool> {
-        if self.file_recovery.is_none() {
-            return Err(Error::Configuration("Staged transport is required".into()));
-        }
-        let Some(source) =
-            super::local_artifact_file_path(Path::new(&self.artifacts_dir), file_path).await?
-        else {
+        let Some(source) = self.staged_local_source(file_path).await? else {
             return Ok(false);
         };
         let (local_size, local_digest) = self.fingerprint_file(&source).await?;
@@ -190,9 +212,7 @@ impl ApiTransport {
         api_url: &str,
         insecure_http_origin: Option<&str>,
     ) -> Result<()> {
-        crate::http_client::validate_sensor_api_url(api_url, insecure_http_origin)?;
-        let url = reqwest::Url::parse(api_url)
-            .map_err(|_| Error::configuration("Invalid staged sensor API URL"))?;
+        let url = crate::http_client::validate_sensor_api_url(api_url, insecure_http_origin)?;
         if url.scheme() != "https" && !crate::http_client::api_url_is_loopback(&url) {
             return Err(Error::configuration(
                 "Staged sensor delivery requires HTTPS or a loopback API address",
@@ -865,88 +885,99 @@ impl ArtifactFileTransport for ApiTransport {
             sha256: digest.clone(),
             content_type: content_type.to_string(),
         };
-        let grant_response = send_with_auth_retry(
-            &self.client,
-            &self.auth_token_source,
-            |client, token| client.post(&grant_url).bearer_auth(token).json(&request),
-            "Direct artifact upload grant request failed",
-        )
-        .await?;
-        if grant_response.status() == reqwest::StatusCode::NOT_FOUND {
-            self.send_file_through_api(file_path, source_path, size, &digest, content_type)
-                .await?;
-            return Ok(size);
-        }
-        if !grant_response.status().is_success() {
-            let status = grant_response.status();
-            let body = grant_response.text().await.unwrap_or_default();
-            return Err(Error::Io(format!(
-                "Direct artifact upload grant failed for {file_path}: HTTP {status} - {body}"
-            )));
-        }
-        match grant_response
-            .json::<DirectUploadResponse>()
-            .await
-            .map_err(|error| Error::Io(format!("Invalid direct upload grant response: {error}")))?
-        {
-            DirectUploadResponse::AlreadyReady { size_bytes } => return Ok(size_bytes),
-            DirectUploadResponse::ProxyRequired => {
+        let mut retry_available = true;
+        loop {
+            let grant_response = send_with_auth_retry(
+                &self.client,
+                &self.auth_token_source,
+                |client, token| client.post(&grant_url).bearer_auth(token).json(&request),
+                "Direct artifact upload grant request failed",
+            )
+            .await?;
+            if grant_response.status() == reqwest::StatusCode::NOT_FOUND {
                 self.send_file_through_api(file_path, source_path, size, &digest, content_type)
                     .await?;
+                return Ok(size);
             }
-            DirectUploadResponse::Upload {
-                grant_token,
-                method,
-                url,
-                headers,
-                ..
-            } => {
-                if method != "PUT" {
-                    return Err(Error::Io(format!(
-                        "Unsupported direct artifact upload method: {method}"
-                    )));
+            if !grant_response.status().is_success() {
+                let status = grant_response.status();
+                let body = grant_response.text().await.unwrap_or_default();
+                return Err(Error::Io(format!(
+                    "Direct artifact upload grant failed for {file_path}: HTTP {status} - {body}"
+                )));
+            }
+            match grant_response
+                .json::<DirectUploadResponse>()
+                .await
+                .map_err(|error| {
+                    Error::Io(format!("Invalid direct upload grant response: {error}"))
+                })? {
+                DirectUploadResponse::AlreadyReady { size_bytes } => return Ok(size_bytes),
+                DirectUploadResponse::ProxyRequired => {
+                    self.send_file_through_api(file_path, source_path, size, &digest, content_type)
+                        .await?;
                 }
-                let response = self.send_direct_file(&url, &headers, source_path).await?;
-                let provider_version = if response.status().is_success() {
-                    response
-                        .headers()
-                        .get("x-amz-version-id")
-                        .and_then(|value| value.to_str().ok())
-                        .filter(|value| !value.is_empty() && *value != "null")
-                        .map(|value| format!("v:{value}"))
-                } else if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
-                    None
-                } else {
-                    let status = response.status();
-                    let body = response.text().await.unwrap_or_default();
-                    return Err(Error::Io(format!(
-                        "Direct artifact upload failed for {file_path}: HTTP {status} - {body}"
-                    )));
-                };
-                let completion_url = self.direct_upload_completion_url(grant_token);
-                let completion = DirectUploadCompletionRequest { provider_version };
-                let response = send_file_completion(
-                    &self.client,
-                    &self.auth_token_source,
-                    |client, token| {
-                        client
-                            .post(&completion_url)
-                            .bearer_auth(token)
-                            .json(&completion)
-                    },
-                    "Direct artifact upload completion request failed",
-                )
-                .await?;
-                if !response.status().is_success() {
-                    let status = response.status();
-                    let body = response.text().await.unwrap_or_default();
-                    return Err(Error::Io(format!(
-                        "Direct artifact upload completion failed for {file_path}: HTTP {status} - {body}"
-                    )));
+                DirectUploadResponse::Upload {
+                    grant_token,
+                    method,
+                    url,
+                    headers,
+                    ..
+                } => {
+                    if method != "PUT" {
+                        return Err(Error::Io(format!(
+                            "Unsupported direct artifact upload method: {method}"
+                        )));
+                    }
+                    let response = self.send_direct_file(&url, &headers, source_path).await?;
+                    let provider_version = if response.status().is_success() {
+                        response
+                            .headers()
+                            .get("x-amz-version-id")
+                            .and_then(|value| value.to_str().ok())
+                            .filter(|value| !value.is_empty() && *value != "null")
+                            .map(|value| format!("v:{value}"))
+                    } else if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+                        None
+                    } else {
+                        let status = response.status();
+                        let body = response.text().await.unwrap_or_default();
+                        return Err(Error::Io(format!(
+                            "Direct artifact upload failed for {file_path}: HTTP {status} - {body}"
+                        )));
+                    };
+                    let completion_url = self.direct_upload_completion_url(grant_token);
+                    let completion = DirectUploadCompletionRequest { provider_version };
+                    let response = send_file_completion(
+                        &self.client,
+                        &self.auth_token_source,
+                        |client, token| {
+                            client
+                                .post(&completion_url)
+                                .bearer_auth(token)
+                                .json(&completion)
+                        },
+                        "Direct artifact upload completion request failed",
+                    )
+                    .await?;
+                    if !response.status().is_success() {
+                        let status = response.status();
+                        let body = response.text().await.unwrap_or_default();
+                        if retry_available
+                            && status == reqwest::StatusCode::CONFLICT
+                            && body == DIRECT_UPLOAD_SETTLEMENT_EXPIRED
+                        {
+                            retry_available = false;
+                            continue;
+                        }
+                        return Err(Error::Io(format!(
+                            "Direct artifact upload completion failed for {file_path}: HTTP {status} - {body}"
+                        )));
+                    }
                 }
             }
+            return Ok(size);
         }
-        Ok(size)
     }
 
     async fn commit_log_segment(
