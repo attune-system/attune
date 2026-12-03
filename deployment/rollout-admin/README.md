@@ -188,11 +188,43 @@ For an explicit deployment, use this sequence.
 Default Compose and Helm startup omit these provisioning steps. The host
 acceptance lane uses a separate SQLx ledger and test-specific DML grants.
 Validate the grant inventory and startup sequence on each target deployment.
-Executor rollback or loss of step grants leaves unclaimed steps pending. Use
-queue details to account for outstanding requests before restoring compatible
-executors. Restoring capability lets them resume. Re-enabling a queue clears
-its pending step and resumes automatic processing.
 See the [managed-work acceptance procedure](../../docs/testing/running-tests.md#managed-queue-acceptance-on-owned-services).
+
+### Rolling back manual queue dispatch
+
+Block new requests to `POST /api/v1/queues/{ref}/step` before rolling back the
+executor. Keep an upgraded executor and the supervisor running while
+unpublished leases settle. On older executors, publication denial on a
+committed lease can interrupt polling for other queues, including when the
+leased queue remains disabled. Before starting older executors, stop the
+upgraded executors and verify that no leased dispatch still references a
+requested execution. If leases remain, let the upgraded executor retry them
+or let the supervisor resolve them at the configured stale dispatch threshold.
+
+Use a DBA or an authorized read-only login with the installation schema first
+on its search path to inventory pending steps and unpublished leases.
+
+```sql
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT q.ref, step.through_item
+FROM work_queue_manual_dispatch step
+JOIN work_queue q ON q.id = step.queue
+ORDER BY q.ref;
+
+SELECT d.id, d.queue_ref, d.execution
+FROM work_queue_dispatch d
+JOIN execution e ON e.id = d.execution
+WHERE d.status = 'leased' AND e.status = 'requested'
+ORDER BY d.id;
+COMMIT;
+```
+
+Unclaimed steps remain pending across rollback and resume when compatible
+executor capability returns. Review the inventory before restoring that
+capability. When the API login lacks `SELECT` on `work_queue_manual_dispatch`,
+queue details omit the pending-step indicator even if a request exists. Use the
+database inventory in that case. Re-enabling a queue clears its pending step
+and resumes automatic processing.
 
 ## Unfrozen cache DDL candidate
 

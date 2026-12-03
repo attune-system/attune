@@ -68,6 +68,9 @@ lease occupies a dispatch slot until publication succeeds or the lease is
 resolved. The supervisor can release the slot once the dispatch reaches the
 configured stale threshold, even if publication was denied and the execution
 is still requested.
+See the [rollback procedure](../../deployment/rollout-admin/README.md#rolling-back-manual-queue-dispatch)
+for draining unpublished leases and inventorying pending steps if the API
+loses read access to the request table.
 
 ## Batch requester grouping
 
