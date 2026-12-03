@@ -848,7 +848,7 @@ export class ArtifactsService {
       },
       errors: {
         404: `Artifact not found or no versions`,
-        409: `Authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)`,
+        409: `Ordinary file is unpublished, or an authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)`,
         416: `Requested range is not satisfiable`,
       },
     });
@@ -963,14 +963,16 @@ export class ArtifactsService {
    * 2. For published objects, emits a UTF-8 text preview as `content` and
    * `append` chunks, then `done` at EOF. Use the download endpoint for exact bytes.
    * 3. For eligible shared files, waits for the file and tails appended bytes.
-   * 4. Eligible shared-file tails end with `done` after several idle checks
-   * once the linked execution, if any, reaches a terminal status.
+   * 4. Attached shared logs end with `done` after sealing and draining their final
+   * bytes. Other shared-file tails end after several idle checks once the linked
+   * execution finishes, or after an idle grace period when there is no execution.
    * 5. If the client disconnects the stream is cleaned up automatically.
    *
    * **Event types** (SSE `event:` field):
    * - `content`  – initial text chunk
    * - `append`   – subsequent text chunk
-   * - `waiting`  – an eligible shared file has not appeared yet
+   * - `waiting`  – an eligible shared file is being opened or was truncated.
+   * Replace the preview buffer on the next `content` event.
    * - `done`     – no more data expected; stream will close
    * - `error`    – something went wrong; `data` contains a human-readable message
    * @returns any SSE stream of file content
@@ -1597,7 +1599,7 @@ export class ArtifactsService {
       },
       errors: {
         404: `Artifact, version, or content not found`,
-        409: `Authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)`,
+        409: `Ordinary file is unpublished, or an authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)`,
         416: `Requested range is not satisfiable`,
       },
     });

@@ -79,7 +79,7 @@ them through the internal file transport. In shared-volume mode, a sensor can
 publish a file after writing it by calling
 `POST /api/v1/internal/artifacts/complete/{file_path}`. The manager also delivers
 pending files from either transport during a drain or recovers older staging
-after restart. Readers receive 409 until publication completes.
+after restart. Ordinary file reads return 409 until publication completes.
 New file artifacts are private and default to sensor scope and the caller's
 sensor ref. Requesting public visibility
 when creating a file returns 403. Allocating a version of an existing file uses

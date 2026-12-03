@@ -465,7 +465,6 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     for body in snapshots {
         assert_eq!(&axum::body::to_bytes(body, 6).await?[..], b"sensor");
     }
-
     let endpoint = "/api/v1/artifacts/ref/sensor_file_fixture/versions/file";
     let denied = ctx
         .post(
@@ -527,11 +526,18 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     assert_eq!(body["data"]["id"].as_i64(), Some(staged[0].id));
     let path = body["data"]["file_path"].as_str().unwrap();
     let bytes = b"sensor file fixture";
-    tokio::fs::write(
-        std::path::Path::new(&ctx.state.config.artifacts_dir).join(path),
-        bytes,
-    )
-    .await?;
+    let staging_path = std::path::Path::new(&ctx.state.config.artifacts_dir).join(path);
+    tokio::fs::write(&staging_path, bytes).await?;
+    let deleted = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/v1/internal/files/{path}"))
+                .header("authorization", format!("Bearer {own_token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(deleted.status(), StatusCode::FORBIDDEN);
+    assert_eq!(tokio::fs::read(&staging_path).await?, bytes);
     for (method, uri) in [
         (
             "GET",
@@ -660,6 +666,150 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
             .as_ref(),
         bytes
     );
+    shared_log_stays_open_until_sealed(fixture, &own_token).await
+}
+
+async fn shared_log_stays_open_until_sealed(
+    fixture: &SensorLogFixture,
+    sensor_token: &str,
+) -> helpers::Result<()> {
+    use attune_common::models::LogStreamBackend;
+    use attune_common::repositories::{
+        artifact::ArtifactVersionRepository, log_stream::LogStreamRepository,
+        sensor_schema::SensorSchemaRepository,
+    };
+    use axum::{body::Body, http::Request};
+    use futures::StreamExt;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tower::ServiceExt;
+
+    let SensorLogFixture {
+        ctx,
+        artifact,
+        binding,
+        ..
+    } = fixture;
+    let version = ArtifactVersionRepository::create_log_pending(
+        &ctx.pool,
+        artifact.id,
+        &artifact.r#ref,
+        LogStreamBackend::SharedFile,
+        "text/plain".into(),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let mut tx = ctx.pool.begin().await?;
+    SensorSchemaRepository::attach_log_version(&mut tx, version.id, *binding).await?;
+    LogStreamRepository::create_with_backend_with_conn(
+        &mut tx,
+        version.id,
+        LogStreamBackend::SharedFile,
+        1024,
+        1000,
+    )
+    .await?;
+    let path = std::path::Path::new(&ctx.state.config.artifacts_dir)
+        .join(version.file_path.as_ref().unwrap());
+    tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+    tokio::fs::write(&path, b"initial log bytes").await?;
+    tx.commit().await?;
+
+    let app = attune_api::server::Server::new(ctx.state.clone()).router();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/artifacts/{}/stream", artifact.id))
+                .header("authorization", format!("Bearer {}", ctx.token().unwrap()))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let status = response.status();
+    assert_eq!(status, StatusCode::OK);
+    let mut frames = response.into_body().into_data_stream();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut idle = 0;
+        let mut initial = false;
+        while idle < 25 {
+            let frame = frames.next().await.expect("unsealed shared log closed")?;
+            let frame = std::str::from_utf8(&frame)?;
+            assert!(
+                !frame.contains("event: done") && !frame.contains("event: error"),
+                "{frame}"
+            );
+            initial |= frame.contains("event: content") && frame.contains("initial log bytes");
+            idle += usize::from(frame.starts_with(": no-change"));
+        }
+        assert!(initial);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await??;
+
+    tokio::fs::write(&path, b"").await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let frame = frames
+            .next()
+            .await
+            .expect("shared tail closed on truncation")?;
+        assert!(std::str::from_utf8(&frame)?.contains("event: waiting"));
+        // Drive the initial snapshot while the file is still empty.
+        frames
+            .next()
+            .await
+            .expect("shared tail closed on empty snapshot")?;
+        tokio::fs::write(&path, b"replacement log bytes").await?;
+        let frame = frames
+            .next()
+            .await
+            .expect("shared tail closed before replacement")?;
+        let frame = std::str::from_utf8(&frame)?;
+        assert!(
+            frame.contains("event: content") && frame.contains("replacement log bytes"),
+            "{frame}"
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await??;
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .await?;
+    file.write_all(b"\ntrailing log bytes").await?;
+    file.shutdown().await?;
+    drop(file);
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/v1/internal/logs/{}/seal", version.id))
+                .header("authorization", format!("Bearer {sensor_token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let status = response.status();
+    let detail = axum::body::to_bytes(response.into_body(), 4096).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&detail)
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut trailing = false;
+        while let Some(frame) = frames.next().await {
+            let frame = frame?;
+            let frame = std::str::from_utf8(&frame)?;
+            assert!(!frame.contains("event: error"), "{frame}");
+            trailing |= frame.contains("event: append") && frame.contains("trailing log bytes");
+            if frame.contains("event: done") {
+                assert!(trailing);
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+        }
+        panic!("sealed shared log ended without done");
+    })
+    .await??;
     Ok(())
 }
 

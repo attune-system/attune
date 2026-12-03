@@ -1503,7 +1503,7 @@ pub async fn upload_version(
         ("version" = i32, Path, description = "Version number"),
     ),
     responses(
-        (status = 409, description = "Authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)", body = crate::middleware::error::ErrorResponse),
+        (status = 409, description = "Ordinary file is unpublished, or an authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)", body = crate::middleware::error::ErrorResponse),
         (status = 200, description = "Binary file content", content_type = "application/octet-stream"),
         (status = 206, description = "Requested byte range", content_type = "application/octet-stream"),
         (status = 416, description = "Requested range is not satisfiable"),
@@ -1627,7 +1627,7 @@ pub async fn download_version(
     tag = "artifacts",
     params(ArtifactContentSelector, ("id" = i64, Path, description = "Artifact ID")),
     responses(
-        (status = 409, description = "Authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)", body = crate::middleware::error::ErrorResponse),
+        (status = 409, description = "Ordinary file is unpublished, or an authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)", body = crate::middleware::error::ErrorResponse),
         (status = 200, description = "Binary file content of latest version", content_type = "application/octet-stream"),
         (status = 206, description = "Requested byte range", content_type = "application/octet-stream"),
         (status = 416, description = "Requested range is not satisfiable"),
@@ -1831,9 +1831,14 @@ fn verified_body_sse(response: axum::response::Response) -> axum::response::Resp
                         return Some((Ok(event), Some((body, first && end == 0, pending, None))));
                     }
                     Ok(None) => Event::default().event("done").data("{}"),
-                    Err(_) => Event::default()
-                        .event("error")
-                        .data("Artifact delivery is unavailable or incomplete"),
+                    Err(_) => {
+                        return Some((
+                            Ok(Event::default()
+                                .event("error")
+                                .data("Artifact delivery is unavailable or incomplete")),
+                            None,
+                        ));
+                    }
                 };
                 if pending.is_empty() {
                     (terminal, None)
@@ -4880,14 +4885,16 @@ async fn checked_tail_path(
 /// 2. For published objects, emits a UTF-8 text preview as `content` and
 ///    `append` chunks, then `done` at EOF. Use the download endpoint for exact bytes.
 /// 3. For eligible shared files, waits for the file and tails appended bytes.
-/// 4. Eligible shared-file tails end with `done` after several idle checks
-///    once the linked execution, if any, reaches a terminal status.
+/// 4. Attached shared logs end with `done` after sealing and draining their final
+///    bytes. Other shared-file tails end after several idle checks once the linked
+///    execution finishes, or after an idle grace period when there is no execution.
 /// 5. If the client disconnects the stream is cleaned up automatically.
 ///
 /// **Event types** (SSE `event:` field):
 /// - `content`  – initial text chunk
 /// - `append`   – subsequent text chunk
-/// - `waiting`  – an eligible shared file has not appeared yet
+/// - `waiting`  – an eligible shared file is being opened or was truncated.
+///                Replace the preview buffer on the next `content` event.
 /// - `done`     – no more data expected; stream will close
 /// - `error`    – something went wrong; `data` contains a human-readable message
 #[utoipa::path(
@@ -5071,6 +5078,9 @@ pub async fn stream_artifact(
     let stream_pin = log_stream
         .as_ref()
         .map(|stream| (stream.id, stream.backend));
+    let shared_stream = stream_pin
+        .filter(|(_, backend)| *backend == LogStreamBackend::SharedFile)
+        .map(|(id, _)| id);
 
     // --- build the SSE stream via unfold -----------------------------------
     let initial_state = match log_stream {
@@ -5468,11 +5478,12 @@ pub async fn stream_artifact(
                             .await
                         {
                             Ok(n) => {
+                                let event = if offset == 0 { "content" } else { "append" };
                                 offset += n as u64;
                                 idle_count = 0;
                                 Some((
                                     Ok(Event::default()
-                                        .event("append")
+                                        .event(event)
                                         .data(String::from_utf8_lossy(&new_buf))),
                                     TailState::Tailing {
                                         file_path,
@@ -5510,9 +5521,27 @@ pub async fn stream_artifact(
                         idle_count += 1;
 
                         if idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE {
-                            let done = is_execution_terminal(&db, execution_id).await
-                                || (execution_id.is_none()
-                                    && idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE * 4);
+                            let done = match shared_stream {
+                                Some(id) => {
+                                    match LogStreamRepository::find_by_id_in_pool(&db, id).await {
+                                        Ok(stream) => stream.sealed,
+                                        Err(_) => {
+                                            return Some((
+                                                Ok(artifact_stream_error_event(
+                                                    "artifact_stream_read_failed",
+                                                    "The shared log stream could not be read",
+                                                    true,
+                                                )),
+                                                TailState::Finished,
+                                            ));
+                                        }
+                                    }
+                                }
+                                None if execution_id.is_some() => {
+                                    is_execution_terminal(&db, execution_id).await
+                                }
+                                None => idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE * 4,
+                            };
 
                             if done {
                                 // One final read to catch trailing bytes.
@@ -5520,7 +5549,9 @@ pub async fn stream_artifact(
                                     final_read_bytes(&full_path, offset).await
                                 {
                                     Some((
-                                        Ok(Event::default().event("append").data(trailing)),
+                                        Ok(Event::default()
+                                            .event(if offset == 0 { "content" } else { "append" })
+                                            .data(trailing)),
                                         TailState::Tailing {
                                             file_path,
                                             execution_id,
@@ -5533,14 +5564,14 @@ pub async fn stream_artifact(
                                     Some((
                                         Ok(Event::default()
                                             .event("done")
-                                            .data("Execution complete — stream closed")),
+                                            .data("File stream closed")),
                                         TailState::Finished,
                                     ))
                                 };
                             }
 
                             // Reset so we don't hit the DB every poll.
-                            if execution_id.is_some() {
+                            if shared_stream.is_some() || execution_id.is_some() {
                                 idle_count = 0;
                             }
                         }
@@ -5910,14 +5941,29 @@ mod tests {
             assert!(frames.contains("data: prefix "));
             assert!(frames.contains(": authorized-wait"));
             assert!(frames.contains("data: € tail "));
-            let terminal = if failed {
-                "event: error"
+            if failed {
+                assert!(frames.contains("data: € tail \n\nevent: error"));
+                assert!(!frames.contains('�'));
             } else {
-                "event: done\ndata: {}\n\n"
-            };
-            assert!(frames.contains(&format!("data: �\n\n{terminal}")));
-            assert_eq!(frames.matches('�').count(), 1);
+                assert!(frames.contains("data: �\n\nevent: done\ndata: {}\n\n"));
+                assert_eq!(frames.matches('�').count(), 1);
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn verified_stream_drops_deferred_line_break_on_body_error() {
+        let body = Body::from_stream(futures::stream::iter([
+            Ok(axum::body::Bytes::from_static(b"prefix\r")),
+            Err(std::io::Error::other("fixture stream interrupted")),
+        ]));
+        let response = verified_body_sse(axum::response::Response::new(body));
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let frames = std::str::from_utf8(&bytes).unwrap();
+        assert!(frames.contains("data: prefix\n\nevent: error"));
+        assert!(!frames.contains("event: append"));
     }
 
     #[test]

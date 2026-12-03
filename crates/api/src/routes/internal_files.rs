@@ -629,7 +629,7 @@ async fn complete_file(
     let staged = headers.contains_key(STAGED_UPLOAD_HEADER);
     require_staged_delivery_mode(&user, staged)?;
     authorize_file_transfer(&state, &user, &file_path, FileOperation::Mutate).await?;
-    let mut version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
+    let version = ArtifactVersionRepository::find_unique_by_file_path(&state.db, &file_path)
         .await
         .map_err(map_repository_error)?
         .ok_or_else(|| {
@@ -675,36 +675,45 @@ async fn complete_file(
             .map_err(map_transport_error)?;
             publish_file_authorized(&state, &user, &version, &staged_path).await?;
         }
-        version = ArtifactVersionRepository::find_by_id(&state.db, version.id)
-            .await
-            .map_err(map_repository_error)?
-            .ok_or_else(|| {
-                (
-                    StatusCode::CONFLICT,
-                    "Artifact version disappeared during upload".into(),
-                )
-            })?;
     }
 
-    if version.body_state != Some(ArtifactBodyState::Ready) {
+    let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
+    let effect = authorize_version_mutation(&state, &mut tx, &user, &version).await?;
+    let locked = ArtifactVersionRepository::find_by_id_for_update(&mut tx, version.id)
+        .await
+        .map_err(map_repository_error)?
+        .filter(|locked| {
+            locked.artifact == version.artifact
+                && locked.execution == version.execution
+                && locked.file_path == version.file_path
+        })
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Artifact version not found".into()))?;
+    if locked.body_state != Some(ArtifactBodyState::Ready) {
         return Err((
             StatusCode::CONFLICT,
             "Artifact body is not ready".to_string(),
         ));
     }
-
-    let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
-    let effect = authorize_version_mutation(&state, &mut tx, &user, &version).await?;
-    let size = version.size_bytes.unwrap_or(0);
+    if LogStreamRepository::find_by_artifact_version_with_conn(&mut tx, locked.id)
+        .await
+        .map_err(map_repository_error)?
+        .is_some()
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Runtime logs require the seal operation".into(),
+        ));
+    }
+    let size = locked.size_bytes.unwrap_or(0);
     let delivery_size =
-        attune_common::repositories::file_origin::FileOriginRepository::body(&mut *tx, version.id)
+        attune_common::repositories::file_origin::FileOriginRepository::body(&mut *tx, locked.id)
             .await
             .map_err(map_transport_error)?
             .map_or(size, |body| body.plaintext_bytes);
     check_delivery_bounds(
         &mut tx,
         &user,
-        version.id,
+        locked.id,
         None,
         DeliveryOperation::Complete {
             bytes: delivery_size,
@@ -715,7 +724,7 @@ async fn complete_file(
         .ensure_fresh_on(&mut tx)
         .await
         .map_err(map_api_error)?;
-    clean_completed_staging_file(&state, &file_path, version.id).await;
+    clean_completed_staging_file(&state, &file_path, locked.id).await;
     effect.commit(tx).await.map_err(map_api_error)?;
     // A successful publication and disclosure of its size have separate
     // freshness requirements, including on the first completion request.
@@ -3754,14 +3763,21 @@ async fn reserve_proxy_artifact_upload(
                 && grant.content_type == content_type
                 && grant.object_key == object_key =>
         {
-            let reservation_active = ArtifactUploadGrantRepository::extend_settlement(
-                &mut transaction,
-                grant.id,
-                recovery_deadline.unwrap_or(settle_until),
-            )
-            .await
-            .map_err(map_repository_error)?
-            .is_some();
+            let reservation_active = match recovery_deadline {
+                Some(deadline) => ArtifactUploadGrantRepository::extend_settlement(
+                    &mut transaction,
+                    grant.id,
+                    deadline,
+                )
+                .await
+                .map_err(map_repository_error)?
+                .is_some(),
+                None => {
+                    ArtifactUploadGrantRepository::settlement_is_live(&mut *transaction, grant.id)
+                        .await
+                        .map_err(map_repository_error)?
+                }
+            };
             // A new PUT can explicitly restart a settled reservation for the
             // same bytes. The in-flight renewal endpoint can only extend it.
             if !reservation_active
@@ -6767,6 +6783,11 @@ mod tests {
                 "Uploaded object version is unavailable".into()
             ),
         );
+        let reused = ArtifactUploadGrantRepository::find_by_token(&state.db, grant_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.settle_until, original.settle_until);
         assert_eq!(
             ArtifactVersionRepository::find_by_id(&state.db, version.id)
                 .await

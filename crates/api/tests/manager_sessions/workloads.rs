@@ -24,8 +24,10 @@ use attune_worker::{
     log_delivery_spool::{LogDeliverySpool, SpoolDelivery, SpoolSegment},
     manager_pack_worker::{run_manager, ActionManagerConfig, PackJobWorkerConfig},
 };
+use futures::FutureExt;
 use serde_json::json;
 use sqlx::PgPool;
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 struct Workloads {
@@ -695,8 +697,8 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();
     let (url, api) = serve(state, stop.clone()).await?;
-    let control = ManagerControlClient::new(&url, true)?;
-    let result: Result<()> = async {
+    let outcome = AssertUnwindSafe(async {
+        let control = ManagerControlClient::new(&url, true)?;
         let root = scratch.path().join("runtime");
         tokio::fs::create_dir(&root).await?;
         let action = control
@@ -874,11 +876,24 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             StatusCode::CREATED
         );
         control.release_sensor(&replacement, started.fence).await?;
-        Ok(())
-    }
+        Ok::<_, anyhow::Error>(())
+    })
+    .catch_unwind()
     .await;
     stop.cancel();
-    api.await??;
-    db.cleanup().await?;
-    result
+    let server = api
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(Into::into));
+    let database = db.cleanup().await;
+    if let Err(error) = &server {
+        eprintln!("Manager session fixture server cleanup failed: {error}");
+    }
+    if let Err(error) = &database {
+        eprintln!("Manager session fixture database cleanup failed: {error}");
+    }
+    match outcome {
+        Ok(result) => result.and(server).and(database.map_err(Into::into)),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }

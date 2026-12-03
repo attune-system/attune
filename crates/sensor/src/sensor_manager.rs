@@ -715,6 +715,51 @@ struct RuntimeCandidate {
     directory: Option<tempfile::TempDir>,
     runtime_root: std::path::PathBuf,
     cleanup: Option<StoppedSensorCleanup>,
+    setup_process: Option<RuntimeSetupProcess>,
+}
+
+struct RuntimeSetupProcess {
+    child: Child,
+    group: SensorProcessGroup,
+}
+
+impl RuntimeSetupProcess {
+    async fn output(command: &mut Command, owner: &mut Option<Self>) -> Result<Output> {
+        configure_sensor_process(command)?;
+        let mut child = command
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdout = child.stdout.take().expect("setup stdout pipe");
+        let mut stderr = child.stderr.take().expect("setup stderr pipe");
+        let group = SensorProcessGroup::new(child.id());
+        let process = owner.insert(Self { child, group });
+        let mut output = Vec::new();
+        let mut diagnostics = Vec::new();
+        let (status, _, _) = tokio::try_join!(
+            process.child.wait(),
+            stdout.read_to_end(&mut output),
+            stderr.read_to_end(&mut diagnostics),
+        )?;
+        process.group.confirm_exit().await?;
+        owner.take();
+        Ok(Output {
+            status,
+            stdout: output,
+            stderr: diagnostics,
+        })
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        terminate_sensor_child_with_grace(
+            &mut self.child,
+            "sensor runtime setup",
+            std::future::ready(()),
+        )
+        .await?;
+        self.group.confirm_exit().await
+    }
 }
 
 impl RuntimeCandidate {
@@ -722,9 +767,20 @@ impl RuntimeCandidate {
         self.directory.take().map(|directory| {
             let runtime_root = self.runtime_root.clone();
             let failed = self.cleanup.as_ref().map(|cleanup| cleanup.failed.clone());
+            let setup_process = self.setup_process.take();
+            let path = directory.keep();
             let deletion = async move {
+                if let Some(mut setup) = setup_process {
+                    let stopped = timeout(Duration::from_secs(2), setup.stop()).await;
+                    if !matches!(stopped, Ok(Ok(()))) {
+                        if let Some(failed) = failed {
+                            failed.store(true, Ordering::Release);
+                        }
+                        warn!(result = ?stopped, "Retaining temporary sensor runtime because setup teardown is unconfirmed");
+                        return;
+                    }
+                }
                 let removed = tokio::task::spawn_blocking(move || {
-                    let path = directory.keep();
                     attune_common::runtime_paths::remove_environment_directory(&runtime_root, &path)
                 })
                 .await;
@@ -1660,7 +1716,7 @@ impl SensorManager {
         &self,
         shutdown: &CancellationToken,
     ) -> Result<Option<Vec<Sensor>>> {
-        self.reconciliation_query(shutdown, async |connection| {
+        self.reconciliation_query(shutdown, None, async |connection| {
             let mut sensors = SensorRepository::list(connection).await?;
             sensors.retain(|sensor| sensor.enabled && sensor.retired_at.is_none());
             Ok(sensors)
@@ -1671,23 +1727,35 @@ impl SensorManager {
     async fn reconciliation_query<T>(
         &self,
         shutdown: &CancellationToken,
+        deadline: Option<Instant>,
         query: impl AsyncFnOnce(&mut sqlx::PgConnection) -> attune_common::Result<T>,
     ) -> Result<Option<T>> {
-        let Some(connection) = shutdown
-            .run_until_cancelled(attune_common::db::SessionLease::acquire(&self.inner.db))
-            .await
-        else {
-            return Ok(None);
+        let interrupted = async {
+            match deadline {
+                Some(deadline) => timeout_at(deadline, shutdown.cancelled())
+                    .await
+                    .context("Sensor reconciliation query timed out"),
+                None => {
+                    shutdown.cancelled().await;
+                    Ok(())
+                }
+            }
         };
-        let mut connection = connection?;
-        match shutdown.run_until_cancelled(query(&mut connection)).await {
-            Some(result) => {
+        tokio::pin!(interrupted);
+        let mut connection = tokio::select! {
+            biased;
+            cancelled = &mut interrupted => return cancelled.map(|()| None),
+            connection = attune_common::db::SessionLease::acquire(&self.inner.db) => connection?,
+        };
+        tokio::select! {
+            biased;
+            cancelled = &mut interrupted => {
+                connection.discard();
+                cancelled.map(|()| None)
+            }
+            result = query(&mut connection) => {
                 connection.release_clean();
                 Ok(Some(result?))
-            }
-            None => {
-                connection.discard();
-                Ok(None)
             }
         }
     }
@@ -1731,6 +1799,7 @@ impl SensorManager {
             directory: Some(temporary_owner),
             runtime_root: runtime_root.to_path_buf(),
             cleanup: cleanup.cloned(),
+            setup_process: None,
         };
         let result = async {
             Self::ensure_runtime_environment_in_place(
@@ -1738,6 +1807,7 @@ impl SensorManager {
                 pack_dir,
                 &temporary,
                 child_environment,
+                &mut temporary_owner.setup_process,
             )
             .await?;
             attune_common::runtime_paths::validate_environment_path(runtime_root, &temporary)?;
@@ -1776,6 +1846,7 @@ impl SensorManager {
         pack_dir: &std::path::Path,
         env_dir: &std::path::Path,
         child_environment: &ChildProcessEnvironment,
+        setup_process: &mut Option<RuntimeSetupProcess>,
     ) -> Result<()> {
         let env_cfg = match &exec_config.environment {
             Some(cfg) if cfg.env_type != "none" => cfg,
@@ -1818,14 +1889,17 @@ impl SensorManager {
                 "Creating sensor runtime environment"
             );
 
-            let output = cancellable_command_output(&mut build_sensor_setup_command(
-                program,
-                args,
-                pack_dir,
-                env_dir,
-                exec_config,
-                child_environment,
-            )?)
+            let output = RuntimeSetupProcess::output(
+                &mut build_sensor_setup_command(
+                    program,
+                    args,
+                    pack_dir,
+                    env_dir,
+                    exec_config,
+                    child_environment,
+                )?,
+                setup_process,
+            )
             .await
             .map_err(|e| anyhow!("Failed to run runtime environment create command: {e}"))?;
 
@@ -1868,14 +1942,17 @@ impl SensorManager {
             "Installing sensor runtime dependencies"
         );
 
-        let output = cancellable_command_output(&mut build_sensor_setup_command(
-            program,
-            args,
-            pack_dir,
-            env_dir,
-            exec_config,
-            child_environment,
-        )?)
+        let output = RuntimeSetupProcess::output(
+            &mut build_sensor_setup_command(
+                program,
+                args,
+                pack_dir,
+                env_dir,
+                exec_config,
+                child_environment,
+            )?,
+            setup_process,
+        )
         .await
         .map_err(|e| anyhow!("Failed to run runtime dependency install command: {e}"))?;
 
@@ -4606,25 +4683,22 @@ impl SensorManager {
             return;
         };
 
-        let demand = shutdown
-            .run_until_cancelled(tokio::time::timeout(
-                SENSOR_WORKLOAD_RELEASE_TIMEOUT,
-                SensorAdmissionRepository::current_demand(&self.inner.db, exited.sensor.id),
-            ))
+        let demand = self
+            .reconciliation_query(
+                &shutdown,
+                Some(Instant::now() + SENSOR_WORKLOAD_RELEASE_TIMEOUT),
+                async |connection| {
+                    SensorAdmissionRepository::current_demand(connection, exited.sensor.id).await
+                },
+            )
             .await;
         let (active_rule_count, transport_demand) = match demand {
-            Some(Ok(Ok((count, transport_demand)))) => {
-                (active_rule_count_i32(count), transport_demand)
-            }
-            Some(Ok(Err(error))) => {
+            Ok(Some((count, transport_demand))) => (active_rule_count_i32(count), transport_demand),
+            Err(error) => {
                 warn!(sensor_ref = %exited.sensor.r#ref, %error, "Will retry sensor exit demand lookup");
                 return;
             }
-            Some(Err(_)) => {
-                warn!(sensor_ref = %exited.sensor.r#ref, "Sensor exit demand lookup timed out");
-                return;
-            }
-            None => return,
+            Ok(None) => return,
         };
 
         let instance = {
@@ -4917,22 +4991,28 @@ impl SensorManager {
             return;
         }
 
-        let (active_rule_count, transport_demand) =
-            match SensorAdmissionRepository::current_demand(&self.inner.db, sensor.id).await {
-                Ok((count, transport_demand)) => (active_rule_count_i32(count), transport_demand),
-                Err(e) => {
-                    warn!(
-                        "Failed to count active rules after restart failure for sensor {}: {}",
-                        sensor.r#ref, e
-                    );
-                    self.schedule_sensor_restart(
-                        sensor.id,
-                        identity,
-                        sensor_restart_backoff_delay(1),
-                    );
-                    return;
-                }
-            };
+        let shutdown = self.inner.shutdown.lock().await.clone();
+        let (active_rule_count, transport_demand) = match self
+            .reconciliation_query(
+                &shutdown,
+                Some(Instant::now() + SENSOR_WORKLOAD_RELEASE_TIMEOUT),
+                async |connection| {
+                    SensorAdmissionRepository::current_demand(connection, sensor.id).await
+                },
+            )
+            .await
+        {
+            Ok(Some((count, transport_demand))) => (active_rule_count_i32(count), transport_demand),
+            Ok(None) => return,
+            Err(e) => {
+                warn!(
+                    "Failed to count active rules after restart failure for sensor {}: {}",
+                    sensor.r#ref, e
+                );
+                self.schedule_sensor_restart(sensor.id, identity, sensor_restart_backoff_delay(1));
+                return;
+            }
+        };
 
         if active_rule_count <= 0 && !transport_demand {
             let _ = self.cancel_pending_sensor_restart(sensor.id).await;
@@ -5353,7 +5433,7 @@ impl SensorManager {
         }
         let worker_id = self.inner.worker_id.load(Ordering::SeqCst);
         let Some(eligibility_by_sensor) = self
-            .reconciliation_query(shutdown, async |connection| {
+            .reconciliation_query(shutdown, None, async |connection| {
                 SensorAdmissionRepository::worker_eligibility_by_sensor(
                     connection, &sensors, worker_id,
                 )
@@ -5425,7 +5505,7 @@ impl SensorManager {
 
             if is_running && should_run && admission.eligible {
                 let Some(desired) = self
-                    .reconciliation_query(shutdown, async |connection| {
+                    .reconciliation_query(shutdown, None, async |connection| {
                         SensorWorkloadRepository::current_launch_revision(connection, sensor.id)
                             .await
                     })
@@ -6341,9 +6421,11 @@ mod tests {
                 "{env_dir}".into(),
             ],
         });
-        SensorManager::ensure_runtime_environment_in_place(&config, &pack_dir, &env_dir, &baseline)
-            .await
-            .unwrap();
+        SensorManager::ensure_runtime_environment_in_place(
+            &config, &pack_dir, &env_dir, &baseline, &mut None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(env_dir.join("installed")).unwrap(),
             "safe installer"
@@ -8494,6 +8576,16 @@ mod tests {
             let directory = tempfile::tempdir_in(&namespace).unwrap();
             let path = directory.path().to_path_buf();
             let cleanup = StoppedSensorCleanup::default();
+            let mut command = Command::new("sleep");
+            command.arg("60");
+            let mut setup_process = None;
+            let mut setup = Box::pin(RuntimeSetupProcess::output(
+                &mut command,
+                &mut setup_process,
+            ));
+            assert!(futures::poll!(&mut setup).is_pending());
+            drop(setup);
+            let group = setup_process.as_ref().unwrap().child.id().unwrap() as i32;
             drop(RuntimeCandidate {
                 directory: Some(directory),
                 runtime_root: if valid_root {
@@ -8502,11 +8594,14 @@ mod tests {
                     fixture.path().join("unowned")
                 },
                 cleanup: Some(cleanup.clone()),
+                setup_process,
             });
             cleanup.tasks.close();
             cleanup.tasks.wait().await;
             assert_eq!(cleanup.failed.load(Ordering::Acquire), !valid_root);
             assert_eq!(path.exists(), !valid_root);
+            assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
         }
     }
 
@@ -9564,6 +9659,7 @@ mod tests {
             &pack_dir,
             &env_dir,
             &Default::default(),
+            &mut None,
         )
         .await
         .unwrap();

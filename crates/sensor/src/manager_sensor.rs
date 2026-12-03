@@ -55,6 +55,7 @@ const TERMINAL_RECEIPT_GRACE: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct PendingTeardowns {
     sensors: Mutex<HashMap<Id, DeferredSensorTeardown>>,
+    spawned: std::sync::Mutex<HashSet<(Id, i64)>>,
     settlement_ready: Notify,
     runtime_cleanup: TaskTracker,
     runtime_cleanup_failed: Arc<AtomicBool>,
@@ -64,6 +65,25 @@ struct PendingTeardowns {
 }
 
 impl PendingTeardowns {
+    fn mark_spawned(&self, fence: SensorWorkloadFence) {
+        self.spawned
+            .lock()
+            .unwrap()
+            .insert((fence.workload_id, fence.generation));
+    }
+
+    fn transfer_spawned_teardown(&self, fence: SensorWorkloadFence) {
+        self.spawned
+            .lock()
+            .unwrap()
+            .remove(&(fence.workload_id, fence.generation));
+    }
+
+    async fn has_pending_teardown(&self) -> bool {
+        let spawned = !self.spawned.lock().unwrap().is_empty();
+        spawned || !self.sensors.lock().await.is_empty()
+    }
+
     fn schedule_runtime_cleanup(&self, sensor: Id, target: PreparedTarget) {
         let failed = self.runtime_cleanup_failed.clone();
         self.runtime_cleanup.spawn(async move {
@@ -381,7 +401,7 @@ async fn run_with_database(
             "Sensor manager shutdown has incomplete runtime logs"
         ));
     }
-    if !unconfirmed_teardown.sensors.lock().await.is_empty() {
+    if unconfirmed_teardown.has_pending_teardown().await {
         result?;
         return Err(anyhow!(
             "Sensor manager shutdown has pending teardown or settlement"
@@ -742,6 +762,7 @@ async fn run_generation(
             },
         },
     );
+    unconfirmed_teardown.transfer_spawned_teardown(fence);
     unconfirmed_teardown.settlement_ready.notify_one();
     if unconfirmed {
         // Terminal reports release the workload and must follow teardown.
@@ -954,6 +975,9 @@ async fn launch_sensor(
         }
         let mut child = command.kill_on_drop(true).stdin(Stdio::piped())
             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        // This marker survives an abort while the generation owns the child.
+        // It is cleared only after publishing a teardown or settlement record.
+        teardowns.mark_spawned(launch.fence);
         let leader = child.id();
         let mut group = StartupProcessGuard::new(leader);
         let mut output = JoinSet::new();
@@ -1078,6 +1102,32 @@ async fn forward_log(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn aborted_generation_keeps_session_ineligible_for_withdrawal() {
+        let pending = Arc::new(PendingTeardowns::default());
+        let fence = SensorWorkloadFence {
+            workload_id: 1,
+            generation: 2,
+            worker_id: 3,
+            worker_instance: Uuid::new_v4(),
+        };
+        let (spawned, ready) = tokio::sync::oneshot::channel();
+        let generation = tokio::spawn({
+            let pending = pending.clone();
+            async move {
+                pending.mark_spawned(fence);
+                spawned.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        ready.await.unwrap();
+        generation.abort();
+        assert!(generation.await.unwrap_err().is_cancelled());
+        assert!(pending.sensors.lock().await.is_empty());
+        assert!(pending.has_pending_teardown().await);
+        pending.transfer_spawned_teardown(fence);
+        assert!(!pending.has_pending_teardown().await);
+    }
     #[tokio::test(start_paused = true)]
     async fn manager_shutdown_bounds_an_unresponsive_generation() {
         let stop = CancellationToken::new();

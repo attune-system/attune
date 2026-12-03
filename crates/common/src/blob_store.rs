@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
+    future::Future,
     ops::Range,
     path::{Path as StdPath, PathBuf},
     sync::Arc,
@@ -623,12 +624,12 @@ impl ObjectStoreBlobStore {
         Path::parse(value).map_err(|error| BlobStoreError::InvalidKey(error.to_string()))
     }
 
-    async fn put_with_publication_lock(
+    async fn put_with_publication_lock<G: Send>(
         &self,
         key: &ObjectKey,
         mut body: BlobBody,
         expected_sha256: [u8; 32],
-        publication_lock: Option<&tokio::sync::Mutex<()>>,
+        publication_lock: impl Future<Output = G> + Send,
     ) -> Result<StoredObject, BlobStoreError> {
         let path = self.path(key)?;
         let staging_path = Path::parse(format!(".attune-upload/{}", rand::random::<u64>()))
@@ -696,10 +697,7 @@ impl ObjectStoreBlobStore {
         // A filesystem delete moves the final key to quarantine. Coordinate
         // with it after validating the body. While waiting, the multipart
         // upload still owns its temporary file and removes it if dropped.
-        let _publication = match publication_lock {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
+        let _publication = publication_lock.await;
         if let Err(error) = upload.complete().await {
             let _ = upload.abort().await;
             return Err(map_backend_error(error));
@@ -837,7 +835,7 @@ impl BlobStore for ObjectStoreBlobStore {
         body: BlobBody,
         expected_sha256: [u8; 32],
     ) -> Result<StoredObject, BlobStoreError> {
-        self.put_with_publication_lock(key, body, expected_sha256, None)
+        self.put_with_publication_lock(key, body, expected_sha256, std::future::ready(()))
             .await
     }
 
@@ -1179,7 +1177,7 @@ impl BlobStore for FilesystemBlobStore {
         expected_sha256: [u8; 32],
     ) -> Result<StoredObject, BlobStoreError> {
         self.inner
-            .put_with_publication_lock(key, body, expected_sha256, Some(&self.mutation_lock))
+            .put_with_publication_lock(key, body, expected_sha256, self.mutation_lock.lock())
             .await
     }
 
@@ -2432,24 +2430,29 @@ mod tests {
         let bytes = Bytes::from_static(b"segment");
         let staging = directory.path().join(".attune-upload");
         let lock = store.mutation_lock.lock().await;
-        let mut put = Box::pin(store.put(&key, body_from_bytes(bytes.clone()), sha256(&bytes)));
-        let ready = async {
-            loop {
-                if std::fs::read_dir(&staging).is_ok_and(|mut entries| entries.next().is_some()) {
-                    return;
+        let (waiting, ready) = tokio::sync::oneshot::channel();
+        let mut waiting = Some(waiting);
+        let mut publication_lock = std::pin::pin!(store.mutation_lock.lock());
+        let publication = std::future::poll_fn(|cx| {
+            let polled = publication_lock.as_mut().poll(cx);
+            if polled.is_pending() {
+                if let Some(waiting) = waiting.take() {
+                    waiting.send(()).unwrap();
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-        };
+            polled
+        });
+        let mut put = Box::pin(store.inner.put_with_publication_lock(
+            &key,
+            body_from_bytes(bytes.clone()),
+            sha256(&bytes),
+            publication,
+        ));
         tokio::select! {
             result = &mut put => panic!("PUT resolved while publication was locked: {result:?}"),
-            ready = tokio::time::timeout(std::time::Duration::from_secs(5), ready) => ready.unwrap(),
+            ready = tokio::time::timeout(Duration::from_secs(5), ready) => ready.unwrap().unwrap(),
         }
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), &mut put)
-                .await
-                .is_err()
-        );
+        assert!(std::fs::read_dir(&staging).unwrap().next().is_some());
         drop(put);
         drop(lock);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

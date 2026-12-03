@@ -988,6 +988,9 @@ mod artifact_authz_tests {
             Ok::<(), Box<dyn std::error::Error>>(())
         }).catch_unwind().await;
         let cleanup = ctx.cleanup().await;
+        if let Err(error) = &cleanup {
+            eprintln!("Multipart artifact fixture cleanup failed: {error}");
+        }
         match outcome {
             Ok(result) => result.and(cleanup),
             Err(panic) => std::panic::resume_unwind(panic),
