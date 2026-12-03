@@ -57,6 +57,8 @@ export function useQueue(ref: string) {
     queryFn: () => WorkQueuesService.getQueue({ ref }),
     enabled: !!ref,
     staleTime: 30000,
+    refetchInterval: (query) =>
+      query.state.data?.data.manual_dispatch_pending ? 2000 : false,
   });
 }
 
@@ -100,6 +102,16 @@ export function useDeleteQueue() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queueKeys.all });
     },
+  });
+}
+
+export function useStepQueue() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (ref: string) => QueuesService.stepQueue({ ref }),
+    onSettled: (_response, _error, ref) =>
+      queryClient.invalidateQueries({ queryKey: queueKeys.detail(ref) }),
   });
 }
 

@@ -82,6 +82,9 @@ export interface WorkQueueSummary {
 }
 
 export interface WorkQueueResponse extends WorkQueueSummary {
+  manual_dispatch_pending: boolean;
+  manual_dispatch_waiting_for_rollout: boolean;
+  manual_dispatch_waiting_for_executor: boolean;
   pack?: number | null;
   dispatch_action?: number | null;
   default_priority: number;

@@ -21,6 +21,7 @@ use crate::schema::RefValidator;
 use crate::trace_tag::default_queue_item_trace_tag;
 use crate::{Error, Result};
 
+use super::recorded_consumer_observations::{RecordedExecutorBoot, RecordedRolloutReadiness};
 use super::{Create, Delete, FindById, FindByRef, List, Patch, Repository, Update};
 
 #[cfg(test)]
@@ -208,6 +209,248 @@ impl List for WorkQueueRepository {
 }
 
 impl WorkQueueRepository {
+    /// Queue details and the optional step come from the same statement snapshot.
+    pub async fn find_by_ref_with_manual_dispatch(
+        pool: &PgPool,
+        reference: &str,
+    ) -> Result<Option<(WorkQueue, bool)>> {
+        #[derive(sqlx::FromRow)]
+        struct QueueDetail {
+            #[sqlx(flatten)]
+            queue: WorkQueue,
+            manual_dispatch_pending: bool,
+        }
+
+        let mut connection = pool.acquire().await?;
+        let pending = if Self::manual_dispatch_access(&mut connection, &["SELECT"]).await? {
+            "NOT effective_enabled AND EXISTS (
+                SELECT 1 FROM work_queue_manual_dispatch WHERE queue = work_queue.id
+            )"
+        } else {
+            "FALSE"
+        };
+        let query = format!(
+            "SELECT {WORK_QUEUE_SELECT_COLUMNS}, ({pending}) AS manual_dispatch_pending
+             FROM work_queue WHERE ref = $1 AND retired_at IS NULL"
+        );
+        let detail: Option<QueueDetail> = sqlx::query_as(&query)
+            .bind(reference)
+            .fetch_optional(&mut *connection)
+            .await?;
+        Ok(detail.map(|detail| (detail.queue, detail.manual_dispatch_pending)))
+    }
+
+    /// Manual stepping is an optional capability for restricted service logins.
+    pub async fn manual_dispatch_access(
+        connection: &mut PgConnection,
+        privileges: &[&str],
+    ) -> Result<bool> {
+        Self::manual_table_access(connection, "work_queue_manual_dispatch", privileges).await
+    }
+
+    async fn manual_table_access(
+        connection: &mut PgConnection,
+        relation: &str,
+        privileges: &[&str],
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(bool_and(has_table_privilege(
+                 to_regclass($1), privilege
+             )), FALSE)
+             FROM unnest($2::TEXT[]) AS required(privilege)",
+        )
+        .bind(relation)
+        .bind(privileges)
+        .fetch_one(connection)
+        .await?)
+    }
+
+    pub async fn can_advertise_manual_dispatch(connection: &mut PgConnection) -> Result<bool> {
+        Ok(
+            Self::manual_dispatch_access(connection, &["SELECT", "DELETE"]).await?
+                && Self::manual_table_access(
+                    connection,
+                    "work_queue_manual_dispatch_consumer",
+                    &["SELECT", "INSERT", "UPDATE", "DELETE"],
+                )
+                .await?,
+        )
+    }
+
+    pub async fn advertise_manual_dispatch(
+        connection: &mut PgConnection,
+        consumer: Uuid,
+        recorded: Option<RecordedExecutorBoot>,
+    ) -> Result<()> {
+        let (rollout, instance, boot) = recorded.map_or((None, None, None), |proof| {
+            (Some(proof.rollout), Some(proof.instance), Some(proof.boot))
+        });
+        sqlx::query(
+            "WITH renewed AS (
+                INSERT INTO work_queue_manual_dispatch_consumer
+                    (consumer, principal, rollout, instance, boot, expires_at)
+                VALUES ($1, current_user::regrole, $2, $3, $4, clock_timestamp() + INTERVAL '30 seconds')
+                ON CONFLICT (consumer) DO UPDATE
+                    SET principal = EXCLUDED.principal, rollout = EXCLUDED.rollout,
+                        instance = EXCLUDED.instance, boot = EXCLUDED.boot, expires_at = EXCLUDED.expires_at
+                RETURNING consumer
+            )
+            DELETE FROM work_queue_manual_dispatch_consumer
+            WHERE consumer IN (
+                SELECT consumer FROM work_queue_manual_dispatch_consumer
+                WHERE consumer <> (SELECT consumer FROM renewed) AND expires_at <= clock_timestamp()
+                FOR UPDATE SKIP LOCKED
+            )",
+        )
+        .bind(consumer)
+        .bind(rollout)
+        .bind(instance)
+        .bind(boot)
+        .execute(connection)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn manual_dispatch_executor_available(
+        connection: &mut PgConnection,
+        recorded: Option<&RecordedRolloutReadiness>,
+    ) -> Result<bool> {
+        Self::manual_dispatch_capability_available(
+            connection,
+            recorded.map(RecordedRolloutReadiness::executor_membership),
+            None,
+        )
+        .await
+    }
+
+    pub async fn manual_dispatch_consumer_available(
+        connection: &mut PgConnection,
+        consumer: Uuid,
+        recorded: Option<&RecordedExecutorBoot>,
+    ) -> Result<bool> {
+        Self::manual_dispatch_capability_available(
+            connection,
+            recorded.map(|proof| {
+                (
+                    proof.rollout,
+                    std::slice::from_ref(&proof.instance),
+                    std::slice::from_ref(&proof.boot),
+                )
+            }),
+            Some(consumer),
+        )
+        .await
+    }
+
+    async fn manual_dispatch_capability_available(
+        connection: &mut PgConnection,
+        membership: Option<(Uuid, &[Uuid], &[Uuid])>,
+        consumer: Option<Uuid>,
+    ) -> Result<bool> {
+        if !Self::manual_table_access(
+            connection,
+            "work_queue_manual_dispatch_consumer",
+            &["SELECT"],
+        )
+        .await?
+        {
+            return Ok(false);
+        }
+        let (generation, instances, boots) = membership.map_or(
+            (None, [].as_slice(), [].as_slice()),
+            |(generation, instances, boots)| (Some(generation), instances, boots),
+        );
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM work_queue_manual_dispatch_consumer consumer
+                JOIN pg_roles role ON role.oid = consumer.principal
+                WHERE consumer.expires_at > clock_timestamp()
+                  AND ($4::UUID IS NULL OR (consumer.consumer = $4 AND role.oid = current_user::regrole))
+                  AND has_schema_privilege(role.oid, (
+                    SELECT relnamespace FROM pg_class
+                    WHERE oid = to_regclass('work_queue_manual_dispatch')
+                  ), 'USAGE')
+                  AND has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch'), 'SELECT')
+                  AND has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch'), 'DELETE')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS required(privilege)
+                    WHERE NOT has_table_privilege(role.oid, to_regclass('work_queue_manual_dispatch_consumer'), required.privilege)
+                  )
+                  AND CASE WHEN $1::UUID IS NULL THEN
+                    has_table_privilege(role.oid, to_regclass('work_queue_item_ad_hoc_dispatch'), 'SELECT')
+                    AND has_any_column_privilege(role.oid, to_regclass('work_queue_item_ad_hoc_dispatch'), 'UPDATE')
+                  ELSE consumer.rollout = $1 AND EXISTS (
+                        SELECT 1 FROM unnest($2::UUID[], $3::UUID[]) AS member(instance, boot)
+                        WHERE member.instance = consumer.instance AND member.boot = consumer.boot
+                  ) END
+            )",
+        )
+        .bind(generation)
+        .bind(instances)
+        .bind(boots)
+        .bind(consumer)
+        .fetch_one(connection)
+        .await?)
+    }
+
+    /// The caller holds the queue row lock through the request.
+    pub async fn request_manual_dispatch(
+        connection: &mut PgConnection,
+        queue: Id,
+        through_item: Id,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO work_queue_manual_dispatch (queue, through_item)
+             SELECT q.id, $2 FROM work_queue q WHERE q.id = $1
+               AND NOT q.effective_enabled AND NOT q.omission_disabled AND q.retired_at IS NULL
+             ON CONFLICT (queue) DO NOTHING",
+        )
+        .bind(queue)
+        .bind(through_item)
+        .execute(connection)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn manual_dispatch_item_limit<'e, E>(executor: E, queue: Id) -> Result<Option<Id>>
+    where
+        E: Executor<'e, Database = Postgres>,
+    {
+        Ok(sqlx::query_scalar(
+            "SELECT through_item FROM work_queue_manual_dispatch WHERE queue = $1",
+        )
+        .bind(queue)
+        .fetch_optional(executor)
+        .await?)
+    }
+
+    pub async fn pending_manual_dispatches(
+        pool: &PgPool,
+        after_queue: Id,
+        limit: u32,
+    ) -> Result<Vec<Id>> {
+        let mut connection = pool.acquire().await?;
+        if !Self::manual_dispatch_access(&mut connection, &["SELECT", "DELETE"]).await? {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT queue FROM work_queue_manual_dispatch WHERE queue > $1 ORDER BY queue LIMIT $2",
+        )
+        .bind(after_queue)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *connection)
+        .await?)
+    }
+
+    /// The caller holds the queue row lock through dispatch creation.
+    pub async fn consume_manual_dispatch(connection: &mut PgConnection, queue: Id) -> Result<()> {
+        sqlx::query("DELETE FROM work_queue_manual_dispatch WHERE queue = $1")
+            .bind(queue)
+            .execute(connection)
+            .await?;
+        Ok(())
+    }
+
     pub async fn find_by_id_for_update(
         connection: &mut PgConnection,
         queue_id: Id,
@@ -1193,6 +1436,37 @@ impl Create for WorkQueueItemRepository {
 }
 
 impl WorkQueueItemRepository {
+    /// The caller holds the queue lock, excluding new item IDs until commit.
+    pub async fn latest_ready_item_id(
+        connection: &mut PgConnection,
+        queue: Id,
+    ) -> Result<Option<Id>> {
+        Ok(sqlx::query_scalar(
+            "SELECT MAX(id) FROM work_queue_item WHERE queue = $1 AND status IN ('queued', 'retry')",
+        )
+        .bind(queue)
+        .fetch_one(connection)
+        .await?)
+    }
+
+    pub async fn has_ready_items(
+        connection: &mut PgConnection,
+        queue: Id,
+        through_item: Id,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM work_queue_item
+                WHERE queue = $1 AND status IN ('queued', 'retry')
+                  AND id <= $2
+            )",
+        )
+        .bind(queue)
+        .bind(through_item)
+        .fetch_one(connection)
+        .await?)
+    }
+
     /// Advisory readiness snapshot for a bounded queue poll. This takes no item
     /// locks and grants no dispatch authority. Leasing must recheck eligibility;
     /// concurrent enqueues/retries can be picked up by the next poll.
@@ -1273,13 +1547,16 @@ impl WorkQueueItemRepository {
                 Utc::now().timestamp_millis(),
             )?);
         }
+        // Acquire the queue lock before the INSERT allocates an item ID. A
+        // manual step holds the conflicting lock when it captures its cutoff.
         let query = format!(
-            "INSERT INTO work_queue_item \
+            "WITH owner AS MATERIALIZED (SELECT id FROM work_queue WHERE id = $1 FOR KEY SHARE) \
+             INSERT INTO work_queue_item \
               (queue, queue_ref, pack_release, pack_release_digest, executable_snapshot, item_key, priority, status, payload, metadata, trace_tag, enqueue_source, \
               requested_by_identity, requested_by_execution, requested_by_enforcement, \
               leased_execution, lease_token, lease_expires_at, attempt_count, last_error, \
                ack_summary, schema_binding) \
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) \
+               SELECT owner.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22 FROM owner \
              RETURNING {}",
             WORK_QUEUE_ITEM_SELECT_COLUMNS
         );
@@ -2057,7 +2334,15 @@ impl WorkQueueItemRepository {
     where
         E: Executor<'e, Database = Postgres> + 'e,
     {
-        Self::lease_batch(executor, input, None).await
+        Self::lease_batch(executor, input, None, None).await
+    }
+
+    pub async fn lease_next_manual_batch(
+        connection: &mut PgConnection,
+        input: LeaseWorkQueueItemsInput,
+        through_item: Id,
+    ) -> Result<Vec<WorkQueueItem>> {
+        Self::lease_batch(connection, input, None, Some(through_item)).await
     }
 
     /// Select a managed queue's next item before resolving its admitted
@@ -2065,13 +2350,16 @@ impl WorkQueueItemRepository {
     pub async fn lock_next_dispatch_item(
         connection: &mut sqlx::PgConnection,
         queue: Id,
+        through_item: Option<Id>,
     ) -> Result<Option<WorkQueueItem>> {
         Ok(sqlx::query_as(&format!(
             "SELECT {WORK_QUEUE_ITEM_SELECT_COLUMNS} FROM work_queue_item \
              WHERE queue = $1 AND status IN ('queued', 'retry') \
+               AND ($2::BIGINT IS NULL OR id <= $2) \
              ORDER BY priority DESC, created ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED"
         ))
         .bind(queue)
+        .bind(through_item)
         .fetch_optional(connection)
         .await?)
     }
@@ -2081,17 +2369,19 @@ impl WorkQueueItemRepository {
         connection: &mut sqlx::PgConnection,
         mut input: LeaseWorkQueueItemsInput,
         anchor: Id,
+        through_item: Option<Id>,
     ) -> Result<Vec<WorkQueueItem>> {
         input.limit = input
             .limit
             .min(super::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS as i64);
-        Self::lease_batch(connection, input, Some(anchor)).await
+        Self::lease_batch(connection, input, Some(anchor), through_item).await
     }
 
     async fn lease_batch<'e, E>(
         executor: E,
         input: LeaseWorkQueueItemsInput,
         anchor: Option<Id>,
+        through_item: Option<Id>,
     ) -> Result<Vec<WorkQueueItem>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -2121,6 +2411,19 @@ impl WorkQueueItemRepository {
             "item.{}",
             WORK_QUEUE_ITEM_SELECT_COLUMNS.replace(", ", ", item.")
         );
+        // Managed leases already bind an anchor and its fixed inputs. The
+        // ad hoc template table is only part of the ad hoc lease contract.
+        let (ad_hoc_anchor, ad_hoc_match) = if anchor.is_none() {
+            (
+                "(SELECT template_digest FROM work_queue_item_ad_hoc_dispatch
+                  WHERE item = work_queue_item.id) AS ad_hoc_template,",
+                "AND (SELECT template_digest FROM work_queue_item_ad_hoc_dispatch
+                      WHERE work_queue_item_ad_hoc_dispatch.item = item.id)
+                          IS NOT DISTINCT FROM anchor.ad_hoc_template",
+            )
+        } else {
+            ("", "")
+        };
         let query = format!(
             r#"
             WITH anchor AS (
@@ -2130,6 +2433,7 @@ impl WorkQueueItemRepository {
                        pack_release,
                        pack_release_digest,
                        executable_snapshot,
+                       {ad_hoc_anchor}
                        (SELECT jsonb_build_object('policy',fixed.policy_revision,'config',fixed.configuration_revision,
                            'template',fixed.binding->'template_digest','schema',fixed.binding->'item_schema_digest',
                            'keys',fixed.binding->'key_versions') FROM work_queue_item_configuration_input fixed WHERE fixed.item=work_queue_item.id) AS fixed_configuration,
@@ -2138,6 +2442,7 @@ impl WorkQueueItemRepository {
                 WHERE queue = $1
                   AND status = ANY($2::work_queue_item_status_enum[])
                   AND ($11::BIGINT IS NULL OR id = $11)
+                  AND ($12::BIGINT IS NULL OR id <= $12)
                 ORDER BY priority DESC, created ASC, id ASC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -2151,10 +2456,12 @@ impl WorkQueueItemRepository {
                 WHERE item.queue = $1
                   AND item.status = ANY($2::work_queue_item_status_enum[])
                   AND item.id <> anchor.id
+                  AND ($12::BIGINT IS NULL OR item.id <= $12)
                   AND (NOT $10 OR item.historical_requester_identity IS NOT DISTINCT FROM anchor.historical_requester_identity)
                   AND item.pack_release IS NOT DISTINCT FROM anchor.pack_release
                   AND item.pack_release_digest IS NOT DISTINCT FROM anchor.pack_release_digest
                   AND item.executable_snapshot IS NOT DISTINCT FROM anchor.executable_snapshot
+                  {ad_hoc_match}
                   AND (SELECT jsonb_build_object('policy',fixed.policy_revision,'config',fixed.configuration_revision,
                            'template',fixed.binding->'template_digest','schema',fixed.binding->'item_schema_digest',
                            'keys',fixed.binding->'key_versions') FROM work_queue_item_configuration_input fixed WHERE fixed.item=item.id)
@@ -2215,6 +2522,7 @@ impl WorkQueueItemRepository {
             .bind(across_priorities)
             .bind(input.separate_requesters)
             .bind(anchor)
+            .bind(through_item)
             .fetch_all(executor)
             .await
             .map_err(Into::into)

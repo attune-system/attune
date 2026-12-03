@@ -235,6 +235,7 @@ use attune_common::audit::{AuditCategory, AuditOutcome};
         crate::routes::work_queues::get_queue,
         crate::routes::work_queues::create_queue,
         crate::routes::work_queues::update_queue,
+        crate::routes::work_queues::step_queue,
         crate::routes::work_queues::delete_queue,
         crate::routes::work_queues::list_queue_items,
         crate::routes::work_queues::get_queue_item,
@@ -1055,16 +1056,21 @@ mod tests {
             .sum();
 
         assert_eq!(
-            path_count, 218,
+            path_count, 219,
             "Expected every mounted API path in the OpenAPI spec"
         );
 
         assert_eq!(
-            operation_count, 282,
+            operation_count, 283,
             "Expected every mounted API operation in the OpenAPI spec"
         );
 
         let spec = serde_json::to_value(&doc).unwrap();
+        let step = &spec["paths"]["/api/v1/queues/{ref}/step"]["post"];
+        assert_eq!(
+            step["responses"]["202"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/SuccessResponse"
+        );
         let reveal = &spec["paths"]["/api/v1/triggers/{ref}/webhooks/reveal"]["post"];
         assert!(
             reveal.is_object(),

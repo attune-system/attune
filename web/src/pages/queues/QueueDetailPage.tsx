@@ -8,6 +8,7 @@ import {
   Filter,
   Pencil,
   Plus,
+  StepForward,
   Trash2,
   X,
 } from "lucide-react";
@@ -29,6 +30,7 @@ import {
 import {
   WorkQueueItemBulkOperation,
   WorkQueueItemStatus,
+  WorkQueueBatchMode,
   type JsonValue,
   type ApplyWorkQueueItemsResponse,
   type PreviewWorkQueueItemsResponse,
@@ -43,6 +45,7 @@ import {
   usePreviewQueueItemsBySelector,
   useQueue,
   useQueueItems,
+  useStepQueue,
   useUpdateQueue,
 } from "@/hooks/useQueues";
 import { useQueueStream } from "@/hooks/useQueueStream";
@@ -100,10 +103,12 @@ const STATUS_FILTERS: Array<{
 function getErrorMessage(error: unknown, fallback: string): string {
   const maybeAxios = error as {
     response?: { data?: { error?: string; message?: string } };
+    body?: { error?: string };
   };
   return (
     maybeAxios.response?.data?.error ||
     maybeAxios.response?.data?.message ||
+    maybeAxios.body?.error ||
     (error instanceof Error ? error.message : fallback)
   );
 }
@@ -262,6 +267,7 @@ export function QueueDetailPage() {
 
   const { data, isLoading, error } = useQueue(queueRef);
   const updateQueue = useUpdateQueue();
+  const stepQueue = useStepQueue();
   const { isConnected: isQueueStreamConnected } = useQueueStream({
     queueRef,
     paused: livePaused,
@@ -582,7 +588,7 @@ export function QueueDetailPage() {
           <div className="mt-4 grid gap-3 md:grid-cols-2">
             <QueueFlagToggle
               label="Processing enabled"
-              description="Allow the executor to lease and process queued items."
+              description="Automatically dispatch ready items for processing."
               checked={queue.enabled}
               disabled={queueFlagControlsDisabled}
               onChange={async (checked) => {
@@ -617,6 +623,43 @@ export function QueueDetailPage() {
               }}
             />
           </div>
+          {!queue.enabled && canUpdateQueues && (
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={
+                  updateQueue.isPending ||
+                  stepQueue.isPending ||
+                  queue.manual_dispatch_pending
+                }
+                onClick={async () => {
+                  setActionError(null);
+                  try {
+                    await stepQueue.mutateAsync(queue.ref);
+                  } catch (error) {
+                    setActionError(
+                      getErrorMessage(error, "Failed to request a queue step"),
+                    );
+                  }
+                }}
+                className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <StepForward className="h-4 w-4" />
+                {queue.batch_mode === WorkQueueBatchMode.BATCH
+                  ? "Dispatch next batch"
+                  : "Dispatch next item"}
+              </button>
+              {queue.manual_dispatch_pending && (
+                <span role="status" className="text-sm text-gray-600">
+                  {queue.manual_dispatch_waiting_for_rollout
+                    ? "Waiting for runtime services to be ready"
+                    : queue.manual_dispatch_waiting_for_executor
+                      ? "Waiting for a compatible executor"
+                      : "Waiting to dispatch"}
+                </span>
+              )}
+            </div>
+          )}
           {canUpdateQueuesResolved && !canUpdateQueues && (
             <p className="mt-3 text-sm text-gray-500">
               Queue status controls require the{" "}

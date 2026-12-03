@@ -28,6 +28,11 @@ pub enum QueueCommands {
         /// Queue reference
         queue_ref: String,
     },
+    /// Request one dispatch from a disabled queue
+    Step {
+        /// Queue reference
+        queue_ref: String,
+    },
     /// Enqueue one work item from a JSON request
     Enqueue(QueueEnqueueArgs),
     /// Update queue metadata
@@ -310,6 +315,12 @@ struct UpdateQueueOperationalFlags {
     enabled: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct QueueStepResponse {
+    success: bool,
+    message: String,
+}
+
 #[derive(Debug, Serialize)]
 struct UpdateQueueRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -410,6 +421,9 @@ pub async fn handle_queue_command(
         }
         QueueCommands::Disable { queue_ref } => {
             handle_toggle(queue_ref, false, profile, api_url, output_format).await
+        }
+        QueueCommands::Step { queue_ref } => {
+            handle_step(queue_ref, profile, api_url, output_format).await
         }
         QueueCommands::Enqueue(args) => handle_enqueue(args, profile, api_url, output_format).await,
         QueueCommands::Update {
@@ -514,6 +528,25 @@ async fn handle_toggle(
         output_format,
         Some(if enabled { "enabled" } else { "disabled" }),
     )
+}
+
+async fn handle_step(
+    queue_ref: String,
+    profile: &Option<String>,
+    api_url: &Option<String>,
+    output_format: OutputFormat,
+) -> Result<()> {
+    let config = CliConfig::load_with_profile(profile.as_deref())?;
+    let mut client = ApiClient::from_config(&config, api_url)?;
+    let path = format!("/queues/{}/step", encode_path_segment(&queue_ref));
+    let response: QueueStepResponse = client.post_without_body(&path).await?;
+    match output_format {
+        OutputFormat::Table => {
+            output::print_success(&response.message);
+            Ok(())
+        }
+        OutputFormat::Json | OutputFormat::Yaml => output::print_output(&response, output_format),
+    }
 }
 
 async fn handle_update(
@@ -1101,7 +1134,7 @@ mod tests {
         queue_verbs.sort_unstable();
         assert_eq!(
             queue_verbs,
-            ["disable", "enable", "enqueue", "help", "items", "list", "show", "update"]
+            ["disable", "enable", "enqueue", "help", "items", "list", "show", "step", "update"]
         );
 
         let items = queue

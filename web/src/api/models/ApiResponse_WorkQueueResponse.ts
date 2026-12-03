@@ -27,6 +27,18 @@ export type ApiResponse_WorkQueueResponse = {
     is_adhoc: boolean;
     item_schema: Record<string, any>;
     label: string;
+    /**
+     * Whether a manual step is waiting to create a dispatch.
+     */
+    manual_dispatch_pending: boolean;
+    /**
+     * Whether a pending step is waiting for an executor that supports manual dispatch.
+     */
+    manual_dispatch_waiting_for_executor: boolean;
+    /**
+     * Whether a pending pack-managed step is waiting for coordinated runtime readiness.
+     */
+    manual_dispatch_waiting_for_rollout: boolean;
     pack?: null | i64;
     pack_ref?: string | null;
     permission_set_refs?: Array<string> | null;

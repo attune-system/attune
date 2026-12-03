@@ -45,9 +45,9 @@ const VALUE_OPTIONS: &[&str] = &[
 ];
 
 #[derive(Debug, Deserialize)]
-struct ActionSearchHit {
+struct ReferenceHit {
     #[serde(rename = "ref")]
-    action_ref: String,
+    reference: String,
 }
 #[derive(Debug, Deserialize)]
 struct PackSummary {
@@ -196,6 +196,14 @@ async fn candidates(words: &[String], cursor: usize) -> Result<Vec<String>> {
     if let Some(prefix) = profile_completion_prefix(words) {
         return complete_profiles(prefix);
     }
+    if !current.starts_with('-')
+        && matches!(
+            positional_words(words).as_slice(),
+            [(_, "queue"), (_, "step"), (index, _)] if *index + 1 == words.len()
+        )
+    {
+        return complete_step_queues(current, words).await;
+    }
     let Some((action_index, action_ref)) = execution_context(words) else {
         return Ok(crate::completion_tree::real_tree_candidates(words));
     };
@@ -316,7 +324,7 @@ async fn complete_actions(prefix: &str, words: &[String]) -> Result<Vec<String>>
     let (config, api_url) = completion_config(words)?;
     let mut client =
         ApiClient::from_config_with_timeout(&config, &api_url, COMPLETION_API_TIMEOUT)?;
-    let actions: Vec<ActionSearchHit> = client
+    let actions: Vec<ReferenceHit> = client
         .get_paginated(&format!(
             "/actions/search?q={}&page_size=100",
             urlencoding::encode(prefix)
@@ -324,10 +332,28 @@ async fn complete_actions(prefix: &str, words: &[String]) -> Result<Vec<String>>
         .await?;
     Ok(actions
         .into_iter()
-        .map(|action| action.action_ref)
+        .map(|action| action.reference)
         .filter(|reference| reference.starts_with(prefix))
         .collect())
 }
+
+async fn complete_step_queues(prefix: &str, words: &[String]) -> Result<Vec<String>> {
+    let (config, api_url) = completion_config(words)?;
+    let mut client =
+        ApiClient::from_config_with_timeout(&config, &api_url, COMPLETION_API_TIMEOUT)?;
+    let queues: Vec<ReferenceHit> = client
+        .get_paginated(&format!(
+            "/queues?enabled=false&search={}&per_page=100",
+            urlencoding::encode(prefix)
+        ))
+        .await?;
+    Ok(queues
+        .into_iter()
+        .map(|queue| queue.reference)
+        .filter(|reference| reference.starts_with(prefix))
+        .collect())
+}
+
 async fn complete_packs(words: &[String]) -> Result<Vec<String>> {
     let (config, api_url) = completion_config(words)?;
     let mut client =

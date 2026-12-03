@@ -521,13 +521,13 @@ async fn work_queue_item_repository_leases_releases_and_reclaims_items() {
     let lease_token = Uuid::new_v4();
     let lease_expires_at = Utc::now() + Duration::minutes(5);
     let mut held = pool.begin().await.expect("lock first dispatch item");
-    let original = WorkQueueItemRepository::lock_next_dispatch_item(&mut held, queue.id)
+    let original = WorkQueueItemRepository::lock_next_dispatch_item(&mut held, queue.id, None)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(original.id, high.id);
     let mut alternate = pool.begin().await.expect("lock another dispatch item");
-    let anchor = WorkQueueItemRepository::lock_next_dispatch_item(&mut alternate, queue.id)
+    let anchor = WorkQueueItemRepository::lock_next_dispatch_item(&mut alternate, queue.id, None)
         .await
         .unwrap()
         .unwrap();
@@ -545,6 +545,7 @@ async fn work_queue_item_repository_leases_releases_and_reclaims_items() {
             lease_expires_at,
         },
         anchor.id,
+        None,
     )
     .await
     .unwrap();
@@ -678,7 +679,7 @@ async fn anchored_queue_leasing_drains_backlog_within_the_accepted_batch_limit()
     let mut leased_ids = Vec::new();
     for expected_count in [MAX_ACCEPTED_BATCH_ITEMS, 5] {
         let mut tx = db.begin().await.unwrap();
-        let anchor = WorkQueueItemRepository::lock_next_dispatch_item(&mut tx, queue.id)
+        let anchor = WorkQueueItemRepository::lock_next_dispatch_item(&mut tx, queue.id, None)
             .await
             .unwrap()
             .unwrap();
@@ -695,6 +696,7 @@ async fn anchored_queue_leasing_drains_backlog_within_the_accepted_batch_limit()
                 lease_expires_at: Utc::now() + Duration::minutes(5),
             },
             anchor.id,
+            None,
         )
         .await
         .unwrap();
@@ -1301,6 +1303,128 @@ async fn work_queue_dispatch_repository_tracks_active_and_terminal_dispatches() 
         .await
         .expect("list active after completion");
     assert!(!active_after.iter().any(|row| row.id == dispatch.id));
+}
+
+#[tokio::test]
+async fn manual_step_excludes_items_from_an_older_enqueue_transaction() {
+    let (db, queue) = create_queue_fixture().await;
+    WorkQueueRepository::update(
+        &db,
+        queue.id,
+        UpdateWorkQueueInput {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let input = |priority| CreateWorkQueueItemInput {
+        queue: queue.id,
+        queue_ref: queue.r#ref.clone(),
+        item_key: None,
+        priority,
+        status: WorkQueueItemStatus::Queued,
+        payload: json!({"order_id": priority}),
+        metadata: json!({}),
+        trace_tag: None,
+        enqueue_source: "test".into(),
+        requested_by_identity: None,
+        requested_by_execution: None,
+        requested_by_enforcement: None,
+        leased_execution: None,
+        lease_token: None,
+        lease_expires_at: None,
+        attempt_count: 0,
+        last_error: None,
+        ack_summary: None,
+    };
+    let head = WorkQueueItemRepository::create(&db, input(1))
+        .await
+        .unwrap();
+    let mut later_enqueue = db.begin().await.unwrap();
+    let (enqueue_pid, enqueue_started_at): (i32, chrono::DateTime<Utc>) =
+        sqlx::query_as("SELECT pg_backend_pid(), NOW()")
+            .fetch_one(&mut *later_enqueue)
+            .await
+            .unwrap();
+
+    let mut step = db.begin().await.unwrap();
+    WorkQueueRepository::find_by_id_for_update(&mut step, queue.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let step_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *step)
+        .await
+        .unwrap();
+    let later_input = input(100);
+    let enqueue = tokio::spawn(async move {
+        let item = WorkQueueItemRepository::create(&mut *later_enqueue, later_input).await?;
+        later_enqueue.commit().await?;
+        Ok::<_, attune_common::Error>(item)
+    });
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(step_pid)
+                .bind(enqueue_pid)
+                .fetch_one(&mut *step)
+                .await
+                .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let last_allocated: i64 = sqlx::query_scalar("SELECT last_value FROM work_queue_item_id_seq")
+        .fetch_one(&mut *step)
+        .await
+        .unwrap();
+    let through_item = WorkQueueItemRepository::latest_ready_item_id(&mut step, queue.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(through_item, head.id);
+    assert!(
+        WorkQueueRepository::request_manual_dispatch(&mut step, queue.id, through_item)
+            .await
+            .unwrap()
+    );
+    step.commit().await.unwrap();
+    let late = enqueue.await.unwrap().unwrap();
+    blocked.expect("enqueue should wait for the manual step's queue lock");
+    assert_eq!(
+        last_allocated, head.id,
+        "the queue lock must precede ID allocation"
+    );
+    assert!(late.id > through_item);
+    assert_eq!(late.created, enqueue_started_at);
+
+    let mut tx = db.begin().await.unwrap();
+    let leased = WorkQueueItemRepository::lease_next_manual_batch(
+        &mut tx,
+        LeaseWorkQueueItemsInput {
+            queue: queue.id,
+            ready_statuses: vec![WorkQueueItemStatus::Queued],
+            limit: 2,
+            batch_coalescing: None,
+            separate_requesters: false,
+            leased_execution: None,
+            lease_token: Uuid::new_v4(),
+            lease_expires_at: Utc::now() + Duration::minutes(5),
+        },
+        through_item,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        leased.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [head.id]
+    );
+    tx.rollback().await.unwrap();
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]

@@ -38,6 +38,40 @@ retained successful execution request audit record. The trace still includes
 authorized records when that evidence is pending, expired, or unavailable
 within the lookup deadline.
 
+## Step a disabled queue
+
+Turn off **Processing enabled** in the queue detail page and select **Dispatch
+next item** or **Dispatch next batch**. The same scoped `queues:update`
+permission controls the switch and the step. The step also works when the queue
+is closed to new items.
+
+`POST /api/v1/queues/{ref}/step` takes no body and returns `202 Accepted` when
+the executor has a step to process. The executor creates one execution using
+the queue's normal priority, batching, concurrency, and delay rules, including
+the 256-item dispatch limit. Items added after the request wait for a later
+step or for automatic processing.
+`GET /api/v1/queues/{ref}` reports `manual_dispatch_pending` while the step is
+waiting. `manual_dispatch_waiting_for_rollout` reports missing aggregate rollout
+evidence for a pending pack-managed step. `manual_dispatch_waiting_for_executor`
+reports the absence of a compatible executor with fresh capability evidence.
+An executor needs its own fresh report to claim a pending step. Pack-managed
+dispatch also requires its current recorded boot identity.
+A step returns `409 Conflict` if processing is enabled, no items are ready,
+another step is pending, or the required rollout or executor is unavailable.
+Re-enabling processing clears a pending step. If the executor finds no
+eligible items, it clears the step.
+Unclaimed steps survive an executor restart, rollback, or temporary loss of
+capability. Queue details show the blocker until a compatible executor
+returns. Once the executor leases the work, publication retries and
+stale-lease remediation follow the ordinary dispatch lifecycle. An unpublished
+lease occupies a dispatch slot until publication succeeds or the lease is
+resolved. The supervisor can release the slot once the dispatch reaches the
+configured stale threshold, even if publication was denied and the execution
+is still requested.
+See the [rollback procedure](../../deployment/rollout-admin/README.md#rolling-back-manual-queue-dispatch)
+for draining unpublished leases and inventorying pending steps if the API
+loses read access to the request table.
+
 ## Batch requester grouping
 
 With `batch_mode: batch`, eligible items aggregate across requesters by default.

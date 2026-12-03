@@ -575,8 +575,9 @@ autoload -Uz compinit && compinit
 ```
 
 The scripts complete commands and options without contacting Attune. Dynamic
-action and parameter candidates use the active profile. If the API is not
-available, completion returns only local candidates.
+action and parameter candidates and disabled queue references for `queue step`
+use the active profile. If the API is not available, completion returns only
+local candidates.
 
 ### Build information
 
@@ -916,6 +917,18 @@ sending misspelled or unsupported data.
 attune queue enable core.inbox
 attune queue disable core.inbox
 ```
+
+#### Manually Step a Disabled Queue
+
+```bash
+attune queue step core.inbox
+```
+
+The command requests one dispatch using the queue's configuration. This can be
+one item or one batch. Automatic processing stays disabled. The command uses
+the same scoped `queues:update` permission as `queue enable` and
+`queue disable`. A successful response confirms that the step was accepted.
+The executor follows the queue's normal capacity and delay rules.
 
 #### Query and Maintain Pending Queue Items
 Queue item selector commands use PostgreSQL SQL/JSONPath and only operate on pending mutable items (`queued` and `retry`).

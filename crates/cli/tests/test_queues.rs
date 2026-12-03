@@ -5,7 +5,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::{json, Value};
 use wiremock::{
-    matchers::{body_json, method, path, query_param},
+    matchers::{body_json, body_string, header, method, path, query_param},
     Mock, ResponseTemplate,
 };
 
@@ -88,6 +88,7 @@ fn queue_help_registers_interoperability_commands() {
         .success()
         .stdout(predicate::str::contains("list"))
         .stdout(predicate::str::contains("enqueue"))
+        .stdout(predicate::str::contains("step"))
         .stdout(predicate::str::contains("items"));
 
     Command::cargo_bin("attune")
@@ -97,6 +98,85 @@ fn queue_help_registers_interoperability_commands() {
         .success()
         .stdout(predicate::str::contains("list"))
         .stdout(predicate::str::contains("show"));
+}
+
+#[tokio::test]
+async fn queue_step_sends_bodyless_request_and_prints_acceptance() {
+    let fixture = TestFixture::new().await;
+    fixture.write_authenticated_config("valid_token", "refresh_token");
+    let accepted = json!({"success": true, "message": "Manual queue dispatch requested"});
+    Mock::given(method("POST"))
+        .and(path("/api/v1/queues/ops%2Furgent%20queue/step"))
+        .and(header("authorization", "Bearer valid_token"))
+        .and(body_string(""))
+        .respond_with(ResponseTemplate::new(202).set_body_json(&accepted))
+        .expect(1)
+        .mount(&fixture.mock_server)
+        .await;
+
+    let result = command(&fixture)
+        .args(["--json", "queue", "step", "ops/urgent queue"])
+        .assert()
+        .success();
+    let output: Value =
+        serde_json::from_slice(&result.get_output().stdout).expect("stdout is only JSON");
+    assert_eq!(output, accepted);
+}
+
+#[tokio::test]
+async fn queue_step_reports_conflict_without_retrying() {
+    let fixture = TestFixture::new().await;
+    fixture.write_authenticated_config("valid_token", "refresh_token");
+    Mock::given(method("POST"))
+        .and(path("/api/v1/queues/ops.work/step"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "Disable processing before stepping this queue"
+        })))
+        .expect(1)
+        .mount(&fixture.mock_server)
+        .await;
+
+    command(&fixture)
+        .args(["queue", "step", "ops.work"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "Disable processing before stepping this queue",
+        ));
+}
+
+#[tokio::test]
+async fn queue_step_completion_suggests_the_verb_and_disabled_queue_refs() {
+    let fixture = TestFixture::new().await;
+    fixture.write_authenticated_config("valid_token", "refresh_token");
+    command(&fixture)
+        .args(["__complete", "--", "queue", "st"])
+        .assert()
+        .success()
+        .stdout("step\n");
+
+    for (prefix, expected) in [("", "ops.inbox\nkit.other\n"), ("ops.in", "ops.inbox\n")] {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/queues"))
+            .and(header("authorization", "Bearer valid_token"))
+            .and(query_param("enabled", "false"))
+            .and(query_param("search", prefix))
+            .and(query_param("per_page", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{"ref": "ops.inbox"}, {"ref": "kit.other"}],
+                "pagination": pagination(2)
+            })))
+            .expect(1)
+            .mount(&fixture.mock_server)
+            .await;
+
+        command(&fixture)
+            .args(["__complete", "--", "queue", "step", prefix])
+            .assert()
+            .success()
+            .stdout(expected);
+    }
 }
 
 #[tokio::test]

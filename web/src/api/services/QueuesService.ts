@@ -492,4 +492,29 @@ export class QueuesService {
       },
     });
   }
+  /**
+   * @returns SuccessResponse One dispatch requested for the disabled queue
+   * @throws ApiError
+   */
+  public static stepQueue({
+    ref,
+  }: {
+    /**
+     * Queue reference identifier
+     */
+    ref: string;
+  }): CancelablePromise<SuccessResponse> {
+    return __request(OpenAPI, {
+      method: "POST",
+      url: "/api/v1/queues/{ref}/step",
+      path: {
+        ref: ref,
+      },
+      errors: {
+        403: `Insufficient queue update permissions`,
+        404: `Queue not found`,
+        409: `Queue is enabled, unavailable, has no ready items, or already has a pending step`,
+      },
+    });
+  }
 }

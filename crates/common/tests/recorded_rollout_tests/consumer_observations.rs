@@ -596,6 +596,8 @@ async fn exercise(f: &mut Fixture) {
 
 #[tokio::test]
 async fn queue_sequence_privileges_gate_readiness_renewal_for_real_logins() {
+    use attune_common::repositories::work_queue::WorkQueueRepository;
+
     let fixture = Fixture::new(false).await;
     let result = std::panic::AssertUnwindSafe(async {
         for (index, sequence, check_api) in [
@@ -615,9 +617,116 @@ async fn queue_sequence_privileges_gate_readiness_renewal_for_real_logins() {
             };
             sqlx::raw_sql(&format!(
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA \"{schema}\" TO {role};
-                 GRANT USAGE ON ALL SEQUENCES IN SCHEMA \"{schema}\" TO {role}"
+                 GRANT USAGE ON ALL SEQUENCES IN SCHEMA \"{schema}\" TO {role};
+                 REVOKE ALL ON \"{schema}\".work_queue_manual_dispatch FROM {role}"
+            )).execute(&*fixture.db).await.unwrap();
+            assert!(!WorkQueueRepository::manual_dispatch_access(&mut conn, &["SELECT"])
+                .await.unwrap());
+            assert!(has_access(&mut conn).await);
+            sqlx::query(&format!(
+                "GRANT SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch TO {role}"
+            )).execute(&*fixture.db).await.unwrap();
+            assert!(WorkQueueRepository::can_advertise_manual_dispatch(&mut conn).await.unwrap());
+            let consumer = Uuid::new_v4();
+            WorkQueueRepository::advertise_manual_dispatch(&mut conn, consumer, None)
+                .await.unwrap();
+            let mut observer = fixture.db.acquire().await.unwrap();
+            assert!(WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                .await.unwrap());
+            if !check_api {
+                use attune_common::{
+                    models::WorkQueueItemStatus,
+                    repositories::work_queue::{LeaseWorkQueueItemsInput, WorkQueueItemRepository},
+                };
+                sqlx::query(&format!(
+                    "REVOKE SELECT, UPDATE ON \"{schema}\".work_queue_item_ad_hoc_dispatch FROM {role}"
+                )).execute(&mut *observer).await.unwrap();
+                assert!(has_access(&mut conn).await);
+                assert!(!WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                    .await.unwrap());
+                let queue: i64 = sqlx::query_scalar(
+                    "INSERT INTO work_queue (ref, label, is_adhoc, dispatch_action_ref)
+                     VALUES ('test.managed_step_grants', 'Managed step grants', FALSE, 'test.action')
+                     RETURNING id",
+                ).fetch_one(&mut *observer).await.unwrap();
+                let item: i64 = sqlx::query_scalar(
+                    "INSERT INTO work_queue_item (queue, queue_ref, payload, enqueue_source)
+                     VALUES ($1, 'test.managed_step_grants', '{}', 'test') RETURNING id",
+                ).bind(queue).fetch_one(&mut *observer).await.unwrap();
+                let leased = WorkQueueItemRepository::lease_batch_from_dispatch_item(
+                    &mut conn,
+                    LeaseWorkQueueItemsInput {
+                        queue,
+                        ready_statuses: vec![WorkQueueItemStatus::Queued],
+                        limit: 1,
+                        batch_coalescing: None,
+                        separate_requesters: false,
+                        leased_execution: None,
+                        lease_token: Uuid::new_v4(),
+                        lease_expires_at: chrono::Utc::now() + chrono::TimeDelta::minutes(5),
+                    },
+                    item,
+                    None,
+                ).await.unwrap();
+                assert_eq!(leased[0].id, item);
+                sqlx::query(&format!(
+                    "GRANT SELECT, UPDATE (template_digest) ON \"{schema}\".work_queue_item_ad_hoc_dispatch TO {role}"
+                )).execute(&mut *observer).await.unwrap();
+                assert!(WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                    .await.unwrap());
+                assert!(WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, consumer, None)
+                    .await.unwrap());
+                assert!(!WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, Uuid::new_v4(), None)
+                    .await.unwrap());
+                assert!(!WorkQueueRepository::manual_dispatch_consumer_available(&mut observer, consumer, None)
+                    .await.unwrap());
+                sqlx::query(&format!(
+                    "REVOKE UPDATE ON \"{schema}\".work_queue_manual_dispatch_consumer FROM {role}"
+                )).execute(&mut *observer).await.unwrap();
+                assert!(WorkQueueRepository::manual_dispatch_access(&mut conn, &["SELECT", "DELETE"])
+                    .await.unwrap());
+                assert!(!WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                    .await.unwrap());
+                assert!(!WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, consumer, None)
+                    .await.unwrap());
+                sqlx::query(&format!(
+                    "GRANT UPDATE ON \"{schema}\".work_queue_manual_dispatch_consumer TO {role}"
+                )).execute(&mut *observer).await.unwrap();
+                assert!(WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, consumer, None)
+                    .await.unwrap());
+            }
+            sqlx::query(&format!(
+                "REVOKE SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch FROM {role}"
+            )).execute(&*fixture.db).await.unwrap();
+            assert!(!WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                .await.unwrap());
+            sqlx::query("UPDATE work_queue_manual_dispatch_consumer
+                 SET expires_at = clock_timestamp() WHERE consumer = $1")
+                .bind(consumer).execute(&mut *observer).await.unwrap();
+            sqlx::query(&format!(
+                "GRANT SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch TO {role}"
+            )).execute(&*fixture.db).await.unwrap();
+            assert!(!WorkQueueRepository::manual_dispatch_executor_available(&mut observer, None)
+                .await.unwrap());
+            assert!(!WorkQueueRepository::manual_dispatch_consumer_available(&mut conn, consumer, None)
+                .await.unwrap());
+            sqlx::query(&format!(
+                "REVOKE SELECT, DELETE ON \"{schema}\".work_queue_manual_dispatch FROM {role}"
             )).execute(&*fixture.db).await.unwrap();
             assert!(has_access(&mut conn).await);
+            if check_api {
+                let queue: i64 = sqlx::query_scalar(
+                    "INSERT INTO work_queue (ref, label, enabled, is_adhoc, dispatch_action_ref)
+                     VALUES ('test.manual_step_grants', 'Step grants', FALSE, TRUE, 'test.action')
+                     RETURNING id",
+                ).fetch_one(&*fixture.db).await.unwrap();
+                sqlx::query("INSERT INTO work_queue_manual_dispatch (queue, through_item) VALUES ($1, 1)")
+                    .bind(queue).execute(&*fixture.db).await.unwrap();
+                sqlx::query("UPDATE work_queue SET enabled_override = TRUE WHERE id = $1")
+                    .bind(queue).execute(&mut *conn).await.unwrap();
+                assert!(WorkQueueRepository::manual_dispatch_item_limit(&*fixture.db, queue)
+                    .await.unwrap().is_none());
+            }
             sqlx::raw_sql(&format!(
                 "REVOKE USAGE ON SEQUENCE \"{schema}\".{sequence} FROM {role};
                  GRANT SELECT ON SEQUENCE \"{schema}\".{sequence} TO {role}"

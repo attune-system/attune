@@ -19,6 +19,7 @@ use attune_common::{
     },
     mq::{ExecutionRequestedPayload, MessageEnvelope, MessageType, Publisher},
     repositories::{
+        accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS,
         execution::{CreateExecutionInput, ExecutionRepository},
         execution_secret_value::ExecutionSecretValueRepository,
         key::KeyRepository,
@@ -40,7 +41,7 @@ use attune_common::{
 };
 use chrono::Utc;
 use serde_json::{json, Value as JsonValue};
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -48,6 +49,7 @@ use crate::work_queue_events;
 use crate::workflow::context::WorkflowContext;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MANUAL_DISPATCH_RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_QUEUES_PER_POLL: u32 = 1_000;
 const MAX_LEASED_DISPATCHES_PER_POLL: u32 = 1_000;
@@ -96,6 +98,7 @@ pub struct WorkQueueDispatcher {
     publisher: Arc<Publisher>,
     encryption_key: Option<String>,
     recorded_identity: Option<Arc<RecordedConsumerIdentity>>,
+    manual_consumer_id: Uuid,
     config: QueueDispatcherConfig,
 }
 
@@ -111,6 +114,7 @@ impl WorkQueueDispatcher {
             publisher,
             encryption_key,
             recorded_identity,
+            manual_consumer_id: Uuid::new_v4(),
             config: QueueDispatcherConfig::default(),
         }
     }
@@ -120,16 +124,32 @@ impl WorkQueueDispatcher {
             "Starting work queue dispatcher (poll interval: {:?}, lease duration: {:?})",
             self.config.poll_interval, self.config.lease_duration
         );
+        tokio::join!(self.dispatch_loop(), self.renew_manual_dispatch());
+        Ok(())
+    }
 
+    async fn dispatch_loop(&self) {
+        let mut manual_after_queue = 0;
         loop {
-            if let Err(error) = self.poll_once().await {
+            if let Err(error) = self.poll_once(&mut manual_after_queue).await {
                 error!("Work queue dispatch poll failed: {error:#}");
             }
             tokio::time::sleep(self.config.poll_interval).await;
         }
     }
 
-    async fn poll_once(&self) -> Result<()> {
+    async fn renew_manual_dispatch(&self) {
+        let mut interval = tokio::time::interval(MANUAL_DISPATCH_RENEWAL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            if let Err(error) = self.advertise_manual_dispatch().await {
+                warn!("Could not report manual queue dispatch capability: {error:#}");
+            }
+        }
+    }
+
+    async fn poll_once(&self, manual_after_queue: &mut i64) -> Result<()> {
         self.reconcile_leased_dispatches().await?;
 
         let queues = WorkQueueRepository::search(
@@ -163,6 +183,49 @@ impl WorkQueueDispatcher {
             }
         }
 
+        let pending = WorkQueueRepository::pending_manual_dispatches(
+            &self.pool,
+            *manual_after_queue,
+            MAX_QUEUES_PER_POLL,
+        )
+        .await?;
+        // Walk all outstanding requests even when earlier queues stay blocked.
+        *manual_after_queue = if pending.len() == MAX_QUEUES_PER_POLL as usize {
+            pending.last().copied().unwrap_or(0)
+        } else {
+            0
+        };
+        for queue_id in pending {
+            if let Err(error) = self.dispatch_manual_batch(queue_id).await {
+                error!("Failed to dispatch manual step for queue {queue_id}: {error:#}");
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn advertise_manual_dispatch(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if !WorkQueueRepository::can_advertise_manual_dispatch(&mut tx).await? {
+            return Ok(());
+        }
+        let mut recorded = None;
+        if let Some(identity) = self.recorded_identity.as_deref() {
+            let mut probe = tx.begin().await?;
+            match identity.prove_executor_boot(&mut probe).await {
+                Ok(proof) => {
+                    probe.commit().await?;
+                    recorded = Some(proof);
+                }
+                Err(error) => {
+                    probe.rollback().await?;
+                    debug!("Managed manual-step capability unavailable: {error:#}");
+                }
+            }
+        }
+        WorkQueueRepository::advertise_manual_dispatch(&mut tx, self.manual_consumer_id, recorded)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -233,7 +296,14 @@ impl WorkQueueDispatcher {
                     queue,
                     leased_item_ids,
                 };
-                self.publish_dispatch(prepared).await?;
+                if let Err(error) = self.publish_dispatch(prepared).await {
+                    // Retain the fenced lease for retry or stale-lease
+                    // remediation. A denied publish must not stop other queues.
+                    warn!(
+                        "Could not publish leased dispatch {} for execution {}: {error:#}",
+                        dispatch.id, execution.id
+                    );
+                }
                 continue;
             }
 
@@ -328,7 +398,8 @@ impl WorkQueueDispatcher {
                 return Ok(());
             }
             for _ in 0..MAX_LEASED_DISPATCHES_PER_POLL {
-                let Some(dispatch) = self.prepare_next_dispatch(queue, None).await? else {
+                let Some(dispatch) = self.prepare_next_dispatch(queue.id, None, false).await?
+                else {
                     break;
                 };
                 self.publish_dispatch(dispatch).await?;
@@ -373,13 +444,23 @@ impl WorkQueueDispatcher {
 
         let open_slots = context.concurrency - active_dispatches;
         for _ in 0..open_slots {
-            let Some(dispatch) = self.prepare_next_dispatch(queue, Some(&context)).await? else {
+            let Some(dispatch) = self
+                .prepare_next_dispatch(queue.id, Some((&context, queue.updated)), false)
+                .await?
+            else {
                 break;
             };
 
             self.publish_dispatch(dispatch).await?;
         }
 
+        Ok(())
+    }
+
+    async fn dispatch_manual_batch(&self, queue_id: i64) -> Result<()> {
+        if let Some(dispatch) = self.prepare_next_dispatch(queue_id, None, true).await? {
+            self.publish_dispatch(dispatch).await?;
+        }
         Ok(())
     }
 
@@ -564,20 +645,12 @@ impl WorkQueueDispatcher {
 
     async fn prepare_managed_dispatch_context(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        queue_id: i64,
-        identity: &RecordedConsumerIdentity,
+        queue: &WorkQueue,
         encryption_key: Option<&str>,
+        through_item: Option<i64>,
     ) -> Result<Option<(WorkQueue, ResolvedQueueContext, i64)>> {
-        // Serialize capacity checks and lease creation for this queue. The
-        // same queue lock precedes rollout evidence in API admission.
-        let Some(queue) = WorkQueueRepository::find_by_id_for_update(tx, queue_id).await? else {
-            return Ok(None);
-        };
-        if queue.is_adhoc || !queue.enabled {
-            return Ok(None);
-        }
-        identity.require_current(tx, ConsumerRole::Executor).await?;
-        let Some(anchor) = WorkQueueItemRepository::lock_next_dispatch_item(tx, queue_id).await?
+        let Some(anchor) =
+            WorkQueueItemRepository::lock_next_dispatch_item(tx, queue.id, through_item).await?
         else {
             return Ok(None);
         };
@@ -586,36 +659,18 @@ impl WorkQueueDispatcher {
                 anyhow!("Managed queue dispatch item has no accepted executable snapshot")
             })?)?;
         let input = attune_common::repositories::queue_configuration_input::QueueConfigurationInputRepository::load(
-            tx, &queue, &anchor, &snapshot, encryption_key.ok_or_else(|| {
+            tx, queue, &anchor, &snapshot, encryption_key.ok_or_else(|| {
                 anyhow!("Managed queue fixed-input encryption is unavailable")
             })?,
         ).await?;
         let tuning = input.dispatch_tuning()?;
-        if WorkQueueDispatchRepository::count_active_for_queue(&mut **tx, queue_id).await?
-            >= u64::from(tuning.concurrency)
-        {
-            return Ok(None);
-        }
-        let queue = input.accepted_template(&queue)?;
+        let queue = input.accepted_template(queue)?;
         let parsed_config: WorkQueueConfig = serde_json::from_value(queue.config.clone())?;
         let delay = parsed_config
             .dispatch
             .as_ref()
             .and_then(|dispatch| dispatch.inter_execution_delay_seconds)
             .unwrap_or_default();
-        if tuning.concurrency == 1
-            && delay > 0
-            && Self::sequential_delay_until(
-                WorkQueueDispatchRepository::latest_terminal_for_queue(&mut **tx, queue_id)
-                    .await?
-                    .as_ref(),
-                tuning.concurrency,
-                delay,
-            )
-            .is_some_and(|until| until > Utc::now())
-        {
-            return Ok(None);
-        }
         let context = ResolvedQueueContext {
             parsed_config,
             pack_config: JsonValue::Null,
@@ -624,13 +679,43 @@ impl WorkQueueDispatcher {
             batch_size: tuning.batch_size,
             inter_execution_delay_seconds: delay,
         };
+        if !Self::dispatch_slot_available(tx, queue.id, &context).await? {
+            return Ok(None);
+        }
         Ok(Some((queue, context, anchor.id)))
+    }
+
+    async fn dispatch_slot_available(
+        connection: &mut sqlx::PgConnection,
+        queue_id: i64,
+        context: &ResolvedQueueContext,
+    ) -> Result<bool> {
+        if WorkQueueDispatchRepository::count_active_for_queue(&mut *connection, queue_id).await?
+            >= u64::from(context.concurrency)
+        {
+            return Ok(false);
+        }
+        if context.concurrency == 1
+            && context.inter_execution_delay_seconds > 0
+            && Self::sequential_delay_until(
+                WorkQueueDispatchRepository::latest_terminal_for_queue(connection, queue_id)
+                    .await?
+                    .as_ref(),
+                context.concurrency,
+                context.inter_execution_delay_seconds,
+            )
+            .is_some_and(|until| until > Utc::now())
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     async fn prepare_next_dispatch(
         &self,
-        queue: &WorkQueue,
-        ad_hoc_context: Option<&ResolvedQueueContext>,
+        queue_id: i64,
+        ad_hoc_context: Option<(&ResolvedQueueContext, chrono::DateTime<Utc>)>,
+        manual: bool,
     ) -> Result<Option<PreparedDispatch>> {
         let encryption_key = self.encryption_key.as_deref();
         let lease_token = Uuid::new_v4();
@@ -641,38 +726,88 @@ impl WorkQueueDispatcher {
         let mut tx = self.pool.begin().await?;
         attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx)
             .await?;
+        // Serialize mode changes, manual requests and dispatch creation.
+        let Some(queue) = WorkQueueRepository::find_by_id_for_update(&mut tx, queue_id).await?
+        else {
+            return Ok(None);
+        };
+        if queue.retired_at.is_some() || queue.enabled == manual {
+            return Ok(None);
+        }
         let managed_identity = if queue.is_adhoc {
             None
         } else {
-            self.recorded_identity.as_deref()
-        };
-        let managed_context = if queue.is_adhoc {
-            None
-        } else {
-            let identity = managed_identity.ok_or_else(|| {
-                anyhow!("Recorded queue dispatch requires coordinated runtime readiness")
-            })?;
-            let Some(context) =
-                Self::prepare_managed_dispatch_context(&mut tx, queue.id, identity, encryption_key)
-                    .await?
-            else {
-                tx.commit().await?;
+            let Some(identity) = self.recorded_identity.as_deref() else {
                 return Ok(None);
             };
-            Some(context)
+            Some(identity)
         };
-        let (queue, context) = if let Some((queue, context, _)) = &managed_context {
-            (queue, context)
-        } else {
-            (
-                queue,
-                ad_hoc_context.ok_or_else(|| anyhow!("Ad hoc dispatch context unavailable"))?,
+        let mut manual_boot = None;
+        let through_item = if manual {
+            let Some(through_item) =
+                WorkQueueRepository::manual_dispatch_item_limit(&mut *tx, queue_id).await?
+            else {
+                return Ok(None);
+            };
+            if let Some(identity) = managed_identity {
+                manual_boot = Some(identity.prove_executor_boot(&mut tx).await?);
+            }
+            if !WorkQueueRepository::manual_dispatch_consumer_available(
+                &mut tx,
+                self.manual_consumer_id,
+                manual_boot.as_ref(),
             )
+            .await?
+            {
+                return Ok(None);
+            }
+            if !WorkQueueItemRepository::has_ready_items(&mut tx, queue_id, through_item).await? {
+                WorkQueueRepository::consume_manual_dispatch(&mut tx, queue_id).await?;
+                tx.commit().await?;
+                return Ok(None);
+            }
+            Some(through_item)
+        } else {
+            None
         };
+        let (queue, context, anchor) = if let Some(identity) = managed_identity {
+            if !manual {
+                identity
+                    .require_current(&mut tx, ConsumerRole::Executor)
+                    .await?;
+            }
+            let Some((queue, context, anchor)) = Self::prepare_managed_dispatch_context(
+                &mut tx,
+                &queue,
+                encryption_key,
+                through_item,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            (queue, context, Some(anchor))
+        } else if manual {
+            let context = Self::resolve_queue_context(&mut tx, encryption_key, &queue).await?;
+            if !Self::dispatch_slot_available(&mut tx, queue_id, &context).await? {
+                return Ok(None);
+            }
+            (queue, context, None)
+        } else {
+            let Some((context, updated)) = ad_hoc_context else {
+                return Ok(None);
+            };
+            if queue.updated != updated {
+                return Ok(None);
+            }
+            (queue, context.clone(), None)
+        };
+        let queue = &queue;
+        let context = &context;
         let batch_limit = if queue.batch_mode == attune_common::models::WorkQueueBatchMode::Single {
             1
         } else {
-            context.batch_size.max(1)
+            context.batch_size.clamp(1, MAX_ACCEPTED_BATCH_ITEMS as u32)
         };
         let lease = LeaseWorkQueueItemsInput {
             separate_requesters: context
@@ -692,8 +827,16 @@ impl WorkQueueDispatcher {
             lease_token,
             lease_expires_at,
         };
-        let mut items = if let Some((_, _, anchor)) = managed_context.as_ref() {
-            WorkQueueItemRepository::lease_batch_from_dispatch_item(&mut tx, lease, *anchor).await?
+        let mut items = if let Some(anchor) = anchor {
+            WorkQueueItemRepository::lease_batch_from_dispatch_item(
+                &mut tx,
+                lease,
+                anchor,
+                through_item,
+            )
+            .await?
+        } else if let Some(through_item) = through_item {
+            WorkQueueItemRepository::lease_next_manual_batch(&mut tx, lease, through_item).await?
         } else {
             WorkQueueItemRepository::lease_next_batch(&mut *tx, lease).await?
         };
@@ -1167,6 +1310,18 @@ impl WorkQueueDispatcher {
             identity
                 .require_current(&mut tx, ConsumerRole::Executor)
                 .await?;
+        }
+        if manual {
+            if !WorkQueueRepository::manual_dispatch_consumer_available(
+                &mut tx,
+                self.manual_consumer_id,
+                manual_boot.as_ref(),
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            WorkQueueRepository::consume_manual_dispatch(&mut tx, queue_id).await?;
         }
         tx.commit().await?;
         for receipt in &input_receipts {
