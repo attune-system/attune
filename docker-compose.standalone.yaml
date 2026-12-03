@@ -17,9 +17,10 @@
 #
 # How it works:
 #   These services have the same DB / MQ / JWT config as normal workers but
-#   mount ONLY:
+#   mount:
 #     - agent_bin (read-only, for the attune-agent binary itself)
 #     - config file (read-only)
+#     - sensor_standalone_staging (private to the sensor, for recovery)
 #
 #   They do NOT mount:
 #     - packs_data    → pack contents are fetched via GET /internal/packs/{ref}/archive
@@ -127,8 +128,8 @@ services:
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
       ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
-      ATTUNE_API_URL: http://attune-api:8080
-      ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN: http://attune-api:8080
+      ATTUNE_API_URL: http://127.0.0.1:8080
+      ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN: http://127.0.0.1:8080
       ATTUNE__PACKS__TRANSPORT: api
       ATTUNE__ARTIFACTS__TRANSPORT: api
       ATTUNE__PACKS_BASE_DIR: /opt/attune/packs
@@ -137,6 +138,7 @@ services:
     volumes:
       - agent_bin:/opt/attune/agent:ro
       - ${ATTUNE_DOCKER_CONFIG_PATH:-./config.docker.yaml}:/opt/attune/config/config.yaml:ro
+      - sensor_standalone_staging:/opt/attune/artifacts
     depends_on:
       init-agent:
         condition: service_completed_successfully
@@ -156,6 +158,8 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
-    networks:
-      - attune-network
+    network_mode: service:api
     restart: unless-stopped
+
+volumes:
+  sensor_standalone_staging:

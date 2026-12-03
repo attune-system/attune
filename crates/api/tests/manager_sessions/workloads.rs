@@ -823,10 +823,18 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             report_runtime(&control, &replacement, &root, &fixture.environment).await?,
             worker
         );
-        assert!(control
-            .start_sensor(&replacement, fixture.sensor.id, Uuid::new_v4())
-            .await
-            .is_err());
+        let prior = attune_common::repositories::SensorWorkloadRepository::find_assignment(
+            pool,
+            next.fence.workload_id,
+        )
+        .await?
+        .unwrap();
+        let now: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(pool).await?;
+        assert_eq!(prior.worker, Some(next.fence.worker_id));
+        assert_eq!(prior.worker_instance, Some(next.fence.worker_instance));
+        assert_eq!(prior.generation, next.fence.generation);
+        assert!(prior.lease_expires_at.is_some_and(|deadline| deadline > now));
         let expired = sqlx::query(
             "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp()
              WHERE workload = $1 AND generation = $2",

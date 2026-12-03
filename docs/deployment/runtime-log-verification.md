@@ -3,18 +3,19 @@
 Runtime logs use one of two byte backends. PostgreSQL stores artifact, stream,
 segment, cursor, and retention metadata for both backends.
 
-Sensor artifact clients require HTTPS for explicitly configured API URLs unless
-the URL matches `sensor.insecure_artifact_http_origin`
-(`ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN`). Clients do not follow
-redirects. Set the exception to a trusted private origin, including the port when
-it is nondefault. The included Compose sensor services approve only
-`http://attune-api:8080`. This hop relies on the private network to protect the
-sensor and staged-delivery bearers, file bytes, and log traffic. The origin check
-restricts where the client sends those credentials. Use HTTPS when the API
-connection crosses that network boundary. The operator is responsible for
+Networked staged sensor delivery requires HTTPS. Expose the API through a TLS
+reverse proxy and set the sensor's `ATTUNE_API_URL` to that HTTPS endpoint.
+Install the proxy's issuing CA in the sensor image or operating-system trust
+store when using a private CA. The included single-host Compose sensors share
+the API's network namespace and deliver over its literal loopback address.
+Recreate the sensors alongside the API when replacing that container.
+
+Other sensor API operations support an explicit private HTTP origin through
+`sensor.insecure_artifact_http_origin`
+(`ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN`). The operator is responsible for
 keeping the approved hostname and its DNS resolution inside the private
-network. The client checks the configured origin and connects directly. Both
-sensor log backends use the API to publish and seal immutable segments.
+network. Sensor API requests use a direct connection for approved HTTP origins.
+Both sensor log backends use the API to publish and seal immutable segments.
 
 Client-facing presigned uploads require HTTPS. When object storage uses an HTTP
 endpoint, the API proxies the upload through its configured storage connection.
@@ -80,7 +81,10 @@ teardown of registered children even while an admission is still settling.
 Shutdown cancels blocked admission before it sends a commit. An in-flight
 commit keeps its exact fence through acknowledgement or a release attempt within
 the same shutdown deadline. The child drain cutoff reserves time for database
-cleanup. A confirmed stop can leave a stale process row or assignment if database
+cleanup. Startup uses a 15-second lease and renews it while preparing the
+runtime. This also bounds the takeover wait if PostgreSQL commits an admission
+after the manager loses its acknowledgement and exhausts the shutdown budget.
+A confirmed stop can leave a stale process row or assignment if database
 cleanup reaches the shutdown deadline. Check the assignment lease to determine
 whether takeover is available. A stopped process row does not establish that
 the assignment was released.
@@ -109,7 +113,8 @@ progress. Once the body is sent, the manager waits at most one hour for the
 storage acknowledgement while the reservation remains valid. A retry can reuse
 an already verified object.
 The sensor's default API URL connects directly to the loopback interface.
-Set `ATTUNE_API_URL` when the API binds only to a non-loopback address.
+Set `ATTUNE_API_URL` to an HTTPS endpoint when the API binds only to a
+non-loopback address.
 Approved plaintext sensor artifact origins also connect directly, independently
 of any forward proxy configured for HTTPS.
 Direct HTTPS uploads to object storage honor the configured HTTP proxy
@@ -120,11 +125,11 @@ roll back the managers before the API fleet and preserve their staging data
 until delivery succeeds. A dedicated JWT audience confines the new credential to
 supporting API endpoints. Older replicas reject it and leave staged files
 eligible for retry.
-Before recreating a standalone sensor container, verify that its staged files
-have drained or copy the unfinished files under `/opt/attune/artifacts` to
-persistent storage. Standalone Compose uses the container's writable layer for
-this path. Restore any saved files under the same relative paths with the sensor
-service's ownership before starting its replacement.
+Standalone Compose stores `/opt/attune/artifacts` in the sensor's private
+`sensor_standalone_staging` volume. Retain that volume during recreation and
+rollback. Before upgrading a container that still uses its writable layer for
+staging, verify that its staged files have drained or copy the unfinished
+files to the new volume. Preserve their relative paths and sensor ownership.
 Ordinary Worker credentials can publish files allocated to an execution assigned
 to that worker. If a proxy upload outlasts settlement, the API transport retries
 once with the same size and digest under current delivery authority. Artifact

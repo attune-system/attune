@@ -782,10 +782,10 @@ services:
       ATTUNE__DATABASE__SCHEMA: attune
       ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
       ATTUNE__WORKER__WORKER_TYPE: container
-      ATTUNE_API_URL: http://attune-api:8080
+      ATTUNE_API_URL: http://127.0.0.1:8080
       ATTUNE_NOTIFIER_WS_URL: ws://notifier:8081/ws # nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- Explicit plaintext endpoint on the internal Docker network.
       ATTUNE__SENSOR__ALLOW_INSECURE_NOTIFIER_WS: "true"
-      ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN: http://attune-api:8080
+      ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN: http://127.0.0.1:8080
       ATTUNE_MQ_URL: amqp://attune:attune@rabbitmq:5672
       ATTUNE_PACKS_BASE_DIR: /opt/attune/packs
       ATTUNE__SENSOR__WORKER_NAME: sensor-primary-01
@@ -818,8 +818,7 @@ services:
       timeout: 10s
       retries: 3
       start_period: 20s
-    networks:
-      - attune-network
+    network_mode: service:api
     labels:
       <<: *attune-service-log-labels
       com.attune.service: sensor

@@ -950,6 +950,7 @@ async fn authorize_direct_artifact_upload(
             .await
             .map_err(map_api_error)?;
         effect.commit(tx).await.map_err(map_api_error)?;
+        effect.ensure_fresh().map_err(map_api_error)?;
     }
     if version.body_state == Some(ArtifactBodyState::Ready) {
         let size_bytes = u64::try_from(version.size_bytes.unwrap_or_default()).map_err(|_| {
@@ -1625,6 +1626,7 @@ async fn authorize_direct_log_segment_upload(
             .await
             .map_err(map_api_error)?;
         effect.commit(transaction).await.map_err(map_api_error)?;
+        effect.ensure_fresh().map_err(map_api_error)?;
         return Ok(Json(DirectUploadResponse::AlreadyReady {
             size_bytes: request.size_bytes,
         }));
@@ -2237,6 +2239,7 @@ async fn reserve_proxy_log_upload(
             .await
             .map_err(map_api_error)?;
         effect.commit(transaction).await.map_err(map_api_error)?;
+        effect.ensure_fresh().map_err(map_api_error)?;
         return Ok(decision);
     }
     let grant = ArtifactUploadGrantRepository::find_log_segment_for_update(

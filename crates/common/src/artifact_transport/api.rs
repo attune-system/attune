@@ -153,6 +153,18 @@ impl ApiTransport {
         insecure_http_origin: Option<&str>,
     ) -> Result<Self> {
         crate::http_client::validate_sensor_api_url(api_url, insecure_http_origin)?;
+        let url = reqwest::Url::parse(api_url)
+            .map_err(|_| Error::configuration("Invalid staged sensor API URL"))?;
+        let local = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        if url.scheme() != "https" && !local {
+            return Err(Error::configuration(
+                "Staged sensor delivery requires HTTPS or a literal loopback API address",
+            ));
+        }
         let mut transport = Self::new_static(
             api_url,
             AuthTokenSource::SensorFileDelivery(provider, delivery),
@@ -653,25 +665,33 @@ impl ArtifactFileTransport for ApiTransport {
         let ct = content_type.unwrap_or("application/octet-stream");
         let digest = crate::runtime_cache::sha256_bytes(content);
         let request_error = format!("API write_file request failed for {file_path}");
+        let staged = self.file_recovery.is_some();
         let mut retry_settlement = true;
         loop {
             let response = send_with_auth_retry(
                 &self.client,
                 &self.auth_token_source,
                 |client, token| {
-                    client
+                    let request = client
                         .put(&url)
                         .bearer_auth(token)
                         .header("Content-Type", ct)
                         .header("Content-Length", content.len())
                         .header("x-attune-sha256", &digest)
-                        .body(content.to_vec())
+                        .body(content.to_vec());
+                    if staged {
+                        request.header(STAGED_UPLOAD_HEADER, "1")
+                    } else {
+                        request
+                    }
                 },
                 &request_error,
             )
             .await?;
             let status = response.status();
-            if status.is_success() {
+            if (staged && status == reqwest::StatusCode::ACCEPTED)
+                || (!staged && status.is_success())
+            {
                 return Ok(());
             }
             let body = response.text().await.unwrap_or_default();
@@ -1228,6 +1248,7 @@ mod tests {
         extra_headers: &'static str,
         delay: Duration,
         missing_bytes: usize,
+        expect_staged_upload: bool,
     }
 
     impl MockResponse {
@@ -1238,16 +1259,14 @@ mod tests {
                 extra_headers: "",
                 delay: Duration::from_millis(0),
                 missing_bytes: 0,
+                expect_staged_upload: false,
             }
         }
 
         fn with_delay(status: u16, body: &'static str, delay: Duration) -> Self {
             Self {
-                status,
-                body,
-                extra_headers: "",
                 delay,
-                missing_bytes: 0,
+                ..Self::new(status, body)
             }
         }
 
@@ -1258,6 +1277,11 @@ mod tests {
 
         fn with_headers(mut self, headers: &'static str) -> Self {
             self.extra_headers = headers;
+            self
+        }
+
+        fn for_staged_upload(mut self) -> Self {
+            self.expect_staged_upload = true;
             self
         }
     }
@@ -1275,6 +1299,13 @@ mod tests {
     async fn spawn_mock_server(
         responses: Vec<MockResponse>,
     ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        spawn_mock_server_with_accept_deadline(responses, Duration::from_millis(500)).await
+    }
+
+    async fn spawn_mock_server_with_accept_deadline(
+        responses: Vec<MockResponse>,
+        accept_deadline: Duration,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock server");
@@ -1289,7 +1320,7 @@ mod tests {
                     break;
                 }
 
-                let accept_result = timeout(Duration::from_millis(500), listener.accept()).await;
+                let accept_result = timeout(accept_deadline, listener.accept()).await;
                 let Ok(Ok((mut stream, _))) = accept_result else {
                     break;
                 };
@@ -1321,6 +1352,13 @@ mod tests {
                 }
 
                 let response = planned.pop_front().expect("planned response");
+                if response.expect_staged_upload {
+                    assert!(request_text.lines().any(|line| {
+                        line.split_once(':').is_some_and(|(name, value)| {
+                            name.eq_ignore_ascii_case(STAGED_UPLOAD_HEADER) && value.trim() == "1"
+                        })
+                    }));
+                }
                 if !response.delay.is_zero() {
                     sleep(response.delay).await;
                 }
@@ -1626,8 +1664,12 @@ mod tests {
         }
 
         let response = r#"{"status":"upload","grant_token":"00000000-0000-0000-0000-000000000000","method":"PUT","url":"https://storage.fixture.invalid/object","headers":{},"expires_at":"2035-01-01T00:00:00Z"}"#;
-        let (api_url, api_headers, api) =
-            spawn_mock_server(vec![MockResponse::new(200, response)]).await;
+        let deadline = Duration::from_secs(10);
+        let (api_url, api_headers, api) = spawn_mock_server_with_accept_deadline(
+            vec![MockResponse::new(200, response)],
+            deadline,
+        )
+        .await;
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
         let proxy_request = tokio::spawn(async move {
@@ -1666,7 +1708,7 @@ mod tests {
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(10), child.output())
+        let output = tokio::time::timeout(deadline, child.output())
             .await
             .expect("proxy fixture timed out")
             .unwrap();
@@ -1715,13 +1757,31 @@ mod tests {
             generation: 2,
         };
         let (base_url, headers, server) = spawn_mock_server(vec![
-            MockResponse::new(202, ""),
+            MockResponse::new(202, "").for_staged_upload(),
+            MockResponse::new(202, "").for_staged_upload(),
             MockResponse::new(200, "").with_headers("x-attune-size: 4\r\n"),
         ])
         .await;
         let staging = tempfile::tempdir().unwrap();
         let source = staging.path().join("staged.txt");
         tokio::fs::write(&source, b"file").await.unwrap();
+        let network_origin = "http://sensor-api.fixture.invalid";
+        assert!(matches!(
+            ApiTransport::new_staged_recovery(
+                network_origin,
+                provider.clone(),
+                SensorFileDelivery {
+                    sensor_id: 1,
+                    sensor_ref: "test.sensor".into(),
+                    fence,
+                    version: 42,
+                },
+                staging.path().to_str().unwrap(),
+                Duration::from_secs(60),
+                Some(network_origin),
+            ),
+            Err(Error::Configuration(_))
+        ));
         let transport = ApiTransport::new_staged_recovery(
             &base_url,
             provider,
@@ -1743,13 +1803,17 @@ mod tests {
                 .unwrap(),
             4
         );
+        transport
+            .write_file("staged.txt", b"file", None)
+            .await
+            .unwrap();
         assert_eq!(
             transport.complete_file("staged.txt").await.unwrap(),
             Some(4)
         );
         server.await.unwrap();
         let headers = headers.lock().await;
-        assert_eq!(headers.len(), 2);
+        assert_eq!(headers.len(), 3);
         for header in headers.iter() {
             let claims = crate::sensor_file_delivery::validate_token(
                 header.strip_prefix("Bearer ").unwrap(),

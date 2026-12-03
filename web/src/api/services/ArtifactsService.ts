@@ -960,8 +960,8 @@ export class ArtifactsService {
    * The endpoint:
    * 1. Streams committed immutable log segments when the version has an
    * object-segment log stream.
-   * 2. For published objects, emits `content` then `append` chunks and `done` at EOF.
-   * Assemble both data event types to read the already-published object.
+   * 2. For published objects, emits a UTF-8 text preview as `content` and
+   * `append` chunks, then `done` at EOF. Use the download endpoint for exact bytes.
    * 3. For eligible shared files, waits for the file and tails appended bytes.
    * 4. Eligible shared-file tails end with `done` after several idle checks
    * once the linked execution, if any, reaches a terminal status.

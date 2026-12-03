@@ -404,6 +404,21 @@ impl SensorWorkloadRepository {
         sensor_ref: &str,
         pack_ref: &str,
     ) -> Result<bool> {
+        Ok(
+            Self::current_fence_deadline_for_sensor_scope(pool, fence, sensor_ref, pack_ref)
+                .await?
+                .is_some_and(|deadline| Instant::now() < deadline),
+        )
+    }
+
+    /// Return the database lease on the local monotonic clock for a launch that
+    /// still needs to acquire its process-start guard.
+    pub async fn current_fence_deadline_for_sensor_scope(
+        pool: &PgPool,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+    ) -> Result<Option<Instant>> {
         let mut tx = pool.begin().await?;
         super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
         let lease_deadline = sqlx::query_scalar::<_, DateTime<Utc>>(
@@ -432,7 +447,7 @@ impl SensorWorkloadRepository {
         .await?;
         let Some(lease_deadline) = lease_deadline else {
             tx.commit().await?;
-            return Ok(false);
+            return Ok(None);
         };
         let session_deadline = super::manager_sensor::ManagerSensorRepository::retain_owner(
             &mut tx,
@@ -450,7 +465,7 @@ impl SensorWorkloadRepository {
             session_deadline.map_or(lease_deadline, |session| session.min(lease_deadline));
         let deadline = sample_freshness_deadline(&mut tx, deadline).await?;
         tx.commit().await?;
-        Ok(Instant::now() < deadline)
+        Ok(Some(deadline))
     }
 
     pub async fn pack_release_for_current_fence(

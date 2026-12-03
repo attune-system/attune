@@ -1546,10 +1546,9 @@ pub async fn download_version(
     })?;
 
     ensure_selected_version_id(&selector, &ver)?;
-    authorize_selected_artifact_version(&state, &user, &artifact, &ver).await?;
-    require_runtime_log_ready(&state, &artifact, &ver).await?;
-
-    if let Some(response) = protected_file_response(&state, &user, &ver, &request_headers).await? {
+    let (ver, protected) =
+        prepare_selected_download(&state, &user, &artifact, ver, &request_headers).await?;
+    if let Some(response) = protected {
         return Ok(response);
     }
     if protected_log_marker(&ver) {
@@ -1685,12 +1684,12 @@ pub async fn download_latest(
     };
 
     ensure_selected_version_id(&selector, &ver)?;
-    authorize_selected_artifact_version(&state, &user, &artifact, &ver).await?;
-    require_runtime_log_ready(&state, &artifact, &ver).await?;
-    let version = ver.version;
-    if let Some(response) = protected_file_response(&state, &user, &ver, &request_headers).await? {
+    let (ver, protected) =
+        prepare_selected_download(&state, &user, &artifact, ver, &request_headers).await?;
+    if let Some(response) = protected {
         return Ok(response);
     }
+    let version = ver.version;
     if protected_log_marker(&ver) {
         require_published_file(&ver)?;
         return download_human_encrypted_log(state, user, artifact, ver).await;
@@ -2465,6 +2464,64 @@ fn download_recorded_version(
             serve_db_content(&artifact.r#ref, selected.version, &selected, &headers)?
         };
         crate::recorded_reads::guard_download(state, user, captured, response).await
+    })
+}
+
+/// Retry preparation only after the exact pending sensor stream seals.
+fn prepare_selected_download<'a>(
+    state: &'a Arc<AppState>,
+    user: &'a AuthenticatedUser,
+    artifact: &'a attune_common::models::Artifact,
+    mut selected: attune_common::models::ArtifactVersion,
+    headers: &'a HeaderMap,
+) -> futures::future::BoxFuture<
+    'a,
+    ApiResult<(
+        attune_common::models::ArtifactVersion,
+        Option<axum::response::Response>,
+    )>,
+> {
+    Box::pin(async move {
+        let pin = if selected.body_state == Some(ArtifactBodyState::Pending)
+            && selected.execution.is_none()
+            && artifact.classification == ArtifactClassification::RuntimeLog
+        {
+            LogStreamRepository::find_by_artifact_version(&state.db, selected.id)
+                .await?
+                .map(|stream| (stream.id, stream.backend))
+        } else {
+            None
+        };
+        loop {
+            let prepared = async {
+                authorize_selected_artifact_version(state, user, artifact, &selected).await?;
+                require_runtime_log_ready(state, artifact, &selected).await?;
+                protected_file_response(state, user, &selected, headers).await
+            }
+            .await;
+            let error = match prepared {
+                Ok(response) => return Ok((selected, response)),
+                Err(error @ (ApiError::Forbidden(_) | ApiError::NotFound(_)))
+                    if pin.is_some() && selected.body_state == Some(ArtifactBodyState::Pending) =>
+                {
+                    error
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(current) =
+                ArtifactVersionRepository::find_by_id(&state.db, selected.id).await?
+            else {
+                return Err(error);
+            };
+            let stream =
+                LogStreamRepository::find_by_artifact_version(&state.db, selected.id).await?;
+            if current.body_state != Some(ArtifactBodyState::Ready)
+                || !same_live_artifact_source(&selected, &current, pin, stream.as_ref())
+            {
+                return Err(error);
+            }
+            selected = current;
+        }
     })
 }
 
@@ -3625,11 +3682,15 @@ async fn reserve_sensor_file_by_ref(
         .file_path
         .as_deref()
         .ok_or_else(|| ApiError::InternalServerError("Missing file path".into()))?;
-    VolumeTransport::new(&state.config.artifacts_dir)
-        .ensure_parent_dirs(path)
-        .await
-        .map_err(|error| ApiError::InternalServerError(error.to_string()))?;
     let deadline = SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?;
+    let transport = VolumeTransport::new(&state.config.artifacts_dir);
+    let setup_cutoff = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(1));
+    tokio::time::timeout_at(setup_cutoff.into(), transport.ensure_parent_dirs(path))
+        .await
+        .map_err(|_| {
+            ApiError::InternalServerError("Sensor staging directory setup timed out".into())
+        })?
+        .map_err(|error| ApiError::InternalServerError(error.to_string()))?;
     let ensure_fresh = || {
         if deadline <= std::time::Instant::now()
             || user.claims.exp <= chrono::Utc::now().timestamp()
@@ -4809,8 +4870,8 @@ async fn checked_tail_path(
 /// The endpoint:
 /// 1. Streams committed immutable log segments when the version has an
 ///    object-segment log stream.
-/// 2. For published objects, emits `content` then `append` chunks and `done` at EOF.
-///    Assemble both data event types to read the already-published object.
+/// 2. For published objects, emits a UTF-8 text preview as `content` and
+///    `append` chunks, then `done` at EOF. Use the download endpoint for exact bytes.
 /// 3. For eligible shared files, waits for the file and tails appended bytes.
 /// 4. Eligible shared-file tails end with `done` after several idle checks
 ///    once the linked execution, if any, reaches a terminal status.
