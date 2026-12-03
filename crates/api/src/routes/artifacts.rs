@@ -2818,13 +2818,14 @@ pub(crate) fn guard_selected_log_download<'a>(
         let selected = selected.clone();
         let state = state.clone();
         let user = user.clone();
-        let artifact_id = artifact.id;
-        let classification = artifact.classification;
-        let (parts, body) = response.into_parts();
+        let opened_artifact = artifact.clone();
+        let (mut parts, body) = response.into_parts();
+        let stream_pin = parts.extensions.remove::<PendingLogDownload>();
         let authorize = move || {
             let state = state.clone();
             let user = user.clone();
             let selected = selected.clone();
+            let opened_artifact = opened_artifact.clone();
             async move {
                 let allowed = async {
                     if user.claims.exp <= chrono::Utc::now().timestamp() {
@@ -2832,20 +2833,31 @@ pub(crate) fn guard_selected_log_download<'a>(
                             "Log stream credentials have expired".into(),
                         ));
                     }
-                    let artifact = ArtifactRepository::find_by_id(&state.db, artifact_id)
+                    let artifact = ArtifactRepository::find_by_id(&state.db, opened_artifact.id)
                         .await?
                         .ok_or_else(|| {
                             ApiError::Forbidden("Artifact source is unavailable".into())
                         })?;
-                    if artifact.classification != classification {
+                    if artifact.classification != opened_artifact.classification
+                        || (stream_pin.is_some()
+                            && (artifact.r#ref != opened_artifact.r#ref
+                                || artifact.scope != opened_artifact.scope
+                                || artifact.owner != opened_artifact.owner
+                                || artifact.r#type != opened_artifact.r#type))
+                    {
                         return Err(ApiError::Forbidden(
                             "Runtime log classification changed".into(),
                         ));
                     }
-                    let receipts = authorize_artifact_delivery_with_receipts(
-                        &state, &user, &artifact, &selected,
-                    )
-                    .await?;
+                    let receipts = if let Some(pin) = stream_pin {
+                        authorize_pending_log_download(&state, &user, &artifact, &selected, pin)
+                            .await?
+                    } else {
+                        authorize_artifact_delivery_with_receipts(
+                            &state, &user, &artifact, &selected,
+                        )
+                        .await?
+                    };
                     Ok::<_, ApiError>(receipts)
                 }
                 .await;
@@ -4394,6 +4406,57 @@ async fn serve_file_from_disk(
     Ok((range_status(range), headers, Body::from_stream(body)).into_response())
 }
 
+#[derive(Clone, Copy)]
+struct PendingLogDownload(i64, LogStreamBackend);
+
+async fn authorize_pending_log_download(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    artifact: &attune_common::models::Artifact,
+    selected: &attune_common::models::ArtifactVersion,
+    pin: PendingLogDownload,
+) -> ApiResult<crate::receipt_disclosure::SharedHumanReceiptGuard> {
+    let denied = || ApiError::Forbidden("Log download source changed".into());
+    let mut seal_race = None;
+    for _ in 0..2 {
+        let current = ArtifactVersionRepository::find_by_id(&state.db, selected.id)
+            .await?
+            .ok_or_else(denied)?;
+        if let Some(error) = seal_race.take() {
+            if current.body_state != Some(ArtifactBodyState::Ready) {
+                return Err(error);
+            }
+        }
+        match authorize_artifact_delivery_with_receipts(state, user, artifact, &current).await {
+            Err(error @ (ApiError::Forbidden(_) | ApiError::NotFound(_)))
+                if current.body_state == Some(ArtifactBodyState::Pending) =>
+            {
+                seal_race = Some(error);
+            }
+            Ok(receipts) => {
+                let mut guard = receipts.lock().await;
+                let stream = LogStreamRepository::find_by_artifact_version_with_conn(
+                    guard.connection(),
+                    selected.id,
+                )
+                .await?;
+                if !same_live_artifact_source(
+                    selected,
+                    &current,
+                    Some((pin.0, pin.1)),
+                    stream.as_ref(),
+                ) {
+                    return Err(denied());
+                }
+                drop(guard);
+                return Ok(receipts);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(seal_race.unwrap_or_else(denied))
+}
+
 /// A pending sensor log exposes its attached stream, never uncommitted
 /// staging bytes. Callers have authorized the selected stream before entry.
 async fn pending_sensor_log_response(
@@ -4418,6 +4481,11 @@ async fn pending_sensor_log_response(
     else {
         return Ok(None);
     };
+    let pin = PendingLogDownload(stream.id, stream.backend);
+    let pin_response = |mut response: axum::response::Response| {
+        response.extensions_mut().insert(pin);
+        Some(response)
+    };
     if stream.backend == LogStreamBackend::SharedFile {
         let response = match serve_file_from_disk(
             &state.config.artifacts_dir,
@@ -4432,13 +4500,13 @@ async fn pending_sensor_log_response(
             Err(ApiError::NotFound(_)) => serve_empty_sensor_log(&artifact.r#ref, headers)?,
             result => result?,
         };
-        return Ok(Some(response));
+        return Ok(pin_response(response));
     }
     let size = u64::try_from(stream.total_bytes)
         .map_err(|_| ApiError::InternalServerError("Invalid log size".into()))?;
     let range = match resolve_range(headers, size) {
         Ok(range) => range,
-        Err(message) => return Ok(Some(range_not_satisfiable(size, message))),
+        Err(message) => return Ok(pin_response(range_not_satisfiable(size, message))),
     };
     let reader: attune_common::blob_store::BlobReader = if range.len() == 0 {
         Box::pin(futures::stream::empty())
@@ -4458,7 +4526,7 @@ async fn pending_sensor_log_response(
                 }
             })?
     };
-    artifact_object_response(version, &artifact.r#ref, range, size, reader).map(Some)
+    artifact_object_response(version, &artifact.r#ref, range, size, reader).map(pin_response)
 }
 
 async fn serve_object_body(

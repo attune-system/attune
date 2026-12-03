@@ -174,16 +174,21 @@ work and allows bounded completion of active executions and encrypted custody.
 
 The sensor manager reconciles eligible workloads through the API. Startup
 commits the generation, pinned schema, restored bootstrap authority, and
-idempotency receipt together. Its response includes the admitted workload lease
-deadline. The scoped sensor token can ingest only admitted
-trigger events. Lease renewal rechecks placement, demand, and changes to the
-sensor definition or installed release. The manager stops the process and joins
+idempotency receipt together. Admission and renewal return the database lease
+deadline and the remaining milliseconds measured by PostgreSQL. The manager
+charges the request time against that duration on its monotonic clock. Upgrade
+the API fleet before installing sensor managers that require this field. The
+scoped sensor token can ingest only admitted trigger events. Lease renewal
+rechecks placement, demand, and changes to the sensor definition or installed
+release. The manager stops the process and joins
 its writers before releasing its generation. A replacement gets a higher
 generation. If teardown cannot be confirmed, the manager retains the child
 and checks that both the child and its group have exited before starting a
 replacement. Once it confirms teardown, it retries the terminal report for
 that exact generation within the remaining workload lease, even if launch
-demand has disappeared. A stale process cannot ingest events or write the replacement's
+demand has disappeared. The final shutdown sweep keeps the session active and
+retries transient report failures within a five-second shared budget. A stale
+process cannot ingest events or write the replacement's
 logs. Sensor log rotation and provenance use existing private sensor artifacts.
 Session expiry or withdrawal revokes API authority immediately. The workload
 remains assigned until its independent lease expires or the owner has already released it.

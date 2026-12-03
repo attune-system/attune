@@ -390,7 +390,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     )
     .await?;
     SensorSchemaRepository::attach_log_version(&mut tx, live.id, *binding).await?;
-    let stream = LogStreamRepository::create_with_backend_with_conn(
+    LogStreamRepository::create_with_backend_with_conn(
         &mut tx,
         live.id,
         attune_common::models::LogStreamBackend::ObjectSegments,
@@ -398,27 +398,19 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         1000,
     )
     .await?;
-    let key = ObjectKey::new(format!("logs/{}/segments/0", stream.id))?;
-    let segment = ctx
-        .state
-        .blob_store
-        .put(
-            &key,
-            body_from_bytes(axum::body::Bytes::from_static(CONTENT.as_bytes())),
-            sha256(CONTENT.as_bytes()),
+    tx.commit().await?;
+    let app = attune_api::server::Server::new(ctx.state.clone()).router();
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let appended = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/internal/logs/{}/segments/0", live.id))
+                .header("authorization", format!("Bearer {own_token}"))
+                .body(Body::from(CONTENT))?,
         )
         .await?;
-    LogStreamRepository::commit_segment(
-        &mut tx,
-        &stream,
-        0,
-        segment.size as i64,
-        &hex::encode(segment.sha256),
-        key.as_str(),
-        segment.provider_version.as_stored(),
-    )
-    .await?;
-    tx.commit().await?;
+    assert_eq!(appended.status(), StatusCode::CREATED);
     for path in [
         format!(
             "/api/v1/artifacts/{}/versions/{}/download",
@@ -431,6 +423,46 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         assert_eq!(allowed.text().await?, CONTENT);
         let denied = ctx.get(&path, Some(&other_token)).await?;
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let mut snapshots = Vec::new();
+    for uri in [
+        format!(
+            "/api/v1/artifacts/{}/versions/{}/download",
+            artifact.id, live.version
+        ),
+        format!("/api/v1/artifacts/{}/download", artifact.id),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("authorization", format!("Bearer {}", ctx.token().unwrap()))
+                    .header("range", "bytes=0-5")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        snapshots.push(response.into_body());
+    }
+    let sealed = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/internal/logs/{}/seal", live.id))
+                .header("authorization", format!("Bearer {own_token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let status = sealed.status();
+    let detail = axum::body::to_bytes(sealed.into_body(), 4096).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&detail)
+    );
+    for body in snapshots {
+        assert_eq!(&axum::body::to_bytes(body, 6).await?[..], b"sensor");
     }
 
     let endpoint = "/api/v1/artifacts/ref/sensor_file_fixture/versions/file";
@@ -493,9 +525,6 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
     assert_eq!(staged.len(), 1);
     assert_eq!(body["data"]["id"].as_i64(), Some(staged[0].id));
     let path = body["data"]["file_path"].as_str().unwrap();
-    let app = attune_api::server::Server::new(ctx.state.clone()).router();
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
     let bytes = b"sensor file fixture";
     tokio::fs::write(
         std::path::Path::new(&ctx.state.config.artifacts_dir).join(path),

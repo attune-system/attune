@@ -290,6 +290,7 @@ pub enum LogResume {
 pub struct SensorLaunch {
     pub fence: crate::models::SensorWorkloadFence,
     pub lease_expires_at: DateTime<Utc>,
+    pub lease_remaining_ms: u64,
     pub executable: crate::models::SensorExecutableSnapshot,
     pub config: serde_json::Value,
     pub triggers: serde_json::Value,
@@ -328,6 +329,7 @@ pub struct SensorLog {
 #[derive(Deserialize, Serialize)]
 pub struct SensorLease {
     pub expires: Option<DateTime<Utc>>,
+    pub remaining_ms: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]

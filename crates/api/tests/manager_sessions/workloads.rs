@@ -728,6 +728,8 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
         )?;
         assert_eq!(first.fence, replay.fence);
         assert_eq!(first.lease_expires_at, replay.lease_expires_at);
+        assert!((1..=30_000).contains(&first.lease_remaining_ms));
+        assert!((1..=30_000).contains(&replay.lease_remaining_ms));
         assert_eq!(
             first.lease_expires_at,
             attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
@@ -736,11 +738,9 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             ).await?,
         );
         for _ in 0..3 {
-            assert!(control
-                .renew_sensor(&sensor, first.fence)
-                .await?
-                .expires
-                .is_some());
+            let renewed = control.renew_sensor(&sensor, first.fence).await?;
+            assert!(renewed.expires.is_some());
+            assert!((1..=30_000).contains(&renewed.remaining_ms.unwrap()));
         }
         assert!(control
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())

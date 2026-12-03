@@ -161,7 +161,7 @@ impl ApiClient {
         admin_token: Option<String>,
         worker_token_provider: Option<Arc<WorkerTokenProvider>>,
     ) -> Self {
-        let client = attune_common::http_client::build_api_http_client(&base_url, || {
+        let client = attune_common::http_client::build_sensor_api_http_client(&base_url, || {
             Client::builder().redirect(reqwest::redirect::Policy::none())
         })
         .expect("build sensor API client");

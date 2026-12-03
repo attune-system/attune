@@ -63,7 +63,8 @@ pub fn build_api_http_client(
     })
 }
 
-pub(crate) fn build_sensor_api_http_client(
+/// Build a client for a previously validated sensor API URL.
+pub fn build_sensor_api_http_client(
     api_url: &str,
     builder: impl Fn() -> reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, reqwest::Error> {

@@ -644,6 +644,18 @@ impl SensorWorkloadRepository {
         .ok_or_else(|| Error::PermissionDenied("Sensor lease unavailable".into()))
     }
 
+    /// Sample a database deadline for a remote manager without relying on its
+    /// wall clock. Floor fractional milliseconds so the wire value never rounds up.
+    pub async fn remaining_lease_ms(
+        conn: &mut PgConnection,
+        deadline: DateTime<Utc>,
+    ) -> Result<u64> {
+        let database_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(conn)
+            .await?;
+        Ok(u64::try_from((deadline - database_now).num_milliseconds()).unwrap_or(0))
+    }
+
     /// Retain the assignment and express its limit on the caller's monotonic
     /// clock so subsequent I/O and commit waits need no wall-clock comparison.
     pub async fn retained_freshness_deadline(

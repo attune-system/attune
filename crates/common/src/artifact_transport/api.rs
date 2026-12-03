@@ -524,9 +524,11 @@ impl ApiTransport {
                     if status == reqwest::StatusCode::CONFLICT {
                         let body = tokio::time::timeout_at(deadline, response.text())
                             .await
-                            .map_err(|_| Error::Io("Staged upload reservation expired".into()))?
-                            .unwrap_or_default();
-                        if proxy_settlement_expired(status, &body) {
+                            .map_err(|_| Error::Io("Staged upload reservation expired".into()))?;
+                        if body
+                            .as_ref()
+                            .map_or(true, |body| proxy_settlement_expired(status, body))
+                        {
                             delay = STAGED_UPLOAD_RENEW_RETRY;
                             continue;
                         }

@@ -87,9 +87,12 @@ pub async fn run_sensor_service(
         biased;
         _ = &mut shutdown_signal => {
             shutdown.cancel();
-            // Keep startup alive until its process and workload ownership have
-            // been settled or handed off to the manager.
-            startup.await
+            // The manager starts the child shutdown budget immediately.
+            // Startup owns any admission already committing and can hand off
+            // its exact fence while the service keeps its connections open.
+            let (started, stopped) = tokio::join!(&mut startup, service.drain());
+            service.finish_shutdown().await;
+            return started.and(stopped);
         }
         result = &mut startup => {
             if result.is_ok() {

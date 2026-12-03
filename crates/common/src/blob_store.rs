@@ -623,6 +623,110 @@ impl ObjectStoreBlobStore {
         Path::parse(value).map_err(|error| BlobStoreError::InvalidKey(error.to_string()))
     }
 
+    async fn put_with_publication_lock(
+        &self,
+        key: &ObjectKey,
+        mut body: BlobBody,
+        expected_sha256: [u8; 32],
+        publication_lock: Option<&tokio::sync::Mutex<()>>,
+    ) -> Result<StoredObject, BlobStoreError> {
+        let path = self.path(key)?;
+        let staging_path = Path::parse(format!(".attune-upload/{}", rand::random::<u64>()))
+            .map_err(|error| BlobStoreError::InvalidKey(error.to_string()))?;
+        let mut attributes = Attributes::new();
+        if self.metadata_supported {
+            attributes.insert(
+                Attribute::Metadata(Cow::Borrowed(DIGEST_METADATA_KEY)),
+                encode_digest(&expected_sha256).into(),
+            );
+        }
+        let mut upload = self
+            .store
+            .put_multipart_opts(
+                &staging_path,
+                PutMultipartOptions {
+                    attributes,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(map_backend_error)?;
+        let mut part = PutPayloadMut::new();
+        let mut hasher = Sha256::new();
+        let mut size = 0_u64;
+        while let Some(chunk) = body.next().await {
+            let mut chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let _ = upload.abort().await;
+                    return Err(BlobStoreError::Interrupted(error.to_string()));
+                }
+            };
+            hasher.update(&chunk);
+            size = match size.checked_add(chunk.len() as u64) {
+                Some(size) => size,
+                None => {
+                    let _ = upload.abort().await;
+                    return Err(BlobStoreError::Backend("blob size overflow".into()));
+                }
+            };
+            while !chunk.is_empty() {
+                let remaining = MULTIPART_CHUNK_SIZE - part.content_length();
+                part.push(chunk.split_to(chunk.len().min(remaining)));
+                if part.content_length() == MULTIPART_CHUNK_SIZE {
+                    let payload = std::mem::take(&mut part).into();
+                    if let Err(error) = upload.put_part(payload).await {
+                        let _ = upload.abort().await;
+                        return Err(map_backend_error(error));
+                    }
+                }
+            }
+        }
+        let actual_sha256: [u8; 32] = hasher.finalize().into();
+        if actual_sha256 != expected_sha256 {
+            let _ = upload.abort().await;
+            return Err(BlobStoreError::DigestMismatch);
+        }
+        if !part.is_empty() || size == 0 {
+            if let Err(error) = upload.put_part(part.into()).await {
+                let _ = upload.abort().await;
+                return Err(map_backend_error(error));
+            }
+        }
+        if let Err(error) = upload.complete().await {
+            let _ = upload.abort().await;
+            return Err(map_backend_error(error));
+        }
+
+        // A filesystem delete moves the final key to quarantine. Coordinate
+        // with it only once the body has been validated and staged.
+        let _publication = match publication_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let copy_result = self
+            .store
+            .copy_opts(
+                &staging_path,
+                &path,
+                CopyOptions {
+                    mode: CopyMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let _ = self.store.delete(&staging_path).await;
+        match copy_result {
+            Ok(()) => self.head(key).await?.ok_or(BlobStoreError::NotFound),
+            Err(object_store::Error::AlreadyExists { .. })
+            | Err(object_store::Error::Precondition { .. }) => Err(BlobStoreError::Conflict),
+            Err(error) => self
+                .reconcile_unknown_write(key, size, actual_sha256)
+                .await?
+                .ok_or_else(|| map_backend_error(error)),
+        }
+    }
+
     async fn metadata_from_result(
         &self,
         key: &ObjectKey,
@@ -730,98 +834,11 @@ impl BlobStore for ObjectStoreBlobStore {
     async fn put(
         &self,
         key: &ObjectKey,
-        mut body: BlobBody,
+        body: BlobBody,
         expected_sha256: [u8; 32],
     ) -> Result<StoredObject, BlobStoreError> {
-        let path = self.path(key)?;
-        let staging_path = Path::parse(format!(".attune-upload/{}", rand::random::<u64>()))
-            .map_err(|error| BlobStoreError::InvalidKey(error.to_string()))?;
-        let mut attributes = Attributes::new();
-        if self.metadata_supported {
-            attributes.insert(
-                Attribute::Metadata(Cow::Borrowed(DIGEST_METADATA_KEY)),
-                encode_digest(&expected_sha256).into(),
-            );
-        }
-        let mut upload = self
-            .store
-            .put_multipart_opts(
-                &staging_path,
-                PutMultipartOptions {
-                    attributes,
-                    ..Default::default()
-                },
-            )
+        self.put_with_publication_lock(key, body, expected_sha256, None)
             .await
-            .map_err(map_backend_error)?;
-        let mut part = PutPayloadMut::new();
-        let mut hasher = Sha256::new();
-        let mut size = 0_u64;
-        while let Some(chunk) = body.next().await {
-            let mut chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    let _ = upload.abort().await;
-                    return Err(BlobStoreError::Interrupted(error.to_string()));
-                }
-            };
-            hasher.update(&chunk);
-            size = match size.checked_add(chunk.len() as u64) {
-                Some(size) => size,
-                None => {
-                    let _ = upload.abort().await;
-                    return Err(BlobStoreError::Backend("blob size overflow".into()));
-                }
-            };
-            while !chunk.is_empty() {
-                let remaining = MULTIPART_CHUNK_SIZE - part.content_length();
-                part.push(chunk.split_to(chunk.len().min(remaining)));
-                if part.content_length() == MULTIPART_CHUNK_SIZE {
-                    let payload = std::mem::take(&mut part).into();
-                    if let Err(error) = upload.put_part(payload).await {
-                        let _ = upload.abort().await;
-                        return Err(map_backend_error(error));
-                    }
-                }
-            }
-        }
-        let actual_sha256: [u8; 32] = hasher.finalize().into();
-        if actual_sha256 != expected_sha256 {
-            let _ = upload.abort().await;
-            return Err(BlobStoreError::DigestMismatch);
-        }
-        if !part.is_empty() || size == 0 {
-            if let Err(error) = upload.put_part(part.into()).await {
-                let _ = upload.abort().await;
-                return Err(map_backend_error(error));
-            }
-        }
-        if let Err(error) = upload.complete().await {
-            let _ = upload.abort().await;
-            return Err(map_backend_error(error));
-        }
-
-        let copy_result = self
-            .store
-            .copy_opts(
-                &staging_path,
-                &path,
-                CopyOptions {
-                    mode: CopyMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await;
-        let _ = self.store.delete(&staging_path).await;
-        match copy_result {
-            Ok(()) => self.head(key).await?.ok_or(BlobStoreError::NotFound),
-            Err(object_store::Error::AlreadyExists { .. })
-            | Err(object_store::Error::Precondition { .. }) => Err(BlobStoreError::Conflict),
-            Err(error) => self
-                .reconcile_unknown_write(key, size, actual_sha256)
-                .await?
-                .ok_or_else(|| map_backend_error(error)),
-        }
     }
 
     async fn put_file_atomic(
@@ -1161,8 +1178,9 @@ impl BlobStore for FilesystemBlobStore {
         body: BlobBody,
         expected_sha256: [u8; 32],
     ) -> Result<StoredObject, BlobStoreError> {
-        let _guard = self.mutation_lock.lock().await;
-        self.inner.put(key, body, expected_sha256).await
+        self.inner
+            .put_with_publication_lock(key, body, expected_sha256, Some(&self.mutation_lock))
+            .await
     }
 
     async fn put_file_atomic(
@@ -2353,6 +2371,39 @@ mod tests {
             .into_iter()
             .filter_map(Result::ok)
             .all(|entry| !entry.file_type().is_file()));
+    }
+
+    #[tokio::test]
+    async fn filesystem_put_waiting_for_body_does_not_block_another_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let slow = ObjectKey::new("logs/execution/slow").unwrap();
+        let fast = ObjectKey::new("logs/execution/fast").unwrap();
+        let bytes = Bytes::from_static(b"segment");
+        let (polled, body_polled) = tokio::sync::oneshot::channel();
+        let (resume, body_resumed) = tokio::sync::oneshot::channel();
+        let body = Box::pin(stream::once({
+            let bytes = bytes.clone();
+            async move {
+                polled.send(()).unwrap();
+                body_resumed.await.unwrap();
+                Ok(bytes)
+            }
+        }));
+        let (slow_result, fast_result) =
+            tokio::join!(store.put(&slow, body, sha256(&bytes)), async {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    body_polled.await.unwrap();
+                    store
+                        .put(&fast, body_from_bytes(bytes.clone()), sha256(&bytes))
+                        .await
+                })
+                .await;
+                resume.send(()).unwrap();
+                result
+            });
+        assert_eq!(slow_result.unwrap().size, bytes.len() as u64);
+        assert_eq!(fast_result.unwrap().unwrap().size, bytes.len() as u64);
     }
 
     #[tokio::test]

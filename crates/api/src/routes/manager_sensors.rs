@@ -143,6 +143,8 @@ pub(crate) async fn start(
     SensorWorkloadRepository::recheck_locked_fence(&mut tx, sensor, fence).await?;
     let lease_expires_at =
         SensorWorkloadRepository::retained_assignment_deadline(&mut tx, fence).await?;
+    let lease_remaining_ms =
+        SensorWorkloadRepository::remaining_lease_ms(&mut tx, lease_expires_at).await?;
     ManagerRuntimeRepository::check_deadline(&mut tx, &manager, auth.bearer_expires_at()).await?;
     tx.commit().await?;
     Ok((
@@ -150,6 +152,7 @@ pub(crate) async fn start(
         Json(SensorLaunch {
             fence,
             lease_expires_at,
+            lease_remaining_ms,
             executable,
             config,
             triggers,
@@ -171,9 +174,18 @@ pub(crate) async fn renew(
     SchemaTypeRepository::lock_selection(&mut tx).await?;
     let manager = auth.live_record(&state, &mut tx).await?;
     let expires = ManagerSensorRepository::renew(&mut tx, &manager, workload, generation).await?;
+    let remaining_ms = match expires {
+        Some(deadline) => {
+            Some(SensorWorkloadRepository::remaining_lease_ms(&mut tx, deadline).await?)
+        }
+        None => None,
+    };
     ManagerRuntimeRepository::check_deadline(&mut tx, &manager, auth.bearer_expires_at()).await?;
     tx.commit().await?;
-    Ok(Json(SensorLease { expires }))
+    Ok(Json(SensorLease {
+        expires,
+        remaining_ms,
+    }))
 }
 
 pub(crate) async fn release(

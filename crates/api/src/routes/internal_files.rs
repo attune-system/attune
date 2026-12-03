@@ -726,11 +726,18 @@ async fn complete_file(
 }
 
 async fn clean_completed_staging_file(state: &AppState, file_path: &str, version: i64) {
-    if let Err(error) = VolumeTransport::new(&state.config.artifacts_dir)
-        .delete_file(file_path)
-        .await
+    let transport = VolumeTransport::new(&state.config.artifacts_dir);
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        transport.delete_file(file_path),
+    )
+    .await
     {
-        warn!(artifact_version = version, %error, "Could not clean up API staging file");
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            warn!(artifact_version = version, %error, "Could not clean up API staging file");
+        }
+        Err(_) => warn!(artifact_version = version, "API staging cleanup timed out"),
     }
 }
 
