@@ -280,15 +280,15 @@ impl ApiTransport {
 
     fn file_route_url(&self, route: &str, file_path: &str) -> Result<String> {
         let file_path = ValidatedRelativePath::new(file_path)?;
-        // Percent-encode each path segment individually
-        use url::form_urlencoded;
-        let encoded_path: String = file_path
-            .as_str()
-            .split('/')
-            .map(|segment| form_urlencoded::byte_serialize(segment.as_bytes()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("/");
-        Ok(format!("{}/api/v1/{route}/{}", self.base_url, encoded_path))
+        let invalid_url = || Error::Validation("Invalid artifact API base URL".into());
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid_url())?;
+        url.path_segments_mut()
+            .map_err(|_| invalid_url())?
+            .pop_if_empty()
+            .extend(["api", "v1"])
+            .extend(route.split('/'))
+            .extend(file_path.as_str().split('/'));
+        Ok(url.into())
     }
 
     fn completion_url(&self, file_path: &str) -> Result<String> {
@@ -1992,7 +1992,7 @@ mod tests {
             "https://api.example/internal/files/gateway",
         ] {
             let transport = ApiTransport::new(base, "fixture", "/artifacts").unwrap();
-            let file = "nested/fixture#1.txt";
+            let file = "daily report/fixture+1#%.txt";
             for (route, url) in [
                 ("internal/files", transport.file_url(file)),
                 (
@@ -2010,7 +2010,7 @@ mod tests {
             ] {
                 assert_eq!(
                     url.unwrap(),
-                    format!("{base}/api/v1/{route}/nested/fixture%231.txt")
+                    format!("{base}/api/v1/{route}/daily%20report/fixture+1%23%25.txt")
                 );
             }
         }

@@ -398,6 +398,13 @@ impl SessionLease {
     pub fn release_clean(mut self) {
         drop(self.0.take());
     }
+
+    /// Drop the socket and release its pool slot without waiting for the server.
+    pub fn discard(mut self) {
+        if let Some(connection) = self.0.take() {
+            drop(connection.detach());
+        }
+    }
 }
 
 impl std::ops::Deref for SessionLease {

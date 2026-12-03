@@ -835,6 +835,21 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
         assert_eq!(prior.worker_instance, Some(next.fence.worker_instance));
         assert_eq!(prior.generation, next.fence.generation);
         assert!(prior.lease_expires_at.is_some_and(|deadline| deadline > now));
+        let replacement_request = Uuid::new_v4();
+        assert!(matches!(
+            control.start_sensor(&replacement, fixture.sensor.id, replacement_request).await,
+            Err(attune_common::Error::PermissionDenied(_))
+        ));
+        let retained = attune_common::repositories::SensorWorkloadRepository::find_assignment(
+            pool,
+            next.fence.workload_id,
+        )
+        .await?
+        .unwrap();
+        assert_eq!(retained.worker, prior.worker);
+        assert_eq!(retained.worker_instance, prior.worker_instance);
+        assert_eq!(retained.generation, prior.generation);
+        assert_eq!(retained.lease_expires_at, prior.lease_expires_at);
         let expired = sqlx::query(
             "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp()
              WHERE workload = $1 AND generation = $2",
@@ -845,7 +860,7 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
         .await?;
         assert_eq!(expired.rows_affected(), 1);
         let started = control
-            .start_sensor(&replacement, fixture.sensor.id, Uuid::new_v4())
+            .start_sensor(&replacement, fixture.sensor.id, replacement_request)
             .await?;
         assert!(started.fence.generation > next.fence.generation);
         assert!(control

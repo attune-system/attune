@@ -854,6 +854,7 @@ struct SensorTokenRotation {
     notify: Notify,
     generation_binding: AtomicI64,
     sensitive_logs: AtomicBool,
+    lease_stop_requested: AtomicBool,
 }
 
 struct SensorStartup {
@@ -982,6 +983,7 @@ struct SensorManagerInner {
     lifecycle_gate: RwLock<()>,
     lifecycle_locks: Mutex<HashMap<Id, Arc<Mutex<()>>>>,
     reconciliation_notify: Notify,
+    reconciliation_task: Mutex<Option<JoinHandle<()>>>,
     packs_base_dir: String,
     runtime_envs_dir: String,
     pack_transport: Arc<dyn PackFileTransport>,
@@ -1126,6 +1128,7 @@ impl SensorManager {
                 lifecycle_gate: RwLock::new(()),
                 lifecycle_locks: Mutex::new(HashMap::new()),
                 reconciliation_notify: Notify::new(),
+                reconciliation_task: Mutex::new(None),
                 packs_base_dir: config.packs_base_dir,
                 runtime_envs_dir: config.runtime_envs_dir,
                 pack_transport: config.pack_transport,
@@ -1200,14 +1203,9 @@ impl SensorManager {
         }
 
         // Load and start enabled sensors with rule or transport demand.
-        let Some(loaded) = shutdown
-            .run_until_cancelled(self.load_enabled_sensors())
-            .await
-        else {
-            return Ok(());
-        };
-        let sensors = match loaded {
-            Ok(sensors) => sensors,
+        let sensors = match self.load_enabled_sensors(&shutdown).await {
+            Ok(Some(sensors)) => sensors,
+            Ok(None) => return Ok(()),
             Err(error) => {
                 let _manager = self.inner.manager_lifecycle.lock().await;
                 if !shutdown.is_cancelled() {
@@ -1251,6 +1249,16 @@ impl SensorManager {
             }
         }
 
+        let Some(_manager) = shutdown
+            .run_until_cancelled(self.inner.manager_lifecycle.lock())
+            .await
+        else {
+            return Ok(());
+        };
+        if shutdown.is_cancelled() || !*self.inner.running.read().await {
+            return Ok(());
+        }
+
         // Start monitoring loop
         let manager = self.clone();
         let monitor_shutdown = shutdown.clone();
@@ -1261,9 +1269,9 @@ impl SensorManager {
         // Rule lifecycle messages are the fast path; this reconciliation loop
         // covers missed messages or deployments where the API publisher is down.
         let manager = self.clone();
-        tokio::spawn(async move {
+        *self.inner.reconciliation_task.lock().await = Some(tokio::spawn(async move {
             manager.lifecycle_reconciliation_loop(shutdown).await;
-        });
+        }));
 
         info!("Sensor manager started");
 
@@ -1419,6 +1427,22 @@ impl SensorManager {
         incomplete |= !finished
             || budget.incomplete.load(Ordering::Acquire)
             || !self.inner.unconfirmed_teardown.lock().await.is_empty();
+
+        if let Some(mut task) = self.inner.reconciliation_task.lock().await.take() {
+            match timeout_at(deadline, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(%error, "Sensor lifecycle reconciliation task failed");
+                    incomplete = true;
+                }
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    warn!("Sensor lifecycle reconciliation reached the shutdown deadline");
+                    incomplete = true;
+                }
+            }
+        }
 
         // Local task joins and directory removal run alongside drain and database
         // cleanup. A stalled join cannot keep a reaped child's workload assigned.
@@ -1631,16 +1655,41 @@ impl SensorManager {
         false
     }
 
-    /// Load all enabled sensors from the database
-    async fn load_enabled_sensors(&self) -> Result<Vec<Sensor>> {
-        use attune_common::repositories::SensorRepository;
+    /// Load all enabled sensors from the database.
+    async fn load_enabled_sensors(
+        &self,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<Vec<Sensor>>> {
+        self.reconciliation_query(shutdown, async |connection| {
+            let mut sensors = SensorRepository::list(connection).await?;
+            sensors.retain(|sensor| sensor.enabled && sensor.retired_at.is_none());
+            Ok(sensors)
+        })
+        .await
+    }
 
-        let all_sensors = SensorRepository::list(&self.inner.db).await?;
-        let enabled_sensors: Vec<Sensor> = all_sensors
-            .into_iter()
-            .filter(|sensor| sensor.enabled && sensor.retired_at.is_none())
-            .collect();
-        Ok(enabled_sensors)
+    async fn reconciliation_query<T>(
+        &self,
+        shutdown: &CancellationToken,
+        query: impl AsyncFnOnce(&mut sqlx::PgConnection) -> attune_common::Result<T>,
+    ) -> Result<Option<T>> {
+        let Some(connection) = shutdown
+            .run_until_cancelled(attune_common::db::SessionLease::acquire(&self.inner.db))
+            .await
+        else {
+            return Ok(None);
+        };
+        let mut connection = connection?;
+        match shutdown.run_until_cancelled(query(&mut connection)).await {
+            Some(result) => {
+                connection.release_clean();
+                Ok(Some(result?))
+            }
+            None => {
+                connection.discard();
+                Ok(None)
+            }
+        }
     }
 
     pub(crate) async fn ensure_runtime_environment(
@@ -4049,12 +4098,42 @@ impl SensorManager {
                         "Stopping sensor without a confirmed workload renewal"
                     );
                     manager
-                        .stop_current_sensor_rotation(sensor_id, &rotation)
+                        .stop_sensor_after_lease_loss(sensor_id, &rotation)
                         .await;
                 }
                 return;
             }
         });
+    }
+
+    async fn stop_sensor_after_lease_loss(
+        &self,
+        sensor_id: Id,
+        rotation: &Arc<SensorTokenRotation>,
+    ) {
+        // A lifecycle operation can be waiting on PostgreSQL. Signal the exact
+        // child while the process map still owns it, then settle under the
+        // lifecycle lock as usual.
+        {
+            let mut sensors = self.inner.sensors.write().await;
+            let Some(instance) = sensors.get_mut(&sensor_id).filter(|instance| {
+                Arc::ptr_eq(&instance.token_rotation, rotation) && instance.pending_exit.is_none()
+            }) else {
+                return;
+            };
+            rotation.lease_stop_requested.store(true, Ordering::Release);
+            instance.cancel_token_rotation();
+            if let Some(child) = instance.child_process.as_mut() {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    signal_process_group_or_process(pid, kill_signal());
+                }
+                if let Err(error) = child.start_kill() {
+                    warn!(sensor_id, %error, "Could not signal sensor after workload lease loss");
+                }
+            }
+        }
+        self.stop_current_sensor_rotation(sensor_id, rotation).await;
     }
 
     async fn token_rotation_is_current(
@@ -4514,6 +4593,19 @@ impl SensorManager {
             // The reaped instance is still in the map for the batch shutdown.
             return;
         }
+        let stderr_excerpt = stderr_excerpt.flatten();
+        renewal.cancel();
+        let Some(released) = shutdown
+            .run_until_cancelled(self.release_sensor_workload_by(
+                &exited.sensor.r#ref,
+                workload.fence(),
+                Instant::now() + SENSOR_WORKLOAD_RELEASE_TIMEOUT,
+            ))
+            .await
+        else {
+            return;
+        };
+
         let demand = shutdown
             .run_until_cancelled(tokio::time::timeout(
                 SENSOR_WORKLOAD_RELEASE_TIMEOUT,
@@ -4533,18 +4625,6 @@ impl SensorManager {
                 return;
             }
             None => return,
-        };
-        let stderr_excerpt = stderr_excerpt.flatten();
-        renewal.cancel();
-        let Some(released) = shutdown
-            .run_until_cancelled(self.release_sensor_workload_by(
-                &exited.sensor.r#ref,
-                workload.fence(),
-                Instant::now() + SENSOR_WORKLOAD_RELEASE_TIMEOUT,
-            ))
-            .await
-        else {
-            return;
         };
 
         let instance = {
@@ -5156,6 +5236,13 @@ impl SensorManager {
                 let mut exited = Vec::new();
 
                 for (sensor_id, instance) in sensors.iter_mut() {
+                    if instance
+                        .token_rotation
+                        .lease_stop_requested
+                        .load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
                     if let Some(child) = instance.child_process.as_mut() {
                         match child.try_wait() {
                             Ok(Some(exit_status)) => {
@@ -5236,7 +5323,9 @@ impl SensorManager {
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        let sensors = self.load_enabled_sensors().await?;
+        let Some(sensors) = self.load_enabled_sensors(shutdown).await? else {
+            return Ok(());
+        };
         let enabled_sensor_ids = sensors
             .iter()
             .map(|sensor| sensor.id)
@@ -5263,14 +5352,16 @@ impl SensorManager {
             }
         }
         let worker_id = self.inner.worker_id.load(Ordering::SeqCst);
-        let eligibility_by_sensor = {
-            let mut connection = self.inner.db.acquire().await?;
-            SensorAdmissionRepository::worker_eligibility_by_sensor(
-                &mut connection,
-                &sensors,
-                worker_id,
-            )
+        let Some(eligibility_by_sensor) = self
+            .reconciliation_query(shutdown, async |connection| {
+                SensorAdmissionRepository::worker_eligibility_by_sensor(
+                    connection, &sensors, worker_id,
+                )
+                .await
+            })
             .await?
+        else {
+            return Ok(());
         };
 
         for sensor in sensors {
@@ -5333,9 +5424,15 @@ impl SensorManager {
             }
 
             if is_running && should_run && admission.eligible {
-                let desired =
-                    SensorWorkloadRepository::current_launch_revision(&self.inner.db, sensor.id)
-                        .await?;
+                let Some(desired) = self
+                    .reconciliation_query(shutdown, async |connection| {
+                        SensorWorkloadRepository::current_launch_revision(connection, sensor.id)
+                            .await
+                    })
+                    .await?
+                else {
+                    return Ok(());
+                };
                 let definition_changed = self
                     .inner
                     .sensors
@@ -5551,8 +5648,10 @@ impl SensorManager {
     /// Loads enabled sensors with rule or transport demand and starts any that
     /// are not already running.
     async fn reconcile_sensors(&self) {
-        let sensors = match self.load_enabled_sensors().await {
-            Ok(s) => s,
+        let shutdown = self.inner.shutdown.lock().await.clone();
+        let sensors = match self.load_enabled_sensors(&shutdown).await {
+            Ok(Some(sensors)) => sensors,
+            Ok(None) => return,
             Err(e) => {
                 warn!("Failed to load sensors for reconciliation: {}", e);
                 return;
@@ -7969,6 +8068,74 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn exit_classification_uses_demand_added_during_workload_release() {
+        use sqlx::Connection;
+
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        let (sensor_id, fence) = fixture.assignments[0];
+        let exited = {
+            let mut sensors = manager.inner.sensors.write().await;
+            let instance = sensors.get_mut(&sensor_id).unwrap();
+            instance.child_process.take().unwrap().kill().await.unwrap();
+            assert!(!instance.sensor.has_transport_demand());
+            ExitedSensorProcess {
+                sensor: instance.sensor.clone(),
+                instance_identity: instance.token_rotation.clone(),
+                exit_code: Some(7),
+                signal: None,
+            }
+        };
+        let mut blocker = sqlx::PgConnection::connect(fixture.database.database_url())
+            .await
+            .unwrap();
+        let mut locked = blocker.begin().await.unwrap();
+        sqlx::query("SELECT set_config('search_path', quote_ident($1), true)")
+            .bind(fixture.database.schema())
+            .execute(&mut *locked)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM sensor_workload_assignment WHERE workload = $1 FOR UPDATE")
+            .bind(fence.workload_id)
+            .fetch_one(&mut *locked)
+            .await
+            .unwrap();
+        *manager.inner.running.write().await = true;
+        let mut handling = Box::pin(
+            manager.handle_unexpected_sensor_exit(exited, Instant::now() + Duration::from_secs(2)),
+        );
+        let waiting = tokio::select! {
+            _ = &mut handling => None,
+            result = wait_for_blocked_shutdown_query(&mut locked) => Some(result),
+        };
+        if matches!(waiting, Some(Ok(()))) {
+            enable_fixture_callback_demand(&fixture, sensor_id).await;
+        }
+        locked.rollback().await.unwrap();
+        blocker.close().await.unwrap();
+        if waiting.is_some() {
+            handling.await;
+        }
+        let row = SensorProcessRepository::find_by_sensor_and_worker(
+            fixture.database.pool(),
+            sensor_id,
+            fixture.worker_id,
+        )
+        .await;
+        let stopped = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+
+        waiting
+            .expect("exit handling returned before its release could wait")
+            .unwrap();
+        let row = row.unwrap().unwrap();
+        assert_eq!(row.status, SensorProcessStatus::Backoff);
+        assert_eq!(row.last_exit_code, Some(7));
+        stopped.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn deferred_crash_records_backoff_after_the_group_exits() {
         let fixture = shutdown_fixture(2, 1).await;
         let manager = &fixture.manager;
@@ -8085,6 +8252,98 @@ mod tests {
         assert!(first_stop.is_err());
         start.unwrap();
         second_stop.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_joins_reconciliation_with_blocked_eligibility_query() {
+        use sqlx::Connection;
+
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        // Keep an enabled sensor for discovery without leaving a shutdown
+        // batch that also needs the worker table held by this test.
+        manager.stop_sensor(fixture.assignments[0].0).await.unwrap();
+        let pool = fixture.database.pool();
+        let mut blocker = sqlx::PgConnection::connect(fixture.database.database_url())
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('search_path', quote_ident($1), false)")
+            .bind(fixture.database.schema())
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        let mut locked = blocker.begin().await.unwrap();
+        sqlx::query("LOCK TABLE worker IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locked)
+            .await
+            .unwrap();
+        let shutdown = manager.inner.shutdown.lock().await.clone();
+        let reconciliation = manager.clone();
+        *manager.inner.reconciliation_task.lock().await = Some(tokio::spawn(async move {
+            reconciliation.lifecycle_reconciliation_loop(shutdown).await;
+        }));
+
+        let blocked = wait_for_blocked_shutdown_query(&mut locked).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let shut_down = manager.stop(deadline).await;
+        let closed = timeout_at(deadline, pool.close()).await;
+        locked.rollback().await.unwrap();
+        blocker.close().await.unwrap();
+        fixture.database.cleanup().await.unwrap();
+
+        blocked.expect("reconciliation must reach the locked worker query");
+        shut_down.expect("shutdown must join cancelled reconciliation");
+        closed.expect("pool still had a checked-out connection after shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lease_loss_signals_the_child_while_its_lifecycle_lock_is_held() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        let (sensor, _) = fixture.assignments[0];
+        let rotation = manager.inner.sensors.read().await[&sensor]
+            .token_rotation
+            .clone();
+        let lifecycle_lock = manager.sensor_lifecycle_lock(sensor).await;
+        let locked = lifecycle_lock.lock().await;
+        let mut stopping = Box::pin(manager.stop_sensor_after_lease_loss(sensor, &rotation));
+        let observed = timeout(Duration::from_secs(2), async {
+            loop {
+                {
+                    let mut sensors = manager.inner.sensors.write().await;
+                    let child = sensors
+                        .get_mut(&sensor)
+                        .unwrap()
+                        .child_process
+                        .as_mut()
+                        .unwrap();
+                    if child.try_wait().unwrap().is_some() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let exited = tokio::select! {
+            _ = &mut stopping => None,
+            result = observed => Some(result.is_ok()),
+        };
+        drop(locked);
+        if exited.is_some() {
+            stopping.await;
+        }
+        manager
+            .stop(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        fixture.database.cleanup().await.unwrap();
+
+        assert!(
+            exited == Some(true),
+            "lease loss must signal the child before waiting for the lifecycle lock"
+        );
     }
 
     #[cfg(unix)]

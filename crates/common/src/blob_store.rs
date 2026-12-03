@@ -693,17 +693,17 @@ impl ObjectStoreBlobStore {
                 return Err(map_backend_error(error));
             }
         }
-        if let Err(error) = upload.complete().await {
-            let _ = upload.abort().await;
-            return Err(map_backend_error(error));
-        }
-
         // A filesystem delete moves the final key to quarantine. Coordinate
-        // with it only once the body has been validated and staged.
+        // with it after validating the body. While waiting, the multipart
+        // upload still owns its temporary file and removes it if dropped.
         let _publication = match publication_lock {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        if let Err(error) = upload.complete().await {
+            let _ = upload.abort().await;
+            return Err(map_backend_error(error));
+        }
         let copy_result = self
             .store
             .copy_opts(
@@ -2422,6 +2422,44 @@ mod tests {
             .unwrap()
             .next()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_filesystem_put_waiting_for_publication_removes_its_staging_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let key = ObjectKey::new("logs/execution/cancelled").unwrap();
+        let bytes = Bytes::from_static(b"segment");
+        let staging = directory.path().join(".attune-upload");
+        let lock = store.mutation_lock.lock().await;
+        let mut put = Box::pin(store.put(&key, body_from_bytes(bytes.clone()), sha256(&bytes)));
+        let ready = async {
+            loop {
+                if std::fs::read_dir(&staging).is_ok_and(|mut entries| entries.next().is_some()) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut put => panic!("PUT resolved while publication was locked: {result:?}"),
+            ready = tokio::time::timeout(std::time::Duration::from_secs(5), ready) => ready.unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut put)
+                .await
+                .is_err()
+        );
+        drop(put);
+        drop(lock);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while std::fs::read_dir(&staging).unwrap().next().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled upload left an orphaned scratch file");
+        assert!(store.head(&key).await.unwrap().is_none());
     }
 
     #[tokio::test]
