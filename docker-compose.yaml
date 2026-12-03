@@ -770,6 +770,7 @@ services:
     group_add:
       - "1000"
     entrypoint: ["/opt/attune/agent/attune-sensor-agent"]
+    init: true
     stop_grace_period: 45s
     environment: &sensor-environment
       HOME: /tmp

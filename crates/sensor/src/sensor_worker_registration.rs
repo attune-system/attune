@@ -5,7 +5,7 @@
 //!
 //! Runtime detection uses the unified RuntimeDetector from common crate.
 
-use crate::sensor_manager::cancellable_command_output;
+use crate::sensor_manager::{cancellable_command_output, StoppedSensorCleanup};
 use attune_common::agent_runtime_detection::{detect_runtimes, DetectedRuntime};
 use attune_common::child_process_environment::ChildProcessEnvironment;
 use attune_common::config::Config;
@@ -559,8 +559,8 @@ impl SensorWorkerRegistration {
                 )
                 .is_ok()
                 && !configured.is_disjoint(runtime_names)
-                && probe_registered_runtime_command(&version, &self.child_environment)
-                    .await
+                && probe_registered_runtime_command(&version, &self.child_environment, None)
+                    .await?
                     .is_some()
             {
                 verified
@@ -583,6 +583,7 @@ pub(crate) async fn select_sensor_version_interpreter(
     version: &RuntimeVersion,
     mut config: RuntimeExecutionConfig,
     child_environment: &ChildProcessEnvironment,
+    preparation: &StoppedSensorCleanup,
 ) -> Result<RuntimeExecutionConfig> {
     if version.runtime_ref == "core.nodejs"
         && config.lifecycle.is_none()
@@ -591,14 +592,15 @@ pub(crate) async fn select_sensor_version_interpreter(
         // The platform catalog supports both node<major> and node as
         // interpreter names for the same version. Use the locally verified
         // executable while retaining the installed launch arguments.
-        let binary = probe_registered_runtime_command(version, child_environment)
-            .await
-            .filter(|binary| binary == "node" || binary == &config.interpreter.binary)
-            .ok_or_else(|| {
-                attune_common::Error::validation(
-                    "No local interpreter passed verification for the selected Node.js version",
-                )
-            })?;
+        let binary =
+            probe_registered_runtime_command(version, child_environment, Some(preparation))
+                .await?
+                .filter(|binary| binary == "node" || binary == &config.interpreter.binary)
+                .ok_or_else(|| {
+                    attune_common::Error::validation(
+                        "No local interpreter passed verification for the selected Node.js version",
+                    )
+                })?;
         config.interpreter.binary = binary;
     }
     Ok(config)
@@ -607,9 +609,10 @@ pub(crate) async fn select_sensor_version_interpreter(
 async fn probe_registered_runtime_command(
     version: &RuntimeVersion,
     child_environment: &ChildProcessEnvironment,
-) -> Option<String> {
+    preparation: Option<&StoppedSensorCleanup>,
+) -> Result<Option<String>> {
     if !attune_common::runtime_detection::admit_legacy_version_probe(version, child_environment) {
-        return None;
+        return Ok(None);
     }
     let commands = version
         .distributions
@@ -641,12 +644,7 @@ async fn probe_registered_runtime_command(
             let Ok(process) = child_environment.sandbox_workload(process.into_std(), &[]) else {
                 continue;
             };
-            let Ok(Ok(output)) = tokio::time::timeout(
-                Duration::from_secs(10),
-                cancellable_command_output(&mut Command::from(process)),
-            )
-            .await
-            else {
+            let Some(output) = run_runtime_probe(Command::from(process), preparation).await? else {
                 continue;
             };
             let expected_exit = command
@@ -669,38 +667,33 @@ async fn probe_registered_runtime_command(
                     continue;
                 }
             }
-            return Some(binary.to_owned());
+            return Ok(Some(binary.to_owned()));
         }
-        return None;
+        return Ok(None);
     }
 
     let binary = version.parsed_execution_config().interpreter.binary;
     if binary.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut command = Command::new(&binary);
     child_environment.apply(command.as_std_mut());
     command.arg("--version");
     let Ok(command) = child_environment.sandbox_workload(command.into_std(), &[]) else {
-        return None;
+        return Ok(None);
     };
-    let Ok(Ok(output)) = tokio::time::timeout(
-        Duration::from_secs(10),
-        cancellable_command_output(&mut Command::from(command)),
-    )
-    .await
-    else {
-        return None;
+    let Some(output) = run_runtime_probe(Command::from(command), preparation).await? else {
+        return Ok(None);
     };
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    regex::Regex::new(r"(?:v|go)?(\d+(?:\.\d+){0,2})")
+    let matched = regex::Regex::new(r"(?:v|go)?(\d+(?:\.\d+){0,2})")
         .ok()
         .and_then(|pattern| pattern.captures(&combined))
         .and_then(|captures| captures.get(1))
@@ -709,8 +702,24 @@ async fn probe_registered_runtime_command(
                 version,
                 observed.as_str(),
             )
-        })
-        .then_some(binary)
+        });
+    Ok(matched.then_some(binary))
+}
+
+async fn run_runtime_probe(
+    mut command: Command,
+    preparation: Option<&StoppedSensorCleanup>,
+) -> Result<Option<std::process::Output>> {
+    let timeout = Duration::from_secs(10);
+    if let Some(preparation) = preparation {
+        return preparation.probe_runtime_command(command, timeout).await;
+    }
+    Ok(
+        tokio::time::timeout(timeout, cancellable_command_output(&mut command))
+            .await
+            .ok()
+            .and_then(std::result::Result::ok),
+    )
 }
 
 impl Drop for SensorWorkerRegistration {

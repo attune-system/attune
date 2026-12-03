@@ -396,14 +396,12 @@ async fn reconcile_retained_teardowns<F>(
             return;
         }
         retry_at.retain(|_, until| *until > Instant::now());
-        for (sensor, settlement) in
+        let (ready, waiting_for_exit) =
             ready_sensor_settlements(pending, shutdown_deadline, stop_normal_sweep, |sensor| {
                 in_flight.contains(&sensor) || retry_at.contains_key(&sensor)
             })
-            .await
-            .into_iter()
-            .take(MAX_REPORTS - reports.len())
-        {
+            .await;
+        for (sensor, settlement) in ready.into_iter().take(MAX_REPORTS - reports.len()) {
             in_flight.insert(sensor);
             reports.push(async move {
                 let retry = settle_sensor(
@@ -419,7 +417,10 @@ async fn reconcile_retained_teardowns<F>(
             });
         }
         let next_retry = retry_at.values().copied().min();
-        if reports.is_empty() && next_retry.is_none() {
+        // A long-running sweep needs a cancellation owner or an absolute cutoff.
+        let poll_exits =
+            waiting_for_exit && (stop_normal_sweep.is_some() || shutdown_deadline.is_some());
+        if reports.is_empty() && next_retry.is_none() && !poll_exits {
             return;
         }
         tokio::select! {
@@ -434,7 +435,7 @@ async fn reconcile_retained_teardowns<F>(
             },
             _ = tokio::time::sleep_until(next_retry.unwrap_or_else(Instant::now)), if next_retry.is_some() && reports.len() < MAX_REPORTS => {},
             // A retained child can exit without a log writer to wake this sweep.
-            _ = tokio::time::sleep(RETAINED_EXIT_POLL_INTERVAL), if !reports.is_empty() && reports.len() < MAX_REPORTS => {},
+            _ = tokio::time::sleep(RETAINED_EXIT_POLL_INTERVAL), if poll_exits && reports.len() < MAX_REPORTS => {},
             _ = pending.settlement_ready.notified(), if reports.len() < MAX_REPORTS => {},
         }
     }
@@ -445,8 +446,8 @@ async fn ready_sensor_settlements(
     shutdown_deadline: Option<Instant>,
     stop_normal_sweep: Option<&CancellationToken>,
     temporarily_deferred: impl Fn(Id) -> bool,
-) -> Vec<(Id, SensorSettlement)> {
-    let sensors: Vec<_> = {
+) -> (Vec<(Id, SensorSettlement)>, bool) {
+    let (sensors, waiting_for_exit) = {
         let mut sensors = pending.sensors.lock().await;
         for (sensor, mut teardown) in std::mem::take(&mut *pending.interrupted.lock().unwrap()) {
             if let Some(process) = &mut teardown.process {
@@ -455,14 +456,17 @@ async fn ready_sensor_settlements(
             pending.transfer_spawned_teardown(teardown.settlement.fence);
             sensors.insert(sensor, teardown);
         }
+        let mut waiting_for_preparation = false;
         pending
             .preparations
             .lock()
             .unwrap()
             .retain(|sensor, preparation| {
-                if preparation.settlement.is_none()
-                    || !preparation.teardown.confirmed(&pending.runtime_cleanup)
-                {
+                if preparation.settlement.is_none() {
+                    return true;
+                }
+                if !preparation.teardown.confirmed(&pending.runtime_cleanup) {
+                    waiting_for_preparation = true;
                     return true;
                 }
                 if let Some(settlement) = preparation.settlement.take() {
@@ -477,11 +481,14 @@ async fn ready_sensor_settlements(
                 }
                 false
             });
-        sensors
+        let waiting_for_exit =
+            waiting_for_preparation || sensors.values().any(|teardown| teardown.process.is_some());
+        let candidates: Vec<_> = sensors
             .keys()
             .copied()
             .filter(|sensor| !temporarily_deferred(*sensor))
-            .collect()
+            .collect();
+        (candidates, waiting_for_exit)
     };
     let mut confirmed = Vec::new();
     for sensor in sensors {
@@ -498,7 +505,7 @@ async fn ready_sensor_settlements(
     confirmed.sort_unstable_by_key(|(_, settlement)| {
         (settlement.lease_expires <= now, settlement.lease_expires)
     });
-    confirmed
+    (confirmed, waiting_for_exit)
 }
 
 async fn settle_sensor<F>(
@@ -1445,10 +1452,18 @@ async fn launch_sensor(
         resolve_sensor_script(&pack, &sensor.entrypoint)?
     };
     let config = match version {
-        Some(version) => tokio::select! {
-            _ = stop.cancelled() => return Ok(()),
-            result = crate::sensor_worker_registration::select_sensor_version_interpreter(version, config, &environment) => result?,
-        },
+        Some(version) => {
+            let preparation = teardowns.track_legacy_preparation(sensor.id);
+            let selected = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                result = crate::sensor_worker_registration::select_sensor_version_interpreter(
+                    version, config, &environment, &preparation.0,
+                ) => result,
+            };
+            teardowns.finish_legacy_preparation(sensor.id, preparation);
+            selected?
+        }
         None => config,
     };
     let mut target = if let Some(recipe) = &config.lifecycle {
@@ -2487,6 +2502,15 @@ mod tests {
 
     #[tokio::test]
     async fn retained_child_exit_is_observed_while_a_report_is_waiting() {
+        observe_retained_child_exit(true).await;
+    }
+
+    #[tokio::test]
+    async fn retained_child_exit_is_observed_with_no_reports_in_flight() {
+        observe_retained_child_exit(false).await;
+    }
+
+    async fn observe_retained_child_exit(block_other_report: bool) {
         let pending = PendingTeardowns::default();
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "read -r line || exit 0"])
@@ -2546,6 +2570,9 @@ mod tests {
                 },
             ),
         ]);
+        if !block_other_report {
+            pending.sensors.lock().await.remove(&1);
+        }
         let started = Notify::new();
         let reported = Notify::new();
         let stop = CancellationToken::new();
@@ -2565,7 +2592,11 @@ mod tests {
         let ((), (started, reported)) = tokio::join!(
             reconcile_retained_teardowns(&pending, settle, None, Some(&stop)),
             async {
-                let started = timeout(Duration::from_secs(1), started.notified()).await;
+                let started = if block_other_report {
+                    timeout(Duration::from_secs(1), started.notified()).await
+                } else {
+                    Ok(())
+                };
                 // EOF lets the child exit without a segment-writer notification.
                 drop(input);
                 let reported = tokio::time::timeout_at(lease_expires, reported.notified()).await;

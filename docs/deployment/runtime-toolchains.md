@@ -111,7 +111,10 @@ Successful preparation produces a launch target only after its commands exit.
 Commands have bounded duration and captured output; setup/probe output is not
 copied into error diagnostics. Unix commands own process groups, including
 package-manager/compiler descendants. This is trusted-code supervision, not
-containment of processes that deliberately escape their group.
+containment of processes that deliberately escape their group. The Compose
+sensor services run with an [init process](https://docs.docker.com/reference/compose-file/container-spec/#init)
+to forward shutdown signals and reap orphaned descendants. Use `docker run --init`
+or an equivalent init process for a custom Linux sensor container.
 Action and candidate-runner timeouts cover discovery, preparation, and invocation
 as one budget. Preparation expiry and cancellation preserve their terminal status
 and retain uncertain private files.

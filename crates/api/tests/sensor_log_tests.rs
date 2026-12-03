@@ -332,6 +332,19 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         },
     )
     .await?;
+    for (reference, expected) in [
+        (&progress.r#ref, StatusCode::BAD_REQUEST),
+        (&foreign.r#ref, StatusCode::FORBIDDEN),
+    ] {
+        let response = ctx
+            .post(
+                &format!("/api/v1/artifacts/ref/{reference}/versions/file"),
+                json!({"type":"file_text"}),
+                Some(&own_token),
+            )
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
     let progress_url = format!("/api/v1/artifacts/{}/progress", progress.id);
     let entry = json!({"count":1});
     let denied = ctx

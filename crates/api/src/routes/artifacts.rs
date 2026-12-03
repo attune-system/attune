@@ -3768,11 +3768,14 @@ async fn reserve_sensor_file_by_ref(
         .await?
         .ok_or_else(|| ApiError::NotFound("Artifact unavailable".into()))?;
     authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner)?;
-    if artifact.classification == ArtifactClassification::RuntimeLog
-        || !is_file_backed_type(artifact.r#type)
-    {
+    if artifact.classification == ArtifactClassification::RuntimeLog {
         return Err(ApiError::Forbidden(
             "Sensor file allocation requires a general file artifact".into(),
+        ));
+    }
+    if !is_file_backed_type(artifact.r#type) {
+        return Err(ApiError::BadRequest(
+            "Artifact cannot use shared-file allocation".into(),
         ));
     }
     let content_type = request

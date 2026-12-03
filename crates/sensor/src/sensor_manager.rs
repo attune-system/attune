@@ -740,8 +740,7 @@ struct RuntimeSetupProcess {
 
 struct QuarantinedRuntimeSetup {
     observer: Option<SetupExitObserver>,
-    runtime_root: PathBuf,
-    path: PathBuf,
+    candidate: Option<(PathBuf, PathBuf)>,
 }
 
 impl RuntimeSetupProcess {
@@ -804,8 +803,7 @@ impl RuntimeCandidate {
                     if let Err(error) = setup.stop().await {
                         *cleanup.quarantined_setup.lock().unwrap() = Some(QuarantinedRuntimeSetup {
                             observer: setup.observer.take(),
-                            runtime_root,
-                            path,
+                            candidate: Some((runtime_root, path)),
                         });
                         warn!(%error, "Retaining temporary sensor runtime because setup teardown is unconfirmed");
                         return;
@@ -1104,6 +1102,14 @@ impl Drop for SpawnedSensorStartup<'_> {
     }
 }
 
+fn is_postgres_lock_timeout(error: &attune_common::Error) -> bool {
+    matches!(
+        error,
+        attune_common::Error::Database(sqlx::Error::Database(error))
+            if error.code().as_deref() == Some("55P03")
+    )
+}
+
 // Startup and spawn each own a cutoff around the whole operation. A lock
 // timeout ends a database attempt, but can leave time for another attempt.
 async fn retry_startup_lock_timeout<T, F>(
@@ -1114,9 +1120,7 @@ where
 {
     loop {
         match operation().await {
-            Err(attune_common::Error::Database(sqlx::Error::Database(error)))
-                if error.code().as_deref() == Some("55P03") =>
-            {
+            Err(error) if is_postgres_lock_timeout(&error) => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             result => return result,
@@ -1610,6 +1614,46 @@ impl StoppedSensorCleanup {
         })
     }
 
+    pub(crate) async fn probe_runtime_command(
+        &self,
+        command: Command,
+        duration: Duration,
+    ) -> attune_common::Result<Option<Output>> {
+        let Ok(tree) = SetupProcessTree::spawn(command) else {
+            return Ok(None);
+        };
+        *self.quarantined_setup.lock().unwrap() = Some(QuarantinedRuntimeSetup {
+            observer: Some(tree.exit_observer()),
+            candidate: None,
+        });
+        let cancellation = CancellationToken::new();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
+        let cleanup = self.clone();
+        self.tasks
+            .spawn(async move {
+                let collect = tree.collect(&cancellation);
+                tokio::pin!(collect);
+                let (output, exit) = tokio::select! {
+                    biased;
+                    result = &mut collect => result,
+                    _ = tokio::time::sleep(duration) => {
+                        cancellation.cancel();
+                        let (_, exit) = collect.await;
+                        (Err(io::Error::new(io::ErrorKind::TimedOut, "Runtime probe timed out")), exit)
+                    }
+                };
+                if !exit.shutdown_confirmed() {
+                    return Err(attune_common::Error::internal(
+                        "Sensor interpreter probe teardown remains unconfirmed",
+                    ));
+                }
+                cleanup.quarantined_setup.lock().unwrap().take();
+                Ok(output.ok())
+            })
+            .await
+            .map_err(|_| attune_common::Error::internal("Could not join sensor interpreter probe"))?
+    }
+
     pub(crate) fn confirm_preparation(&self, runtime_cleanup: &Self) -> bool {
         if !self.tasks.is_closed() || !self.tasks.is_empty() {
             return false;
@@ -1623,12 +1667,13 @@ impl StoppedSensorCleanup {
             {
                 return false;
             }
-            let candidate = pending.take().expect("stopped setup candidate");
-            runtime_cleanup.tasks.spawn(remove_runtime_candidate(
-                candidate.runtime_root,
-                candidate.path,
-                runtime_cleanup.failed.clone(),
-            ));
+            if let Some((runtime_root, path)) = pending.take().and_then(|setup| setup.candidate) {
+                runtime_cleanup.tasks.spawn(remove_runtime_candidate(
+                    runtime_root,
+                    path,
+                    runtime_cleanup.failed.clone(),
+                ));
+            }
         }
         true
     }
@@ -2367,13 +2412,7 @@ impl SensorManager {
             };
             match result {
                 Ok(_) => return true,
-                Err(attune_common::Error::Database(error))
-                    if error
-                        .as_database_error()
-                        .and_then(|error| error.code())
-                        .as_deref()
-                        == Some("55P03") =>
-                {
+                Err(error) if is_postgres_lock_timeout(&error) => {
                     // The transaction and release permit are both returned.
                     // Yield before rejoining the queue for the sole connection.
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2426,22 +2465,38 @@ impl SensorManager {
         };
         let deadline = write_cutoff(deadline);
         if Instant::now() < deadline {
-            if let Some(persisted) = self
+            if let Some(result) = self
                 .wait_for_shutdown_until(deadline, |shutdown| write_cutoff(shutdown.end), async {
-                    let _slot = budget.writes.acquire().await.expect("shutdown write slots");
-                    let lock_timeout = budget.single_connection.then(|| {
-                        (deadline.saturating_duration_since(Instant::now()) / 2)
-                            .min(Duration::from_millis(500))
-                    });
-                    self.persist_sensor_process_stopped(sensor, fence, lock_timeout)
-                        .await
+                    loop {
+                        let result = {
+                            let _slot =
+                                budget.writes.acquire().await.expect("shutdown write slots");
+                            let lock_timeout = budget.single_connection.then(|| {
+                                (deadline.saturating_duration_since(Instant::now()) / 2)
+                                    .min(Duration::from_millis(500))
+                            });
+                            self.persist_sensor_process_stopped(sensor, fence, lock_timeout)
+                                .await
+                        };
+                        if !result.as_ref().err().is_some_and(is_postgres_lock_timeout) {
+                            break result;
+                        }
+                        // Return the permit and connection before entering the queue again.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
                 })
                 .await
             {
-                if persisted {
-                    self.acknowledge_shutdown_work(fence, ShutdownOperation::StoppedState);
+                match result {
+                    Ok(()) => {
+                        self.acknowledge_shutdown_work(fence, ShutdownOperation::StoppedState);
+                        return true;
+                    }
+                    Err(error) => {
+                        warn!(sensor_ref = %sensor.r#ref, %error, "Failed to persist stopped sensor state during shutdown");
+                        return false;
+                    }
                 }
-                return persisted;
             }
         }
         warn!(
@@ -3180,12 +3235,17 @@ impl SensorManager {
         };
         let exec_config = match version.as_ref() {
             Some(version) => {
-                crate::sensor_worker_registration::select_sensor_version_interpreter(
-                    version,
-                    exec_config,
-                    &self.inner.child_environment,
-                )
-                .await?
+                let preparation = self.track_legacy_sensor_preparation(&sensor, workload.fence());
+                let selected =
+                    crate::sensor_worker_registration::select_sensor_version_interpreter(
+                        version,
+                        exec_config,
+                        &self.inner.child_environment,
+                        &preparation.0,
+                    )
+                    .await;
+                self.finish_legacy_sensor_preparation(sensor.id, preparation)?;
+                selected?
             }
             None => exec_config,
         };
@@ -3306,17 +3366,7 @@ impl SensorManager {
             let runtime_root = std::path::Path::new(&self.inner.runtime_envs_dir);
             let env_dir = cache_key.path(runtime_root);
             attune_common::runtime_paths::validate_environment_path(runtime_root, &env_dir)?;
-            let runtime_cleanup = &self.inner.stopped_sensor_cleanup;
-            let preparation = runtime_cleanup.track_preparation();
-            self.inner.pending_preparations.lock().unwrap().insert(
-                sensor.id,
-                PendingSensorPreparation {
-                    sensor_ref: sensor.r#ref.clone(),
-                    pack_ref: sensor.pack_ref.clone(),
-                    fence: workload.fence(),
-                    cleanup: SensorPreparationCleanup::Legacy(preparation.0.clone()),
-                },
-            );
+            let preparation = self.track_legacy_sensor_preparation(&sensor, workload.fence());
             let prepared = Self::ensure_runtime_environment(
                 &self.inner.child_environment,
                 &exec_config,
@@ -3327,15 +3377,7 @@ impl SensorManager {
                 &preparation.0,
             )
             .await;
-            {
-                let mut pending = self.inner.pending_preparations.lock().unwrap();
-                let cleanup = preparation.0.clone();
-                drop(preparation);
-                if !cleanup.confirm_preparation(runtime_cleanup) {
-                    return Err(anyhow!("Sensor runtime setup teardown remains unconfirmed"));
-                }
-                pending.remove(&sensor.id);
-            }
+            self.finish_legacy_sensor_preparation(sensor.id, preparation)?;
             if let Err(e) = prepared {
                 if self.inner.child_environment.uses_workload_sandbox() {
                     return Err(e.context("Failed to prepare sandboxed sensor environment"));
@@ -3975,74 +4017,57 @@ impl SensorManager {
         sensor: &Sensor,
         fence: attune_common::models::SensorWorkloadFence,
         lock_timeout: Option<Duration>,
-    ) -> bool {
+    ) -> attune_common::Result<()> {
         let worker_id = fence.worker_id;
         if worker_id <= 0 {
-            warn!(
-                "Skipping sensor_process stop persistence for {}: sensor worker_id is not set",
-                sensor.r#ref
-            );
-            return false;
+            return Err(attune_common::Error::validation(
+                "Sensor worker ID is not set",
+            ));
         }
 
-        let stopped = async {
-            let mut session = attune_common::db::SessionLease::acquire(&self.inner.db).await?;
-            if let Some(limit) = lock_timeout {
-                session.begin_transaction().await?;
-                sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-                    .bind(format!("{}ms", limit.as_millis().max(1)))
-                    .execute(&mut *session)
-                    .await?;
-            }
-            let write = async {
-                let active_rule_count =
-                    match SensorAdmissionRepository::count_active_rules(&mut *session, sensor.id)
-                        .await
-                    {
-                        Ok(count) => Some(active_rule_count_i32(count)),
-                        Err(error) if lock_timeout.is_some() => return Err(error),
-                        Err(e) => {
-                            warn!(
-                    "Failed to count active rules while persisting sensor_process stop for {}: {}",
-                    sensor.r#ref, e
-                );
-                            None
-                        }
-                    };
-
-                SensorProcessRepository::mark_stopped(
-                    &mut *session,
-                    MarkSensorProcessStoppedInput {
-                        sensor: sensor.id,
-                        worker: worker_id,
-                        stopped_at: Some(Utc::now()),
-                        active_rule_count,
-                        workload_fence: Some(fence),
-                    },
-                )
+        let mut session = attune_common::db::SessionLease::acquire(&self.inner.db).await?;
+        if let Some(limit) = lock_timeout {
+            session.begin_transaction().await?;
+            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                .bind(format!("{}ms", limit.as_millis().max(1)))
+                .execute(&mut *session)
                 .await?;
-                Ok::<(), attune_common::Error>(())
-            }
-            .await;
-            if lock_timeout.is_some() {
-                if write.is_ok() {
-                    session.commit_transaction().await?;
-                } else {
-                    session.rollback_transaction().await?;
-                }
-            }
-            session.release_clean();
-            write
+        }
+        let write = async {
+            let active_rule_count =
+                match SensorAdmissionRepository::count_active_rules(&mut *session, sensor.id).await
+                {
+                    Ok(count) => Some(active_rule_count_i32(count)),
+                    Err(error) if lock_timeout.is_some() => return Err(error),
+                    Err(error) => {
+                        warn!(sensor_ref = %sensor.r#ref, %error, "Failed to count active rules during stopped-state persistence");
+                        None
+                    }
+                };
+
+            SensorProcessRepository::mark_stopped(
+                &mut *session,
+                MarkSensorProcessStoppedInput {
+                    sensor: sensor.id,
+                    worker: worker_id,
+                    stopped_at: Some(Utc::now()),
+                    active_rule_count,
+                    workload_fence: Some(fence),
+                },
+            )
+            .await?;
+            Ok::<(), attune_common::Error>(())
         }
         .await;
-        if let Err(e) = stopped {
-            warn!(
-                "Failed to persist sensor_process stop for {} on worker {}: {}",
-                sensor.r#ref, worker_id, e
-            );
-            return false;
+        if lock_timeout.is_some() {
+            if write.is_ok() {
+                session.commit_transaction().await?;
+            } else {
+                session.rollback_transaction().await?;
+            }
         }
-        true
+        session.release_clean();
+        write
     }
 
     async fn read_sensor_stderr_excerpt(
@@ -4369,7 +4394,11 @@ impl SensorManager {
         )
         .await
         {
-            Ok(persisted) => persisted,
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                warn!(sensor_ref = %sensor.r#ref, %error, "Failed to persist stopped sensor state");
+                false
+            }
             Err(_) => {
                 warn!(sensor_ref = %sensor.r#ref, "Stopped sensor state write reached its deadline");
                 false
@@ -4701,6 +4730,39 @@ impl SensorManager {
             .buffer_unordered(SENSOR_SHUTDOWN_DB_CONCURRENCY)
             .for_each(|()| std::future::ready(()));
         shutdown.run_until_cancelled(settle).await;
+    }
+
+    fn track_legacy_sensor_preparation(
+        &self,
+        sensor: &Sensor,
+        fence: SensorWorkloadFence,
+    ) -> LegacyPreparation {
+        let preparation = self.inner.stopped_sensor_cleanup.track_preparation();
+        self.inner.pending_preparations.lock().unwrap().insert(
+            sensor.id,
+            PendingSensorPreparation {
+                sensor_ref: sensor.r#ref.clone(),
+                pack_ref: sensor.pack_ref.clone(),
+                fence,
+                cleanup: SensorPreparationCleanup::Legacy(preparation.0.clone()),
+            },
+        );
+        preparation
+    }
+
+    fn finish_legacy_sensor_preparation(
+        &self,
+        sensor: Id,
+        preparation: LegacyPreparation,
+    ) -> Result<()> {
+        let mut pending = self.inner.pending_preparations.lock().unwrap();
+        let cleanup = preparation.0.clone();
+        drop(preparation);
+        if !cleanup.confirm_preparation(&self.inner.stopped_sensor_cleanup) {
+            return Err(anyhow!("Sensor runtime setup teardown remains unconfirmed"));
+        }
+        pending.remove(&sensor);
+        Ok(())
     }
 
     async fn prepare_tracked_sensor_recipe<F, Fut>(
@@ -9013,6 +9075,75 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shutdown_retries_a_stopped_state_write_after_lock_timeout() {
+        use sqlx::Connection;
+
+        let fixture = shutdown_fixture(1, 1).await;
+        let (sensor, fence) = fixture.assignments[0];
+        let mut blocker = sqlx::PgConnection::connect(fixture.database.database_url())
+            .await
+            .unwrap();
+        let mut locked = blocker.begin().await.unwrap();
+        sqlx::query("SELECT set_config('search_path', quote_ident($1), true)")
+            .bind(fixture.database.schema())
+            .execute(&mut *locked)
+            .await
+            .unwrap();
+        sqlx::query("SELECT id FROM sensor_process WHERE sensor = $1 FOR UPDATE")
+            .bind(sensor)
+            .fetch_one(&mut *locked)
+            .await
+            .unwrap();
+
+        let manager = fixture.manager.clone();
+        let shutdown =
+            tokio::spawn(
+                async move { manager.stop(Instant::now() + Duration::from_secs(6)).await },
+            );
+        let observed_retry = timeout(Duration::from_secs(3), async {
+            let mut first_attempt = None;
+            loop {
+                sqlx::query("SELECT pg_stat_clear_snapshot()")
+                    .execute(&mut *locked)
+                    .await?;
+                let waiting: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+                    "SELECT query_start FROM pg_stat_activity
+                     WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                )
+                .fetch_optional(&mut *locked)
+                .await?;
+                if let Some(attempt) = waiting {
+                    if first_attempt.is_some_and(|first| first != attempt) {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    first_attempt = Some(attempt);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        locked.rollback().await.unwrap();
+        blocker.close().await.unwrap();
+        let stopped = shutdown.await;
+        let pool = fixture.database.pool();
+        let process =
+            SensorProcessRepository::find_by_sensor_and_worker(pool, sensor, fixture.worker_id)
+                .await;
+        let current = SensorWorkloadRepository::is_current_fence(pool, fence).await;
+        fixture.database.cleanup().await.unwrap();
+
+        observed_retry
+            .expect("the stopped-state UPDATE should retry")
+            .unwrap();
+        stopped.unwrap().unwrap();
+        let process = process.unwrap().unwrap();
+        assert_eq!(process.status, SensorProcessStatus::Stopped);
+        assert_eq!(process.pid, None);
+        assert!(!current.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shutdown_releases_leases_when_one_connection_cannot_write_stopped_state() {
         use sqlx::Connection;
 
@@ -10831,6 +10962,55 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn cancelled_interpreter_probe_joins_before_releasing_its_fence() {
+        let fixture = shutdown_fixture(2, 1).await;
+        let manager = &fixture.manager;
+        let (sensor, fence) = fixture.assignments[0];
+        let mut instance = manager.inner.sensors.write().await.remove(&sensor).unwrap();
+        manager
+            .stop_owned_sensor(&mut instance, None)
+            .await
+            .unwrap();
+
+        let preparation = manager.track_legacy_sensor_preparation(&instance.sensor, fence);
+        let cleanup = preparation.0.clone();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60");
+        let mut probe = Box::pin(cleanup.probe_runtime_command(command, Duration::from_secs(10)));
+        let observer = tokio::select! {
+            biased;
+            _ = &mut probe => None,
+            _ = tokio::task::yield_now() => cleanup
+                .quarantined_setup
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|setup| setup.observer.take()),
+        };
+        drop(probe);
+        drop(preparation);
+        let still_current =
+            SensorWorkloadRepository::is_current_fence(fixture.database.pool(), fence).await;
+        let joined = timeout(Duration::from_secs(5), cleanup.tasks.wait()).await;
+        let confirmed = observer.is_some_and(|observer| observer.is_stopped());
+
+        manager
+            .retry_pending_preparations(&CancellationToken::new(), None)
+            .await;
+        let released =
+            SensorWorkloadRepository::is_current_fence(fixture.database.pool(), fence).await;
+        let stopped = manager.stop(Instant::now() + Duration::from_secs(5)).await;
+        fixture.database.cleanup().await.unwrap();
+
+        assert!(still_current.unwrap());
+        joined.unwrap();
+        assert!(confirmed, "the probe must be reaped and both pipes drained");
+        assert!(!released.unwrap());
+        stopped.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn deferred_legacy_setup_retains_the_lease_until_its_tree_exits() {
         let fixture = shutdown_fixture(2, 1).await;
         let manager = &fixture.manager;
@@ -12096,12 +12276,11 @@ mod tests {
             .persist_sensor_process_started(&instance.sensor, old_fence, Some(7), true)
             .await
             .is_err());
-        assert!(
-            fixture
-                .manager
-                .persist_sensor_process_stopped(&instance.sensor, old_fence, None)
-                .await
-        );
+        fixture
+            .manager
+            .persist_sensor_process_stopped(&instance.sensor, old_fence, None)
+            .await
+            .unwrap();
         assert!(SensorProcessRepository::mark_failed_or_backoff(
             pool,
             MarkSensorProcessFailedInput {

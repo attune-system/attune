@@ -529,6 +529,7 @@ services:
     container_name: attune-sensor
     user: "1000:1000"
     entrypoint: ["/opt/attune/agent/attune-sensor-agent"]
+    init: true
     stop_grace_period: 45s
     environment:
       HOME: /tmp
