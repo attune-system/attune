@@ -7,7 +7,7 @@ use tracing::warn;
 
 pub struct WindowsProcessTree {
     job: OwnedHandle,
-    stopping_members: Mutex<Option<io::Result<StoppingMembers>>>,
+    stopping_members: Mutex<Option<StoppingMembers>>,
 }
 
 struct StoppingMembers {
@@ -78,9 +78,7 @@ impl WindowsProcessTree {
     }
 
     pub fn terminate(&self) {
-        // Capture once, before termination can retire job accounting entries.
-        self.capture_stopping_members();
-        if let Err(error) = self.request_termination() {
+        if let Err(error) = self.capture_and_terminate() {
             warn!(%error, "Failed to terminate Windows process tree");
         }
     }
@@ -116,9 +114,6 @@ impl WindowsProcessTree {
             return Ok(false);
         }
         if let Some(members) = snapshot.as_mut() {
-            let members = members
-                .as_mut()
-                .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
             self.capture_missing_handles(members);
             if !members.pending.is_empty() {
                 return Ok(false);
@@ -187,16 +182,18 @@ impl WindowsProcessTree {
         }
     }
 
-    fn capture_stopping_members(&self) {
+    fn capture_and_terminate(&self) -> io::Result<()> {
         let mut snapshot = self.stopping_members.lock().unwrap();
-        if let Ok(members) = snapshot.get_or_insert_with(|| {
-            self.process_ids().map(|pending| StoppingMembers {
-                pending,
+        if snapshot.is_none() {
+            // A query failure leaves membership available to a later retry.
+            // Never make the first snapshot after requesting termination.
+            *snapshot = Some(StoppingMembers {
+                pending: self.process_ids()?,
                 handles: Vec::new(),
-            })
-        }) {
-            self.capture_missing_handles(members);
+            });
         }
+        self.capture_missing_handles(snapshot.as_mut().expect("captured job membership"));
+        self.request_termination()
     }
 
     fn capture_missing_handles(&self, members: &mut StoppingMembers) {
@@ -254,24 +251,32 @@ impl WindowsProcessTree {
     pub async fn stop_setup(&self) -> io::Result<()> {
         // Job accounting can retire a process before its handle is signaled.
         // Keep handles to job members before requesting termination.
-        self.capture_stopping_members();
-        if !self.is_stopped().is_ok_and(|stopped| stopped) {
-            self.request_termination()?;
-        }
+        let mut last_error = None;
         timeout(Duration::from_secs(1), async {
+            let mut termination_requested = false;
             loop {
-                if self.is_stopped()? {
-                    return Ok(());
+                match self.is_stopped() {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(error) => last_error = Some(error),
+                }
+                if !termination_requested {
+                    match self.capture_and_terminate() {
+                        Ok(()) => termination_requested = true,
+                        Err(error) => last_error = Some(error),
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Setup job process exit could not be confirmed",
-            )
+            last_error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Setup job process exit could not be confirmed",
+                )
+            })
         })?
     }
 }

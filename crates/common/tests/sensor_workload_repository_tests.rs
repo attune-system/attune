@@ -198,7 +198,7 @@ async fn sensor_fixed_external_approval_survives_issuer_freeze_but_not_ref_reuse
     let AcquireEligibleSensorWorkloadOutcome::Acquired(owned) =
         SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
             Some(key),
         )
         .await
@@ -277,7 +277,7 @@ async fn sensor_fixed_external_approval_survives_issuer_freeze_but_not_ref_reuse
     let AcquireEligibleSensorWorkloadOutcome::Acquired(renewed) =
         SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
             Some(key),
         )
         .await
@@ -461,7 +461,7 @@ async fn foreign_rule_generation_and_delivery_proofs_pin_the_original_dispatch_p
     let AcquireEligibleSensorWorkloadOutcome::Acquired(owned) =
         SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
             Some(key),
         )
         .await
@@ -637,7 +637,7 @@ async fn managed_sensor_readmission_pins_code_and_old_generations_with_separate_
     let AcquireEligibleSensorWorkloadOutcome::Acquired(old) =
         SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
             Some(key),
         )
         .await
@@ -748,7 +748,7 @@ async fn managed_sensor_readmission_pins_code_and_old_generations_with_separate_
     let AcquireEligibleSensorWorkloadOutcome::Acquired(new) =
         SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
             Some(key),
         )
         .await
@@ -821,7 +821,7 @@ async fn rollout_inventory_follows_live_admitted_sensor_generation_not_mutable_s
     create_active_rule(&pool, &sensor).await;
     let outcome = SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
         &pool,
-        acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+        acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
         Some("0123456789abcdef0123456789abcdef"),
     )
     .await
@@ -1177,7 +1177,7 @@ async fn default_workload_is_idempotent() {
 #[tokio::test]
 async fn eligibility_aware_acquisition_checks_active_workload_and_starts_generation() {
     let (pool, sensor, worker, _) = setup_fixture().await;
-    let worker_instance = Uuid::new_v4();
+    let worker_instance = sensor_worker_incarnation(&worker);
 
     let no_rule = SensorWorkloadAdmissionRepository::acquire(
         &pool,
@@ -1279,7 +1279,7 @@ async fn sensor_generation_keeps_encrypted_config_and_contract_after_projection_
     let key = "0123456789abcdef0123456789abcdef";
     let outcome = SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
         &pool,
-        acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+        acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
         Some(key),
     )
     .await
@@ -1392,7 +1392,7 @@ async fn sensor_sdk_key_read_origins_enforce_count_and_total_byte_budgets() {
     create_active_rule(&pool, &sensor).await;
     let outcome = SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
         &pool,
-        acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+        acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
         Some("0123456789abcdef0123456789abcdef"),
     )
     .await
@@ -1505,7 +1505,7 @@ async fn secret_sensor_admission_without_encryption_rolls_back_assignment() {
     create_active_rule(&pool, &sensor).await;
     let error = SensorWorkloadAdmissionRepository::acquire(
         &pool,
-        acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+        acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
     )
     .await
     .unwrap_err();
@@ -1526,7 +1526,7 @@ async fn sensor_signing_grants_are_release_owned_use_only_and_immutable_after_po
     let AcquireEligibleSensorWorkloadOutcome::Acquired(workload) =
         SensorWorkloadAdmissionRepository::acquire(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
         )
         .await
         .unwrap()
@@ -1622,7 +1622,7 @@ async fn sensor_input_templates_use_deployed_read_decrypt_grants_and_record_key_
     let AcquireEligibleSensorWorkloadOutcome::Acquired(workload) =
         SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
             Some(key),
         )
         .await
@@ -1705,7 +1705,7 @@ async fn sensor_pack_inputs_use_deployed_pack_read_decrypt_and_record_configurat
     let AcquireEligibleSensorWorkloadOutcome::Acquired(workload) =
         SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
             Some(key),
         )
         .await
@@ -1806,7 +1806,7 @@ async fn sensor_initial_rule_values_are_encrypted_and_pinned_before_launch() {
     let AcquireEligibleSensorWorkloadOutcome::Acquired(workload) =
         SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
             Some(key),
         )
         .await
@@ -2340,7 +2340,7 @@ async fn external_sensor_trigger_bodies_are_assigned_once_under_eligible_release
     let AcquireEligibleSensorWorkloadOutcome::Acquired(workload) =
         SensorWorkloadAdmissionRepository::acquire(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
         )
         .await
         .unwrap()
@@ -2426,6 +2426,57 @@ async fn callback_demand_acquires_and_renews_without_active_rules() {
 }
 
 #[tokio::test]
+async fn eligibility_aware_acquisition_rejects_the_previous_registration() {
+    let (pool, sensor, worker, _) = setup_fixture().await;
+    let outcome = AssertUnwindSafe(async {
+        create_active_rule(&pool, &sensor).await;
+        let previous = sensor_worker_incarnation(&worker);
+        let current = Uuid::new_v4();
+        sqlx::query(
+            "UPDATE worker
+             SET meta = jsonb_build_object('registration_incarnation', $2::text)
+             WHERE id = $1",
+        )
+        .bind(worker.id)
+        .bind(current.to_string())
+        .execute(&*pool)
+        .await
+        .unwrap();
+
+        let stale = SensorWorkloadAdmissionRepository::acquire(
+            &pool,
+            acquire_input(sensor.id, worker.id, previous),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stale,
+            AcquireEligibleSensorWorkloadOutcome::Ineligible
+        ));
+        let confirmed = SensorWorkloadAdmissionRepository::acquire(
+            &pool,
+            acquire_input(sensor.id, worker.id, current),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(confirmed, AcquireEligibleSensorWorkloadOutcome::Acquired(workload)
+            if workload.fence().worker_instance == current)
+        );
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = pool.cleanup().await;
+    if let Err(error) = &cleanup {
+        eprintln!("Sensor workload fixture cleanup failed: {error}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
+}
+
+#[tokio::test]
 async fn eligibility_aware_acquisition_enforces_worker_sensor_capacity() {
     let (pool, first_sensor, worker, _) = setup_fixture().await;
     let pack_id = first_sensor.pack.expect("sensor pack");
@@ -2453,7 +2504,11 @@ async fn eligibility_aware_acquisition_enforces_worker_sensor_capacity() {
 
     let first = SensorWorkloadAdmissionRepository::acquire(
         &pool,
-        acquire_input(first_sensor.id, worker.id, Uuid::new_v4()),
+        acquire_input(
+            first_sensor.id,
+            worker.id,
+            sensor_worker_incarnation(&worker),
+        ),
     )
     .await
     .expect("acquire first workload");
@@ -2464,7 +2519,11 @@ async fn eligibility_aware_acquisition_enforces_worker_sensor_capacity() {
 
     let second = SensorWorkloadAdmissionRepository::acquire(
         &pool,
-        acquire_input(second_sensor.id, worker.id, Uuid::new_v4()),
+        acquire_input(
+            second_sensor.id,
+            worker.id,
+            sensor_worker_incarnation(&worker),
+        ),
     )
     .await
     .expect("check second workload");
@@ -2482,11 +2541,11 @@ async fn concurrent_eligibility_aware_acquisition_has_one_owner() {
     let (outcome_a, outcome_b) = tokio::join!(
         SensorWorkloadAdmissionRepository::acquire(
             &pool,
-            acquire_input(sensor.id, worker_a.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker_a.id, sensor_worker_incarnation(&worker_a)),
         ),
         SensorWorkloadAdmissionRepository::acquire(
             &pool,
-            acquire_input(sensor.id, worker_b.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker_b.id, sensor_worker_incarnation(&worker_b)),
         )
     );
     let outcomes = [outcome_a.expect("worker A"), outcome_b.expect("worker B")];

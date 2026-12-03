@@ -144,13 +144,15 @@ impl ManagerSensorRepository {
         Ok(fence)
     }
 
-    /// Settle a start whose caller has stopped trying to launch the child.
+    /// Suppress a start request and its replays. An acknowledged or lost
+    /// launch response may already have reached the manager. Keep any admitted
+    /// fence until exact settlement or lease expiry.
     pub async fn cancel_start(
         tx: &mut Transaction<'_, Postgres>,
         manager: &ManagerSessionRecord,
         request: Uuid,
     ) -> Result<()> {
-        let worker = Self::lock_start_request(tx, manager, request).await?;
+        Self::lock_start_request(tx, manager, request).await?;
         sqlx::query(
             "INSERT INTO manager_sensor_start_cancellation (manager_session, request)
              VALUES ($1, $2) ON CONFLICT DO NOTHING",
@@ -159,28 +161,6 @@ impl ManagerSensorRepository {
         .bind(request)
         .execute(&mut **tx)
         .await?;
-        let prior = sqlx::query_as::<_, (Id, i64)>(
-            "SELECT workload, generation FROM manager_sensor_generation
-             WHERE manager_session = $1 AND request = $2 AND worker = $3 AND instance = $4",
-        )
-        .bind(manager.id)
-        .bind(request)
-        .bind(worker)
-        .bind(manager.instance)
-        .fetch_optional(&mut **tx)
-        .await?;
-        if let Some((workload_id, generation)) = prior {
-            SensorWorkloadRepository::release_with_conn(
-                &mut **tx,
-                SensorWorkloadFence {
-                    workload_id,
-                    generation,
-                    worker_id: worker,
-                    worker_instance: manager.instance,
-                },
-            )
-            .await?;
-        }
         Ok(())
     }
 

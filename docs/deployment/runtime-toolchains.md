@@ -109,9 +109,10 @@ Its contents are not proof of writer termination or authority to reuse/delete it
 
 Successful preparation produces a launch target only after its commands exit.
 Commands have bounded duration and captured output; setup/probe output is not
-copied into error diagnostics. Unix commands own process groups, including
-package-manager/compiler descendants. This is trusted-code supervision, not
-containment of processes that deliberately escape their group. The Compose
+copied into error diagnostics. Admission in the trusted Unix profile requires
+recipes and tool probes to keep every descendant in the supervised process
+group. Tools that detach children during setup require a Bubblewrap pool
+with PID namespace containment. The Compose
 sensor services run with an [init process](https://docs.docker.com/reference/compose-file/container-spec/#init)
 to forward shutdown signals and reap orphaned descendants. Use `docker run --init`
 or an equivalent init process for a custom Linux sensor container.

@@ -3,7 +3,7 @@ use anyhow::Context;
 use attune_common::{
     blob_store::{body_from_file, hash_file, BlobStore, ObjectKey, S3BlobStore},
     child_process_environment::ChildProcessEnvironment,
-    manager_control::{LogChannel, LogResume, OpenLog},
+    manager_control::{LogChannel, LogResume, OpenLog, SensorProcessReport},
     models::{Action, ArtifactBodyState, ExecutionStatus, Id, Runtime, Sensor},
     pack_registry::PackStorage,
     repositories::{
@@ -742,12 +742,13 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
         );
         cancelled?;
         match racing_start {
-            Ok(launch) => assert!(
-                !attune_common::repositories::SensorWorkloadRepository::is_current_fence(
+            Ok(launch) => {
+                assert!(attune_common::repositories::SensorWorkloadRepository::is_current_fence(
                     pool, launch.fence,
                 )
-                .await?
-            ),
+                .await?);
+                control.release_sensor(&sensor, launch.fence).await?;
+            }
             Err(attune_common::Error::PermissionDenied(_)) => {}
             Err(error) => return Err(error.into()),
         }
@@ -821,6 +822,9 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())
             .await
             .is_err());
+        control
+            .report_sensor_process(&sensor, first.fence, SensorProcessReport::Running { pid: 4321 })
+            .await?;
         let client = reqwest::Client::new();
         let event = |token: String, trigger: String| {
             let client = client.clone();
@@ -867,6 +871,13 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .start_sensor(&sensor, fixture.sensor.id, request)
             .await
             .is_err());
+        assert!(matches!(
+            control.start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4()).await,
+            Err(attune_common::Error::PermissionDenied(_))
+        ));
+        control
+            .report_sensor_process(&sensor, first.fence, SensorProcessReport::Stopped)
+            .await?;
         let next = control
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())
             .await?;

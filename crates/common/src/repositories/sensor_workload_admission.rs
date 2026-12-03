@@ -60,7 +60,7 @@ impl SensorWorkloadAdmissionRepository {
     ) -> Result<AcquireEligibleSensorWorkloadOutcome> {
         super::schema_type::SchemaTypeRepository::lock_selection(connection).await?;
         SensorAdmissionRepository::lock_workload_checks(connection).await?;
-        if !Self::lock_worker_capacity(connection, input.worker_id, input.sensor_id).await? {
+        if !Self::lock_worker_capacity(connection, input).await? {
             return Ok(AcquireEligibleSensorWorkloadOutcome::Ineligible);
         }
         if !SensorAdmissionRepository::worker_is_eligible_for_active_workload(
@@ -117,13 +117,14 @@ impl SensorWorkloadAdmissionRepository {
 
     async fn lock_worker_capacity(
         connection: &mut PgConnection,
-        worker_id: Id,
-        sensor_id: Id,
+        input: AcquireSensorWorkloadInput,
     ) -> Result<bool> {
         let capabilities = sqlx::query_scalar::<_, Option<serde_json::Value>>(
-            "SELECT capabilities FROM worker WHERE id = $1 FOR UPDATE",
+            "SELECT capabilities FROM worker
+             WHERE id = $1 AND meta->>'registration_incarnation' = $2 FOR UPDATE",
         )
-        .bind(worker_id)
+        .bind(input.worker_id)
+        .bind(input.worker_instance.to_string())
         .fetch_optional(&mut *connection)
         .await?
         .flatten();
@@ -141,8 +142,8 @@ impl SensorWorkloadAdmissionRepository {
                AND assignment.lease_expires_at > clock_timestamp() \
                AND workload.sensor <> $2",
         )
-        .bind(worker_id)
-        .bind(sensor_id)
+        .bind(input.worker_id)
+        .bind(input.sensor_id)
         .fetch_one(connection)
         .await?;
 

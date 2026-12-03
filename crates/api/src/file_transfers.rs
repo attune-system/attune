@@ -205,6 +205,9 @@ impl FileTransfers {
             if let Some(job) = jobs.get(&key) {
                 job.clone()
             } else {
+                let lease = self
+                    .upload(None)
+                    .map_err(|_| StagedVerificationError::Unavailable)?;
                 if jobs.len() == MAX_STAGED_VERIFICATIONS {
                     // A finished proof can be re-created. Leave active jobs
                     // discoverable even when all HTTP waiters have left.
@@ -215,9 +218,6 @@ impl FileTransfers {
                         .ok_or(StagedVerificationError::Unavailable)?;
                     jobs.remove(&evict);
                 }
-                let lease = self
-                    .upload(None)
-                    .map_err(|_| StagedVerificationError::Unavailable)?;
                 let (tx, rx) = watch::channel(None);
                 let rx = Arc::new(rx);
                 jobs.insert(key.clone(), rx.clone());
@@ -359,6 +359,40 @@ fn remove_verification(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_rejected_staged_verifier_preserves_cached_proofs() {
+        let transfers = FileTransfers::new(128 * UNIT, 1);
+        let root = tempfile::tempdir().unwrap();
+        let store: Arc<dyn BlobStore> =
+            Arc::new(attune_common::blob_store::FilesystemBlobStore::new(root.path()).unwrap());
+        let version = ProviderVersion::from_stored("e:example").unwrap();
+        let key = |index| VerificationKey {
+            store: store.clone(),
+            object: ObjectKey::new(format!("files/{index}")).unwrap(),
+            version: version.clone(),
+        };
+        {
+            let mut jobs = transfers.staged_verifications.lock().unwrap();
+            for index in 0..MAX_STAGED_VERIFICATIONS {
+                let (_, rx) = watch::channel(Some(Ok(None)));
+                jobs.insert(key(index), Arc::new(rx));
+            }
+        }
+        let lease = transfers.upload(None).unwrap();
+        let outcome = transfers
+            .verify_staged(key(MAX_STAGED_VERIFICATIONS), async {
+                panic!("no transfer slot")
+            })
+            .await;
+        drop(lease);
+        assert!(matches!(outcome, Err(StagedVerificationError::Unavailable)));
+        assert_eq!(
+            transfers.staged_verifications.lock().unwrap().len(),
+            MAX_STAGED_VERIFICATIONS
+        );
+        assert!(transfers.drain(Duration::from_secs(1)).await);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_timed_out_staged_verification_is_shared_by_the_next_waiter() {

@@ -562,9 +562,11 @@ fn hash_retained_file(mut input: impl Read, cancellation: &CancellationToken) ->
     let mut buffer = [0u8; 8192];
     loop {
         check_preparation_cancelled(Some(cancellation))?;
-        let size = input
-            .read(&mut buffer)
-            .map_err(|_| invalid("Cannot hash a retained runtime file"))?;
+        let size = match input.read(&mut buffer) {
+            Ok(size) => size,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(invalid("Cannot hash a retained runtime file")),
+        };
         check_preparation_cancelled(Some(cancellation))?;
         if size == 0 {
             return Ok(hasher
@@ -580,6 +582,31 @@ fn hash_retained_file(mut input: impl Read, cancellation: &CancellationToken) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_file_hash_retries_an_interrupted_read() {
+        struct InterruptOnce<R> {
+            input: R,
+            interrupted: bool,
+        }
+        impl<R: Read> Read for InterruptOnce<R> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupted {
+                    return self.input.read(buffer);
+                }
+                self.interrupted = true;
+                Err(std::io::ErrorKind::Interrupted.into())
+            }
+        }
+        let cancellation = CancellationToken::new();
+        let bytes = b"retained runtime input";
+        let expected = hash_retained_file(&bytes[..], &cancellation).unwrap();
+        let input = InterruptOnce {
+            input: &bytes[..],
+            interrupted: false,
+        };
+        assert_eq!(hash_retained_file(input, &cancellation).unwrap(), expected);
+    }
 
     #[test]
     fn retained_file_hash_stops_after_cancellation_during_read() {

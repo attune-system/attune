@@ -673,7 +673,12 @@ impl RuntimeRecipe {
         if use_workspace {
             match cancellation {
                 Some(cancellation) => {
-                    copy_install_workspace(&pack_dir, &workspace, cancellation).await?
+                    match copy_install_workspace(&pack_dir, &workspace, cancellation).await {
+                        Err(Error::PreparationCancelled) => {
+                            return Err(Error::CancelledGeneration { generation });
+                        }
+                        result => result?,
+                    }
                 }
                 None => copy_workspace(&pack_dir, &workspace, None)?,
             }

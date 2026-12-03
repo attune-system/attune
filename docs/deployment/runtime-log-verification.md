@@ -151,8 +151,10 @@ credential to supporting API endpoints.
 Standalone Compose stores `/opt/attune/artifacts` in the sensor's private
 `sensor_standalone_staging` volume. Retain that volume during recreation and
 rollback. Before upgrading a container that still uses its writable layer for
-staging, verify that its staged files have drained or copy the unfinished
-files to the new volume. Preserve their relative paths and sensor ownership.
+staging, stop the sensor and wait for its writers to exit. Check for unfinished
+files in the stopped container. If any remain, copy them to the new volume
+before recreating the container. Preserve their relative paths and sensor
+ownership.
 Ordinary Worker credentials can publish files allocated to an execution assigned
 to that worker. If a proxy upload outlasts settlement, the API transport retries
 once with the same size and digest under current delivery authority. Artifact

@@ -340,17 +340,30 @@ impl SetupProcessTree {
         let reaped_and_drained =
             leader_reaped && stdout_drained == Some(true) && stderr_drained == Some(true);
         self.reaped_and_drained.send_replace(reaped_and_drained);
-        if !reaped_and_drained && self.reaped_and_drained.receiver_count() != 0 {
+        let retry_job_stop = cfg!(windows) && !stopped;
+        if (!reaped_and_drained || retry_job_stop) && self.reaped_and_drained.receiver_count() != 0
+        {
             // The observer keeps its quarantine while the owned leader and
             // pipes settle. The foreground retains bytes already captured.
             // The deferred drain discards further output and has no signal
             // authority over the retired Unix group ID.
             tokio::spawn(async move {
+                #[cfg(windows)]
+                let settle_job = async {
+                    if retry_job_stop {
+                        while self.job.stop_setup().await.is_err() {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                };
+                #[cfg(not(windows))]
+                let settle_job = std::future::ready(());
                 let settle = async {
-                    let (reaped, stdout, stderr) = tokio::join!(
+                    let (reaped, stdout, stderr, ()) = tokio::join!(
                         async { leader_reaped || self.child.wait().await.is_ok() },
                         confirm_setup_pipe_eof(&mut stdout, stdout_drained),
                         confirm_setup_pipe_eof(&mut stderr, stderr_drained),
+                        settle_job,
                     );
                     reaped && stdout && stderr
                 };
