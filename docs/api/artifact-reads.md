@@ -61,8 +61,58 @@ permitted metadata header is absent. Database/internal failures remain real
 request failures rather than successful empty results or masked disclosure denials.
 Stream frames and guarded download chunks retain live revocation/freshness checks.
 Ordinary artifact data/progress reads retain their existing protected semantics.
+Pending ordinary files become available for downloads, streaming, and file size
+inspection once publication completes. Before sealing, authorized live sensor
+logs with an attached stream support streaming and exact-version or latest
+downloads, including byte ranges.
+Identity clients publish files through multipart
+`POST /api/v1/artifacts/{id}/versions/upload` or
+`POST /api/v1/artifacts/ref/{ref}/versions/upload`. The shared-file allocation
+endpoints return 400 for these clients. To recover bytes left in an older
+execution-less allocation, publish them as a new version through multipart.
 Artifact update, progress append, and data replacement return a metadata
-projection. Read the artifact separately to retrieve its current data.
+projection. A separate GET retrieves the current data for callers authorized to
+read the artifact. A caller with update permission alone may receive 404 on
+that GET after a successful mutation.
+Sensor credentials allocate files by ref under their active workload and publish
+them through the internal file transport. In shared-volume mode, a sensor can
+publish a file after writing it by calling
+`POST /api/v1/internal/artifacts/complete/{file_path}`. The manager also delivers
+pending files from either transport during a drain or recovers older staging
+after restart. Authorized ordinary file reads with identity or sensor
+credentials return 409 until publication completes. Recorded execution
+credentials receive 403 when reading or previewing a Pending version, because
+it has no published body proof.
+New file artifacts are private and default to sensor scope and the caller's
+sensor ref. Requesting public visibility
+when creating a file returns 403. Allocating a version of an existing file uses
+its stored visibility. General artifact mutations require an identity or
+execution credential.
+
+Sensor credentials no longer replace artifact `data` through
+`PUT /api/v1/artifacts/{id}/data` or create JSON versions through
+`POST /api/v1/artifacts/{id}/versions`. Existing integrations that need
+either of those data models can have an authorized identity or execution
+with artifact Update permission perform the write. When the sensor itself
+publishes a JSON document, allocate a `file_text` version by ref with
+`content_type: application/json` and deliver the document through the sensor
+file transport described above. Read that document through the version
+download endpoint. Sensor credentials also use this allocation and completion
+path in place of the general ID-based file allocation or multipart upload
+endpoints.
+
+To use Progress from a sensor, an authorized identity first calls
+`POST /api/v1/artifacts` with a unique artifact `ref`, `type: progress`,
+`scope: sensor`, the sensor ref as `owner`, and `visibility: private`.
+The owning Sensor credential can then append entries through
+`POST /api/v1/artifacts/{id}/progress` while its workload is active.
+The sensor allocation endpoint provisions file artifacts only.
+
+If the workload lease expires during commit, the append can persist and the
+API can return 403 when it checks the lease before acknowledging the write.
+Before retrying after an expiry denial, use a credential with artifact read
+access to check whether the entry was recorded. Repeating the POST can
+append a duplicate.
 
 The execution endpoint accepts an optional `type` filter. Progress discovery uses
 `?type=progress&per_page=1`, so it does not depend on where progress appears in an
@@ -140,7 +190,10 @@ Create, metadata update/delete, progress append, data replacement, JSON version
 creation and version deletion retain the credential and target locks through
 commit. Owner transfers require authority on the destination too. Recorded JSON
 versions retain the credential's own execution attribution and cannot claim a
-different execution. Mutation responses omit existing artifact data. File
-allocation/upload mutations remain denied to recorded credentials until
-converted, and production worker issuance remains gated on complete consumer and
-completion readiness.
+different execution. Mutation responses omit existing artifact data. Recorded
+execution credentials can allocate through `POST /api/v1/artifacts/ref/{ref}/versions/file`
+or submit multipart content through `POST /api/v1/artifacts/ref/{ref}/versions/upload`.
+Both routes require live recorded authority for artifact Create on a new ref or
+Update on an existing artifact. The version is attributed to the credential's
+execution and completion retains the recorded source and version binding.
+Production worker issuance remains gated on complete consumer and completion readiness.

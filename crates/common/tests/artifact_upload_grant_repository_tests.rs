@@ -55,6 +55,78 @@ async fn pending_version(
 }
 
 #[tokio::test]
+async fn staged_receipts_preserve_the_active_reservation_and_observed_version() {
+    use futures::FutureExt;
+
+    let database = create_test_pool().await.expect("test database");
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let pool = database.pool();
+        let version = pending_version(pool).await;
+        let expires_at = Utc::now() + Duration::minutes(5);
+        let grant = ArtifactUploadGrantRepository::create(
+            pool,
+            CreateArtifactUploadGrantInput {
+                token: Uuid::new_v4(),
+                artifact_version: version.id,
+                segment_sequence: None,
+                object_key: version.object_key.unwrap(),
+                expected_size: 12,
+                expected_sha256: "c".repeat(64),
+                content_type: "application/octet-stream".into(),
+                expires_at,
+                settle_until: expires_at + Duration::minutes(5),
+            },
+        )
+        .await
+        .unwrap();
+        let record = |provider, expiry, previous| {
+            ArtifactUploadGrantRepository::record_staged_version(
+                pool,
+                grant.token,
+                provider,
+                expiry,
+                previous,
+            )
+        };
+        assert!(record("v:first", grant.expires_at, None).await.unwrap());
+        assert!(record("v:first", grant.expires_at, None).await.unwrap());
+        for (expiry, previous) in [
+            (grant.expires_at, None),
+            (grant.expires_at, Some("v:stale")),
+            (grant.expires_at - Duration::seconds(1), Some("v:first")),
+        ] {
+            assert!(!record("v:second", expiry, previous).await.unwrap());
+            let retained = ArtifactUploadGrantRepository::find_by_token(pool, grant.token)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.staged_provider_version.as_deref(), Some("v:first"));
+        }
+        assert!(record("v:second", grant.expires_at, Some("v:first"))
+            .await
+            .unwrap());
+        let recorded = ArtifactUploadGrantRepository::find_by_token(pool, grant.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recorded.staged_provider_version.as_deref(),
+            Some("v:second")
+        );
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = database.cleanup().await;
+    if let Err(error) = &cleanup {
+        eprintln!("Staged receipt fixture cleanup failed: {error}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
+}
+
+#[tokio::test]
 async fn grant_creation_lock_and_completion_are_transactional_and_idempotent() {
     let database = create_test_pool().await.expect("test database");
     let pool = database.pool();
@@ -330,56 +402,77 @@ async fn grants_expire_after_the_settlement_window() {
 async fn settled_grant_can_be_renewed_without_replacing_its_identity() {
     let database = create_test_pool().await.expect("test database");
     let pool = database.pool();
-    let version = pending_version(pool).await;
-    let grant_token = Uuid::new_v4();
-    let now = Utc::now();
-    ArtifactUploadGrantRepository::create(
-        pool,
-        CreateArtifactUploadGrantInput {
-            token: grant_token,
-            artifact_version: version.id,
-            segment_sequence: None,
-            object_key: version.object_key.unwrap(),
-            expected_size: 12,
-            expected_sha256: "c".repeat(64),
-            content_type: "application/octet-stream".to_string(),
-            expires_at: now - Duration::minutes(2),
-            settle_until: now - Duration::minutes(1),
-        },
-    )
-    .await
-    .unwrap();
+    use futures::FutureExt;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let version = pending_version(pool).await;
+        let grant_token = Uuid::new_v4();
+        let now = Utc::now();
+        let original = ArtifactUploadGrantRepository::create(
+            pool,
+            CreateArtifactUploadGrantInput {
+                token: grant_token,
+                artifact_version: version.id,
+                segment_sequence: None,
+                object_key: version.object_key.unwrap(),
+                expected_size: 12,
+                expected_sha256: "c".repeat(64),
+                content_type: "application/octet-stream".to_string(),
+                expires_at: now - Duration::minutes(2),
+                settle_until: now - Duration::minutes(1),
+            },
+        )
+        .await
+        .unwrap();
 
-    let expires_at = now + Duration::minutes(10);
-    let settle_until = expires_at + Duration::minutes(5);
-    let mut tx = pool.begin().await.unwrap();
-    assert!(ArtifactUploadGrantRepository::renew(
-        &mut tx,
-        ArtifactUploadGrantRepository::find_by_token(pool, grant_token)
+        let expires_at = now + Duration::minutes(10);
+        let settle_until = expires_at + Duration::minutes(5);
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            ArtifactUploadGrantRepository::extend_settlement(&mut tx, original.id, settle_until)
+                .await
+                .unwrap(),
+            None,
+        );
+        assert!(
+            !ArtifactUploadGrantRepository::mark_completed(&mut tx, original.id, "provider")
+                .await
+                .unwrap()
+        );
+        assert!(ArtifactUploadGrantRepository::renew(
+            &mut tx,
+            original.id,
+            expires_at,
+            settle_until,
+        )
+        .await
+        .unwrap());
+        tx.commit().await.unwrap();
+
+        let renewed = ArtifactUploadGrantRepository::find_by_token(pool, grant_token)
             .await
             .unwrap()
-            .unwrap()
-            .id,
-        expires_at,
-        settle_until,
-    )
-    .await
-    .unwrap());
-    tx.commit().await.unwrap();
-
-    let renewed = ArtifactUploadGrantRepository::find_by_token(pool, grant_token)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(renewed.state, ArtifactUploadGrantState::Issued);
-    assert_eq!(
-        renewed.expires_at.timestamp_micros(),
-        expires_at.timestamp_micros()
-    );
-    assert_eq!(
-        renewed.settle_until.timestamp_micros(),
-        settle_until.timestamp_micros()
-    );
+            .unwrap();
+        assert_eq!(renewed.id, original.id);
+        assert_eq!(renewed.state, ArtifactUploadGrantState::Issued);
+        assert_eq!(
+            renewed.expires_at.timestamp_micros(),
+            expires_at.timestamp_micros()
+        );
+        assert_eq!(
+            renewed.settle_until.timestamp_micros(),
+            settle_until.timestamp_micros()
+        );
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = database.cleanup().await;
+    if let Err(error) = &cleanup {
+        eprintln!("Settled upload grant fixture cleanup failed: {error}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
 }
 
 #[tokio::test]

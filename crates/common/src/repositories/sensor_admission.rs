@@ -57,6 +57,56 @@ pub struct SensorWorkerEligibility {
 }
 
 impl SensorAdmissionRepository {
+    pub async fn count_monitored_sensor_rules(
+        connection: &mut PgConnection,
+        sensors: &[Id],
+    ) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rule r JOIN trigger t ON r.trigger = t.id
+             WHERE t.sensor = ANY($1) AND r.effective_enabled AND t.effective_enabled
+               AND r.retired_at IS NULL AND t.retired_at IS NULL",
+        )
+        .bind(sensors)
+        .fetch_one(connection)
+        .await?)
+    }
+
+    pub async fn count_active_rules<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+        sensor: Id,
+    ) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rule r JOIN trigger t ON r.trigger = t.id
+             WHERE t.sensor = $1 AND r.effective_enabled AND t.effective_enabled
+               AND r.retired_at IS NULL AND t.retired_at IS NULL",
+        )
+        .bind(sensor)
+        .fetch_one(executor)
+        .await?)
+    }
+
+    pub async fn current_demand(
+        connection: &mut PgConnection,
+        sensor_id: Id,
+    ) -> Result<(i64, bool)> {
+        let current = sqlx::query_as::<_, (i64, Option<serde_json::Value>)>(
+            "SELECT (SELECT COUNT(*) FROM rule r JOIN trigger t ON r.trigger = t.id
+                     WHERE t.sensor = s.id AND r.effective_enabled AND t.effective_enabled
+                       AND r.retired_at IS NULL AND t.retired_at IS NULL),
+                    s.config
+             FROM sensor s WHERE s.id = $1 AND s.effective_enabled AND s.retired_at IS NULL",
+        )
+        .bind(sensor_id)
+        .fetch_optional(connection)
+        .await?;
+        Ok(current.map_or((0, false), |(count, config)| {
+            (
+                count,
+                crate::inquiry_callback_adapter::sensor_has_callback_demand(config.as_ref()),
+            )
+        }))
+    }
+
     pub async fn lock_mutations(connection: &mut PgConnection) -> Result<()> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('sensor_rule_admission')::BIGINT)")
             .execute(connection)

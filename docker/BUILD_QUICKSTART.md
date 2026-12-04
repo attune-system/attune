@@ -45,7 +45,8 @@ make docker-up
 
 ```bash
 docker compose build api
-docker compose up -d api
+docker compose up -d --wait api
+docker compose up -d --force-recreate sensor sensor-secondary
 ```
 
 ⏱️ **Timing**: ~5-6 min first time, ~30-60 sec incremental
@@ -112,11 +113,29 @@ vim crates/api/src/routes/actions.rs
 # 2. Rebuild affected service
 docker compose build api
 
-# 3. Restart it
-docker compose up -d api
+# 3. Wait for the API, then recreate the sensors that share its network namespace
+docker compose up -d --wait api
+docker compose up -d --force-recreate sensor sensor-secondary
 
 # 4. Check logs
 docker compose logs -f api
+```
+
+For a compatible API rollback, rebuild the previous API revision and repeat the
+startup and recreation commands. If the rollback target predates staged
+delivery, let current managers drain while the current API is available and
+preserve unfinished staging and its relative paths and ownership. Rebuild and
+downgrade the sensor managers before downgrading the API. After the replacement
+API is healthy, recreate the downgraded sensors so they join its namespace.
+See [runtime log verification](../docs/deployment/runtime-log-verification.md)
+for staging volume and rollback details.
+
+With the standalone overlay, use both Compose files for the rebuild and startup
+and include `sensor-standalone` in the recreation command:
+
+```bash
+docker compose -f docker-compose.yaml -f docker-compose.standalone.yaml up -d --wait api
+docker compose -f docker-compose.yaml -f docker-compose.standalone.yaml up -d --force-recreate sensor sensor-secondary sensor-standalone
 ```
 
 ### After Pulling Latest Code

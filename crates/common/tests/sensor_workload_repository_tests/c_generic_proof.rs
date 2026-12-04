@@ -132,7 +132,7 @@ async fn generic_foreign_rule_proof_accepts_original_producer_after_policy_repla
     let AcquireEligibleSensorWorkloadOutcome::Acquired(owned) =
         SensorWorkloadAdmissionRepository::acquire_with_encryption_key(
             &pool,
-            acquire_input(sensor.id, worker.id, Uuid::new_v4()),
+            acquire_input(sensor.id, worker.id, sensor_worker_incarnation(&worker)),
             Some(key),
         )
         .await

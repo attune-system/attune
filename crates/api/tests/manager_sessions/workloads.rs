@@ -3,7 +3,7 @@ use anyhow::Context;
 use attune_common::{
     blob_store::{body_from_file, hash_file, BlobStore, ObjectKey, S3BlobStore},
     child_process_environment::ChildProcessEnvironment,
-    manager_control::{LogChannel, LogResume, OpenLog},
+    manager_control::{LogChannel, LogResume, OpenLog, SensorProcessReport},
     models::{Action, ArtifactBodyState, ExecutionStatus, Id, Runtime, Sensor},
     pack_registry::PackStorage,
     repositories::{
@@ -24,8 +24,10 @@ use attune_worker::{
     log_delivery_spool::{LogDeliverySpool, SpoolDelivery, SpoolSegment},
     manager_pack_worker::{run_manager, ActionManagerConfig, PackJobWorkerConfig},
 };
+use futures::FutureExt;
 use serde_json::json;
 use sqlx::PgPool;
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 struct Workloads {
@@ -690,13 +692,15 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
     let (mut config, db, scratch) = work::setup().await?;
     config.message_queue = None;
     let pool = db.pool();
-    let state = AppState::new(pool.clone(), config);
-    let fixture = seed(&state, scratch.path()).await?;
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();
-    let (url, api) = serve(state, stop.clone()).await?;
-    let control = ManagerControlClient::new(&url, true)?;
-    let result: Result<()> = async {
+    let mut api = None;
+    let outcome = AssertUnwindSafe(async {
+        let state = AppState::new(pool.clone(), config);
+        let fixture = seed(&state, scratch.path()).await?;
+        let (url, server) = serve(state, stop.clone()).await?;
+        api = Some(server);
+        let control = ManagerControlClient::new(&url, true)?;
         let root = scratch.path().join("runtime");
         tokio::fs::create_dir(&root).await?;
         let action = control
@@ -721,23 +725,106 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .available_sensors(&sensor)
             .await?
             .contains(&fixture.sensor.id));
+        let cancelled_before_start = Uuid::new_v4();
+        assert!(control
+            .cancel_sensor_start(&action, cancelled_before_start)
+            .await
+            .is_err());
+        control.cancel_sensor_start(&sensor, cancelled_before_start).await?;
+        assert!(control
+            .start_sensor(&sensor, fixture.sensor.id, cancelled_before_start)
+            .await
+            .is_err());
+        let racing_request = Uuid::new_v4();
+        let (racing_start, cancelled) = tokio::join!(
+            control.start_sensor(&sensor, fixture.sensor.id, racing_request),
+            control.cancel_sensor_start(&sensor, racing_request),
+        );
+        cancelled?;
+        match racing_start {
+            Ok(launch) => {
+                assert!(attune_common::repositories::SensorWorkloadRepository::is_current_fence(
+                    pool, launch.fence,
+                )
+                .await?);
+                control.release_sensor(&sensor, launch.fence).await?;
+            }
+            Err(attune_common::Error::PermissionDenied(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let database_now = || {
+            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT clock_timestamp()")
+                .fetch_one(pool)
+        };
+        let assert_remaining = |expires: chrono::DateTime<chrono::Utc>, before, after, reported| {
+            let bound = |sample: chrono::DateTime<chrono::Utc>| (expires - sample).num_milliseconds().max(0) as u64;
+            let bounds = bound(after)..=bound(before);
+            assert!(bounds.contains(&reported), "Lease budget {reported} outside {bounds:?}");
+        };
         let request = Uuid::new_v4();
+        let before = database_now().await?;
         let (first, replay) = tokio::try_join!(
             control.start_sensor(&sensor, fixture.sensor.id, request),
             control.start_sensor(&sensor, fixture.sensor.id, request),
         )?;
+        let after = database_now().await?;
         assert_eq!(first.fence, replay.fence);
+        assert_eq!(first.lease_expires_at, replay.lease_expires_at);
+        assert!((1..=30_000).contains(&first.lease_remaining_ms));
+        assert!((1..=30_000).contains(&replay.lease_remaining_ms));
+        assert_remaining(first.lease_expires_at, before, after, first.lease_remaining_ms);
+        assert_remaining(replay.lease_expires_at, before, after, replay.lease_remaining_ms);
+        let stored_deadline = attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
+            &mut *pool.acquire().await?, first.fence,
+        ).await?;
+        assert_eq!(stored_deadline, first.lease_expires_at);
+        assert_eq!(stored_deadline, replay.lease_expires_at);
+        let shortened_deadline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "UPDATE sensor_workload_assignment
+             SET lease_expires_at = clock_timestamp() + INTERVAL '10 seconds'
+             WHERE workload = $1 AND generation = $2
+             RETURNING lease_expires_at",
+        )
+        .bind(first.fence.workload_id)
+        .bind(first.fence.generation)
+        .fetch_one(pool)
+        .await?;
+        let before = database_now().await?;
+        let replay = control.start_sensor(&sensor, fixture.sensor.id, request).await?;
+        let after = database_now().await?;
+        assert_eq!(first.fence, replay.fence);
+        assert_eq!(shortened_deadline, replay.lease_expires_at);
+        assert_remaining(replay.lease_expires_at, before, after, replay.lease_remaining_ms);
+        assert_eq!(
+            shortened_deadline,
+            attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
+                &mut *pool.acquire().await?,
+                first.fence,
+            ).await?,
+        );
+        let mut previous_deadline = shortened_deadline;
         for _ in 0..3 {
-            assert!(control
-                .renew_sensor(&sensor, first.fence)
-                .await?
-                .expires
-                .is_some());
+            let before = database_now().await?;
+            let renewed = control.renew_sensor(&sensor, first.fence).await?;
+            let after = database_now().await?;
+            let deadline = attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_assignment_deadline(
+                &mut *pool.acquire().await?, first.fence,
+            ).await?;
+            assert!(deadline > previous_deadline);
+            let lease = chrono::Duration::seconds(30);
+            assert!((before + lease..=after + lease).contains(&deadline));
+            assert_eq!(Some(deadline), renewed.expires);
+            assert_remaining(deadline, before, after,
+              renewed.remaining_ms.context("Missing renewed budget")?);
+            previous_deadline = deadline;
         }
         assert!(control
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())
             .await
             .is_err());
+        control
+            .report_sensor_process(&sensor, first.fence, SensorProcessReport::Running { pid: 4321 })
+            .await?;
         let client = reqwest::Client::new();
         let event = |token: String, trigger: String| {
             let client = client.clone();
@@ -779,15 +866,23 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .await?
             .expires
             .is_none());
-        control.release_sensor(&sensor, first.fence).await?;
+        control.cancel_sensor_start(&sensor, request).await?;
         assert!(control
             .start_sensor(&sensor, fixture.sensor.id, request)
             .await
             .is_err());
+        assert!(matches!(
+            control.start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4()).await,
+            Err(attune_common::Error::PermissionDenied(_))
+        ));
+        control
+            .report_sensor_process(&sensor, first.fence, SensorProcessReport::Stopped)
+            .await?;
         let next = control
             .start_sensor(&sensor, fixture.sensor.id, Uuid::new_v4())
             .await?;
         assert!(next.fence.generation > first.fence.generation);
+        control.cancel_sensor_start(&sensor, request).await?;
         assert!(control
             .renew_sensor(&sensor, next.fence)
             .await?
@@ -797,7 +892,14 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             event(first.token, fixture.trigger.clone()).await?.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ));
-        control.withdraw(&sensor).await?;
+        assert_eq!(
+            event(next.token.clone(), fixture.trigger.clone()).await?.status(),
+            StatusCode::CREATED
+        );
+        sqlx::query("UPDATE manager_session SET expires_at = clock_timestamp() WHERE id = $1")
+            .bind(sensor.id)
+            .execute(pool)
+            .await?;
         assert!(matches!(
             event(next.token, fixture.trigger.clone()).await?.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -812,8 +914,44 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             report_runtime(&control, &replacement, &root, &fixture.environment).await?,
             worker
         );
+        let prior = attune_common::repositories::SensorWorkloadRepository::find_assignment(
+            pool,
+            next.fence.workload_id,
+        )
+        .await?
+        .unwrap();
+        let now: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(pool).await?;
+        assert_eq!(prior.worker, Some(next.fence.worker_id));
+        assert_eq!(prior.worker_instance, Some(next.fence.worker_instance));
+        assert_eq!(prior.generation, next.fence.generation);
+        assert!(prior.lease_expires_at.is_some_and(|deadline| deadline > now));
+        let replacement_request = Uuid::new_v4();
+        assert!(matches!(
+            control.start_sensor(&replacement, fixture.sensor.id, replacement_request).await,
+            Err(attune_common::Error::PermissionDenied(_))
+        ));
+        let retained = attune_common::repositories::SensorWorkloadRepository::find_assignment(
+            pool,
+            next.fence.workload_id,
+        )
+        .await?
+        .unwrap();
+        assert_eq!(retained.worker, prior.worker);
+        assert_eq!(retained.worker_instance, prior.worker_instance);
+        assert_eq!(retained.generation, prior.generation);
+        assert_eq!(retained.lease_expires_at, prior.lease_expires_at);
+        let expired = sqlx::query(
+            "UPDATE sensor_workload_assignment SET lease_expires_at = clock_timestamp()
+             WHERE workload = $1 AND generation = $2",
+        )
+        .bind(next.fence.workload_id)
+        .bind(next.fence.generation)
+        .execute(pool)
+        .await?;
+        assert_eq!(expired.rows_affected(), 1);
         let started = control
-            .start_sensor(&replacement, fixture.sensor.id, Uuid::new_v4())
+            .start_sensor(&replacement, fixture.sensor.id, replacement_request)
             .await?;
         assert!(started.fence.generation > next.fence.generation);
         assert!(control
@@ -821,17 +959,43 @@ async fn sensor_start_and_disclosure_are_fenced_by_live_generation() -> Result<(
             .await
             .is_err());
         assert_eq!(
-            event(started.token, fixture.trigger.clone())
+            event(started.token.clone(), fixture.trigger.clone())
                 .await?
                 .status(),
             StatusCode::CREATED
         );
-        control.release_sensor(&replacement, started.fence).await?;
-        Ok(())
-    }
+        control.withdraw(&replacement).await?;
+        assert!(matches!(
+            event(started.token, fixture.trigger.clone()).await?.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ));
+        attune_common::repositories::SensorWorkloadRepository::retained_assignment_deadline(
+            &mut *pool.acquire().await?,
+            started.fence,
+        )
+        .await
+        .context("Withdrawal should revoke the child credential while its assignment is live")?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .catch_unwind()
     .await;
     stop.cancel();
-    api.await??;
-    db.cleanup().await?;
-    result
+    let server = match api {
+        Some(server) => server
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result.map_err(Into::into)),
+        None => Ok(()),
+    };
+    let database = db.cleanup().await;
+    if let Err(error) = &server {
+        eprintln!("Manager session fixture server cleanup failed: {error}");
+    }
+    if let Err(error) = &database {
+        eprintln!("Manager session fixture database cleanup failed: {error}");
+    }
+    match outcome {
+        Ok(result) => result.and(server).and(database.map_err(Into::into)),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }

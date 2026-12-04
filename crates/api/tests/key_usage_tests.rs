@@ -141,9 +141,11 @@ async fn key_api_binds_ciphertext_to_identity_across_rename_update_and_encryptio
 
 #[tokio::test]
 async fn admitted_sensor_signing_uses_explicit_use_grants_after_installer_freeze() -> Result<()> {
+    use attune_common::models::LogStreamBackend;
     use attune_common::repositories::{
         component_configuration::ComponentConfigurationRepository,
         identity::CreateIdentityInput,
+        log_stream::LogStreamRepository,
         managed_sensor_metadata::ManagedSensorMetadataRepository,
         runtime::{CreateRuntimeInput, CreateWorkerInput, RuntimeRepository, WorkerRepository},
         sensor_schema::SensorSchemaRepository,
@@ -494,19 +496,33 @@ async fn admitted_sensor_signing_uses_explicit_use_grants_after_installer_freeze
     )?;
     assert!(!log_policy_fixture.declares_secrets()?);
     assert!(log_policy_fixture.requires_protected_logs()?);
-    let mut tx = ctx.pool.begin().await?;
-    let version = ArtifactVersionRepository::create_file_backed_with_conn(
-        &mut tx,
+    let version = ArtifactVersionRepository::create_log_pending(
+        &ctx.pool,
         artifact.id,
         &artifact.r#ref,
+        LogStreamBackend::SharedFile,
         "text/plain".into(),
         None,
         None,
         Some("sensor".into()),
     )
     .await?;
+    let mut tx = ctx.pool.begin().await?;
     SensorSchemaRepository::attach_log_version(&mut tx, version.id, binding_id).await?;
+    LogStreamRepository::create_with_backend_with_conn(
+        &mut tx,
+        version.id,
+        LogStreamBackend::SharedFile,
+        1024,
+        1000,
+    )
+    .await?;
     tx.commit().await?;
+    let log_bytes = b"runtime-sdk-secret-fixture\n";
+    let log_path = std::path::Path::new(&ctx.state.config.artifacts_dir)
+        .join(version.file_path.as_ref().unwrap());
+    tokio::fs::create_dir_all(log_path.parent().unwrap()).await?;
+    tokio::fs::write(&log_path, log_bytes).await?;
     let reader = IdentityRepository::create(
         &ctx.pool,
         CreateIdentityInput {
@@ -641,9 +657,13 @@ async fn admitted_sensor_signing_uses_explicit_use_grants_after_installer_freeze
     ctx.get(&sensor_log_path, Some(&read_token))
         .await?
         .assert_status(StatusCode::OK);
-    ctx.get(&artifact_log_path, Some(&read_token))
+    let downloaded = ctx
+        .get(&artifact_log_path, Some(&read_token))
         .await?
-        .assert_status(StatusCode::OK);
+        .assert_status(StatusCode::OK)
+        .bytes()
+        .await?;
+    assert_eq!(downloaded.as_slice(), log_bytes);
     let response = ctx
         .get(
             &format!("/api/v1/events/{event_id}?include_secret_values=true"),
@@ -663,10 +683,6 @@ async fn admitted_sensor_signing_uses_explicit_use_grants_after_installer_freeze
     )
     .await
     .is_err());
-    let log_path = std::path::Path::new(&ctx.state.config.artifacts_dir)
-        .join(version.file_path.as_ref().unwrap());
-    tokio::fs::create_dir_all(log_path.parent().unwrap()).await?;
-    tokio::fs::write(&log_path, b"runtime-sdk-secret-fixture\n").await?;
     let sdk_guarded_download = ctx
         .get(&sensor_log_path, Some(&read_token))
         .await?

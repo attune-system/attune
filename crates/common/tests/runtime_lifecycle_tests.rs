@@ -106,6 +106,225 @@ async fn inline_recipe_owns_an_empty_input_root_when_no_pack_exists() {
     target.cleanup().await.unwrap();
 }
 
+#[tokio::test]
+async fn cancelled_invocation_preparation_reaps_the_build_process() {
+    check_build_failure_teardown(true, true).await;
+}
+
+// This fixture keeps a zombie addressable by its process group on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_invocation_reports_unconfirmed_build_teardown() {
+    check_build_failure_teardown(true, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn invocation_timeout_reports_unconfirmed_build_teardown_without_cancellation() {
+    check_build_failure_teardown(false, false).await;
+}
+
+async fn check_build_failure_teardown(cancel: bool, reap_writer: bool) {
+    use attune_common::runtime_lifecycle::Error;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let (root, mut recipe) = fixture();
+    let marker = root.path().join("build-pid");
+    executable(
+        &root.path().join("nova"),
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'Nova release=42.7\\n'; exit; fi\nprintf '%s\\n' \"$$\" > \"$4\"\nexec /bin/sleep 60\n",
+    );
+    recipe.prepare[0].command.push(marker.display().to_string());
+    recipe.prepare[0].timeout_seconds = if cancel { 60 } else { 2 };
+    let cancellation = CancellationToken::new();
+    let pack = root.path().join("pack");
+    let generations = root.path().join("generations");
+    let environment = environment(&recipe);
+    if !cancel {
+        tokio::time::pause();
+    }
+    let preparing = recipe.prepare_with_cancellation(
+        &pack,
+        RuntimeSource::Inline("fixture"),
+        &generations,
+        &environment,
+        cancel.then_some(&cancellation),
+    );
+    use futures::FutureExt;
+    let preparing = preparing.fuse();
+    tokio::pin!(preparing);
+    let started = async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(&marker) {
+                if let Ok(pid) = contents.trim().parse::<i32>() {
+                    break Some(pid);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            // Keep this task runnable while the command timeout is frozen.
+            // The marker comes from a real child, outside Tokio's clock.
+            tokio::task::yield_now().await;
+        }
+    };
+    let pid = tokio::select! {
+        result = &mut preparing => {
+            if matches!(
+                &result,
+                Err(Error::UnconfirmedTeardown { group, .. }) if group.is_none_or(|pid|
+                    !attune_common::runtime_lifecycle::process_group_absent(pid))
+            ) {
+                eprintln!("Retaining runtime fixture at {}", root.keep().display());
+            }
+            panic!("fixture build ended early: {:?}", result.err());
+        },
+        pid = started => match pid {
+            Some(pid) => pid,
+            None => {
+                if !cancel {
+                    tokio::time::resume();
+                }
+                abort_build_fixture(
+                    root, &cancellation, &mut preparing,
+                    format_args!("fixture did not record its build PID within five seconds"),
+                ).await
+            },
+        },
+    };
+    // A second writer in the build's group makes a leader-only kill fail.
+    // Keep its Child here so the fixture can reap it independently.
+    let writer = tokio::process::Command::new("/bin/sleep")
+        .arg("60")
+        .process_group(pid)
+        .kill_on_drop(true)
+        .spawn();
+    let mut writer = match writer {
+        Ok(writer) => writer,
+        Err(error) => {
+            if !cancel {
+                tokio::time::resume();
+            }
+            abort_build_fixture(
+                root,
+                &cancellation,
+                &mut preparing,
+                format_args!("could not start fixture writer: {error}"),
+            )
+            .await
+        }
+    };
+    if cancel {
+        cancellation.cancel();
+    } else {
+        tokio::time::advance(Duration::from_secs(recipe.prepare[0].timeout_seconds)).await;
+        tokio::time::resume();
+    }
+    let teardown = tokio::time::timeout(Duration::from_secs(5), async {
+        if reap_writer {
+            tokio::join!(&mut preparing, writer.wait())
+        } else {
+            // Leave the group member unreaped until the preparation has
+            // reported that it could not confirm the group is gone.
+            let result = (&mut preparing).await;
+            (result, writer.wait().await)
+        }
+    })
+    .await;
+    let (result, writer_status) = match teardown {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = writer.start_kill();
+            let writer_reaped = tokio::time::timeout(Duration::from_secs(2), writer.wait())
+                .await
+                .is_ok_and(|result| result.is_ok());
+            // Continue polling only group absence. Preparation may already
+            // have finished while this fixture was waiting for its writer.
+            let group_gone = tokio::time::timeout(Duration::from_secs(2), async {
+                while !attune_common::runtime_lifecycle::process_group_absent(pid as u32) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            tokio::pin!(group_gone);
+            let group_gone = tokio::select! {
+                result = &mut group_gone => result.is_ok(),
+                _ = &mut preparing => group_gone.await.is_ok(),
+            };
+            if !(writer_reaped && group_gone) {
+                let path = root.keep();
+                eprintln!("Retaining runtime fixture at {}", path.display());
+            }
+            panic!("failed preparation should return within its teardown budget");
+        }
+    };
+    if writer_status.is_err() || !attune_common::runtime_lifecycle::process_group_absent(pid as u32)
+    {
+        let path = root.keep();
+        panic!(
+            "Fixture teardown remains unconfirmed. Retaining {}",
+            path.display()
+        );
+    }
+    let error = result.err().expect("cancelled preparation should fail");
+    if reap_writer {
+        assert!(matches!(error, Error::PreparationCancelled));
+    } else {
+        let Error::UnconfirmedTeardown { group, source } = error else {
+            panic!("Expected unconfirmed teardown, got {error}");
+        };
+        assert_eq!(group, Some(pid as u32));
+        let Error::PreparationTeardownFailed { operation, .. } = source.as_ref() else {
+            panic!("Teardown failure lost the original operation error: {source}");
+        };
+        if cancel {
+            assert!(matches!(operation.as_ref(), Error::PreparationCancelled));
+        } else {
+            assert!(matches!(
+                operation.as_ref(),
+                Error::Invalid(message) if message == "Runtime command timed out"
+            ));
+        }
+        assert!(std::fs::read_dir(&generations).unwrap().next().is_some());
+    }
+    assert!(!writer_status.unwrap().success());
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
+async fn abort_build_fixture(
+    root: tempfile::TempDir,
+    cancellation: &tokio_util::sync::CancellationToken,
+    preparing: impl std::future::Future<
+        Output = attune_common::runtime_lifecycle::Result<
+            attune_common::runtime_lifecycle::PreparedTarget,
+        >,
+    >,
+    failure: std::fmt::Arguments<'_>,
+) -> ! {
+    use attune_common::runtime_lifecycle::Error;
+    use std::time::Duration;
+
+    cancellation.cancel();
+    // Preparation retains its command until cancellation or timeout settles.
+    match tokio::time::timeout(Duration::from_secs(4), preparing).await {
+        Ok(Ok(target)) => {
+            if let Err(error) = target.cleanup().await {
+                eprintln!("Could not remove the prepared fixture runtime: {error}");
+            }
+        }
+        Ok(Err(Error::UnconfirmedTeardown { .. })) | Err(_) => {
+            eprintln!("Retaining runtime fixture at {}", root.keep().display());
+        }
+        Ok(Err(_)) => {}
+    }
+    panic!("{failure}");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires Linux Bubblewrap with unprivileged namespaces"]

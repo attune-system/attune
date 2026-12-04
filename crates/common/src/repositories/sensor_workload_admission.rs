@@ -1,7 +1,7 @@
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 
 use crate::{
-    models::{Id, OwnedSensorWorkload, SensorWorkloadAssignment},
+    models::{Id, OwnedSensorWorkload, SensorWorkloadAssignment, SensorWorkloadFence},
     repositories::{
         sensor_admission::SensorAdmissionRepository,
         sensor_workload::{
@@ -42,61 +42,89 @@ impl SensorWorkloadAdmissionRepository {
         encryption_key: Option<&str>,
     ) -> Result<AcquireEligibleSensorWorkloadOutcome> {
         let mut tx = pool.begin().await?;
-        super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
-        SensorAdmissionRepository::lock_workload_checks(&mut tx).await?;
-        if !Self::lock_worker_capacity(&mut tx, input.worker_id, input.sensor_id).await? {
+        let outcome = Self::prepare_admission(&mut tx, input, encryption_key).await?;
+        if matches!(outcome, AcquireEligibleSensorWorkloadOutcome::Ineligible) {
+            tx.rollback().await?;
+        } else {
             tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Prepare a sensor assignment within the caller's transaction. The caller
+    /// must roll back an ineligible outcome and acknowledge any other commit.
+    pub async fn prepare_admission(
+        connection: &mut PgConnection,
+        input: AcquireSensorWorkloadInput,
+        encryption_key: Option<&str>,
+    ) -> Result<AcquireEligibleSensorWorkloadOutcome> {
+        super::schema_type::SchemaTypeRepository::lock_selection(connection).await?;
+        SensorAdmissionRepository::lock_workload_checks(connection).await?;
+        if !Self::lock_worker_capacity(connection, input).await? {
             return Ok(AcquireEligibleSensorWorkloadOutcome::Ineligible);
         }
         if !SensorAdmissionRepository::worker_is_eligible_for_active_workload(
-            &mut tx,
+            connection,
             input.sensor_id,
             input.worker_id,
         )
         .await?
         {
-            tx.commit().await?;
             return Ok(AcquireEligibleSensorWorkloadOutcome::Ineligible);
         }
 
-        let outcome = SensorWorkloadRepository::acquire_or_renew_with_conn(&mut tx, input).await?;
+        let outcome =
+            SensorWorkloadRepository::acquire_or_renew_with_conn(connection, input).await?;
         let outcome = match outcome {
             AcquireSensorWorkloadOutcome::Acquired(lease) => {
-                SensorWorkloadRepository::refresh_default_with_conn(&mut tx, input.sensor_id)
+                SensorWorkloadRepository::refresh_default_with_conn(connection, input.sensor_id)
                     .await?;
-                match SensorWorkloadRepository::begin_process_with_conn(&mut tx, lease).await? {
+                match SensorWorkloadRepository::begin_process_with_conn(connection, lease).await? {
                     Some(workload) => {
                         super::sensor_schema::SensorSchemaRepository::admit(
-                            &mut tx,
+                            connection,
                             &workload,
                             encryption_key,
                         )
                         .await?;
                         AcquireEligibleSensorWorkloadOutcome::Acquired(workload)
                     }
-                    None => {
-                        tx.rollback().await?;
-                        return Ok(AcquireEligibleSensorWorkloadOutcome::Ineligible);
-                    }
+                    None => AcquireEligibleSensorWorkloadOutcome::Ineligible,
                 }
             }
             AcquireSensorWorkloadOutcome::HeldByOther(assignment) => {
                 AcquireEligibleSensorWorkloadOutcome::HeldByOther(assignment)
             }
         };
-        tx.commit().await?;
         Ok(outcome)
+    }
+
+    /// Wait for any unacknowledged admission transaction on this worker.
+    /// It holds the worker row even if it inserted a new assignment row.
+    pub async fn release_uncertain_admission(
+        pool: &PgPool,
+        fence: SensorWorkloadFence,
+    ) -> Result<()> {
+        let mut session = crate::db::SessionLease::acquire(pool).await?;
+        let mut tx = session.begin().await?;
+        super::runtime::WorkerRepository::find_registration_for_share(&mut tx, fence.worker_id)
+            .await?;
+        SensorWorkloadRepository::release_with_conn(&mut *tx, fence).await?;
+        tx.commit().await?;
+        session.release_clean();
+        Ok(())
     }
 
     async fn lock_worker_capacity(
         connection: &mut PgConnection,
-        worker_id: Id,
-        sensor_id: Id,
+        input: AcquireSensorWorkloadInput,
     ) -> Result<bool> {
         let capabilities = sqlx::query_scalar::<_, Option<serde_json::Value>>(
-            "SELECT capabilities FROM worker WHERE id = $1 FOR UPDATE",
+            "SELECT capabilities FROM worker
+             WHERE id = $1 AND meta->>'registration_incarnation' = $2 FOR UPDATE",
         )
-        .bind(worker_id)
+        .bind(input.worker_id)
+        .bind(input.worker_instance.to_string())
         .fetch_optional(&mut *connection)
         .await?
         .flatten();
@@ -114,8 +142,8 @@ impl SensorWorkloadAdmissionRepository {
                AND assignment.lease_expires_at > clock_timestamp() \
                AND workload.sensor <> $2",
         )
-        .bind(worker_id)
-        .bind(sensor_id)
+        .bind(input.worker_id)
+        .bind(input.sensor_id)
         .fetch_one(connection)
         .await?;
 
@@ -127,9 +155,27 @@ impl SensorWorkloadAdmissionRepository {
         sensor_id: Id,
         input: SensorWorkloadLeaseInput,
     ) -> Result<RenewEligibleSensorWorkloadOutcome> {
-        let mut tx = pool.begin().await?;
+        // A cancelled renewal may still be blocked on a PostgreSQL row lock.
+        // Dispose the connection unless transaction completion is acknowledged.
+        let mut session = crate::db::SessionLease::acquire(pool).await?;
+        let mut tx = session.begin().await?;
         super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
         SensorAdmissionRepository::lock_workload_checks(&mut tx).await?;
+        let worker = super::runtime::WorkerRepository::find_registration_for_share(
+            &mut tx,
+            input.fence.worker_id,
+        )
+        .await?;
+        if !worker.is_some_and(|worker| {
+            super::runtime::WorkerRepository::matches_registration_incarnation(
+                &worker,
+                input.fence.worker_instance,
+            )
+        }) {
+            tx.commit().await?;
+            session.release_clean();
+            return Ok(RenewEligibleSensorWorkloadOutcome::OwnershipLost);
+        }
         if !SensorAdmissionRepository::worker_is_eligible_for_active_workload(
             &mut tx,
             sensor_id,
@@ -138,6 +184,7 @@ impl SensorWorkloadAdmissionRepository {
         .await?
         {
             tx.commit().await?;
+            session.release_clean();
             return Ok(RenewEligibleSensorWorkloadOutcome::Ineligible);
         }
 
@@ -146,6 +193,7 @@ impl SensorWorkloadAdmissionRepository {
             .map(RenewEligibleSensorWorkloadOutcome::Renewed)
             .unwrap_or(RenewEligibleSensorWorkloadOutcome::OwnershipLost);
         tx.commit().await?;
+        session.release_clean();
         Ok(outcome)
     }
 }

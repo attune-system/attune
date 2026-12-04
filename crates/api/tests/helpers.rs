@@ -362,13 +362,18 @@ impl TestContext {
     /// Create and authenticate a test user
     #[allow(dead_code)]
     pub async fn with_auth(mut self) -> Result<Self> {
+        self.authenticate().await?;
+        Ok(self)
+    }
+
+    pub async fn authenticate(&mut self) -> Result<()> {
         // Generate unique username to avoid conflicts in parallel tests
         let unique_id = uuid::Uuid::new_v4().to_string().replace("-", "")[..8].to_string();
         let login = format!("testuser_{}", unique_id);
         let token = self.create_test_user(&login).await?;
         self.user = IdentityRepository::find_by_login(&self.pool, &login).await?;
         self.token = Some(token);
-        Ok(self)
+        Ok(())
     }
 
     /// Create and authenticate a test user with identity + permission admin grants.

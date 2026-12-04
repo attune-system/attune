@@ -289,6 +289,8 @@ pub enum LogResume {
 #[derive(Deserialize, Serialize)]
 pub struct SensorLaunch {
     pub fence: crate::models::SensorWorkloadFence,
+    pub lease_expires_at: DateTime<Utc>,
+    pub lease_remaining_ms: u64,
     pub executable: crate::models::SensorExecutableSnapshot,
     pub config: serde_json::Value,
     pub triggers: serde_json::Value,
@@ -327,6 +329,7 @@ pub struct SensorLog {
 #[derive(Deserialize, Serialize)]
 pub struct SensorLease {
     pub expires: Option<DateTime<Utc>>,
+    pub remaining_ms: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -712,6 +715,17 @@ impl ManagerControlClient {
             return Err(invalid_response());
         }
         Ok(launch)
+    }
+
+    pub async fn cancel_sensor_start(&self, session: &ManagerSession, request: Uuid) -> Result<()> {
+        checked_response(
+            self.client
+                .post(format!("{}/sensors/start-cancellations", self.base_url))
+                .bearer_auth(&session.token)
+                .json(&ClaimWork { request }),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn report_sensor_process(

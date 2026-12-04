@@ -595,8 +595,52 @@ async fn fixture_with_original_input_deadlines(
     approval_deadline: Option<chrono::DateTime<chrono::Utc>>,
     original_key_input: Option<(&str, &str)>,
 ) -> Result<Fixture> {
-    let ctx = TestContext::new().await?.with_auth().await?;
-    create_signing_target(&ctx).await?;
+    use futures::FutureExt;
+    use std::panic::{resume_unwind, AssertUnwindSafe};
+
+    let mut owned_ctx = Some(TestContext::new().await?);
+    let outcome = AssertUnwindSafe(populate_recorded_fixture(
+        &mut owned_ctx,
+        standard_only,
+        workflow_context,
+        key_actions,
+        cache_actions,
+        additional,
+        lifetime,
+        approval_deadline,
+        original_key_input,
+    ))
+    .catch_unwind()
+    .await;
+    if let Some(ctx) = owned_ctx {
+        if let Err(error) = ctx.cleanup().await {
+            eprintln!("Recorded execution fixture cleanup failed: {error}");
+        }
+    }
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Retain fixture ownership while preparing independent source deadlines and grants"
+)]
+async fn populate_recorded_fixture(
+    owned_ctx: &mut Option<TestContext>,
+    standard_only: bool,
+    workflow_context: bool,
+    key_actions: &[&str],
+    cache_actions: &[&str],
+    additional: &[Value],
+    lifetime: Option<chrono::Duration>,
+    approval_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    original_key_input: Option<(&str, &str)>,
+) -> Result<Fixture> {
+    let ctx = owned_ctx.as_mut().expect("fixture owns its test context");
+    ctx.authenticate().await?;
+    create_signing_target(ctx).await?;
     let requester = ctx.user.as_ref().unwrap().id;
     use attune_common::repositories::identity::{
         CreatePermissionAssignmentInput, CreatePermissionSetInput, PermissionAssignmentRepository,
@@ -917,7 +961,6 @@ async fn fixture_with_original_input_deadlines(
     let token =
         generate_admitted_execution_token(&credential, &refs, &ctx.state.jwt_config, Some(360))?;
     Ok(Fixture {
-        ctx,
         credential,
         token,
         trigger_ref: trigger_refs[0].clone(),
@@ -926,6 +969,7 @@ async fn fixture_with_original_input_deadlines(
         policy_id: policy.id,
         pack_id: pack.id,
         signing_approval_id: signing_approval.id,
+        ctx: owned_ctx.take().expect("fixture owns its test context"),
     })
 }
 

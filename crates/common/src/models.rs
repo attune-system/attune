@@ -565,7 +565,7 @@ pub mod enums {
         RuntimeLog,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, ToSchema)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type, ToSchema)]
     #[sqlx(type_name = "artifact_body_state_enum", rename_all = "snake_case")]
     #[serde(rename_all = "snake_case")]
     pub enum ArtifactBodyState {
@@ -1528,7 +1528,7 @@ pub mod trigger {
         pub updated: DateTime<Utc>,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     pub struct SensorWorkloadFence {
         pub workload_id: Id,
         pub worker_id: Id,
@@ -2423,6 +2423,7 @@ pub mod artifact_upload_grant {
         pub state: ArtifactUploadGrantState,
         pub expires_at: DateTime<Utc>,
         pub settle_until: DateTime<Utc>,
+        pub staged_provider_version: Option<String>,
         pub completed_provider_version: Option<String>,
         pub completed_at: Option<DateTime<Utc>>,
         pub created: DateTime<Utc>,
@@ -2432,7 +2433,7 @@ pub mod artifact_upload_grant {
     pub const SELECT_COLUMNS: &str =
         "id, token, artifact_version, segment_sequence, object_key, expected_size, \
          expected_sha256, content_type, state, expires_at, settle_until, \
-         completed_provider_version, completed_at, created, updated";
+         staged_provider_version, completed_provider_version, completed_at, created, updated";
 }
 
 /// Artifact version model — immutable content snapshots

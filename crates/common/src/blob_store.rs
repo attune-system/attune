@@ -16,10 +16,11 @@ use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
+    future::Future,
     ops::Range,
     path::{Path as StdPath, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_util::io::ReaderStream;
 
@@ -49,7 +50,7 @@ impl ObjectKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProviderVersion(String);
 
 impl ProviderVersion {
@@ -95,6 +96,173 @@ pub struct StoredObject {
     pub sha256: [u8; 32],
 }
 
+/// A mutable upload was hashed outside the publication transaction. On the
+/// filesystem the open inode and its shared lock stay with the verification
+/// until publication finishes.
+pub struct StagedObjectVerification {
+    pub object: StoredObject,
+    filesystem: Option<FilesystemUploadFence>,
+}
+
+struct FilesystemUploadFence {
+    _file: tokio::fs::File,
+    path: PathBuf,
+    snapshot: FilesystemObjectSnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct FilesystemObjectSnapshot {
+    metadata: std::fs::Metadata,
+    #[cfg(windows)]
+    windows: WindowsFileSnapshot,
+}
+
+/// The exact storage observation that failed a staged upload's digest check.
+/// The verification handle is released before a conditional retirement can
+/// rename the file on Windows.
+#[derive(Debug, Clone)]
+pub struct RejectedStagedObject {
+    object: StoredObject,
+    filesystem: Option<FilesystemObjectSnapshot>,
+}
+
+impl StagedObjectVerification {
+    /// Whether the verified digest can be reused after rechecking the file.
+    pub fn can_revalidate(&self) -> bool {
+        self.filesystem.is_some()
+    }
+
+    pub fn reject_if_different(&self, expected: &StoredObject) -> Option<RejectedStagedObject> {
+        (self.object != *expected).then(|| RejectedStagedObject {
+            object: self.object.clone(),
+            filesystem: self.filesystem.as_ref().map(|fence| fence.snapshot.clone()),
+        })
+    }
+
+    pub async fn ensure_unchanged(&self) -> Result<(), BlobStoreError> {
+        if let Some(fence) = &self.filesystem {
+            let metadata = tokio::fs::metadata(&fence.path)
+                .await
+                .map_err(local_object_error)?;
+            if !same_local_object(&fence.snapshot.metadata, &metadata) {
+                return Err(BlobStoreError::VersionMismatch);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn same_local_object(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (
+            before.dev(),
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+        {
+            return false;
+        }
+    }
+    same_local_length_and_mtime(before, after)
+}
+
+fn same_local_length_and_mtime(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    after.is_file()
+        && before.len() == after.len()
+        && before
+            .modified()
+            .ok()
+            .zip(after.modified().ok())
+            .is_some_and(|(before, after)| before == after)
+}
+
+impl FilesystemObjectSnapshot {
+    fn read(file: &std::fs::File) -> std::io::Result<Self> {
+        Ok(Self {
+            metadata: file.metadata()?,
+            #[cfg(windows)]
+            windows: WindowsFileSnapshot::read(file)?,
+        })
+    }
+
+    fn unchanged(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        if self.windows.change_time != other.windows.change_time {
+            return false;
+        }
+        same_local_object(&self.metadata, &other.metadata) && self.same_file_after_rename(other)
+    }
+
+    fn same_file_after_rename(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (self.metadata.dev(), self.metadata.ino())
+                != (other.metadata.dev(), other.metadata.ino())
+            {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        if self.windows.identity != other.windows.identity {
+            return false;
+        }
+        same_local_length_and_mtime(&self.metadata, &other.metadata)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct WindowsFileSnapshot {
+    identity: (u32, u64),
+    change_time: i64,
+}
+
+#[cfg(windows)]
+impl WindowsFileSnapshot {
+    fn read(file: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+        };
+        let mut identity = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+        // The caller owns the live handle and the OS initializes the records on success.
+        unsafe {
+            if GetFileInformationByHandle(file.as_raw_handle(), identity.as_mut_ptr()) == 0
+                || GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    basic.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let identity = identity.assume_init();
+            Ok(Self {
+                identity: (
+                    identity.dwVolumeSerialNumber,
+                    (u64::from(identity.nFileIndexHigh) << 32) | u64::from(identity.nFileIndexLow),
+                ),
+                change_time: basic.assume_init().ChangeTime,
+            })
+        }
+    }
+}
+
+fn local_object_error(error: std::io::Error) -> BlobStoreError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        BlobStoreError::NotFound
+    } else {
+        BlobStoreError::Backend(error.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectUploadSpec {
     pub content_length: u64,
@@ -134,7 +302,7 @@ impl ByteRange {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum BlobStoreError {
     #[error("invalid blob object key: {0}")]
     InvalidKey(String),
@@ -159,6 +327,11 @@ pub enum BlobStoreError {
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     async fn preflight(&self) -> Result<(), BlobStoreError>;
+
+    /// Whether a pinned provider version identifies immutable object contents.
+    fn has_immutable_versions(&self) -> bool {
+        false
+    }
 
     async fn put(
         &self,
@@ -221,6 +394,46 @@ pub trait BlobStore: Send + Sync {
             return Err(BlobStoreError::VersionMismatch);
         }
         Ok(object)
+    }
+
+    /// Check the pinned provider version and return its size without hashing
+    /// the body. Storage adapters may use a full lookup as a fallback.
+    async fn head_version_size(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<u64>, BlobStoreError> {
+        Ok(self
+            .head_version(key, version)
+            .await?
+            .map(|object| object.size))
+    }
+
+    async fn verify_staged_object(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<StagedObjectVerification>, BlobStoreError> {
+        Ok(self
+            .head_version(key, version)
+            .await?
+            .map(|object| StagedObjectVerification {
+                object,
+                filesystem: None,
+            }))
+    }
+
+    /// Retire a verified corrupt mutable object. A different observation must
+    /// never authorize removing a replacement at the same key.
+    async fn retire_rejected_staged_object(
+        &self,
+        _rejected: &RejectedStagedObject,
+        _lease_deadline: Instant,
+        _credential_deadline: i64,
+    ) -> Result<(), BlobStoreError> {
+        Err(BlobStoreError::Backend(
+            "Conditional staged object retirement is unsupported".into(),
+        ))
     }
 
     async fn delete(
@@ -518,7 +731,13 @@ pub async fn body_from_file(path: impl AsRef<StdPath>) -> Result<BlobBody, BlobS
 }
 
 pub async fn hash_file(path: impl AsRef<StdPath>) -> Result<(u64, [u8; 32]), BlobStoreError> {
-    let mut body = body_from_file(path).await?;
+    hash_body(body_from_file(path).await?, || {}).await
+}
+
+pub(crate) async fn hash_body(
+    mut body: impl futures::Stream<Item = Result<Bytes, BlobStoreError>> + Unpin,
+    mut on_chunk: impl FnMut(),
+) -> Result<(u64, [u8; 32]), BlobStoreError> {
     let mut size = 0_u64;
     let mut hasher = Sha256::new();
     while let Some(chunk) = body.next().await {
@@ -527,6 +746,7 @@ pub async fn hash_file(path: impl AsRef<StdPath>) -> Result<(u64, [u8; 32]), Blo
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| BlobStoreError::Backend("blob size overflow".into()))?;
         hasher.update(chunk);
+        on_chunk();
     }
     Ok((size, hasher.finalize().into()))
 }
@@ -551,7 +771,9 @@ pub fn verify_reader(
                     size = size
                         .checked_add(chunk.len() as u64)
                         .ok_or_else(|| BlobStoreError::Backend("blob size overflow".into()))?;
-                    hasher.update(&chunk);
+                    if expected_digest.is_some() {
+                        hasher.update(&chunk);
+                    }
                     Ok(Some((chunk, (source, hasher, size, false))))
                 }
                 Some(Err(error)) => Err(error),
@@ -602,6 +824,138 @@ impl ObjectStoreBlobStore {
         Path::parse(value).map_err(|error| BlobStoreError::InvalidKey(error.to_string()))
     }
 
+    async fn put_with_publication_lock<G: Send>(
+        &self,
+        key: &ObjectKey,
+        mut body: BlobBody,
+        expected_sha256: [u8; 32],
+        publication_lock: impl Future<Output = G> + Send,
+    ) -> Result<StoredObject, BlobStoreError> {
+        let path = self.path(key)?;
+        let staging_path = Path::parse(format!(".attune-upload/{}", rand::random::<u64>()))
+            .map_err(|error| BlobStoreError::InvalidKey(error.to_string()))?;
+        let mut attributes = Attributes::new();
+        if self.metadata_supported {
+            attributes.insert(
+                Attribute::Metadata(Cow::Borrowed(DIGEST_METADATA_KEY)),
+                encode_digest(&expected_sha256).into(),
+            );
+        }
+        let mut upload = self
+            .store
+            .put_multipart_opts(
+                &staging_path,
+                PutMultipartOptions {
+                    attributes,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(map_backend_error)?;
+        let mut part = PutPayloadMut::new();
+        let mut hasher = Sha256::new();
+        let mut size = 0_u64;
+        while let Some(chunk) = body.next().await {
+            let mut chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let _ = upload.abort().await;
+                    return Err(BlobStoreError::Interrupted(error.to_string()));
+                }
+            };
+            hasher.update(&chunk);
+            size = match size.checked_add(chunk.len() as u64) {
+                Some(size) => size,
+                None => {
+                    let _ = upload.abort().await;
+                    return Err(BlobStoreError::Backend("blob size overflow".into()));
+                }
+            };
+            while !chunk.is_empty() {
+                let remaining = MULTIPART_CHUNK_SIZE - part.content_length();
+                part.push(chunk.split_to(chunk.len().min(remaining)));
+                if part.content_length() == MULTIPART_CHUNK_SIZE {
+                    let payload = std::mem::take(&mut part).into();
+                    if let Err(error) = upload.put_part(payload).await {
+                        let _ = upload.abort().await;
+                        return Err(map_backend_error(error));
+                    }
+                }
+            }
+        }
+        let actual_sha256: [u8; 32] = hasher.finalize().into();
+        if actual_sha256 != expected_sha256 {
+            let _ = upload.abort().await;
+            return Err(BlobStoreError::DigestMismatch);
+        }
+        if !part.is_empty() || size == 0 {
+            if let Err(error) = upload.put_part(part.into()).await {
+                let _ = upload.abort().await;
+                return Err(map_backend_error(error));
+            }
+        }
+        // A filesystem delete moves the final key to quarantine. Coordinate
+        // with it after validating the body. While waiting, the multipart
+        // upload still owns its temporary file and removes it if dropped.
+        let publication = publication_lock.await;
+        if let Err(error) = upload.complete().await {
+            let _ = upload.abort().await;
+            return Err(map_backend_error(error));
+        }
+        let copy_result = self
+            .store
+            .copy_opts(
+                &staging_path,
+                &path,
+                CopyOptions {
+                    mode: CopyMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await;
+        // A successful create-only copy installs the staged bytes. The body
+        // was already hashed, so capture only the installed identity and size
+        // while publication is serialized.
+        let installed = if copy_result.is_ok() {
+            self.store
+                .head(&path)
+                .await
+                .map_err(map_backend_error)
+                .and_then(|metadata| {
+                    if metadata.size != size {
+                        return Err(BlobStoreError::VersionMismatch);
+                    }
+                    let provider_version =
+                        provider_version(&metadata, self.require_provider_version).ok_or_else(
+                            || {
+                                BlobStoreError::Backend(
+                                    "provider did not return an object version or ETag".into(),
+                                )
+                            },
+                        )?;
+                    Ok(StoredObject {
+                        key: key.clone(),
+                        provider_version,
+                        size,
+                        sha256: actual_sha256,
+                    })
+                })
+        } else {
+            Err(BlobStoreError::NotFound)
+        };
+        drop(publication);
+        let _ = self.store.delete(&staging_path).await;
+        match copy_result {
+            Ok(()) => installed,
+            Err(object_store::Error::AlreadyExists { .. })
+            | Err(object_store::Error::Precondition { .. }) => Err(BlobStoreError::Conflict),
+            Err(error) => self
+                .reconcile_unknown_write(key, size, actual_sha256)
+                .await?
+                .ok_or_else(|| map_backend_error(error)),
+        }
+    }
+
     async fn metadata_from_result(
         &self,
         key: &ObjectKey,
@@ -621,7 +975,7 @@ impl ObjectStoreBlobStore {
             None => {
                 let mut stream = self
                     .store
-                    .get_opts(&self.path(key)?, options.with_head(false))
+                    .get_opts(&self.path(key)?, version.apply(options.with_head(false)))
                     .await
                     .map_err(map_backend_error)?
                     .into_stream();
@@ -696,6 +1050,10 @@ impl ObjectStoreBlobStore {
 
 #[async_trait]
 impl BlobStore for ObjectStoreBlobStore {
+    fn has_immutable_versions(&self) -> bool {
+        self.require_provider_version
+    }
+
     async fn preflight(&self) -> Result<(), BlobStoreError> {
         preflight_exact_operations(
             self,
@@ -709,98 +1067,11 @@ impl BlobStore for ObjectStoreBlobStore {
     async fn put(
         &self,
         key: &ObjectKey,
-        mut body: BlobBody,
+        body: BlobBody,
         expected_sha256: [u8; 32],
     ) -> Result<StoredObject, BlobStoreError> {
-        let path = self.path(key)?;
-        let staging_path = Path::parse(format!(".attune-upload/{}", rand::random::<u64>()))
-            .map_err(|error| BlobStoreError::InvalidKey(error.to_string()))?;
-        let mut attributes = Attributes::new();
-        if self.metadata_supported {
-            attributes.insert(
-                Attribute::Metadata(Cow::Borrowed(DIGEST_METADATA_KEY)),
-                encode_digest(&expected_sha256).into(),
-            );
-        }
-        let mut upload = self
-            .store
-            .put_multipart_opts(
-                &staging_path,
-                PutMultipartOptions {
-                    attributes,
-                    ..Default::default()
-                },
-            )
+        self.put_with_publication_lock(key, body, expected_sha256, std::future::ready(()))
             .await
-            .map_err(map_backend_error)?;
-        let mut part = PutPayloadMut::new();
-        let mut hasher = Sha256::new();
-        let mut size = 0_u64;
-        while let Some(chunk) = body.next().await {
-            let mut chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    let _ = upload.abort().await;
-                    return Err(BlobStoreError::Interrupted(error.to_string()));
-                }
-            };
-            hasher.update(&chunk);
-            size = match size.checked_add(chunk.len() as u64) {
-                Some(size) => size,
-                None => {
-                    let _ = upload.abort().await;
-                    return Err(BlobStoreError::Backend("blob size overflow".into()));
-                }
-            };
-            while !chunk.is_empty() {
-                let remaining = MULTIPART_CHUNK_SIZE - part.content_length();
-                part.push(chunk.split_to(chunk.len().min(remaining)));
-                if part.content_length() == MULTIPART_CHUNK_SIZE {
-                    let payload = std::mem::take(&mut part).into();
-                    if let Err(error) = upload.put_part(payload).await {
-                        let _ = upload.abort().await;
-                        return Err(map_backend_error(error));
-                    }
-                }
-            }
-        }
-        let actual_sha256: [u8; 32] = hasher.finalize().into();
-        if actual_sha256 != expected_sha256 {
-            let _ = upload.abort().await;
-            return Err(BlobStoreError::DigestMismatch);
-        }
-        if !part.is_empty() || size == 0 {
-            if let Err(error) = upload.put_part(part.into()).await {
-                let _ = upload.abort().await;
-                return Err(map_backend_error(error));
-            }
-        }
-        if let Err(error) = upload.complete().await {
-            let _ = upload.abort().await;
-            return Err(map_backend_error(error));
-        }
-
-        let copy_result = self
-            .store
-            .copy_opts(
-                &staging_path,
-                &path,
-                CopyOptions {
-                    mode: CopyMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await;
-        let _ = self.store.delete(&staging_path).await;
-        match copy_result {
-            Ok(()) => self.head(key).await?.ok_or(BlobStoreError::NotFound),
-            Err(object_store::Error::AlreadyExists { .. })
-            | Err(object_store::Error::Precondition { .. }) => Err(BlobStoreError::Conflict),
-            Err(error) => self
-                .reconcile_unknown_write(key, size, actual_sha256)
-                .await?
-                .ok_or_else(|| map_backend_error(error)),
-        }
     }
 
     async fn put_file_atomic(
@@ -914,6 +1185,23 @@ impl BlobStore for ObjectStoreBlobStore {
         Ok(Some(object))
     }
 
+    async fn head_version_size(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<u64>, BlobStoreError> {
+        let options = version.apply(GetOptions::new().with_head(true));
+        let result = match self.store.get_opts(&self.path(key)?, options).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(map_backend_error(error)),
+        };
+        if provider_version(&result.meta, self.require_provider_version).as_ref() != Some(version) {
+            return Err(BlobStoreError::VersionMismatch);
+        }
+        Ok(Some(result.meta.size))
+    }
+
     async fn delete(
         &self,
         key: &ObjectKey,
@@ -950,6 +1238,22 @@ impl FilesystemBlobStore {
             root,
             mutation_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    async fn verify_installed_object(
+        &self,
+        expected: StoredObject,
+    ) -> Result<StoredObject, BlobStoreError> {
+        // The process-local publication mutex cannot fence a second store
+        // instance. Hash the exact observed file after releasing that mutex.
+        let verification = self
+            .verify_staged_object(&expected.key, &expected.provider_version)
+            .await?
+            .ok_or(BlobStoreError::NotFound)?;
+        if verification.object != expected {
+            return Err(BlobStoreError::DigestMismatch);
+        }
+        Ok(verification.object)
     }
 }
 
@@ -1123,8 +1427,11 @@ impl BlobStore for FilesystemBlobStore {
         body: BlobBody,
         expected_sha256: [u8; 32],
     ) -> Result<StoredObject, BlobStoreError> {
-        let _guard = self.mutation_lock.lock().await;
-        self.inner.put(key, body, expected_sha256).await
+        let installed = self
+            .inner
+            .put_with_publication_lock(key, body, expected_sha256, self.mutation_lock.lock())
+            .await?;
+        self.verify_installed_object(installed).await
     }
 
     async fn put_file_atomic(
@@ -1174,6 +1481,98 @@ impl BlobStore for FilesystemBlobStore {
         self.inner.head_version(key, version).await
     }
 
+    async fn head_version_size(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<u64>, BlobStoreError> {
+        self.inner.head_version_size(key, version).await
+    }
+
+    async fn verify_staged_object(
+        &self,
+        key: &ObjectKey,
+        version: &ProviderVersion,
+    ) -> Result<Option<StagedObjectVerification>, BlobStoreError> {
+        let path = self.root.join(key.as_str());
+        let open_path = path.clone();
+        let (mut file, snapshot) = match tokio::task::spawn_blocking(move || {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+                // Keep the name and bytes bound to the verified handle until
+                // the publication transaction releases it.
+                options.share_mode(FILE_SHARE_READ);
+            }
+            let file = options.open(open_path)?;
+            file.try_lock_shared().map_err(std::io::Error::from)?;
+            let snapshot = FilesystemObjectSnapshot::read(&file)?;
+            Ok::<_, std::io::Error>((file, snapshot))
+        })
+        .await
+        .map_err(|error| BlobStoreError::Backend(error.to_string()))?
+        {
+            Ok((file, snapshot)) => (tokio::fs::File::from_std(file), snapshot),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(local_object_error(error)),
+        };
+        if !snapshot.metadata.is_file() {
+            return Err(BlobStoreError::VersionMismatch);
+        }
+        let body = ReaderStream::with_capacity(&mut file, 64 * 1024)
+            .map(|chunk| chunk.map_err(|error| BlobStoreError::Interrupted(error.to_string())));
+        let (size, sha256) = hash_body(body, || {}).await?;
+        let verification = StagedObjectVerification {
+            object: StoredObject {
+                key: key.clone(),
+                provider_version: version.clone(),
+                size,
+                sha256,
+            },
+            filesystem: Some(FilesystemUploadFence {
+                _file: file,
+                path,
+                snapshot,
+            }),
+        };
+        verification.ensure_unchanged().await?;
+        if self.head_version_size(key, version).await? != Some(size) {
+            return Err(BlobStoreError::VersionMismatch);
+        }
+        Ok(Some(verification))
+    }
+
+    async fn retire_rejected_staged_object(
+        &self,
+        rejected: &RejectedStagedObject,
+        lease_deadline: Instant,
+        credential_deadline: i64,
+    ) -> Result<(), BlobStoreError> {
+        let snapshot = rejected.filesystem.clone().ok_or_else(|| {
+            BlobStoreError::Backend(
+                "Conditional retirement requires a filesystem observation".into(),
+            )
+        })?;
+        let source = self.root.join(rejected.object.key.as_str());
+        let lock_wait = lease_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(5));
+        let _guard = tokio::time::timeout(lock_wait, self.mutation_lock.lock())
+            .await
+            .map_err(|_| BlobStoreError::Backend("Filesystem retirement lock timed out".into()))?;
+        // The caller joins this operation under its database publication fences.
+        // Keep the rename, identity check, and removal together even if the
+        // initiating request disconnects.
+        tokio::task::spawn_blocking(move || {
+            retire_local_observation(&source, &snapshot, lease_deadline, credential_deadline)
+        })
+        .await
+        .map_err(|error| BlobStoreError::Backend(error.to_string()))?
+    }
+
     async fn delete(
         &self,
         key: &ObjectKey,
@@ -1220,10 +1619,72 @@ impl BlobStore for FilesystemBlobStore {
             .map_err(|error| BlobStoreError::Backend(error.to_string()))
     }
 }
+
+fn retire_local_observation(
+    source: &StdPath,
+    rejected: &FilesystemObjectSnapshot,
+    lease_deadline: Instant,
+    credential_deadline: i64,
+) -> Result<(), BlobStoreError> {
+    let open = |path: &StdPath| {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+            // Keep the reopened file pinned and exclude writers while still
+            // permitting the quarantine rename and delete on our own handles.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+        options.open(path)
+    };
+    let file = match open(source) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(local_object_error(error)),
+    };
+    #[cfg(unix)]
+    file.try_lock_shared()
+        .map_err(std::io::Error::from)
+        .map_err(local_object_error)?;
+    let current = FilesystemObjectSnapshot::read(&file).map_err(local_object_error)?;
+    if !rejected.unchanged(&current) {
+        return Err(BlobStoreError::VersionMismatch);
+    }
+    let quarantine = source.with_file_name(format!(".attune-delete-{}", rand::random::<u64>()));
+    if lease_deadline <= Instant::now() || credential_deadline <= chrono::Utc::now().timestamp() {
+        return Err(BlobStoreError::Interrupted(
+            "Staged receipt retirement authority expired".into(),
+        ));
+    }
+    match std::fs::rename(source, &quarantine) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(local_object_error(error)),
+    }
+    let moved = open(&quarantine).and_then(|file| FilesystemObjectSnapshot::read(&file));
+    if !moved.is_ok_and(|moved| current.same_file_after_rename(&moved)) {
+        // A second store instance changed the path between opening and
+        // renaming. Restore the moved file only if no newer object owns it.
+        match std::fs::hard_link(&quarantine, source) {
+            Ok(()) => std::fs::remove_file(quarantine).map_err(local_object_error)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(local_object_error(error)),
+        }
+        return Err(BlobStoreError::VersionMismatch);
+    }
+    std::fs::remove_file(quarantine).map_err(local_object_error)
+}
+
 macro_rules! delegate_cloud_blob_store {
     ($store:ty) => {
         #[async_trait]
         impl BlobStore for $store {
+            fn has_immutable_versions(&self) -> bool {
+                self.inner.has_immutable_versions()
+            }
+
             async fn preflight(&self) -> Result<(), BlobStoreError> {
                 self.preflight_check().await
             }
@@ -1303,6 +1764,14 @@ macro_rules! delegate_cloud_blob_store {
                 version: &ProviderVersion,
             ) -> Result<Option<StoredObject>, BlobStoreError> {
                 self.inner.head_version(key, version).await
+            }
+
+            async fn head_version_size(
+                &self,
+                key: &ObjectKey,
+                version: &ProviderVersion,
+            ) -> Result<Option<u64>, BlobStoreError> {
+                self.inner.head_version_size(key, version).await
             }
 
             async fn delete(
@@ -2289,6 +2758,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filesystem_put_verifies_the_bytes_at_the_observed_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let key = ObjectKey::new("artifact-observation").unwrap();
+        let bytes = Bytes::from_static(b"second");
+        let observed = store
+            .put(&key, body_from_bytes(bytes.clone()), sha256(&bytes))
+            .await
+            .unwrap();
+        let inconsistent = StoredObject {
+            sha256: sha256(b"first!"),
+            ..observed.clone()
+        };
+        assert!(matches!(
+            store.verify_installed_object(inconsistent).await,
+            Err(BlobStoreError::DigestMismatch)
+        ));
+        assert_eq!(
+            store
+                .verify_installed_object(observed.clone())
+                .await
+                .unwrap(),
+            observed
+        );
+    }
+
+    #[tokio::test]
+    async fn filesystem_retirement_preserves_a_corrected_observation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let key = ObjectKey::new("artifact-repair").unwrap();
+        let bytes = Bytes::from_static(b"stale");
+        let original = store
+            .put(&key, body_from_bytes(bytes.clone()), sha256(&bytes))
+            .await
+            .unwrap();
+        let corrected = b"valid";
+        let expected = StoredObject {
+            sha256: sha256(corrected),
+            ..original.clone()
+        };
+        let rejected = store
+            .verify_staged_object(&key, &original.provider_version)
+            .await
+            .unwrap()
+            .unwrap()
+            .reject_if_different(&expected)
+            .unwrap();
+        let path = directory.path().join(key.as_str());
+        assert!(matches!(
+            store
+                .retire_rejected_staged_object(
+                    &rejected,
+                    Instant::now() + Duration::from_secs(5),
+                    0
+                )
+                .await,
+            Err(BlobStoreError::Interrupted(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes.as_ref());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        std::fs::write(&path, corrected).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert!(matches!(
+            store
+                .retire_rejected_staged_object(
+                    &rejected,
+                    Instant::now() + Duration::from_secs(5),
+                    i64::MAX
+                )
+                .await,
+            Err(BlobStoreError::VersionMismatch)
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), corrected);
+    }
+
+    #[tokio::test]
     async fn filesystem_preflight_succeeds_and_removes_its_probe() {
         let directory = tempfile::tempdir().unwrap();
         let store = FilesystemBlobStore::new(directory.path()).unwrap();
@@ -2299,6 +2847,39 @@ mod tests {
             .into_iter()
             .filter_map(Result::ok)
             .all(|entry| !entry.file_type().is_file()));
+    }
+
+    #[tokio::test]
+    async fn filesystem_put_waiting_for_body_does_not_block_another_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let slow = ObjectKey::new("logs/execution/slow").unwrap();
+        let fast = ObjectKey::new("logs/execution/fast").unwrap();
+        let bytes = Bytes::from_static(b"segment");
+        let (polled, body_polled) = tokio::sync::oneshot::channel();
+        let (resume, body_resumed) = tokio::sync::oneshot::channel();
+        let body = Box::pin(stream::once({
+            let bytes = bytes.clone();
+            async move {
+                polled.send(()).unwrap();
+                body_resumed.await.unwrap();
+                Ok(bytes)
+            }
+        }));
+        let (slow_result, fast_result) =
+            tokio::join!(store.put(&slow, body, sha256(&bytes)), async {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    body_polled.await.unwrap();
+                    store
+                        .put(&fast, body_from_bytes(bytes.clone()), sha256(&bytes))
+                        .await
+                })
+                .await;
+                resume.send(()).unwrap();
+                result
+            });
+        assert_eq!(slow_result.unwrap().size, bytes.len() as u64);
+        assert_eq!(fast_result.unwrap().unwrap().size, bytes.len() as u64);
     }
 
     #[tokio::test]
@@ -2317,6 +2898,49 @@ mod tests {
             .unwrap()
             .next()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_filesystem_put_waiting_for_publication_removes_its_staging_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let key = ObjectKey::new("logs/execution/cancelled").unwrap();
+        let bytes = Bytes::from_static(b"segment");
+        let staging = directory.path().join(".attune-upload");
+        let lock = store.mutation_lock.lock().await;
+        let (waiting, ready) = tokio::sync::oneshot::channel();
+        let mut waiting = Some(waiting);
+        let mut publication_lock = std::pin::pin!(store.mutation_lock.lock());
+        let publication = std::future::poll_fn(|cx| {
+            let polled = publication_lock.as_mut().poll(cx);
+            if polled.is_pending() {
+                if let Some(waiting) = waiting.take() {
+                    waiting.send(()).unwrap();
+                }
+            }
+            polled
+        });
+        let mut put = Box::pin(store.inner.put_with_publication_lock(
+            &key,
+            body_from_bytes(bytes.clone()),
+            sha256(&bytes),
+            publication,
+        ));
+        tokio::select! {
+            result = &mut put => panic!("PUT resolved while publication was locked: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(5), ready) => ready.unwrap().unwrap(),
+        }
+        assert!(std::fs::read_dir(&staging).unwrap().next().is_some());
+        drop(put);
+        drop(lock);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while std::fs::read_dir(&staging).unwrap().next().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled upload left an orphaned scratch file");
+        assert!(store.head(&key).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2977,6 +3601,42 @@ mod tests {
             reader.next().await,
             Some(Err(BlobStoreError::DigestMismatch))
         ));
+    }
+
+    #[tokio::test]
+    async fn filesystem_staged_verification_detects_changed_metadata_before_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let key = ObjectKey::new("staged/object").unwrap();
+        let original = Bytes::from_static(b"original");
+        let stored = store
+            .put(&key, body_from_bytes(original.clone()), sha256(&original))
+            .await
+            .unwrap();
+        let verified = store
+            .verify_staged_object(&key, &stored.provider_version)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.object, stored);
+        verified.ensure_unchanged().await.unwrap();
+        let path = directory.path().join(key.as_str());
+        #[cfg(windows)]
+        {
+            assert!(std::fs::rename(&path, path.with_extension("replacement")).is_err());
+            verified.ensure_unchanged().await.unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            // Use a distinct write time on filesystems with coarse timestamps.
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+            assert!(matches!(
+                verified.ensure_unchanged().await,
+                Err(BlobStoreError::VersionMismatch)
+            ));
+        }
     }
 
     #[tokio::test]

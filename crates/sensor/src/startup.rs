@@ -1,8 +1,9 @@
 use crate::service::SensorService;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use attune_common::agent_runtime_detection::DetectedRuntime;
 use attune_common::config::{Config, SensorConfig};
-use tracing::{error, info};
+use tokio_util::sync::CancellationToken;
+use tracing::info;
 
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
@@ -45,6 +46,17 @@ pub fn log_config_details(config: &Config) {
     }
 }
 
+/// The service owns its bounded drain. Process exit must not wait again for
+/// background filesystem calls that outlived their async deadlines.
+pub fn run_with_sensor_runtime<T>(
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(future);
+    runtime.shutdown_background();
+    result
+}
+
 pub async fn run_sensor_service(
     mut service: SensorService,
     detected_runtimes: Option<Vec<DetectedRuntime>>,
@@ -56,39 +68,61 @@ pub async fn run_sensor_service(
 
     info!("Sensor Service initialized successfully");
     info!("Starting Sensor Service components...");
-    service.start().await?;
-    info!("{}", ready_message);
 
     #[cfg(unix)]
-    {
+    let shutdown_signal = {
         let mut sigint = signal(SignalKind::interrupt())?;
         let mut sigterm = signal(SignalKind::terminate())?;
 
-        tokio::select! {
-            _ = sigint.recv() => {
-                info!("Received SIGINT signal");
-            }
-            _ = sigterm.recv() => {
-                info!("Received SIGTERM signal");
+        async move {
+            tokio::select! {
+                _ = sigint.recv() => info!("Received SIGINT signal"),
+                _ = sigterm.recv() => info!("Received SIGTERM signal"),
             }
         }
-    }
+    };
 
     #[cfg(windows)]
-    {
-        use tokio::signal::windows;
-        let mut sigint = windows::ctrl_c()?;
-        sigint.recv().await;
-        info!("Received Ctrl+C / shutdown signal");
-    }
+    let shutdown_signal = {
+        let mut sigint = tokio::signal::windows::ctrl_c()?;
+        async move {
+            sigint.recv().await;
+            info!("Received Ctrl+C / shutdown signal");
+        }
+    };
 
+    let shutdown = CancellationToken::new();
+    let mut startup = Box::pin(service.start_with_shutdown(shutdown.clone()));
+    tokio::pin!(shutdown_signal);
+    let started = tokio::select! {
+        biased;
+        _ = &mut shutdown_signal => {
+            let (drain, deadline) = service.begin_drain();
+            shutdown.cancel();
+            // A possibly committed admission retains its exact fence and
+            // uses this same budget while the service pool is still open.
+            let (started, stopped) = tokio::join!(
+                tokio::time::timeout_at(drain, &mut startup),
+                service.drain_until(drain),
+            );
+            drop(startup);
+            let finished = service.finish_shutdown(deadline).await;
+            return started.context("Sensor startup did not finish before the shutdown deadline")?
+                .and(stopped)
+                .and(finished);
+        }
+        result = &mut startup => {
+            if result.is_ok() {
+                info!("{}", ready_message);
+                shutdown_signal.await;
+            }
+            result
+        }
+    };
+    shutdown.cancel();
     info!("Shutting down gracefully...");
-
-    if let Err(e) = service.stop().await {
-        error!("Error during shutdown: {}", e);
-    }
-
-    Ok(())
+    let stopped = service.stop().await;
+    started.and(stopped)
 }
 
 /// Mask sensitive parts of connection strings for logging.
@@ -127,6 +161,32 @@ pub fn mask_connection_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensor_runtime_returns_with_a_blocked_filesystem_task() {
+        use std::{sync::mpsc, time::Duration};
+
+        let (unblock, blocked) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let process = std::thread::spawn(move || {
+            let result = run_with_sensor_runtime(async {
+                let (started, running) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                running.await?;
+                Ok(())
+            });
+            done.send(result).unwrap();
+        });
+        let result = finished.recv_timeout(Duration::from_secs(5));
+        let _ = unblock.send(());
+        process.join().unwrap();
+        result
+            .expect("blocked filesystem work kept the runtime alive")
+            .unwrap();
+    }
 
     #[test]
     fn connection_url_log_value_removes_credentials_query_and_fragment() {

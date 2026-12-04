@@ -127,6 +127,14 @@ async fn resolve_artifact_retention(
     user: &AuthenticatedUser,
     defaults: ArtifactRetentionDefaults<'_>,
 ) -> ApiResult<(RetentionPolicyType, i32)> {
+    resolve_artifact_retention_on(&mut *state.db.acquire().await?, user, defaults).await
+}
+
+async fn resolve_artifact_retention_on(
+    conn: &mut sqlx::PgConnection,
+    user: &AuthenticatedUser,
+    defaults: ArtifactRetentionDefaults<'_>,
+) -> ApiResult<(RetentionPolicyType, i32)> {
     if let Some(limit) = defaults.requested_limit {
         if limit <= 0 {
             return Err(ApiError::BadRequest(
@@ -149,7 +157,7 @@ async fn resolve_artifact_retention(
     let mut default_limit = None;
 
     if let Some(execution_id) = execution_id {
-        if let Some(execution) = ExecutionRepository::find_by_id(&state.db, execution_id).await? {
+        if let Some(execution) = ExecutionRepository::find_by_id(&mut *conn, execution_id).await? {
             default_policy = execution.artifact_retention_policy;
             default_limit = execution.artifact_retention_limit;
         }
@@ -159,7 +167,7 @@ async fn resolve_artifact_retention(
         match defaults.scope {
             OwnerType::Action => {
                 if let Some(action) =
-                    ActionRepository::find_by_ref(&state.db, defaults.owner).await?
+                    ActionRepository::find_by_ref(&mut *conn, defaults.owner).await?
                 {
                     default_policy = default_policy.or(action.artifact_retention_policy);
                     default_limit = default_limit.or(action.artifact_retention_limit);
@@ -167,7 +175,7 @@ async fn resolve_artifact_retention(
             }
             OwnerType::Sensor => {
                 if let Some(sensor) =
-                    SensorRepository::find_by_ref(&state.db, defaults.owner).await?
+                    SensorRepository::find_by_ref(&mut *conn, defaults.owner).await?
                 {
                     default_policy = default_policy.or(sensor.artifact_retention_policy);
                     default_limit = default_limit.or(sensor.artifact_retention_limit);
@@ -300,11 +308,12 @@ pub async fn get_artifact(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Artifact with ID {id} not found")))?;
     if header.classification == ArtifactClassification::RuntimeLog
-        && user.claims.token_type == TokenType::Access
+        && matches!(
+            user.claims.token_type,
+            TokenType::Access | TokenType::Sensor
+        )
     {
-        crate::artifact_reads::ArtifactReads::new(&state, &user)
-            .await?
-            .authorize_metadata_header(id, header.classification)
+        authorize_runtime_log_metadata(&state, &user, &header)
             .await
             .map_err(|error| {
                 crate::artifact_reads::mask_detail_denial(
@@ -381,11 +390,12 @@ pub async fn get_artifact_by_ref(
     }
 
     if header.classification == ArtifactClassification::RuntimeLog
-        && user.claims.token_type == TokenType::Access
+        && matches!(
+            user.claims.token_type,
+            TokenType::Access | TokenType::Sensor
+        )
     {
-        crate::artifact_reads::ArtifactReads::new(&state, &user)
-            .await?
-            .authorize_metadata_header(header.id, header.classification)
+        authorize_runtime_log_metadata(&state, &user, &header)
             .await
             .map_err(|error| {
                 crate::artifact_reads::mask_detail_denial(
@@ -602,13 +612,6 @@ pub async fn update_artifact(
         }
     } else {
         authorize_artifact_action(&state, &user, Action::Update, &artifact).await?;
-        if user.claims.token_type == TokenType::Sensor {
-            authorize_sensor_artifact_owner(
-                &user,
-                request.scope.unwrap_or(artifact.scope),
-                request.owner.as_deref().unwrap_or(&artifact.owner),
-            )?;
-        }
     }
     if let Some(visibility) = request.visibility {
         validate_runtime_log_visibility(artifact.classification, visibility)?;
@@ -862,32 +865,33 @@ pub async fn append_progress(
     Path(id): Path<i64>,
     Json(request): Json<AppendProgressRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    let mut recorded_tx =
-        crate::recorded_consumers::artifact_mutation(&state.db, &user, id, Action::Update).await?;
-    let artifact = match recorded_tx.as_mut() {
-        Some(tx) => ArtifactRepository::find_by_id(&mut **tx, id).await?,
-        None => ArtifactRepository::find_by_id(&state.db, id).await?,
-    }
-    .ok_or_else(|| ApiError::NotFound(format!("Artifact with ID {} not found", id)))?;
+    let updated = if user.claims.token_type == TokenType::Sensor {
+        append_sensor_progress(&state, &user, id, &request.entry).await?
+    } else {
+        let mut recorded_tx =
+            crate::recorded_consumers::artifact_mutation(&state.db, &user, id, Action::Update)
+                .await?;
+        let artifact = match recorded_tx.as_mut() {
+            Some(tx) => ArtifactRepository::find_by_id(&mut **tx, id).await?,
+            None => ArtifactRepository::find_by_id(&state.db, id).await?,
+        }
+        .ok_or_else(|| ApiError::NotFound(format!("Artifact with ID {id} not found")))?;
 
-    if recorded_tx.is_none() {
-        authorize_artifact_action(&state, &user, Action::Update, &artifact).await?;
-    }
+        if recorded_tx.is_none() {
+            authorize_artifact_action(&state, &user, Action::Update, &artifact).await?;
+        }
+        require_progress_artifact(&artifact)?;
 
-    if artifact.r#type != ArtifactType::Progress {
-        return Err(ApiError::BadRequest(format!(
-            "Artifact '{}' is type {:?}, not progress. Use version endpoints for file artifacts.",
-            artifact.r#ref, artifact.r#type
-        )));
-    }
-
-    let updated = match recorded_tx.as_mut() {
-        Some(tx) => ArtifactRepository::append_progress(&mut **tx, id, &request.entry).await?,
-        None => ArtifactRepository::append_progress(&state.db, id, &request.entry).await?,
+        match recorded_tx {
+            Some(mut tx) => {
+                let updated =
+                    ArtifactRepository::append_progress(&mut *tx, id, &request.entry).await?;
+                tx.commit().await?;
+                updated
+            }
+            None => ArtifactRepository::append_progress(&state.db, id, &request.entry).await?,
+        }
     };
-    if let Some(tx) = recorded_tx {
-        tx.commit().await?;
-    }
 
     Ok((
         StatusCode::OK,
@@ -896,6 +900,59 @@ pub async fn append_progress(
             "Progress entry appended",
         )),
     ))
+}
+
+async fn append_sensor_progress(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    id: i64,
+    entry: &serde_json::Value,
+) -> ApiResult<attune_common::models::artifact::Artifact> {
+    use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
+
+    let mut tx = state.db.begin().await?;
+    let fence = retain_sensor_file_workload(&mut tx, user).await?;
+    let artifact = ArtifactRepository::find_by_id_for_update(&mut tx, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Artifact with ID {id} not found")))?;
+    authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner)?;
+    if artifact.classification != ArtifactClassification::General {
+        return Err(ApiError::Forbidden(
+            "Sensor progress updates require a general artifact".into(),
+        ));
+    }
+    require_progress_artifact(&artifact)?;
+    let updated = ArtifactRepository::append_progress(&mut *tx, id, entry).await?;
+    let deadline = tokio::time::Instant::from_std(
+        SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?,
+    );
+    let expired = || {
+        deadline <= tokio::time::Instant::now() || user.claims.exp <= chrono::Utc::now().timestamp()
+    };
+    if expired() {
+        return Err(ApiError::Forbidden(
+            "Sensor progress authority expired".into(),
+        ));
+    }
+    tx.commit().await?;
+    if expired() {
+        return Err(ApiError::Forbidden(
+            "Sensor progress authority expired after the entry was committed".into(),
+        ));
+    }
+    Ok(updated)
+}
+
+fn require_progress_artifact(
+    artifact: &attune_common::models::artifact::Artifact,
+) -> ApiResult<()> {
+    if artifact.r#type != ArtifactType::Progress {
+        return Err(ApiError::BadRequest(format!(
+            "Artifact '{}' is type {:?}, not progress. Use version endpoints for file artifacts.",
+            artifact.r#ref, artifact.r#type
+        )));
+    }
+    Ok(())
 }
 
 /// Set the full data payload on an artifact (replaces existing data).
@@ -1214,6 +1271,7 @@ pub async fn create_version_json(
 /// receiving the response. The worker finalizes `size_bytes` after execution.
 ///
 /// Only applicable to file-type artifacts (FileBinary, FileDatatable, FileText, Log).
+/// Identity callers use the multipart upload endpoint instead.
 #[utoipa::path(
     post,
     path = "/api/v1/artifacts/{id}/versions/file",
@@ -1222,7 +1280,7 @@ pub async fn create_version_json(
     request_body = CreateFileVersionRequest,
     responses(
         (status = 201, description = "File version allocated", body = inline(ApiResponse<ArtifactVersionResponse>)),
-        (status = 400, description = "Artifact type is not file-based"),
+        (status = 400, description = "Artifact cannot use shared-file allocation"),
         (status = 404, description = "Artifact not found"),
     ),
     security(("bearer_auth" = []))
@@ -1234,6 +1292,7 @@ pub async fn create_version_file(
     Json(request): Json<CreateFileVersionRequest>,
 ) -> ApiResult<impl IntoResponse> {
     crate::recorded_files::validate_file_descriptors(&user, &request.meta, &request.created_by)?;
+    let execution = shared_file_execution(&user, request.execution)?;
     if !crate::recorded_consumers::is_recorded(&user)? {
         let artifact = ArtifactRepository::find_by_id(&state.db, id)
             .await?
@@ -1264,8 +1323,6 @@ pub async fn create_version_file(
     let content_type = request
         .content_type
         .unwrap_or_else(|| default_content_type_for_artifact(artifact.r#type));
-    let execution = crate::recorded_files::execution_attribution(&user, request.execution)?;
-
     let version = ArtifactVersionRepository::create_file_backed_with_conn(
         &mut tx,
         id,
@@ -1500,7 +1557,7 @@ pub async fn upload_version(
         ("version" = i32, Path, description = "Version number"),
     ),
     responses(
-        (status = 409, description = "Authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)", body = crate::middleware::error::ErrorResponse),
+        (status = 409, description = "Ordinary file is unpublished, or an authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)", body = crate::middleware::error::ErrorResponse),
         (status = 200, description = "Binary file content", content_type = "application/octet-stream"),
         (status = 206, description = "Requested byte range", content_type = "application/octet-stream"),
         (status = 416, description = "Requested range is not satisfiable"),
@@ -1543,14 +1600,28 @@ pub async fn download_version(
     })?;
 
     ensure_selected_version_id(&selector, &ver)?;
-    authorize_selected_artifact_version(&state, &user, &artifact, &ver).await?;
-    require_runtime_log_ready(&state, &artifact, &ver).await?;
-
-    if let Some(response) = protected_file_response(&state, &user, &ver, &request_headers).await? {
+    let (ver, protected) =
+        prepare_selected_download(&state, &user, &artifact, ver, &request_headers).await?;
+    if let Some(response) = protected {
         return Ok(response);
     }
+    if protected_log_marker(&ver) {
+        require_published_file(&ver)?;
+        return download_human_encrypted_log(state, user, artifact, ver).await;
+    }
+    // The plaintext/sensor path rejects encrypted markers. Dispatch those to
+    // the authenticated decoder first, never to the raw storage fallback.
+    authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
+    if let Some(response) =
+        pending_sensor_log_response(&state, &artifact, &ver, &request_headers).await?
+    {
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
+    }
+    require_published_file(&ver)?;
 
-    if artifact.classification != ArtifactClassification::RuntimeLog {
+    if artifact.classification != ArtifactClassification::RuntimeLog
+        && user.claims.token_type != TokenType::Sensor
+    {
         emit_artifact_audit(
             &state,
             &user,
@@ -1566,15 +1637,9 @@ pub async fn download_version(
         );
     }
 
-    if protected_log_marker(&ver) {
-        return download_human_encrypted_log(state, user, artifact, ver).await;
-    }
-    // The plaintext/sensor path rejects encrypted markers. Dispatch those to
-    // the authenticated decoder first, never to the raw storage fallback.
-    authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
     if ver.body_state == Some(ArtifactBodyState::Ready) {
         let response = serve_object_body(&state, &ver, &artifact.r#ref, &request_headers).await?;
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
     if matches!(
         ver.body_state,
@@ -1586,7 +1651,7 @@ pub async fn download_version(
         )));
     }
 
-    // Unmigrated or pending file-backed version: read from staging/disk.
+    // Unmigrated file-backed versions still read from disk.
     if let Some(ref file_path) = ver.file_path {
         let response = serve_file_from_disk(
             &state.config.artifacts_dir,
@@ -1597,7 +1662,7 @@ pub async fn download_version(
             &request_headers,
         )
         .await?;
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
 
     // DB-stored version: need to fetch with content
@@ -1608,7 +1673,7 @@ pub async fn download_version(
         })?;
 
     let response = serve_db_content(&artifact.r#ref, version, &ver, &request_headers)?;
-    guard_selected_log_download(&state, &user, &artifact, &ver, response).await
+    guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await
 }
 
 /// Download the latest version's content
@@ -1618,7 +1683,7 @@ pub async fn download_version(
     tag = "artifacts",
     params(ArtifactContentSelector, ("id" = i64, Path, description = "Artifact ID")),
     responses(
-        (status = 409, description = "Authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)", body = crate::middleware::error::ErrorResponse),
+        (status = 409, description = "Ordinary file is unpublished, or an authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)", body = crate::middleware::error::ErrorResponse),
         (status = 200, description = "Binary file content of latest version", content_type = "application/octet-stream"),
         (status = 206, description = "Requested byte range", content_type = "application/octet-stream"),
         (status = 416, description = "Requested range is not satisfiable"),
@@ -1675,14 +1740,27 @@ pub async fn download_latest(
     };
 
     ensure_selected_version_id(&selector, &ver)?;
-    authorize_selected_artifact_version(&state, &user, &artifact, &ver).await?;
-    require_runtime_log_ready(&state, &artifact, &ver).await?;
-    let version = ver.version;
-    if let Some(response) = protected_file_response(&state, &user, &ver, &request_headers).await? {
+    let (ver, protected) =
+        prepare_selected_download(&state, &user, &artifact, ver, &request_headers).await?;
+    if let Some(response) = protected {
         return Ok(response);
     }
+    let version = ver.version;
+    if protected_log_marker(&ver) {
+        require_published_file(&ver)?;
+        return download_human_encrypted_log(state, user, artifact, ver).await;
+    }
+    authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
+    if let Some(response) =
+        pending_sensor_log_response(&state, &artifact, &ver, &request_headers).await?
+    {
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
+    }
+    require_published_file(&ver)?;
 
-    if artifact.classification != ArtifactClassification::RuntimeLog {
+    if artifact.classification != ArtifactClassification::RuntimeLog
+        && user.claims.token_type != TokenType::Sensor
+    {
         emit_artifact_audit(
             &state,
             &user,
@@ -1698,13 +1776,9 @@ pub async fn download_latest(
         );
     }
 
-    if protected_log_marker(&ver) {
-        return download_human_encrypted_log(state, user, artifact, ver).await;
-    }
-    authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
     if ver.body_state == Some(ArtifactBodyState::Ready) {
         let response = serve_object_body(&state, &ver, &artifact.r#ref, &request_headers).await?;
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
     if matches!(
         ver.body_state,
@@ -1716,7 +1790,7 @@ pub async fn download_latest(
         )));
     }
 
-    // Unmigrated or pending file-backed version: read from staging/disk.
+    // Unmigrated file-backed versions still read from disk.
     if let Some(ref file_path) = ver.file_path {
         if sensor_log_artifact_parts(&artifact.r#ref).is_some() {
             match serve_file_from_disk(
@@ -1730,8 +1804,10 @@ pub async fn download_latest(
             .await
             {
                 Ok(response) => {
-                    return guard_selected_log_download(&state, &user, &artifact, &ver, response)
-                        .await
+                    return guard_selected_artifact_download(
+                        &state, &user, &artifact, &ver, response,
+                    )
+                    .await
                 }
                 Err(ApiError::NotFound(_)) => {
                     return serve_empty_sensor_log(&artifact.r#ref, &request_headers)
@@ -1752,7 +1828,7 @@ pub async fn download_latest(
             &request_headers,
         )
         .await?;
-        return guard_selected_log_download(&state, &user, &artifact, &ver, response).await;
+        return guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await;
     }
 
     // DB-stored version: need to fetch with content
@@ -1761,43 +1837,89 @@ pub async fn download_latest(
         .ok_or_else(|| ApiError::NotFound(format!("No versions found for artifact {}", id)))?;
 
     let response = serve_db_content(&artifact.r#ref, ver.version, &ver, &request_headers)?;
-    guard_selected_log_download(&state, &user, &artifact, &ver, response).await
+    guard_selected_artifact_download(&state, &user, &artifact, &ver, response).await
 }
 
 fn verified_body_sse(response: axum::response::Response) -> axum::response::Response {
     let stream = futures::stream::unfold(
-        (response.into_body().into_data_stream(), true, false),
-        |(mut body, first, finished)| async move {
-            if finished {
-                return None;
-            }
-            let (event, finished, next_first) = match body.try_next().await {
-                Ok(Some(bytes)) if bytes.is_empty() => {
-                    (Event::default().comment("authorized-wait"), false, first)
+        Some((
+            response.into_body().into_data_stream(),
+            true,
+            Vec::new(),
+            None::<Event>,
+        )),
+        |state| async move {
+            let (mut body, first, mut pending, terminal) = state?;
+            let next = if let Some(terminal) = terminal {
+                (terminal, None)
+            } else {
+                let terminal = match body.try_next().await {
+                    Ok(Some(bytes)) if bytes.is_empty() => {
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(
+                                Event::default().comment("authorized-wait"),
+                            ),
+                            Some((body, first, pending, None)),
+                        ));
+                    }
+                    Ok(Some(bytes)) => {
+                        pending.extend_from_slice(&bytes);
+                        let incomplete = pending.utf8_chunks().last().map_or(0, |chunk| {
+                            let invalid = chunk.invalid();
+                            if std::str::from_utf8(invalid)
+                                .is_err_and(|error| error.error_len().is_none())
+                            {
+                                invalid.len()
+                            } else {
+                                0
+                            }
+                        });
+                        let mut end = pending.len() - incomplete;
+                        if end == pending.len() && pending.last() == Some(&b'\r') {
+                            end -= 1;
+                        }
+                        let event = if end == 0 {
+                            Event::default().comment("authorized-wait")
+                        } else {
+                            Event::default()
+                                .event(if first { "content" } else { "append" })
+                                .data(
+                                    String::from_utf8_lossy(&pending[..end]).replace("\r\n", "\n"),
+                                )
+                        };
+                        pending.drain(..end);
+                        return Some((Ok(event), Some((body, first && end == 0, pending, None))));
+                    }
+                    Ok(None) => Event::default().event("done").data("{}"),
+                    Err(_) => {
+                        return Some((
+                            Ok(Event::default()
+                                .event("error")
+                                .data("Artifact delivery is unavailable or incomplete")),
+                            None,
+                        ));
+                    }
+                };
+                if pending.is_empty() {
+                    (terminal, None)
+                } else {
+                    (
+                        Event::default()
+                            .event(if first { "content" } else { "append" })
+                            .data(String::from_utf8_lossy(&pending).replace("\r\n", "\n")),
+                        Some((body, false, Vec::new(), Some(terminal))),
+                    )
                 }
-                Ok(Some(bytes)) => (
-                    Event::default()
-                        .event(if first { "content" } else { "append" })
-                        .data(String::from_utf8_lossy(&bytes)),
-                    false,
-                    false,
-                ),
-                Ok(None) => (Event::default().event("done").data(""), true, false),
-                Err(_) => (
-                    Event::default()
-                        .event("error")
-                        .data("Artifact delivery is unavailable or incomplete"),
-                    true,
-                    false,
-                ),
             };
-            Some((
-                Ok::<_, std::convert::Infallible>(event),
-                (body, next_first, finished),
-            ))
+            Some((Ok(next.0), next.1))
         },
     );
-    Sse::new(stream).into_response()
+    let mut response = Sse::new(stream).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
 pub(crate) fn authorize_selected_artifact_version<'a>(
@@ -1819,16 +1941,13 @@ pub(crate) fn authorize_selected_artifact_version<'a>(
             ))
         } else if user.claims.token_type != TokenType::Access {
             async {
-                let (guard, sensor_deadline) =
+                let guard =
                     authorize_artifact_delivery_with_receipts(state, user, artifact, selected)
                         .await?;
                 crate::receipt_disclosure::HumanReceiptGuard::finish_shared(guard)
                     .await?
                     .ensure_fresh()?;
-                let now = chrono::Utc::now();
-                if user.claims.exp <= now.timestamp()
-                    || sensor_deadline.is_some_and(|deadline| deadline <= now)
-                {
+                if user.claims.exp <= chrono::Utc::now().timestamp() {
                     return Err(ApiError::Unauthorized("Artifact credential expired".into()));
                 }
                 Ok(())
@@ -1857,10 +1976,7 @@ async fn authorize_artifact_delivery_with_receipts(
     user: &AuthenticatedUser,
     artifact: &attune_common::models::Artifact,
     selected: &attune_common::models::ArtifactVersion,
-) -> ApiResult<(
-    crate::receipt_disclosure::SharedHumanReceiptGuard,
-    Option<chrono::DateTime<chrono::Utc>>,
-)> {
+) -> ApiResult<crate::receipt_disclosure::SharedHumanReceiptGuard> {
     use attune_common::repositories::sensor_schema::SensorSchemaRepository;
     let denied = || ApiError::Forbidden("Artifact delivery is unavailable".into());
     if crate::recorded_consumers::is_recorded(user)? || selected.artifact != artifact.id {
@@ -1871,8 +1987,7 @@ async fn authorize_artifact_delivery_with_receipts(
             return crate::artifact_reads::ArtifactReads::authorize_selected_version_with_receipts(
                 state, user, artifact, selected,
             )
-            .await
-            .map(|guard| (guard, None));
+            .await;
         }
         TokenType::Execution => {}
         TokenType::Sensor => {
@@ -1880,9 +1995,10 @@ async fn authorize_artifact_delivery_with_receipts(
         }
         _ => return Err(denied()),
     }
-    let guard = if let Some((binding, _)) =
-        SensorSchemaRepository::find_log_generation(&state.db, selected.id).await?
-    {
+    let log_generation =
+        SensorSchemaRepository::find_log_generation(&state.db, selected.id).await?;
+    let ordinary_sensor = log_generation.is_none() && user.claims.token_type == TokenType::Sensor;
+    let guard = if let Some((binding, _)) = log_generation {
         let sensor_ref = if user.claims.token_type == TokenType::Sensor {
             user.claims.sensor_ref().map_err(|_| denied())?.to_owned()
         } else {
@@ -1901,10 +2017,14 @@ async fn authorize_artifact_delivery_with_receipts(
             &sensor_ref,
         )
         .await?;
-        crate::artifact_reads::ArtifactReads::authorize_detail_with_prepared_receipts(
-            state, user, artifact, receipts,
-        )
-        .await?
+        if user.claims.token_type == TokenType::Sensor {
+            receipts
+        } else {
+            crate::artifact_reads::ArtifactReads::authorize_detail_with_prepared_receipts(
+                state, user, artifact, receipts,
+            )
+            .await?
+        }
     } else {
         if sensor_log_artifact_parts(&artifact.r#ref).is_some()
             || (artifact.scope == OwnerType::Sensor
@@ -1925,14 +2045,22 @@ async fn authorize_artifact_delivery_with_receipts(
         }
     };
     let mut held = guard.lock().await;
-    let sensor_deadline = if user.claims.token_type == TokenType::Sensor {
+    if ordinary_sensor {
         let fence = user.sensor_workload_fence().map_err(|_| denied())?;
-        Some(attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_deadline(
-            held.connection(), fence,
-        ).await?)
-    } else {
-        None
-    };
+        held.retain_sensor_workload(fence).await?;
+        let parent =
+            ArtifactRepository::find_metadata_by_id_for_share(held.connection(), artifact.id)
+                .await?
+                .ok_or_else(denied)?;
+        if parent.r#ref != artifact.r#ref
+            || parent.scope != artifact.scope
+            || parent.owner != artifact.owner
+            || parent.r#type != artifact.r#type
+            || parent.classification != artifact.classification
+        {
+            return Err(denied());
+        }
+    }
     let pinned = ArtifactVersionRepository::find_pinned_for_share(held.connection(), selected.id)
         .await?
         .ok_or_else(denied)?;
@@ -1949,11 +2077,9 @@ async fn authorize_artifact_delivery_with_receipts(
     {
         return Err(denied());
     }
-    if sensor_deadline.is_some_and(|deadline| deadline <= chrono::Utc::now()) {
-        return Err(denied());
-    }
+    held.ensure_sensor_workload_fresh()?;
     drop(held);
-    Ok((guard, sensor_deadline))
+    Ok(guard)
 }
 
 fn ensure_selected_version_id(
@@ -2172,6 +2298,17 @@ fn protected_log_marker(
     })
 }
 
+fn require_published_file(
+    version: &attune_common::models::artifact_version::ArtifactVersion,
+) -> ApiResult<()> {
+    if version.body_state == Some(ArtifactBodyState::Pending)
+        && (version.file_path.is_some() || version.object_key.is_some())
+    {
+        return Err(ApiError::Conflict("Artifact file is not ready".into()));
+    }
+    Ok(())
+}
+
 /// This diagnostic is disclosed only after selected-version content authorization.
 async fn require_runtime_log_ready(
     state: &Arc<AppState>,
@@ -2219,23 +2356,30 @@ type LogDownloadAudit = (
 fn audit_log_download_eof(
     audit: LogDownloadAudit,
     response: axum::response::Response,
+    live_snapshot: bool,
+    audit_ranges: bool,
 ) -> axum::response::Response {
     use futures::TryStreamExt;
-    // Only a full successful response can prove delivery of the complete log.
-    // Range EOF and error-body EOF do not represent a full log download.
-    if response.status() != StatusCode::OK {
-        return response;
-    }
+    let delivery = match response.status() {
+        StatusCode::OK if live_snapshot => "live_snapshot",
+        StatusCode::PARTIAL_CONTENT if live_snapshot => "live_snapshot",
+        StatusCode::PARTIAL_CONTENT if audit_ranges => "verified_range",
+        StatusCode::OK => "verified_eof",
+        _ => return response,
+    };
 
     let (mut parts, body) = response.into_parts();
     // HTTP/1 must poll through EOF, even for an empty body. A fixed length lets
     // Hyper stop before the reader's final authorization and this audit run.
     parts.headers.remove(header::CONTENT_LENGTH);
     let stream = futures::stream::try_unfold(
-        (body.into_data_stream(), audit),
-        |(mut body, audit)| async move {
+        (body.into_data_stream(), audit, 0_u64),
+        move |(mut body, audit, delivered)| async move {
             match body.try_next().await? {
-                Some(bytes) => Ok(Some((bytes, (body, audit)))),
+                Some(bytes) => {
+                    let delivered = delivered.saturating_add(bytes.len() as u64);
+                    Ok(Some((bytes, (body, audit, delivered))))
+                }
                 None => {
                     let (state, user, artifact, selected) = audit;
                     emit_artifact_audit(
@@ -2244,7 +2388,12 @@ fn audit_log_download_eof(
                         event_type::artifact::DOWNLOADED,
                         AuditOutcome::Success,
                         &artifact,
-                        serde_json::json!({"version":selected.version,"version_id":selected.id,"delivery":"verified_eof"}),
+                        serde_json::json!({
+                            "version": selected.version,
+                            "version_id": selected.id,
+                            "delivery": delivery,
+                            "bytes_delivered": delivered,
+                        }),
                     );
                     Ok::<_, axum::Error>(None)
                 }
@@ -2378,6 +2527,8 @@ fn download_human_encrypted_log(
         Ok(audit_log_download_eof(
             audit,
             axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream)),
+            false,
+            false,
         ))
     })
 }
@@ -2412,6 +2563,64 @@ fn download_recorded_version(
             serve_db_content(&artifact.r#ref, selected.version, &selected, &headers)?
         };
         crate::recorded_reads::guard_download(state, user, captured, response).await
+    })
+}
+
+/// Retry preparation only after the exact pending sensor stream seals.
+fn prepare_selected_download<'a>(
+    state: &'a Arc<AppState>,
+    user: &'a AuthenticatedUser,
+    artifact: &'a attune_common::models::Artifact,
+    mut selected: attune_common::models::ArtifactVersion,
+    headers: &'a HeaderMap,
+) -> futures::future::BoxFuture<
+    'a,
+    ApiResult<(
+        attune_common::models::ArtifactVersion,
+        Option<axum::response::Response>,
+    )>,
+> {
+    Box::pin(async move {
+        let pin = if selected.body_state == Some(ArtifactBodyState::Pending)
+            && selected.execution.is_none()
+            && artifact.classification == ArtifactClassification::RuntimeLog
+        {
+            LogStreamRepository::find_by_artifact_version(&state.db, selected.id)
+                .await?
+                .map(|stream| (stream.id, stream.backend))
+        } else {
+            None
+        };
+        loop {
+            let prepared = async {
+                authorize_selected_artifact_version(state, user, artifact, &selected).await?;
+                require_runtime_log_ready(state, artifact, &selected).await?;
+                protected_file_response(state, user, &selected, headers).await
+            }
+            .await;
+            let error = match prepared {
+                Ok(response) => return Ok((selected, response)),
+                Err(error @ (ApiError::Forbidden(_) | ApiError::NotFound(_)))
+                    if pin.is_some() && selected.body_state == Some(ArtifactBodyState::Pending) =>
+                {
+                    error
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(current) =
+                ArtifactVersionRepository::find_by_id(&state.db, selected.id).await?
+            else {
+                return Err(error);
+            };
+            let stream =
+                LogStreamRepository::find_by_artifact_version(&state.db, selected.id).await?;
+            if current.body_state != Some(ArtifactBodyState::Ready)
+                || !same_live_artifact_source(&selected, &current, pin, stream.as_ref())
+            {
+                return Err(error);
+            }
+            selected = current;
+        }
     })
 }
 
@@ -2479,7 +2688,10 @@ pub(crate) fn protected_file_response<'a>(
             }
             return Ok(None);
         };
-        if version.body_state != Some(ArtifactBodyState::Ready) {
+        if !matches!(
+            version.body_state,
+            Some(ArtifactBodyState::Pending | ArtifactBodyState::Ready)
+        ) {
             return Err(ApiError::Forbidden("Protected file is not Ready".into()));
         }
         let recorded = crate::recorded_consumers::is_recorded(user)?;
@@ -2511,6 +2723,9 @@ pub(crate) fn protected_file_response<'a>(
                 .await?;
             (artifact, None)
         };
+        if version.body_state == Some(ArtifactBodyState::Pending) {
+            return Err(ApiError::Conflict("Artifact file is not ready".into()));
+        }
         let proof = FileOriginRepository::body(&state.db, version.id)
             .await?
             .ok_or_else(|| ApiError::Forbidden("File body proof unavailable".into()))?;
@@ -2702,6 +2917,8 @@ async fn recorded_workflow_log_response(
     Ok(audit_log_download_eof(
         audit,
         axum::response::Response::from_parts(parts, Body::from_stream(guarded)),
+        false,
+        false,
     ))
 }
 
@@ -2744,21 +2961,28 @@ async fn authorize_file_chunk(
     Ok(())
 }
 
-pub(crate) fn guard_selected_log_download<'a>(
+pub(crate) fn guard_selected_artifact_download<'a>(
     state: &'a Arc<AppState>,
     user: &'a AuthenticatedUser,
     artifact: &'a attune_common::models::artifact::Artifact,
     selected: &'a attune_common::models::ArtifactVersion,
-    response: axum::response::Response,
+    mut response: axum::response::Response,
 ) -> futures::future::BoxFuture<'a, ApiResult<axum::response::Response>> {
     Box::pin(async move {
         use attune_common::repositories::sensor_schema::SensorSchemaRepository;
-        if artifact.classification != ArtifactClassification::RuntimeLog
-            && sensor_log_artifact_parts(&artifact.r#ref).is_none()
-            && SensorSchemaRepository::find_log_generation(&state.db, selected.id)
+        let runtime_log = artifact.classification == ArtifactClassification::RuntimeLog
+            || sensor_log_artifact_parts(&artifact.r#ref).is_some()
+            || SensorSchemaRepository::find_log_generation(&state.db, selected.id)
                 .await?
-                .is_none()
-        {
+                .is_some();
+        let audit_sensor = user.claims.token_type == TokenType::Sensor;
+        if !runtime_log && !audit_sensor {
+            if artifact.visibility == ArtifactVisibility::Private {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+            }
             return Ok(response);
         }
         let audit = (
@@ -2770,74 +2994,89 @@ pub(crate) fn guard_selected_log_download<'a>(
         let selected = selected.clone();
         let state = state.clone();
         let user = user.clone();
-        let artifact_id = artifact.id;
-        let classification = artifact.classification;
-        let (parts, body) = response.into_parts();
+        let opened_artifact = artifact.clone();
+        let (mut parts, body) = response.into_parts();
+        let stream_pin = parts.extensions.remove::<PendingLogDownload>();
         let authorize = move || {
             let state = state.clone();
             let user = user.clone();
             let selected = selected.clone();
+            let opened_artifact = opened_artifact.clone();
             async move {
                 let allowed = async {
                     if user.claims.exp <= chrono::Utc::now().timestamp() {
                         return Err(ApiError::Forbidden(
-                            "Log stream credentials have expired".into(),
+                            "Artifact download credentials have expired".into(),
                         ));
                     }
-                    let artifact = ArtifactRepository::find_by_id(&state.db, artifact_id)
+                    let artifact = ArtifactRepository::find_by_id(&state.db, opened_artifact.id)
                         .await?
                         .ok_or_else(|| {
                             ApiError::Forbidden("Artifact source is unavailable".into())
                         })?;
-                    if artifact.classification != classification {
+                    if artifact.classification != opened_artifact.classification
+                        || ((stream_pin.is_some() || user.claims.token_type == TokenType::Sensor)
+                            && (artifact.r#ref != opened_artifact.r#ref
+                                || artifact.scope != opened_artifact.scope
+                                || artifact.owner != opened_artifact.owner
+                                || artifact.r#type != opened_artifact.r#type))
+                    {
                         return Err(ApiError::Forbidden(
-                            "Runtime log classification changed".into(),
+                            "Artifact download source changed".into(),
                         ));
                     }
-                    let receipts = authorize_artifact_delivery_with_receipts(
-                        &state, &user, &artifact, &selected,
-                    )
-                    .await?;
+                    let receipts = if let Some(pin) = stream_pin {
+                        authorize_pending_log_download(&state, &user, &artifact, &selected, pin)
+                            .await?
+                    } else {
+                        authorize_artifact_delivery_with_receipts(
+                            &state, &user, &artifact, &selected,
+                        )
+                        .await?
+                    };
                     Ok::<_, ApiError>(receipts)
                 }
                 .await;
-                let (receipts, sensor_deadline) = allowed.map_err(|_| {
-                    std::io::Error::other("Log disclosure authority is unavailable")
+                let receipts = allowed.map_err(|_| {
+                    std::io::Error::other("Artifact download authority is unavailable")
                 })?;
                 if user.claims.exp <= chrono::Utc::now().timestamp() {
-                    return Err(std::io::Error::other("Log credential expired"));
+                    return Err(std::io::Error::other(
+                        "Artifact download credential expired",
+                    ));
                 }
                 let receipts =
                     crate::receipt_disclosure::HumanReceiptGuard::finish_shared(receipts)
                         .await
-                        .map_err(|_| std::io::Error::other("Log receipt expired"))?;
+                        .map_err(|_| std::io::Error::other("Artifact receipt expired"))?;
                 receipts
                     .ensure_fresh()
-                    .map_err(|_| std::io::Error::other("Log receipt expired"))?;
-                let now = chrono::Utc::now();
-                if user.claims.exp <= now.timestamp()
-                    || sensor_deadline.is_some_and(|deadline| deadline <= now)
-                {
-                    return Err(std::io::Error::other("Log credential expired"));
+                    .map_err(|_| std::io::Error::other("Artifact receipt expired"))?;
+                if user.claims.exp <= chrono::Utc::now().timestamp() {
+                    return Err(std::io::Error::other(
+                        "Artifact download credential expired",
+                    ));
                 }
                 Ok(())
             }
         };
         authorize()
             .await
-            .map_err(|_| ApiError::NotFound("Log disclosure authority is unavailable".into()))?;
-        // A 416 carries only a fixed range diagnostic. Its size header has
-        // already passed the authorization check above.
-        let body = if parts.status == StatusCode::RANGE_NOT_SATISFIABLE {
-            body
+            .map_err(|_| ApiError::NotFound("Artifact download authority is unavailable".into()))?;
+        parts.headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        if parts.status == StatusCode::RANGE_NOT_SATISFIABLE {
+            return Ok(axum::response::Response::from_parts(parts, body));
+        }
+        let stream = crate::recorded_reads::guarded_chunks(body.into_data_stream(), authorize);
+        let response = axum::response::Response::from_parts(parts, Body::from_stream(stream));
+        Ok(if runtime_log || audit_sensor {
+            audit_log_download_eof(audit, response, stream_pin.is_some(), audit_sensor)
         } else {
-            let stream = crate::recorded_reads::guarded_chunks(body.into_data_stream(), authorize);
-            Body::from_stream(stream)
-        };
-        Ok(audit_log_download_eof(
-            audit,
-            axum::response::Response::from_parts(parts, body),
-        ))
+            response
+        })
     })
 }
 
@@ -2977,9 +3216,7 @@ pub async fn upload_version_by_ref(
     mut multipart: Multipart,
 ) -> ApiResult<impl IntoResponse> {
     validate_artifact_ref_request(&artifact_ref)?;
-    if user.claims.token_type != TokenType::Sensor {
-        require_identity_artifact_credential(&user)?;
-    }
+    require_identity_artifact_credential(&user)?;
     // 50 MB limit
     const MAX_FILE_SIZE: usize = 50 * 1024 * 1024;
 
@@ -3286,8 +3523,11 @@ pub(crate) async fn stage_multipart_file(
 /// If it already exists, the execution link is updated (if provided).
 /// Then a new file-backed version is allocated and the `file_path` is returned.
 ///
-/// The caller writes the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}` on the
-/// shared volume — no HTTP upload needed.
+/// Write the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}`. For sensor files,
+/// ordinary reads return 409 until the Sensor Manager publishes the file
+/// during drain or recovery. In shared-volume mode, the owning sensor can
+/// publish the file sooner with `POST /api/v1/internal/artifacts/complete/{file_path}`.
+/// Identity callers use the multipart upload endpoint.
 #[utoipa::path(
     post,
     path = "/api/v1/artifacts/ref/{ref}/versions/file",
@@ -3298,7 +3538,7 @@ pub(crate) async fn stage_multipart_file(
     request_body = AllocateFileVersionByRefRequest,
     responses(
         (status = 201, description = "File version allocated", body = inline(ApiResponse<ArtifactVersionResponse>)),
-        (status = 400, description = "Invalid request (non-file-backed artifact type)"),
+        (status = 400, description = "Artifact cannot use shared-file allocation"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -3309,6 +3549,16 @@ pub async fn allocate_file_version_by_ref(
     Json(request): Json<AllocateFileVersionByRefRequest>,
 ) -> ApiResult<impl IntoResponse> {
     validate_artifact_ref_request(&artifact_ref)?;
+    if user.claims.token_type == TokenType::Sensor {
+        let version = reserve_sensor_file_by_ref(&state, &user, &artifact_ref, request).await?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(ApiResponse::with_message(
+                ArtifactVersionResponse::from(version),
+                "File version allocated",
+            )),
+        ));
+    }
     if crate::recorded_consumers::is_recorded(&user)? {
         let (version, source) =
             reserve_recorded_file_by_ref(&state, &user, &artifact_ref, request, true).await?;
@@ -3329,7 +3579,7 @@ pub async fn allocate_file_version_by_ref(
             )),
         ));
     }
-    let execution = crate::recorded_files::execution_attribution(&user, request.execution)?;
+    let execution = shared_file_execution(&user, request.execution)?;
 
     // Upsert: find existing artifact or create a new one
     let artifact = match ArtifactRepository::find_by_ref(&state.db, &artifact_ref).await? {
@@ -3449,6 +3699,186 @@ pub async fn allocate_file_version_by_ref(
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn shared_file_execution(
+    user: &AuthenticatedUser,
+    requested: Option<i64>,
+) -> ApiResult<Option<i64>> {
+    if user.claims.token_type == TokenType::Access {
+        return Err(ApiError::BadRequest(
+            "Identity credentials must use the multipart versions/upload endpoint".into(),
+        ));
+    }
+    crate::recorded_files::execution_attribution(user, requested)
+}
+
+async fn reserve_sensor_file_by_ref(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    reference: &str,
+    request: AllocateFileVersionByRefRequest,
+) -> ApiResult<attune_common::models::ArtifactVersion> {
+    use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
+    crate::recorded_files::execution_attribution(user, request.execution)?;
+    if is_runtime_log_artifact_ref(reference) {
+        return Err(ApiError::Forbidden(
+            "Sensor runtime logs require dedicated delivery endpoints".into(),
+        ));
+    }
+    let scope = request.scope.unwrap_or(OwnerType::Sensor);
+    let sensor_ref = user.claims.sensor_ref().map_err(|_| {
+        ApiError::Forbidden("Sensor file allocation requires a sensor credential scope".into())
+    })?;
+    let owner = request.owner.as_deref().unwrap_or(sensor_ref);
+    let kind = request.r#type.unwrap_or(ArtifactType::FileText);
+    let mut tx = state.db.begin().await?;
+    let fence = retain_sensor_file_workload(&mut tx, user).await?;
+    let candidate = match ArtifactRepository::find_by_ref(&mut *tx, reference).await? {
+        Some(artifact) => artifact,
+        None => {
+            authorize_sensor_artifact_owner(user, scope, owner)?;
+            if request.visibility == Some(ArtifactVisibility::Public) {
+                return Err(ApiError::Forbidden(
+                    "Sensor credentials can create only private file artifacts".into(),
+                ));
+            }
+            let (retention_policy, retention_limit) = resolve_artifact_retention_on(
+                &mut tx,
+                user,
+                ArtifactRetentionDefaults {
+                    artifact_ref: reference,
+                    scope,
+                    owner,
+                    execution: None,
+                    requested_policy: request.retention_policy,
+                    requested_limit: request.retention_limit,
+                    fallback_limit: 10,
+                },
+            )
+            .await?;
+            ArtifactRepository::create(
+                &mut *tx,
+                CreateArtifactInput {
+                    r#ref: reference.into(),
+                    scope,
+                    owner: owner.into(),
+                    r#type: kind,
+                    visibility: ArtifactVisibility::Private,
+                    classification: ArtifactClassification::General,
+                    retention_policy,
+                    retention_limit,
+                    name: request.name,
+                    description: request.description,
+                    content_type: request.content_type.clone(),
+                    data: None,
+                },
+            )
+            .await?
+        }
+    };
+    let artifact = ArtifactRepository::find_by_id_for_update(&mut tx, candidate.id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("Artifact unavailable".into()))?;
+    authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner)?;
+    if artifact.classification == ArtifactClassification::RuntimeLog {
+        return Err(ApiError::Forbidden(
+            "Sensor file allocation requires a general file artifact".into(),
+        ));
+    }
+    if !is_file_backed_type(artifact.r#type) {
+        return Err(ApiError::BadRequest(
+            "Artifact cannot use shared-file allocation".into(),
+        ));
+    }
+    let content_type = request
+        .content_type
+        .unwrap_or_else(|| default_content_type_for_artifact(artifact.r#type));
+    let version = ArtifactVersionRepository::create_file_backed_with_conn(
+        &mut tx,
+        artifact.id,
+        &artifact.r#ref,
+        content_type,
+        None,
+        request.meta,
+        request.created_by,
+    )
+    .await?;
+    let path = version
+        .file_path
+        .as_deref()
+        .ok_or_else(|| ApiError::InternalServerError("Missing file path".into()))?;
+    let deadline = tokio::time::Instant::from_std(
+        SensorWorkloadRepository::retained_freshness_deadline(&mut tx, fence).await?,
+    );
+    let transport = VolumeTransport::new(&state.config.artifacts_dir);
+    let setup_cutoff =
+        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+    tokio::time::timeout_at(setup_cutoff, transport.ensure_parent_dirs(path))
+        .await
+        .map_err(|_| {
+            ApiError::InternalServerError("Sensor staging directory setup timed out".into())
+        })?
+        .map_err(|error| ApiError::InternalServerError(error.to_string()))?;
+    let ensure_fresh = || {
+        if deadline <= tokio::time::Instant::now()
+            || user.claims.exp <= chrono::Utc::now().timestamp()
+        {
+            return Err(ApiError::Forbidden("Sensor file authority expired".into()));
+        }
+        Ok(())
+    };
+    ensure_fresh()?;
+    tx.commit().await?;
+    // A commit that outlasts authority leaves a pending allocation for normal
+    // retention. The response must still withhold its staging path.
+    ensure_fresh()?;
+    Ok(version)
+}
+
+pub(crate) async fn retain_sensor_file_workload(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &AuthenticatedUser,
+) -> ApiResult<attune_common::models::SensorWorkloadFence> {
+    retain_sensor_artifact_workload(tx, user, false).await
+}
+
+pub(crate) async fn retain_sensor_log_workload(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &AuthenticatedUser,
+) -> ApiResult<attune_common::models::SensorWorkloadFence> {
+    retain_sensor_artifact_workload(tx, user, true).await
+}
+
+async fn retain_sensor_artifact_workload(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &AuthenticatedUser,
+    allow_disabled: bool,
+) -> ApiResult<attune_common::models::SensorWorkloadFence> {
+    use attune_common::repositories::{
+        schema_type::SchemaTypeRepository, sensor_admission::SensorAdmissionRepository,
+        sensor_workload::SensorWorkloadRepository,
+    };
+    let denied = || ApiError::Forbidden("Sensor artifact source unavailable".into());
+    let reference = user.claims.sensor_ref().map_err(|_| denied())?;
+    let pack_ref = user.claims.sensor_pack_ref().map_err(|_| denied())?;
+    let fence = user.sensor_workload_fence().map_err(|_| denied())?;
+    if !allow_disabled {
+        SchemaTypeRepository::lock_selection(tx).await?;
+        SensorAdmissionRepository::lock_workload_checks(tx).await?;
+    }
+    let sensor = SensorRepository::find_by_ref(&mut **tx, reference)
+        .await?
+        .filter(|sensor| {
+            sensor.pack_ref.as_deref() == Some(pack_ref)
+                && (sensor.enabled || allow_disabled)
+                && sensor.retired_at.is_none()
+        })
+        .ok_or_else(denied)?;
+    SensorWorkloadRepository::lock_current_fence_workload(tx, sensor.id, fence)
+        .await?
+        .ok_or_else(denied)?;
+    Ok(fence)
+}
 
 async fn reserve_recorded_file_by_ref(
     state: &Arc<AppState>,
@@ -3741,17 +4171,8 @@ async fn authorize_artifact_action(
             "Recorded artifact writes require their effect transaction".into(),
         ));
     }
-    if user.claims.token_type == TokenType::Sensor {
-        if action == Action::Decrypt
-            || action != Action::Read
-                && (artifact.classification == ArtifactClassification::RuntimeLog
-                    || is_runtime_log_artifact_ref(&artifact.r#ref))
-        {
-            return Err(ApiError::Forbidden(
-                "Sensor runtime logs require their dedicated delivery endpoints".into(),
-            ));
-        }
-        return authorize_sensor_artifact_owner(user, artifact.scope, &artifact.owner);
+    if user.claims.token_type == TokenType::Sensor && action == Action::Read {
+        return authorize_sensor_artifact_read(state, user, artifact.scope, &artifact.owner).await;
     }
     require_identity_artifact_credential(user)?;
 
@@ -3845,14 +4266,6 @@ async fn authorize_artifact_create(
     owner: &str,
     visibility: ArtifactVisibility,
 ) -> Result<(), ApiError> {
-    if user.claims.token_type == TokenType::Sensor {
-        if is_runtime_log_artifact_ref(artifact_ref) {
-            return Err(ApiError::Forbidden(
-                "Sensor runtime logs require their dedicated delivery endpoints".into(),
-            ));
-        }
-        return authorize_sensor_artifact_owner(user, scope, owner);
-    }
     require_identity_artifact_credential(user)?;
 
     // Execution-token cross-pack guard for new artifacts. Standard access can
@@ -3969,6 +4382,42 @@ fn require_identity_artifact_credential(user: &AuthenticatedUser) -> ApiResult<(
             "This artifact operation requires an identity or execution credential".into(),
         )),
     }
+}
+
+async fn authorize_runtime_log_metadata(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    header: &attune_common::repositories::artifact::ArtifactMetadataRow,
+) -> ApiResult<()> {
+    if user.claims.token_type == TokenType::Sensor {
+        authorize_sensor_artifact_read(state, user, header.scope, &header.owner).await
+    } else {
+        crate::artifact_reads::ArtifactReads::new(state, user)
+            .await?
+            .authorize_metadata_header(header.id, header.classification)
+            .await
+    }
+}
+
+async fn authorize_sensor_artifact_read(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    scope: OwnerType,
+    owner: &str,
+) -> ApiResult<()> {
+    use attune_common::repositories::sensor_workload::SensorWorkloadRepository;
+    authorize_sensor_artifact_owner(user, scope, owner)?;
+    let denied = || ApiError::Forbidden("Artifact sensor workload is unavailable".into());
+    let fence = user.sensor_workload_fence().map_err(|_| denied())?;
+    let pack_ref = user.claims.sensor_pack_ref().map_err(|_| denied())?;
+    if !SensorWorkloadRepository::is_current_fence_for_sensor_scope(
+        &state.db, fence, owner, pack_ref,
+    )
+    .await?
+    {
+        return Err(denied());
+    }
+    authorize_sensor_artifact_owner(user, scope, owner)
 }
 
 fn authorize_sensor_artifact_owner(
@@ -4171,8 +4620,144 @@ async fn serve_file_from_disk(
             .unwrap(),
     );
     insert_range_headers(&mut headers, range, size);
-    let body = tokio_util::io::ReaderStream::with_capacity(reader.take(range.len()), 64 * 1024);
+    use futures::StreamExt;
+    let reader = tokio_util::io::ReaderStream::with_capacity(reader.take(range.len()), 64 * 1024)
+        .map_err(|error| attune_common::blob_store::BlobStoreError::Interrupted(error.to_string()))
+        .boxed();
+    let body = attune_common::blob_store::verify_reader(reader, range.len(), None);
     Ok((range_status(range), headers, Body::from_stream(body)).into_response())
+}
+
+#[derive(Clone, Copy)]
+struct PendingLogDownload(i64, LogStreamBackend);
+
+async fn authorize_pending_log_download(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    artifact: &attune_common::models::Artifact,
+    selected: &attune_common::models::ArtifactVersion,
+    pin: PendingLogDownload,
+) -> ApiResult<crate::receipt_disclosure::SharedHumanReceiptGuard> {
+    let denied = || ApiError::Forbidden("Log download source changed".into());
+    let mut seal_race = None;
+    for _ in 0..2 {
+        let current = ArtifactVersionRepository::find_by_id(&state.db, selected.id)
+            .await?
+            .ok_or_else(denied)?;
+        if let Some(error) = seal_race.take() {
+            if current.body_state != Some(ArtifactBodyState::Ready) {
+                return Err(error);
+            }
+        }
+        match authorize_artifact_delivery_with_receipts(state, user, artifact, &current).await {
+            Err(error @ (ApiError::Forbidden(_) | ApiError::NotFound(_)))
+                if current.body_state == Some(ArtifactBodyState::Pending) =>
+            {
+                seal_race = Some(error);
+            }
+            Ok(receipts) => {
+                let mut guard = receipts.lock().await;
+                let stream = LogStreamRepository::find_by_artifact_version_with_conn(
+                    guard.connection(),
+                    selected.id,
+                )
+                .await?;
+                if !same_live_artifact_source(
+                    selected,
+                    &current,
+                    Some((pin.0, pin.1)),
+                    stream.as_ref(),
+                ) {
+                    return Err(denied());
+                }
+                drop(guard);
+                return Ok(receipts);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(seal_race.unwrap_or_else(denied))
+}
+
+/// A pending sensor log exposes its attached stream, never uncommitted
+/// staging bytes. Callers have authorized the selected stream before entry.
+async fn pending_sensor_log_response(
+    state: &AppState,
+    artifact: &attune_common::models::Artifact,
+    version: &attune_common::models::ArtifactVersion,
+    headers: &HeaderMap,
+) -> ApiResult<Option<axum::response::Response>> {
+    use crate::routes::internal_files::{
+        map_log_stream_read_error, resolve_shared_file_log_snapshot, stream_log_stream,
+        stream_shared_file_log,
+    };
+    use attune_common::{blob_store::ByteRange, models::LogStreamBackend};
+
+    let Some(file_path) = version.file_path.as_deref() else {
+        return Ok(None);
+    };
+    if version.body_state != Some(ArtifactBodyState::Pending)
+        || artifact.classification != ArtifactClassification::RuntimeLog
+        || version.execution.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(stream) = LogStreamRepository::find_by_artifact_version(&state.db, version.id).await?
+    else {
+        return Ok(None);
+    };
+    let pin = PendingLogDownload(stream.id, stream.backend);
+    let pin_response = |mut response: axum::response::Response| {
+        response.extensions_mut().insert(pin);
+        Some(response)
+    };
+    if stream.backend == LogStreamBackend::SharedFile && !stream.sealed {
+        let response = serve_file_from_disk(
+            &state.config.artifacts_dir,
+            file_path,
+            &artifact.r#ref,
+            version.version,
+            version.content_type.as_deref(),
+            headers,
+        )
+        .await?;
+        return Ok(pin_response(response));
+    }
+    let size = u64::try_from(stream.total_bytes)
+        .map_err(|_| ApiError::InternalServerError("Invalid log size".into()))?;
+    let range = match resolve_range(headers, size) {
+        Ok(range) => range,
+        Err(message) => return Ok(pin_response(range_not_satisfiable(size, message))),
+    };
+    let map_read_error = |error| {
+        let (status, message) = map_log_stream_read_error(error);
+        if status == StatusCode::NOT_FOUND {
+            ApiError::NotFound(message)
+        } else {
+            ApiError::InternalServerError(message)
+        }
+    };
+    let reader: attune_common::blob_store::BlobReader = if range.len() == 0 {
+        Box::pin(futures::stream::empty())
+    } else {
+        let snapshot = ByteRange {
+            start: range.start,
+            end: range.end,
+        };
+        if stream.backend == LogStreamBackend::SharedFile {
+            let shared = resolve_shared_file_log_snapshot(state, &stream)
+                .await
+                .map_err(map_read_error)?;
+            stream_shared_file_log(&state.config.artifacts_dir, true, shared, Some(snapshot))
+                .await
+                .map_err(map_read_error)?
+        } else {
+            stream_log_stream(state, stream.id, Some(snapshot))
+                .await
+                .map_err(map_read_error)?
+        }
+    };
+    artifact_object_response(version, &artifact.r#ref, range, size, reader).map(pin_response)
 }
 
 async fn serve_object_body(
@@ -4198,6 +4783,16 @@ async fn serve_object_body(
             StatusCode::CONFLICT => ApiError::Conflict(message),
             _ => ApiError::InternalServerError(message),
         })?;
+    artifact_object_response(version, artifact_ref, range, size, reader)
+}
+
+fn artifact_object_response(
+    version: &attune_common::models::ArtifactVersion,
+    artifact_ref: &str,
+    range: crate::http_range::ResolvedRange,
+    size: u64,
+    reader: attune_common::blob_store::BlobReader,
+) -> ApiResult<axum::response::Response> {
     let content_type = version
         .content_type
         .clone()
@@ -4403,24 +4998,97 @@ async fn is_execution_terminal(db: &sqlx::PgPool, execution_id: Option<i64>) -> 
 }
 
 /// Do one final read from `offset` to EOF and return the new bytes (if any).
-async fn final_read_bytes(full_path: &std::path::Path, offset: u64) -> Option<(String, u64)> {
-    let mut f = tokio::fs::File::open(full_path).await.ok()?;
-    let meta = f.metadata().await.ok()?;
-    reject_hard_linked_regular_file(full_path, &meta).ok()?;
-    if meta.len() <= offset {
-        return None;
+async fn final_read_bytes(
+    full_path: &std::path::Path,
+    offset: u64,
+    sealed_bytes: Option<i64>,
+) -> std::io::Result<Option<(String, u64)>> {
+    let mut file = tokio::fs::File::open(full_path).await?;
+    let metadata = file.metadata().await?;
+    reject_hard_linked_regular_file(full_path, &metadata).map_err(std::io::Error::other)?;
+    let (end, _) = tail_extent(metadata.len(), sealed_bytes)?;
+    let remaining = end.checked_sub(offset).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Artifact shrank during streaming",
+        )
+    })?;
+    if remaining == 0 {
+        return Ok(None);
     }
-    f.seek(std::io::SeekFrom::Start(offset)).await.ok()?;
-    let mut tail = Vec::with_capacity(((meta.len() - offset) as usize).min(STREAM_CHUNK_BYTES));
-    f.take(STREAM_CHUNK_BYTES as u64)
-        .read_to_end(&mut tail)
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let size = remaining.min(STREAM_CHUNK_BYTES as u64);
+    let mut tail = vec![0; size as usize];
+    file.read_exact(&mut tail).await?;
+    Ok(Some((String::from_utf8_lossy(&tail).into_owned(), size)))
+}
+
+fn tail_extent(local_size: u64, sealed_bytes: Option<i64>) -> std::io::Result<(u64, bool)> {
+    let Some(total) = sealed_bytes else {
+        return Ok((local_size, false));
+    };
+    u64::try_from(total)
+        .ok()
+        .filter(|total| *total <= local_size)
+        .map(|total| (total, true))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Shared log is shorter than its sealed byte count",
+            )
+        })
+}
+
+async fn shared_tail_seal(
+    db: &sqlx::PgPool,
+    shared_stream: Option<i64>,
+) -> Result<Option<i64>, Event> {
+    let Some(id) = shared_stream else {
+        return Ok(None);
+    };
+    let stream = LogStreamRepository::find_by_id_in_pool(db, id)
         .await
-        .ok()?;
-    if tail.is_empty() {
-        return None;
+        .map_err(|_| {
+            artifact_stream_error_event(
+                "artifact_stream_read_failed",
+                "The shared log stream could not be read",
+                true,
+            )
+        })?;
+    Ok(stream.sealed.then_some(stream.total_bytes))
+}
+
+async fn tail_snapshot<E>(
+    file: &tokio::fs::File,
+    read_seal: impl std::future::Future<Output = Result<Option<i64>, E>>,
+) -> Result<(Option<i64>, std::io::Result<std::fs::Metadata>), E> {
+    // An append followed by a seal may complete during the database lookup.
+    let sealed_bytes = read_seal.await?;
+    Ok((sealed_bytes, file.metadata().await))
+}
+
+fn invalid_sealed_tail_extent() -> Event {
+    artifact_stream_error_event(
+        "artifact_stream_read_failed",
+        "The shared log is shorter than its sealed byte count",
+        true,
+    )
+}
+
+async fn read_tail_chunk(
+    file: tokio::fs::File,
+    available: u64,
+    sealed: bool,
+) -> std::io::Result<Vec<u8>> {
+    let size = available.min(STREAM_CHUNK_BYTES as u64) as usize;
+    if sealed {
+        let mut bytes = vec![0; size];
+        file.take(size as u64).read_exact(&mut bytes).await?;
+        return Ok(bytes);
     }
-    let size = tail.len() as u64;
-    Some((String::from_utf8_lossy(&tail).into_owned(), size))
+    let mut bytes = Vec::with_capacity(size);
+    file.take(size as u64).read_to_end(&mut bytes).await?;
+    Ok(bytes)
 }
 
 async fn checked_tail_path(
@@ -4438,16 +5106,21 @@ async fn checked_tail_path(
 /// The endpoint:
 /// 1. Streams committed immutable log segments when the version has an
 ///    object-segment log stream.
-/// 2. Otherwise, waits for the allocated file and tails appended bytes.
-/// 3. When no new bytes have appeared for several consecutive checks **and** the
-///    linked execution (if any) has reached a terminal status, it sends a `done`
-///    event and the stream ends.
-/// 4. If the client disconnects the stream is cleaned up automatically.
+/// 2. For published objects, emits a UTF-8 text preview as `content` and
+///    `append` chunks, then `done` at EOF. Recorded credentials can preview
+///    published files with a `text/` content type prefix or `application/json`.
+///    Use the download endpoint for other recorded files or for exact bytes.
+/// 3. For eligible shared files, waits for the file and tails appended bytes.
+/// 4. Attached shared logs end with `done` after sealing and draining their final
+///    bytes. Other shared-file tails end after several idle checks once the linked
+///    execution finishes, or after an idle grace period when there is no execution.
+/// 5. If the client disconnects the stream is cleaned up automatically.
 ///
 /// **Event types** (SSE `event:` field):
-/// - `content`  – full file content up to the current offset (sent once)
-/// - `append`   – incremental bytes appended since the last event
-/// - `waiting`  – file does not exist yet; sent periodically while waiting
+/// - `content`  – initial text chunk
+/// - `append`   – subsequent text chunk
+/// - `waiting`  – an eligible shared file is being opened or was truncated.
+///                Replace the preview buffer on the next `content` event.
 /// - `done`     – no more data expected; stream will close
 /// - `error`    – something went wrong; `data` contains a human-readable message
 #[utoipa::path(
@@ -4462,6 +5135,7 @@ async fn checked_tail_path(
         (status = 200, description = "SSE stream of file content", content_type = "text/event-stream"),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Artifact not found or not file-backed"),
+        (status = 409, description = "Artifact file has not been published"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -4596,43 +5270,43 @@ pub async fn stream_artifact(
         ));
     }
     if let Some(response) = protected_file_response(&state, &user, &ver, &HeaderMap::new()).await? {
-        let stream = futures::stream::unfold(
-            (response.into_body().into_data_stream(), false, true),
-            |(mut body, done, first)| async move {
-                if done {
-                    return None;
-                }
-                let (event, done) = match body.try_next().await {
-                    Ok(Some(bytes)) => (
-                        Event::default()
-                            .event(if first { "content" } else { "append" })
-                            .data(String::from_utf8_lossy(&bytes)),
-                        false,
-                    ),
-                    Ok(None) => (Event::default().event("done").data(""), true),
-                    Err(_) => (
-                        Event::default()
-                            .event("error")
-                            .data("File delivery authority unavailable"),
-                        true,
-                    ),
-                };
-                Some((
-                    Ok::<_, std::convert::Infallible>(event),
-                    (body, done, false),
-                ))
-            },
-        );
-        return Ok(Sse::new(stream).into_response());
+        return Ok(verified_body_sse(response));
     }
     let artifacts_dir = std::path::PathBuf::from(&state.config.artifacts_dir);
     authorize_sensor_log_version_content(&state, &user, &artifact, ver.id).await?;
     let execution_id = ver.execution;
     let log_stream = LogStreamRepository::find_by_artifact_version(&state.db, ver.id).await?;
+    if log_stream.is_none() {
+        require_published_file(&ver)?;
+        if ver.body_state == Some(ArtifactBodyState::Ready) {
+            let response =
+                serve_object_body(&state, &ver, &artifact.r#ref, &HeaderMap::new()).await?;
+            let (parts, body) = response.into_parts();
+            let guarded =
+                crate::recorded_reads::guarded_chunks(body.into_data_stream(), move || {
+                    let (state, user, artifact, ver) =
+                        (state.clone(), user.clone(), artifact.clone(), ver.clone());
+                    async move {
+                        authorize_artifact_stream_frame(&state, &user, &artifact, &ver, None)
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::other("Artifact stream authority unavailable")
+                            })
+                    }
+                });
+            return Ok(verified_body_sse(axum::response::Response::from_parts(
+                parts,
+                Body::from_stream(guarded),
+            )));
+        }
+    }
     let selected_version = ver.clone();
     let stream_pin = log_stream
         .as_ref()
         .map(|stream| (stream.id, stream.backend));
+    let shared_stream = stream_pin
+        .filter(|(_, backend)| *backend == LogStreamBackend::SharedFile)
+        .map(|(id, _)| id);
 
     // --- build the SSE stream via unfold -----------------------------------
     let initial_state = match log_stream {
@@ -4867,7 +5541,14 @@ pub async fn stream_artifact(
                     };
                     match tokio::fs::File::open(&full_path).await {
                         Ok(file) => {
-                            let metadata = match file.metadata().await {
+                            let (sealed_bytes, metadata) =
+                                match tail_snapshot(&file, shared_tail_seal(&db, shared_stream))
+                                    .await
+                                {
+                                    Ok(snapshot) => snapshot,
+                                    Err(event) => return Some((Ok(event), TailState::Finished)),
+                                };
+                            let metadata = match metadata {
                                 Ok(metadata) => metadata,
                                 Err(_) => {
                                     return Some((
@@ -4890,15 +5571,17 @@ pub async fn stream_artifact(
                                     TailState::Finished,
                                 ));
                             }
-                            let mut buf = Vec::with_capacity(
-                                (metadata.len() as usize).min(STREAM_CHUNK_BYTES),
-                            );
-                            match file
-                                .take(STREAM_CHUNK_BYTES as u64)
-                                .read_to_end(&mut buf)
-                                .await
-                            {
-                                Ok(_) => {
+                            let (end, sealed) = match tail_extent(metadata.len(), sealed_bytes) {
+                                Ok(extent) => extent,
+                                Err(_) => {
+                                    return Some((
+                                        Ok(invalid_sealed_tail_extent()),
+                                        TailState::Finished,
+                                    ))
+                                }
+                            };
+                            match read_tail_chunk(file, end, sealed).await {
+                                Ok(buf) => {
                                     let offset = buf.len() as u64;
                                     debug!(
                                         "artifact stream: sent initial {} bytes for '{}'",
@@ -4980,7 +5663,12 @@ pub async fn stream_artifact(
                         }
                     };
 
-                    let meta = match file.metadata().await {
+                    let (sealed_bytes, meta) =
+                        match tail_snapshot(&file, shared_tail_seal(&db, shared_stream)).await {
+                            Ok(snapshot) => snapshot,
+                            Err(event) => return Some((Ok(event), TailState::Finished)),
+                        };
+                    let meta = match meta {
                         Ok(m) => m,
                         Err(_) => {
                             // Transient metadata error — keep going.
@@ -5007,7 +5695,25 @@ pub async fn stream_artifact(
                         ));
                     }
 
-                    let file_len = meta.len();
+                    let (file_len, sealed) = match tail_extent(meta.len(), sealed_bytes) {
+                        Ok(extent) => extent,
+                        Err(_) => {
+                            return Some((Ok(invalid_sealed_tail_extent()), TailState::Finished))
+                        }
+                    };
+
+                    if sealed && offset >= file_len {
+                        let event = if offset == file_len {
+                            Event::default().event("done").data("File stream closed")
+                        } else {
+                            artifact_stream_error_event(
+                                "artifact_stream_read_failed",
+                                "The sealed log length is shorter than the streamed bytes",
+                                true,
+                            )
+                        };
+                        return Some((Ok(event), TailState::Finished));
+                    }
 
                     if file_len > offset {
                         // New data available — seek and read.
@@ -5021,20 +5727,14 @@ pub async fn stream_artifact(
                                 TailState::Finished,
                             ));
                         }
-                        let mut new_buf = Vec::with_capacity(
-                            ((file_len - offset) as usize).min(STREAM_CHUNK_BYTES),
-                        );
-                        match file
-                            .take(STREAM_CHUNK_BYTES as u64)
-                            .read_to_end(&mut new_buf)
-                            .await
-                        {
-                            Ok(n) => {
-                                offset += n as u64;
+                        match read_tail_chunk(file, file_len - offset, sealed).await {
+                            Ok(new_buf) => {
+                                let event = if offset == 0 { "content" } else { "append" };
+                                offset += new_buf.len() as u64;
                                 idle_count = 0;
                                 Some((
                                     Ok(Event::default()
-                                        .event("append")
+                                        .event(event)
                                         .data(String::from_utf8_lossy(&new_buf))),
                                     TailState::Tailing {
                                         file_path,
@@ -5072,37 +5772,48 @@ pub async fn stream_artifact(
                         idle_count += 1;
 
                         if idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE {
-                            let done = is_execution_terminal(&db, execution_id).await
-                                || (execution_id.is_none()
-                                    && idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE * 4);
+                            let done = match (shared_stream, execution_id) {
+                                (Some(_), _) => false,
+                                (None, Some(_)) => is_execution_terminal(&db, execution_id).await,
+                                (None, None) => idle_count >= STREAM_IDLE_CHECKS_BEFORE_DONE * 4,
+                            };
 
                             if done {
                                 // One final read to catch trailing bytes.
-                                return if let Some((trailing, trailing_size)) =
-                                    final_read_bytes(&full_path, offset).await
-                                {
-                                    Some((
-                                        Ok(Event::default().event("append").data(trailing)),
+                                return match final_read_bytes(&full_path, offset, None).await {
+                                    Ok(Some((trailing, trailing_size))) => Some((
+                                        Ok(Event::default()
+                                            .event(if offset == 0 { "content" } else { "append" })
+                                            .data(trailing)),
                                         TailState::Tailing {
                                             file_path,
                                             execution_id,
                                             db,
                                             offset: offset + trailing_size,
-                                            idle_count: STREAM_IDLE_CHECKS_BEFORE_DONE,
+                                            idle_count,
                                         },
-                                    ))
-                                } else {
-                                    Some((
+                                    )),
+                                    Ok(None) => Some((
                                         Ok(Event::default()
                                             .event("done")
-                                            .data("Execution complete — stream closed")),
+                                            .data("File stream closed")),
                                         TailState::Finished,
-                                    ))
+                                    )),
+                                    Err(_) => Some((
+                                        Ok(artifact_stream_error_event(
+                                            "artifact_stream_read_failed",
+                                            "The final artifact bytes could not be read",
+                                            true,
+                                        )),
+                                        TailState::Finished,
+                                    )),
                                 };
                             }
 
-                            // Reset so we don't hit the DB every poll.
-                            idle_count = 0;
+                            // Keep polling live shared streams and executions.
+                            if shared_stream.is_some() || execution_id.is_some() {
+                                idle_count = 0;
+                            }
                         }
 
                         Some((
@@ -5158,12 +5869,14 @@ pub async fn stream_artifact(
                 }
             }
         });
-    Ok(Sse::new(stream)
-        .keep_alive(
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Sse::new(stream).keep_alive(
             KeepAlive::new()
                 .interval(std::time::Duration::from_secs(15))
                 .text("keepalive"),
-        )
+        ),
+    )
         .into_response())
 }
 
@@ -5393,6 +6106,208 @@ fn emit_artifact_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_tail_measures_the_file_after_the_seal_lookup() {
+        use tokio::io::AsyncWriteExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sensor.log");
+        tokio::fs::write(&path, b"first ").await.unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let (sealed, metadata) = tail_snapshot(&file, async {
+            let mut producer = tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .await?;
+            producer.write_all(b"last").await?;
+            producer.flush().await?;
+            Ok::<_, std::io::Error>(Some(10))
+        })
+        .await
+        .unwrap();
+        let (end, sealed) = tail_extent(metadata.unwrap().len(), sealed).unwrap();
+        assert_eq!(
+            read_tail_chunk(file, end, sealed).await.unwrap(),
+            b"first last"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_shared_log_read_distinguishes_eof_from_read_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sensor.log");
+        tokio::fs::write(&path, b"last bytes").await.unwrap();
+        assert_eq!(
+            final_read_bytes(&path, 5, None).await.unwrap(),
+            Some(("bytes".into(), 5))
+        );
+        assert!(final_read_bytes(&path, 10, None).await.unwrap().is_none());
+        assert!(final_read_bytes(&path, 11, None).await.is_err());
+        assert!(final_read_bytes(&path, 10, Some(11)).await.is_err());
+        assert_eq!(
+            final_read_bytes(&path, 5, Some(8)).await.unwrap(),
+            Some(("byt".into(), 3))
+        );
+        assert!(final_read_bytes(&path, 10, Some(10))
+            .await
+            .unwrap()
+            .is_none());
+        tokio::fs::remove_file(&path).await.unwrap();
+        assert!(final_read_bytes(&path, 5, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_file_download_rejects_a_short_body() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sensor.log");
+        for (requested_range, expected_status, expected) in [
+            (None, StatusCode::OK, b"abcdef".as_slice()),
+            (
+                Some("bytes=1-4"),
+                StatusCode::PARTIAL_CONTENT,
+                b"bcde".as_slice(),
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(range) = requested_range {
+                headers.insert(header::RANGE, axum::http::HeaderValue::from_static(range));
+            }
+            tokio::fs::write(&path, b"abcdef").await.unwrap();
+            let download = || {
+                serve_file_from_disk(
+                    root.path().to_str().unwrap(),
+                    "sensor.log",
+                    "fixture.sensor",
+                    1,
+                    Some("text/plain"),
+                    &headers,
+                )
+            };
+            let complete = download().await.unwrap();
+            assert_eq!(complete.status(), expected_status);
+            assert_eq!(
+                axum::body::to_bytes(complete.into_body(), 32)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                expected
+            );
+
+            let truncated = download().await.unwrap();
+            assert_eq!(truncated.status(), expected_status);
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .await
+                .unwrap()
+                .set_len(3)
+                .await
+                .unwrap();
+            assert!(axum::body::to_bytes(truncated.into_body(), 32)
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_stream_normalizes_crlf_even_when_split_between_frames() {
+        use axum::body::{to_bytes, Bytes};
+
+        for chunks in [
+            vec![b"first\r\nsecond".as_slice()],
+            vec![b"first\r", b"\nsecond"],
+        ] {
+            let body = Body::from_stream(futures::stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|bytes| Ok::<_, std::io::Error>(Bytes::from_static(bytes))),
+            ));
+            let response = verified_body_sse(axum::response::Response::new(body));
+            let frames = to_bytes(response.into_body(), 1024).await.unwrap();
+            let frames = std::str::from_utf8(&frames).unwrap();
+            let text: String = frames
+                .split("\n\n")
+                .filter(|frame| {
+                    frame.starts_with("event: content\n") || frame.starts_with("event: append\n")
+                })
+                .map(|frame| {
+                    frame
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect();
+            assert_eq!(text, "first\nsecond");
+        }
+    }
+
+    #[test]
+    fn pending_object_body_requires_publication() {
+        let version = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "artifact": 1,
+            "version": 1,
+            "object_key": "fixture-object",
+            "body_state": "pending",
+            "created": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(matches!(
+            require_published_file(&version),
+            Err(ApiError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn verified_stream_keeps_split_utf8_and_flushes_before_its_terminal_event() {
+        use axum::body::{to_bytes, Bytes};
+        for failed in [false, true] {
+            let mut chunks = vec![
+                Ok(Bytes::from_static(b"prefix \xe2")),
+                Ok(Bytes::new()),
+                Ok(Bytes::from_static(b"\x82\xac tail \xc3")),
+            ];
+            if failed {
+                chunks.push(Err(std::io::Error::other("fixture stream interrupted")));
+            }
+            let response = verified_body_sse(axum::response::Response::new(Body::from_stream(
+                futures::stream::iter(chunks),
+            )));
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+            let frames = to_bytes(response.into_body(), 1024).await.unwrap();
+            let frames = std::str::from_utf8(&frames).unwrap();
+            assert!(frames.contains("data: prefix "));
+            assert!(frames.contains(": authorized-wait"));
+            assert!(frames.contains("data: € tail "));
+            if failed {
+                assert!(frames.contains("data: € tail \n\nevent: error"));
+                assert!(!frames.contains('�'));
+            } else {
+                assert!(frames.contains("data: �\n\nevent: done\ndata: {}\n\n"));
+                assert_eq!(frames.matches('�').count(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_stream_drops_deferred_line_break_on_body_error() {
+        let body = Body::from_stream(futures::stream::iter([
+            Ok(axum::body::Bytes::from_static(b"prefix\r")),
+            Err(std::io::Error::other("fixture stream interrupted")),
+        ]));
+        let response = verified_body_sse(axum::response::Response::new(body));
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let frames = std::str::from_utf8(&bytes).unwrap();
+        assert!(frames.contains("data: prefix\n\nevent: error"));
+        assert!(!frames.contains("event: append"));
+    }
 
     #[test]
     fn test_artifact_routes_structure() {

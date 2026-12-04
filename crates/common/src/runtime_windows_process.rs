@@ -1,12 +1,18 @@
 //! Windows job ownership for runtime subprocesses.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::{io, time::Duration};
+use std::{io, sync::Mutex, time::Duration};
 use tokio::{process::Command, time::timeout};
 use tracing::warn;
 
 pub struct WindowsProcessTree {
     job: OwnedHandle,
+    stopping_members: Mutex<Option<StoppingMembers>>,
+}
+
+struct StoppingMembers {
+    pending: Vec<u32>,
+    handles: Vec<OwnedHandle>,
 }
 
 impl WindowsProcessTree {
@@ -43,7 +49,10 @@ impl WindowsProcessTree {
         if unsafe { AssignProcessToJobObject(handle, process) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { job })
+        Ok(Self {
+            job,
+            stopping_members: Mutex::new(None),
+        })
     }
 
     pub fn spawn_suspended_setup(
@@ -69,7 +78,7 @@ impl WindowsProcessTree {
     }
 
     pub fn terminate(&self) {
-        if let Err(error) = self.request_termination() {
+        if let Err(error) = self.capture_and_terminate() {
             warn!(%error, "Failed to terminate Windows process tree");
         }
     }
@@ -97,7 +106,27 @@ impl WindowsProcessTree {
     }
 
     pub fn is_stopped(&self) -> io::Result<bool> {
-        Ok(self.active_processes()? == 0)
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let mut snapshot = self.stopping_members.lock().unwrap();
+        if self.active_processes()? != 0 {
+            return Ok(false);
+        }
+        if let Some(members) = snapshot.as_mut() {
+            self.capture_missing_handles(members);
+            if !members.pending.is_empty() {
+                return Ok(false);
+            }
+            for process in &members.handles {
+                match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+                    WAIT_OBJECT_0 => {}
+                    WAIT_TIMEOUT => return Ok(false),
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn process_ids(&self) -> io::Result<Vec<u32>> {
@@ -153,85 +182,101 @@ impl WindowsProcessTree {
         }
     }
 
-    fn process_handles(&self) -> io::Result<Vec<OwnedHandle>> {
+    fn capture_and_terminate(&self) -> io::Result<()> {
+        let mut snapshot = self.stopping_members.lock().unwrap();
+        if snapshot.is_none() {
+            // A query failure leaves membership available to a later retry.
+            // Never make the first snapshot after requesting termination.
+            *snapshot = Some(StoppingMembers {
+                pending: self.process_ids()?,
+                handles: Vec::new(),
+            });
+        }
+        self.capture_missing_handles(snapshot.as_mut().expect("captured job membership"));
+        self.request_termination()
+    }
+
+    fn capture_missing_handles(&self, members: &mut StoppingMembers) {
+        members
+            .pending
+            .retain(|&pid| match self.open_job_member(pid) {
+                Ok(Some(process)) => {
+                    members.handles.push(process);
+                    false
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            });
+    }
+
+    fn open_job_member(&self, pid: u32) -> io::Result<Option<OwnedHandle>> {
         use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
         use windows_sys::Win32::System::JobObjects::IsProcessInJob;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         };
 
-        let mut processes = Vec::new();
-        for pid in self.process_ids()? {
-            let process = unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                    0,
-                    pid,
-                )
-            };
-            if process.is_null() {
-                let error = io::Error::last_os_error();
-                // A process can exit and lose its PID after the job query.
-                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                    continue;
-                }
-                return Err(error);
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            let error = io::Error::last_os_error();
+            // A nonzero PID from the job can disappear when its process exits.
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(None);
             }
-            let process = unsafe { OwnedHandle::from_raw_handle(process) };
-            let mut belongs_to_job = 0;
-            if unsafe {
-                IsProcessInJob(
-                    process.as_raw_handle(),
-                    self.job.as_raw_handle(),
-                    &mut belongs_to_job,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if belongs_to_job != 0 {
-                processes.push(process);
-            }
+            return Err(error);
         }
-        Ok(processes)
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut belongs_to_job = 0;
+        if unsafe {
+            IsProcessInJob(
+                process.as_raw_handle(),
+                self.job.as_raw_handle(),
+                &mut belongs_to_job,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // Job membership cannot be removed. A reused PID that now identifies
+        // a nonmember proves the original process has exited.
+        Ok((belongs_to_job != 0).then_some(process))
     }
 
     pub async fn stop_setup(&self) -> io::Result<()> {
-        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows_sys::Win32::System::Threading::WaitForSingleObject;
-
         // Job accounting can retire a process before its handle is signaled.
         // Keep handles to job members before requesting termination.
-        let processes = self.process_handles();
-        if !self.is_stopped().is_ok_and(|stopped| stopped) {
-            self.request_termination()?;
-        }
-        let processes = processes?;
+        let mut last_error = None;
         timeout(Duration::from_secs(1), async {
+            let mut termination_requested = false;
             loop {
-                let mut all_exited = true;
-                for process in &processes {
-                    match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
-                        WAIT_OBJECT_0 => {}
-                        WAIT_TIMEOUT => {
-                            all_exited = false;
-                            break;
-                        }
-                        _ => return Err(io::Error::last_os_error()),
-                    }
+                match self.is_stopped() {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(error) => last_error = Some(error),
                 }
-                if all_exited && self.is_stopped()? {
-                    return Ok(());
+                if !termination_requested {
+                    match self.capture_and_terminate() {
+                        Ok(()) => termination_requested = true,
+                        Err(error) => last_error = Some(error),
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Setup job process exit could not be confirmed",
-            )
+            last_error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Setup job process exit could not be confirmed",
+                )
+            })
         })?
     }
 }

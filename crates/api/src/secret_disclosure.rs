@@ -824,11 +824,7 @@ pub(crate) async fn authorize_sensor_runtime_log_prepared(
         if current.as_ref().map(|(current_id, _, _)| *current_id) != Some(id) {
             return Err(denied());
         }
-        attune_common::repositories::sensor_workload::SensorWorkloadRepository::retained_deadline(
-            held.connection(),
-            fence,
-        )
-        .await?;
+        held.retain_sensor_workload(fence).await?;
     }
     let mut secrets = Vec::new();
     let mut rule_secrets = Vec::new();

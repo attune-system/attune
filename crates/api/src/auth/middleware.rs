@@ -246,7 +246,28 @@ impl axum::extract::FromRequestParts<crate::state::SharedState> for RequireAuth<
         {
             user.claims
         } else {
-            extract_claims(&parts.headers, &state.jwt_config)?
+            match extract_claims(&parts.headers, &state.jwt_config) {
+                Err(AuthError::InvalidToken)
+                    if parts
+                        .extensions
+                        .get::<crate::recorded_files::SensorFileDeliveryConsumer>()
+                        .is_some() =>
+                {
+                    let token = parts
+                        .headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(extract_token_from_header)
+                        .ok_or(AuthError::InvalidToken)?;
+                    let claims = attune_common::sensor_file_delivery::validate_token(
+                        token,
+                        &state.jwt_config,
+                    )
+                    .map_err(|_| AuthError::InvalidToken)?;
+                    return Ok(RequireAuth(AuthenticatedUser::from_claims(claims)));
+                }
+                result => result?,
+            }
         };
 
         if claims.scope.as_deref() == Some(attune_common::log_delivery::CAPTURE_LOG_SCOPE) {
@@ -295,6 +316,9 @@ impl axum::extract::FromRequestParts<crate::state::SharedState> for RequireAuth<
                 return Err(AuthError::Unauthorized);
             }
         }
+        if claims.scope.as_deref() == Some(attune_common::sensor_file_delivery::SCOPE) {
+            return Err(AuthError::InvalidToken);
+        }
         if claims.token_type != TokenType::Access
             && claims.token_type != TokenType::Sensor
             && claims.token_type != TokenType::Execution
@@ -312,7 +336,17 @@ impl axum::extract::FromRequestParts<crate::state::SharedState> for RequireAuth<
             let fence = claims
                 .sensor_workload_fence()
                 .map_err(|_| AuthError::InvalidToken)?;
+            let bound_log_mutation = parts
+                .extensions
+                .get::<crate::recorded_files::SensorBoundLogMutation>()
+                .is_some();
             let current = match (claims.sensor_ref(), claims.sensor_pack_ref()) {
+                (Ok(sensor_ref), Ok(pack_ref)) if bound_log_mutation => {
+                    SensorWorkloadRepository::is_current_fence_for_sensor_log(
+                        &state.db, fence, sensor_ref, pack_ref,
+                    )
+                    .await
+                }
                 (Ok(sensor_ref), Ok(pack_ref)) => {
                     SensorWorkloadRepository::is_current_fence_for_sensor_scope(
                         &state.db, fence, sensor_ref, pack_ref,

@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use attune_common::auth::WorkerTokenProvider;
+use attune_common::http_client::validate_sensor_api_url;
 use attune_common::models::SensorWorkloadFence;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -160,9 +161,13 @@ impl ApiClient {
         admin_token: Option<String>,
         worker_token_provider: Option<Arc<WorkerTokenProvider>>,
     ) -> Self {
+        let client = attune_common::http_client::build_sensor_api_http_client(&base_url, || {
+            Client::builder().redirect(reqwest::redirect::Policy::none())
+        })
+        .expect("build sensor API client");
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: Client::new(),
+            client,
             admin_token,
             worker_token_provider,
             insecure_artifact_http_origin: None,
@@ -208,6 +213,28 @@ impl ApiClient {
         )
     }
 
+    pub(crate) fn staged_file_transport(
+        &self,
+        delivery: &attune_common::sensor_file_delivery::SensorFileDelivery,
+        local_dir: &str,
+        upload_idle_timeout: std::time::Duration,
+    ) -> Result<attune_common::artifact_transport::ApiTransport> {
+        let provider = self
+            .worker_token_provider
+            .as_ref()
+            .context("Sensor file delivery requires a registered worker")?;
+        Ok(
+            attune_common::artifact_transport::ApiTransport::new_staged_recovery(
+                &self.base_url,
+                provider.clone(),
+                delivery.clone(),
+                local_dir,
+                upload_idle_timeout,
+                self.insecure_artifact_http_origin.as_deref(),
+            )?,
+        )
+    }
+
     /// Create a sensor token via the API
     ///
     /// This is used internally by the sensor service to provision tokens
@@ -217,6 +244,10 @@ impl ApiClient {
         scope: &SensorTokenScope,
         ttl_seconds: Option<i64>,
     ) -> Result<SensorTokenResponse> {
+        validate_sensor_api_url(
+            &self.base_url,
+            self.insecure_artifact_http_origin.as_deref(),
+        )?;
         scope.validate()?;
         let url = format!("{}/auth/internal/sensor-token", self.base_url);
 
@@ -311,6 +342,42 @@ mod tests {
             worker_id: 20,
             worker_instance: uuid::Uuid::nil(),
             generation: 3,
+        }
+    }
+
+    #[test]
+    fn artifact_bearers_require_https_or_the_exact_http_origin() {
+        assert!(
+            ApiClient::new("http://sensor-api.example.test:8080".into(), None, None)
+                .with_insecure_artifact_http_origin(Some(
+                    "http://sensor-api.example.test:8081".into()
+                ))
+                .artifact_transport("test-credential", "/tmp")
+                .is_err()
+        );
+        let remote = ApiClient::new("http://sensor-api.example.test".into(), None, None);
+        assert!(remote
+            .artifact_transport("test-credential", "/tmp")
+            .is_err());
+        assert!(remote
+            .with_insecure_artifact_http_origin(Some("http://sensor-api.example.test".into()))
+            .artifact_transport("test-credential", "/tmp")
+            .is_ok());
+        assert!(validate_sensor_api_url("https://sensor-api.example.test", None).is_ok());
+        for url in [
+            "http://localhost:8080",
+            "http://127.0.0.1",
+            "http://[::1]:8080",
+        ] {
+            assert!(validate_sensor_api_url(url, None).is_err());
+            assert!(validate_sensor_api_url(url, Some(url)).is_ok());
+        }
+        for url in [
+            "ftp://sensor-api.example.test",
+            "https://identity@sensor-api.example.test",
+            "https://sensor-api.example.test?query=true",
+        ] {
+            assert!(validate_sensor_api_url(url, Some(url)).is_err());
         }
     }
 

@@ -96,7 +96,7 @@ impl std::fmt::Debug for ApiPackTransport {
 
 impl ApiPackTransport {
     pub fn new(api_url: &str, auth_token: &str, packs_base_dir: &str) -> Result<Self> {
-        let client = crate::http_client::build_http_client(|| {
+        let client = crate::http_client::build_api_http_client(api_url, || {
             Client::builder().timeout(std::time::Duration::from_secs(300))
         })
         .map_err(|error| {
@@ -118,7 +118,7 @@ impl ApiPackTransport {
         token_provider: Arc<WorkerTokenProvider>,
         packs_base_dir: &str,
     ) -> Result<Self> {
-        let client = crate::http_client::build_http_client(|| {
+        let client = crate::http_client::build_api_http_client(api_url, || {
             Client::builder().timeout(std::time::Duration::from_secs(300))
         })
         .map_err(|error| {

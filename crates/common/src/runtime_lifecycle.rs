@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -30,6 +31,22 @@ const MAX_WORKSPACE_FILES: usize = 20_000;
 pub enum Error {
     #[error("{0}")]
     Invalid(String),
+    #[error("Runtime preparation cancelled")]
+    PreparationCancelled,
+    #[error("Runtime preparation cancelled")]
+    CancelledGeneration { generation: PathBuf },
+    #[error("Runtime preparation teardown is unconfirmed: {source}")]
+    UnconfirmedTeardown {
+        #[source]
+        source: Arc<Error>,
+        group: Option<u32>,
+    },
+    #[error("{operation}; teardown failed: {cleanup}")]
+    PreparationTeardownFailed {
+        operation: Box<Error>,
+        #[source]
+        cleanup: Box<Error>,
+    },
     #[error("Runtime filesystem/process operation failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -180,6 +197,8 @@ fn default_timeout() -> u64 {
     300
 }
 
+const COMMAND_TEARDOWN_BUDGET: Duration = Duration::from_secs(1);
+
 /// Stop a still-owned Unix process group and confirm that it has disappeared.
 /// Callers must retain ownership from spawn; an unknown leader is not proof of
 /// teardown. Failure leaves the generation quarantined, including zombie groups.
@@ -196,20 +215,7 @@ pub async fn stop_owned_process_group(group: Option<u32>) -> Result<()> {
             }
             return Err(error.into());
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        loop {
-            if unsafe { libc::kill(-(group as i32), 0) } != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ESRCH) {
-                    return Ok(());
-                }
-                return Err(error.into());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(invalid("Runtime process group has not finished teardown"));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_for_group_absence(Some(group)).await
     }
     #[cfg(not(unix))]
     {
@@ -217,6 +223,40 @@ pub async fn stop_owned_process_group(group: Option<u32>) -> Result<()> {
         Err(invalid(
             "Recipe process-tree teardown is unavailable on this platform",
         ))
+    }
+}
+
+/// Observe an already-signalled process group without acting on a reused ID.
+pub fn process_group_absent(group: u32) -> bool {
+    #[cfg(unix)]
+    {
+        group > 1
+            && i32::try_from(group).is_ok_and(|group| {
+                (unsafe { libc::kill(-group, 0) }) == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        false
+    }
+}
+
+#[cfg(unix)]
+pub async fn wait_for_group_absence(group: Option<u32>) -> Result<()> {
+    let group = group
+        .filter(|group| *group > 1 && i32::try_from(*group).is_ok())
+        .ok_or_else(|| invalid("Runtime process-group ownership is unconfirmed"))?;
+    let deadline = tokio::time::Instant::now() + COMMAND_TEARDOWN_BUDGET;
+    loop {
+        if process_group_absent(group) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(invalid("Runtime process group has not finished teardown"));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -469,11 +509,18 @@ impl RuntimeRecipe {
                     &[&probe_home],
                     &[(&executable, &identity)],
                 )?);
-                let Ok(output) = collect(command, Duration::from_secs(10), cancellation).await
-                else {
-                    check_preparation_cancelled(cancellation)?;
-                    all_probes_confirmed = false;
-                    continue;
+                let output = match collect(command, Duration::from_secs(10), cancellation).await {
+                    Ok(output) => output,
+                    Err(
+                        error @ (Error::UnconfirmedTeardown { .. } | Error::PreparationCancelled),
+                    ) => {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        check_preparation_cancelled(cancellation)?;
+                        all_probes_confirmed = false;
+                        continue;
+                    }
                 };
                 if let Some(version) = expression
                     .captures(&output)
@@ -512,9 +559,31 @@ impl RuntimeRecipe {
         generation_root: &Path,
         environment: &ChildProcessEnvironment,
     ) -> Result<PreparedTarget> {
+        self.prepare_with_cancellation(pack_dir, source, generation_root, environment, None)
+            .await
+    }
+
+    /// Cancel an invocation's preparation while retaining ownership of its commands.
+    /// `CancelledGeneration` transfers an unpublished generation to the caller
+    /// for cleanup after all of its preparation commands have been joined.
+    pub async fn prepare_with_cancellation(
+        &self,
+        pack_dir: &Path,
+        source: RuntimeSource<'_>,
+        generation_root: &Path,
+        environment: &ChildProcessEnvironment,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<PreparedTarget> {
         let build = self
-            .prepare_build(pack_dir, source, generation_root, environment, None)
+            .prepare_build(pack_dir, source, generation_root, environment, cancellation)
             .await?;
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            // Preparation has joined its commands. The caller owns removal of
+            // this unpublished, nonreused generation independently of teardown.
+            return Err(Error::CancelledGeneration {
+                generation: build.generation,
+            });
+        }
         if environment.uses_workload_sandbox() {
             return self.bind_private_invocation(&build, generation_root, environment);
         }
@@ -604,7 +673,12 @@ impl RuntimeRecipe {
         if use_workspace {
             match cancellation {
                 Some(cancellation) => {
-                    copy_install_workspace(&pack_dir, &workspace, cancellation).await?
+                    match copy_install_workspace(&pack_dir, &workspace, cancellation).await {
+                        Err(Error::PreparationCancelled) => {
+                            return Err(Error::CancelledGeneration { generation });
+                        }
+                        result => result?,
+                    }
                 }
                 None => copy_workspace(&pack_dir, &workspace, None)?,
             }
@@ -928,7 +1002,7 @@ async fn copy_install_workspace(
 
 fn check_preparation_cancelled(cancellation: Option<&CancellationToken>) -> Result<()> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return Err(invalid("Runtime preparation cancelled"));
+        return Err(Error::PreparationCancelled);
     }
     Ok(())
 }
@@ -1049,28 +1123,46 @@ async fn collect(
     let readers = async { tokio::try_join!(read_bounded(stdout), read_bounded(stderr)) };
     tokio::pin!(readers);
     let mut captured = None;
+    let mut exit_status = None;
+    let mut confirmed = false;
     let work = async {
-        let status = loop {
-            tokio::select! {
-                result = child.wait() => break result?,
-                result = &mut readers, if captured.is_none() => captured = Some(result?),
-            }
-        };
-        group.kill()?;
         #[cfg(unix)]
-        stop_owned_process_group(owned_group).await?;
-        let (out, err) = match captured.take() {
-            Some(value) => value,
-            None => readers.await?,
-        };
-        if !status.success() {
-            return Err(invalid("Runtime command failed"));
+        {
+            loop {
+                tokio::select! {
+                    result = crate::runtime_setup_process::wait_for_unix_child_exit(&child) => break result?,
+                    result = &mut readers, if captured.is_none() => captured = Some(result?),
+                }
+            }
         }
-        Ok(format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out),
-            String::from_utf8_lossy(&err)
-        ))
+        #[cfg(not(unix))]
+        {
+            exit_status = Some(loop {
+                tokio::select! {
+                    result = child.wait() => break result?,
+                    result = &mut readers, if captured.is_none() => captured = Some(result?),
+                }
+            });
+        }
+        group.kill().map_err(|error| Error::UnconfirmedTeardown {
+            source: Arc::new(error),
+            group: owned_group,
+        })?;
+        #[cfg(unix)]
+        {
+            exit_status = Some(child.wait().await?);
+            wait_for_group_absence(owned_group).await.map_err(|error| {
+                Error::UnconfirmedTeardown {
+                    source: Arc::new(error),
+                    group: owned_group,
+                }
+            })?;
+        }
+        confirmed = true;
+        match captured.take() {
+            Some(value) => Ok(value),
+            None => readers.as_mut().await,
+        }
     };
     let cancelled = async {
         match cancellation {
@@ -1078,23 +1170,84 @@ async fn collect(
             None => std::future::pending().await,
         }
     };
+    let command_deadline = tokio::time::Instant::now() + deadline;
     let result = tokio::select! {
         biased;
-        _ = cancelled => Err(invalid("Runtime preparation cancelled")),
-        result = tokio::time::timeout(deadline, work) => {
+        _ = cancelled => Err(Error::PreparationCancelled),
+        result = tokio::time::timeout_at(command_deadline, work) => {
             result.map_err(|_| invalid("Runtime command timed out")).and_then(|result| result)
         }
     };
-    if result.is_err() {
-        group.kill()?;
-        let _ = child.kill().await;
-        child.wait().await?;
-        #[cfg(unix)]
-        if cancellation.is_some() {
-            stop_owned_process_group(owned_group).await?;
+    let (out, err) = match result {
+        Ok(output) => output,
+        Err(error) if confirmed => return Err(error),
+        Err(original) => {
+            let cutoff = tokio::time::Instant::now() + COMMAND_TEARDOWN_BUDGET;
+            let teardown = async {
+                // Let the reaped leader's result survive a transient signal error
+                // if observation can still confirm that the whole group is gone.
+                let signal = group.kill();
+                if exit_status.is_none() {
+                    // Retire signal authority before reaping even when the
+                    // signal failed. Nothing can prove numerical ownership
+                    // again once wait() has handed the PID back to the OS.
+                    group.0.store(0, std::sync::atomic::Ordering::Release);
+                    let _ = child.start_kill();
+                    exit_status = Some(child.wait().await?);
+                }
+                #[cfg(unix)]
+                if let Err(observation) = wait_for_group_absence(owned_group).await {
+                    return Err(signal.err().unwrap_or(observation));
+                }
+                #[cfg(not(unix))]
+                signal?;
+                Ok::<_, Error>(())
+            };
+            let confirmation = tokio::time::timeout_at(cutoff, teardown)
+                .await
+                .map_err(|_| invalid("Runtime command teardown timed out"))
+                .and_then(|result| result);
+            if let Err(error) = confirmation {
+                return Err(Error::UnconfirmedTeardown {
+                    source: Arc::new(Error::PreparationTeardownFailed {
+                        operation: Box::new(original),
+                        cleanup: Box::new(error),
+                    }),
+                    group: owned_group,
+                });
+            }
+            if !matches!(original, Error::UnconfirmedTeardown { .. }) {
+                return Err(original);
+            }
+            check_preparation_cancelled(cancellation)?;
+            check_command_result(command_deadline, exit_status)?;
+            match captured.take() {
+                Some(output) => output,
+                None => tokio::time::timeout_at(cutoff, readers.as_mut())
+                    .await
+                    .map_err(|_| invalid("Runtime command output collection timed out"))??,
+            }
         }
+    };
+    check_command_result(command_deadline, exit_status)?;
+    Ok(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    ))
+}
+
+fn check_command_result(
+    deadline: tokio::time::Instant,
+    status: Option<std::process::ExitStatus>,
+) -> Result<()> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(invalid("Runtime command timed out"));
     }
-    result
+    if !status.is_some_and(|status| status.success()) {
+        return Err(invalid("Runtime command failed"));
+    }
+    Ok(())
 }
 
 async fn read_bounded(reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
@@ -1135,6 +1288,23 @@ impl Drop for ProcessGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn command_deadline_takes_priority_over_a_nonzero_exit() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = Some(std::process::ExitStatus::from_raw(1 << 8));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        assert!(matches!(
+            check_command_result(deadline, exit),
+            Err(Error::Invalid(message)) if message == "Runtime command failed"
+        ));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            check_command_result(deadline, exit),
+            Err(Error::Invalid(message)) if message == "Runtime command timed out"
+        ));
+    }
 
     #[test]
     fn install_copy_stops_before_writing_a_chunk_read_during_cancellation() {

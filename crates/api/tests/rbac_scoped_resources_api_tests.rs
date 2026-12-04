@@ -940,6 +940,69 @@ mod artifact_authz_tests {
     use attune_common::auth::jwt::{generate_execution_token, JwtConfig};
     use attune_common::repositories::FindById;
 
+    #[tokio::test]
+    async fn identity_uses_multipart_file_publication() -> helpers::Result<()> {
+        use attune_common::repositories::{ArtifactVersionRepository, FindByRef};
+        use futures::FutureExt;
+        use tower::ServiceExt;
+        let ctx = TestContext::new().await?;
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let token = register_scoped_user(
+                &ctx,
+                "identity_file_fixture",
+                json!([{"resource":"artifacts","actions":["read","create","update"],
+                    "constraints":{"refs":["identity_file_fixture","unallocated_identity_fixture"]}}]),
+            ).await?;
+            let artifact = create_artifact_row(
+                &ctx, "identity_file_fixture", OwnerType::System, "system", ArtifactVisibility::Private,
+            ).await;
+            let path = format!("/api/v1/artifacts/{}", artifact.id);
+            for route in [
+                format!("{path}/versions/file"),
+                "/api/v1/artifacts/ref/unallocated_identity_fixture/versions/file".into(),
+            ] {
+                for request in [json!({"type":"file_text"}), json!({"type":"file_text", "execution": 1})] {
+                    assert_eq!(ctx.post(&route, request, Some(&token))
+                        .await?.status(), StatusCode::BAD_REQUEST);
+                }
+            }
+            assert!(ArtifactRepository::find_by_ref(&ctx.pool, "unallocated_identity_fixture")
+                .await?.is_none());
+            assert!(ArtifactVersionRepository::find_latest(&ctx.pool, artifact.id).await?.is_none());
+            let app = attune_api::server::Server::new(ctx.state.clone()).router();
+            let response = app.oneshot(axum::http::Request::post(format!("{path}/versions/upload"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "multipart/form-data; boundary=fixture")
+                .body(axum::body::Body::from(concat!(
+                    "--fixture\r\n",
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"fixture.txt\"\r\n",
+                    "Content-Type: text/plain\r\n\r\n",
+                    "identity fixture bytes\r\n--fixture--\r\n",
+                )))?).await?;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let version = ArtifactVersionRepository::find_latest(&ctx.pool, artifact.id).await?.unwrap();
+            assert_eq!(version.body_state, Some(attune_common::models::ArtifactBodyState::Ready));
+            for download in [
+                format!("{path}/download"),
+                format!("{path}/versions/{}/download", version.version),
+            ] {
+                let content = ctx.get(&download, Some(&token)).await?;
+                assert_eq!(content.status(), StatusCode::OK);
+                assert_eq!(content.headers()["cache-control"], "private, no-store");
+                assert_eq!(content.bytes().await?.as_slice(), b"identity fixture bytes");
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }).catch_unwind().await;
+        let cleanup = ctx.cleanup().await;
+        if let Err(error) = &cleanup {
+            eprintln!("Multipart artifact fixture cleanup failed: {error}");
+        }
+        match outcome {
+            Ok(result) => result.and(cleanup),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     fn jwt_config() -> JwtConfig {
         JwtConfig {
             secret: "test-secret-for-testing-only-not-secure".to_string(),
@@ -1037,7 +1100,10 @@ mod artifact_authz_tests {
     #[tokio::test]
     async fn artifact_update_only_responses_omit_payload_and_existing_description(
     ) -> helpers::Result<()> {
+        use futures::FutureExt;
+
         let ctx = TestContext::new().await?;
+        let outcome = std::panic::AssertUnwindSafe(async {
         let artifact = ArtifactRepository::create(
             &ctx.pool,
             CreateArtifactInput {
@@ -1056,6 +1122,7 @@ mod artifact_authz_tests {
             },
         )
         .await?;
+        assert!(ArtifactRepository::update_size_bytes(&ctx.pool, artifact.id, 37).await?);
         let token = register_scoped_user(
             &ctx,
             "artifact_writer",
@@ -1080,14 +1147,6 @@ mod artifact_authz_tests {
                 Some(&token),
             )
             .await?;
-        for response in [update, append] {
-            assert_eq!(response.status(), StatusCode::OK);
-            let body: serde_json::Value = response.json().await?;
-            assert_eq!(body["data"]["id"], artifact.id);
-            for field in ["data", "description", "content_type", "size_bytes"] {
-                assert!(body["data"].get(field).is_none(), "{field} was returned");
-            }
-        }
         let stored = ArtifactRepository::find_by_id(&ctx.pool, artifact.id)
             .await?
             .unwrap();
@@ -1099,14 +1158,27 @@ mod artifact_authz_tests {
                 Some(&token),
             )
             .await?;
-        assert_eq!(replace.status(), StatusCode::OK);
-        let body: serde_json::Value = replace.json().await?;
-        assert_eq!(body["data"]["id"], artifact.id);
-        for field in ["data", "description", "content_type", "size_bytes"] {
-            assert!(body["data"].get(field).is_none(), "{field} was returned");
+        for response in [update, append, replace] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await?;
+            assert_eq!(body["data"]["id"], artifact.id);
+            for field in ["data", "description", "content_type", "size_bytes"] {
+                assert!(
+                    body["data"].get(field).is_none(),
+                    "response exposed {field}"
+                );
+            }
         }
-        ctx.cleanup().await?;
-        Ok(())
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }).catch_unwind().await;
+        let cleanup = ctx.cleanup().await;
+        if let Err(error) = &cleanup {
+            eprintln!("Artifact redaction fixture cleanup failed: {error}");
+        }
+        match outcome {
+            Ok(result) => result.and(cleanup),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     #[tokio::test]

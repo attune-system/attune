@@ -32,6 +32,28 @@ fn denied() -> Error {
 }
 
 impl ManagerSensorRepository {
+    async fn lock_start_request(
+        tx: &mut Transaction<'_, Postgres>,
+        manager: &ManagerSessionRecord,
+        request: Uuid,
+    ) -> Result<Id> {
+        if manager.role != WorkerRole::Sensor || request.is_nil() {
+            return Err(denied());
+        }
+        let worker = ManagerRuntimeRepository::lock_worker(tx, manager).await?;
+        // A cancellation can arrive before the original start. Serialize the
+        // two even when there is no generation receipt to row-lock yet.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended(
+                 'manager_sensor_start:' || $1::bigint::text || ':' || $2::uuid::text, 0))",
+        )
+        .bind(manager.id)
+        .bind(request)
+        .execute(&mut **tx)
+        .await?;
+        Ok(worker)
+    }
+
     pub async fn start(
         tx: &mut Transaction<'_, Postgres>,
         manager: &ManagerSessionRecord,
@@ -39,10 +61,18 @@ impl ManagerSensorRepository {
         request: Uuid,
         encryption_key: Option<&str>,
     ) -> Result<SensorWorkloadFence> {
-        if manager.role != WorkerRole::Sensor || request.is_nil() {
+        let worker = Self::lock_start_request(tx, manager, request).await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM manager_sensor_start_cancellation
+                            WHERE manager_session = $1 AND request = $2)",
+        )
+        .bind(manager.id)
+        .bind(request)
+        .fetch_one(&mut **tx)
+        .await?
+        {
             return Err(denied());
         }
-        let worker = ManagerRuntimeRepository::lock_worker(tx, manager).await?;
         if !SensorAdmissionRepository::worker_is_eligible_for_active_workload(tx, sensor, worker)
             .await?
         {
@@ -73,27 +103,8 @@ impl ManagerSensorRepository {
             if live_owned && already_started {
                 return Err(denied());
             }
-            if let (Some(holder), Some(instance)) = (assignment.worker, assignment.worker_instance)
-            {
-                let revoked: bool = sqlx::query_scalar(
-                    "SELECT s.closed_at IS NOT NULL OR s.expires_at<=clock_timestamp()
-                     FROM manager_sensor_generation g JOIN manager_session s ON s.id=g.manager_session
-                     WHERE g.workload=$1 AND g.generation=$2 AND g.instance=$3 FOR SHARE OF s",
-                ).bind(workload.id).bind(assignment.generation).bind(instance)
-                    .fetch_optional(&mut **tx).await?.unwrap_or(false);
-                if revoked {
-                    SensorWorkloadRepository::release_with_conn(
-                        &mut **tx,
-                        SensorWorkloadFence {
-                            workload_id: workload.id,
-                            generation: assignment.generation,
-                            worker_id: holder,
-                            worker_instance: instance,
-                        },
-                    )
-                    .await?;
-                }
-            }
+            // Revoking a manager session ends its API authority, but its child
+            // may still be running. Respect the assignment's own lease.
             SensorWorkloadRepository::refresh_default_with_conn(tx, sensor).await?;
             let acquired = SensorWorkloadRepository::acquire_or_renew_with_conn(
                 tx,
@@ -131,6 +142,26 @@ impl ManagerSensorRepository {
             return Err(denied());
         }
         Ok(fence)
+    }
+
+    /// Suppress a start request and its replays. An acknowledged or lost
+    /// launch response may already have reached the manager. Keep any admitted
+    /// fence until exact settlement or lease expiry.
+    pub async fn cancel_start(
+        tx: &mut Transaction<'_, Postgres>,
+        manager: &ManagerSessionRecord,
+        request: Uuid,
+    ) -> Result<()> {
+        Self::lock_start_request(tx, manager, request).await?;
+        sqlx::query(
+            "INSERT INTO manager_sensor_start_cancellation (manager_session, request)
+             VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(manager.id)
+        .bind(request)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 
     pub async fn renew(
@@ -337,6 +368,7 @@ impl ManagerSensorRepository {
                     stderr_excerpt: None,
                     active_rule_count,
                     next_restart_at: None,
+                    workload_fence: None,
                 },
             )
             .await?
@@ -348,6 +380,7 @@ impl ManagerSensorRepository {
                     worker: fence.worker_id,
                     stopped_at: None,
                     active_rule_count: Some(active_rule_count),
+                    workload_fence: None,
                 },
             )
             .await?;

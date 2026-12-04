@@ -248,7 +248,9 @@ jobs:
       CARGO_PROFILE_TEST_LTO: "off"
       CARGO_PROFILE_DEV_STRIP: debuginfo
       CARGO_PROFILE_TEST_STRIP: debuginfo
-      CARGO_BUILD_JOBS: "4"
+      # Compiling and linking the largest test targets concurrently can
+      # exhaust the hosted runner's memory before the build reports an error.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

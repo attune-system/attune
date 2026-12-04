@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use sqlx::{Executor, PgConnection, PgPool, Postgres, Transaction};
+use std::time::Instant;
 use uuid::Uuid;
 
 use crate::{
@@ -235,6 +236,22 @@ impl SensorWorkloadRepository {
         lease: SensorWorkloadLease,
     ) -> Result<Option<OwnedSensorWorkload>> {
         super::schema_type::SchemaTypeRepository::lock_selection(connection).await?;
+        // Generation changes need a stronger lock than ordinary lease changes
+        // so terminal process writes can fence admission without blocking release.
+        let retained = sqlx::query_scalar::<_, Id>(
+            "SELECT workload FROM sensor_workload_assignment
+             WHERE workload = $1 AND worker = $2 AND worker_instance = $3 AND generation = $4
+             FOR UPDATE",
+        )
+        .bind(lease.workload_id)
+        .bind(lease.worker_id)
+        .bind(lease.worker_instance)
+        .bind(lease.generation)
+        .fetch_optional(&mut *connection)
+        .await?;
+        if retained.is_none() {
+            return Ok(None);
+        }
         let mut owned = sqlx::query_as::<_, OwnedSensorWorkload>(
             "UPDATE sensor_workload_assignment AS assignment \
               SET generation = generation + 1, renewed_at = clock_timestamp() \
@@ -314,7 +331,36 @@ impl SensorWorkloadRepository {
     }
 
     pub async fn release(pool: &PgPool, fence: SensorWorkloadFence) -> Result<bool> {
-        Self::release_with_conn(pool, fence).await
+        let mut session = crate::db::SessionLease::acquire(pool).await?;
+        let released = Self::release_with_conn(&mut *session, fence).await?;
+        session.release_clean();
+        Ok(released)
+    }
+
+    pub async fn release_with_lock_timeout(
+        pool: &PgPool,
+        fence: SensorWorkloadFence,
+        lock_timeout: std::time::Duration,
+    ) -> Result<bool> {
+        let mut session = crate::db::SessionLease::acquire(pool).await?;
+        session.begin_transaction().await?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(format!("{}ms", lock_timeout.as_millis().max(1)))
+            .execute(&mut *session)
+            .await?;
+        let released = Self::release_with_conn(&mut *session, fence).await;
+        match released {
+            Ok(released) => {
+                session.commit_transaction().await?;
+                session.release_clean();
+                Ok(released)
+            }
+            Err(error) => {
+                session.rollback_transaction().await?;
+                session.release_clean();
+                Err(error)
+            }
+        }
     }
 
     pub(super) async fn release_with_conn<'e>(
@@ -339,7 +385,16 @@ impl SensorWorkloadRepository {
 
     pub async fn is_current_fence(pool: &PgPool, fence: SensorWorkloadFence) -> Result<bool> {
         let mut tx = pool.begin().await?;
-        super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
+        let current = Self::is_current_fence_in(&mut tx, fence).await?;
+        tx.commit().await?;
+        Ok(current)
+    }
+
+    pub async fn is_current_fence_in(
+        tx: &mut Transaction<'_, Postgres>,
+        fence: SensorWorkloadFence,
+    ) -> Result<bool> {
+        super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
         let current = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS ( \
                  SELECT 1 FROM sensor_workload_assignment \
@@ -351,23 +406,22 @@ impl SensorWorkloadRepository {
         .bind(fence.worker_id)
         .bind(fence.worker_instance)
         .bind(fence.generation)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if current {
             super::manager_sensor::ManagerSensorRepository::retain_owner(
-                &mut tx,
+                tx,
                 fence.workload_id,
                 fence.generation,
             )
             .await?;
             super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
-                &mut tx,
+                tx,
                 fence.workload_id,
                 fence.generation,
             )
             .await?;
         }
-        tx.commit().await?;
         Ok(current)
     }
 
@@ -377,24 +431,126 @@ impl SensorWorkloadRepository {
         sensor_ref: &str,
         pack_ref: &str,
     ) -> Result<bool> {
+        Ok(
+            Self::current_fence_deadline_for_sensor_scope(pool, fence, sensor_ref, pack_ref)
+                .await?
+                .is_some_and(|deadline| Instant::now() < deadline),
+        )
+    }
+
+    /// Check the live workload scope for a log append or seal. The route must
+    /// still verify that the log belongs to this generation before mutating it.
+    pub async fn is_current_fence_for_sensor_log(
+        pool: &PgPool,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+    ) -> Result<bool> {
+        Ok(
+            Self::scoped_fence_deadline(pool, fence, sensor_ref, pack_ref, false)
+                .await?
+                .is_some_and(|deadline| Instant::now() < deadline),
+        )
+    }
+
+    /// Return the database lease on the local monotonic clock for a launch that
+    /// still needs to acquire its process-start guard.
+    pub async fn current_fence_deadline_for_sensor_scope(
+        pool: &PgPool,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+    ) -> Result<Option<Instant>> {
+        Self::scoped_fence_deadline(pool, fence, sensor_ref, pack_ref, true).await
+    }
+
+    async fn scoped_fence_deadline(
+        pool: &PgPool,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+        require_enabled: bool,
+    ) -> Result<Option<Instant>> {
         let mut tx = pool.begin().await?;
-        super::schema_type::SchemaTypeRepository::lock_selection(&mut tx).await?;
-        let current = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS ( \
-                 SELECT 1 \
-                 FROM sensor_workload_assignment AS assignment \
-                 JOIN sensor_workload AS workload ON workload.id = assignment.workload \
-                 JOIN sensor ON sensor.id = workload.sensor \
-                 WHERE assignment.workload = $1 \
-                   AND assignment.worker = $2 \
-                   AND assignment.worker_instance = $3 \
-                   AND assignment.generation = $4 \
-                   AND assignment.lease_expires_at > clock_timestamp() \
-                   AND sensor.ref = $5 \
-                   AND sensor.pack_ref = $6 \
-                   AND sensor.effective_enabled \
-                   AND sensor.retired_at IS NULL \
-             )",
+        let deadline = Self::retain_scoped_fence_deadline(
+            &mut tx,
+            fence,
+            sensor_ref,
+            pack_ref,
+            require_enabled,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(deadline)
+    }
+
+    /// Retain the exact workload and its admission through process spawn.
+    pub async fn retain_launch_fence(
+        tx: &mut Transaction<'_, Postgres>,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+    ) -> Result<Option<Instant>> {
+        use crate::models::enums::WorkerStatus;
+
+        super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
+        super::sensor_admission::SensorAdmissionRepository::lock_workload_checks(tx).await?;
+        // Match the admission lock order. Hold the worker row through spawn
+        // so a concurrent cordon is ordered against the retained launch.
+        let worker =
+            super::runtime::WorkerRepository::find_registration_for_share(tx, fence.worker_id)
+                .await?;
+        if !worker.is_some_and(|worker| {
+            !worker.cordoned
+                && worker.status == Some(WorkerStatus::Active)
+                && super::runtime::WorkerRepository::matches_registration_incarnation(
+                    &worker,
+                    fence.worker_instance,
+                )
+        }) {
+            return Ok(None);
+        }
+        let sensor =
+            sqlx::query_scalar::<_, Id>("SELECT sensor FROM sensor_workload WHERE id = $1")
+                .bind(fence.workload_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        let Some(sensor) = sensor else {
+            return Ok(None);
+        };
+        if !super::sensor_admission::SensorAdmissionRepository::worker_is_eligible_for_active_workload(
+            tx, sensor, fence.worker_id,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+        Self::retain_scoped_fence_deadline(tx, fence, sensor_ref, pack_ref, true).await
+    }
+
+    async fn retain_scoped_fence_deadline(
+        tx: &mut Transaction<'_, Postgres>,
+        fence: SensorWorkloadFence,
+        sensor_ref: &str,
+        pack_ref: &str,
+        require_enabled: bool,
+    ) -> Result<Option<Instant>> {
+        super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
+        let lease_deadline = sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT assignment.lease_expires_at
+             FROM sensor_workload_assignment AS assignment
+             JOIN sensor_workload AS workload ON workload.id = assignment.workload
+             JOIN sensor ON sensor.id = workload.sensor
+             WHERE assignment.workload = $1
+               AND assignment.worker = $2
+               AND assignment.worker_instance = $3
+               AND assignment.generation = $4
+               AND assignment.lease_expires_at > clock_timestamp()
+               AND sensor.ref = $5
+               AND sensor.pack_ref = $6
+               AND (NOT $7 OR sensor.effective_enabled)
+               AND sensor.retired_at IS NULL
+             FOR SHARE OF assignment, sensor",
         )
         .bind(fence.workload_id)
         .bind(fence.worker_id)
@@ -402,24 +558,28 @@ impl SensorWorkloadRepository {
         .bind(fence.generation)
         .bind(sensor_ref)
         .bind(pack_ref)
-        .fetch_one(&mut *tx)
+        .bind(require_enabled)
+        .fetch_optional(&mut **tx)
         .await?;
-        if current {
-            super::manager_sensor::ManagerSensorRepository::retain_owner(
-                &mut tx,
-                fence.workload_id,
-                fence.generation,
-            )
-            .await?;
-            super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
-                &mut tx,
-                fence.workload_id,
-                fence.generation,
-            )
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(current)
+        let Some(lease_deadline) = lease_deadline else {
+            return Ok(None);
+        };
+        let session_deadline = super::manager_sensor::ManagerSensorRepository::retain_owner(
+            tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
+            tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        let deadline =
+            session_deadline.map_or(lease_deadline, |session| session.min(lease_deadline));
+        let deadline = sample_freshness_deadline(tx, deadline).await?;
+        Ok(Some(deadline))
     }
 
     pub async fn pack_release_for_current_fence(
@@ -481,8 +641,31 @@ impl SensorWorkloadRepository {
         sensor_id: Id,
         fence: SensorWorkloadFence,
     ) -> Result<Option<SensorWorkload>> {
+        let Some((mut workload, binding)) =
+            Self::lock_current_fence_workload_with_binding(tx, sensor_id, fence).await?
+        else {
+            return Ok(None);
+        };
+        if let Some(binding) = binding {
+            workload.pack_release = Some(binding.executable.release.id);
+            workload.pack_release_digest = Some(binding.executable.release.digest.clone());
+            workload.executable_snapshot = Some(serde_json::to_value(binding.executable)?);
+        }
+        Ok(Some(workload))
+    }
+
+    async fn lock_current_fence_workload_with_binding(
+        tx: &mut Transaction<'_, Postgres>,
+        sensor_id: Id,
+        fence: SensorWorkloadFence,
+    ) -> Result<
+        Option<(
+            SensorWorkload,
+            Option<crate::sensor_schema::SensorGenerationBinding>,
+        )>,
+    > {
         super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
-        let mut workload = sqlx::query_as::<_, SensorWorkload>(&format!(
+        let workload = sqlx::query_as::<_, SensorWorkload>(&format!(
             "SELECT {WORKLOAD_SELECT_COLUMNS_QUALIFIED} \
              FROM sensor_workload_assignment AS assignment \
              JOIN sensor_workload AS workload ON workload.id = assignment.workload \
@@ -501,41 +684,82 @@ impl SensorWorkloadRepository {
         .bind(fence.generation)
         .fetch_optional(&mut **tx)
         .await?;
-        if workload.is_some() {
-            super::manager_sensor::ManagerSensorRepository::retain_owner(
-                tx,
-                fence.workload_id,
-                fence.generation,
-            )
-            .await?;
-            super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
-                tx,
-                fence.workload_id,
-                fence.generation,
-            )
-            .await?;
+        let Some(workload) = workload else {
+            return Ok(None);
+        };
+        super::manager_sensor::ManagerSensorRepository::retain_owner(
+            tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        super::managed_sensor_metadata::ManagedSensorMetadataRepository::validate_generation(
+            tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        let binding = super::sensor_schema::SensorSchemaRepository::find(
+            &mut **tx,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?
+        .map(|(_, binding, _)| binding);
+        Ok(Some((workload, binding)))
+    }
+
+    /// Retain the registered local sensor process and its assignment while it
+    /// publishes a staged file. A disabled sensor may still have a live assignment.
+    pub async fn lock_local_file_delivery(
+        tx: &mut Transaction<'_, Postgres>,
+        delivery: &crate::sensor_file_delivery::SensorFileDelivery,
+    ) -> Result<()> {
+        super::schema_type::SchemaTypeRepository::lock_selection(tx).await?;
+        let fence = delivery.fence;
+        let registered: Option<bool> = sqlx::query_scalar(
+            "SELECT TRUE FROM worker WHERE id = $1 AND worker_role = 'sensor'
+             AND meta->>'registration_incarnation' = $2 FOR SHARE",
+        )
+        .bind(fence.worker_id)
+        .bind(fence.worker_instance.to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+        let denied = || Error::PermissionDenied("Sensor file delivery source unavailable".into());
+        if registered.is_none() {
+            return Err(denied());
         }
-        if let Some(workload) = &mut workload {
-            if let Some((_, binding, _)) = super::sensor_schema::SensorSchemaRepository::find(
-                &mut **tx,
-                fence.workload_id,
-                fence.generation,
-            )
-            .await?
-            {
-                workload.pack_release = Some(binding.executable.release.id);
-                workload.pack_release_digest = Some(binding.executable.release.digest.clone());
-                workload.executable_snapshot = Some(serde_json::to_value(binding.executable)?);
-            }
+        let (_, binding) =
+            Self::lock_current_fence_workload_with_binding(tx, delivery.sensor_id, fence)
+                .await?
+                .ok_or_else(denied)?;
+        let binding = binding.ok_or_else(denied)?;
+        if binding.executable.sensor.r#ref != delivery.sensor_ref {
+            return Err(denied());
         }
-        Ok(workload)
+        Ok(())
     }
 
     pub async fn retained_deadline(
         conn: &mut PgConnection,
         fence: SensorWorkloadFence,
     ) -> Result<DateTime<Utc>> {
-        let deadline: DateTime<Utc> = sqlx::query_scalar(
+        let deadline = Self::retained_assignment_deadline(conn, fence).await?;
+        let session = super::manager_sensor::ManagerSensorRepository::retain_owner(
+            conn,
+            fence.workload_id,
+            fence.generation,
+        )
+        .await?;
+        Ok(session.map_or(deadline, |session| deadline.min(session)))
+    }
+
+    /// The admitted assignment deadline, independent of manager session renewal.
+    pub async fn retained_assignment_deadline(
+        conn: &mut PgConnection,
+        fence: SensorWorkloadFence,
+    ) -> Result<DateTime<Utc>> {
+        sqlx::query_scalar(
             "SELECT lease_expires_at FROM sensor_workload_assignment
              WHERE workload=$1 AND generation=$2 AND worker=$3 AND worker_instance=$4
                AND lease_expires_at>clock_timestamp() FOR SHARE",
@@ -546,14 +770,29 @@ impl SensorWorkloadRepository {
         .bind(fence.worker_instance)
         .fetch_optional(&mut *conn)
         .await?
-        .ok_or_else(|| Error::PermissionDenied("Sensor lease unavailable".into()))?;
-        let session = super::manager_sensor::ManagerSensorRepository::retain_owner(
-            conn,
-            fence.workload_id,
-            fence.generation,
-        )
-        .await?;
-        Ok(session.map_or(deadline, |session| deadline.min(session)))
+        .ok_or_else(|| Error::PermissionDenied("Sensor lease unavailable".into()))
+    }
+
+    /// Sample a database deadline for a remote manager without relying on its
+    /// wall clock. Floor fractional milliseconds so the wire value never rounds up.
+    pub async fn remaining_lease_ms(
+        conn: &mut PgConnection,
+        deadline: DateTime<Utc>,
+    ) -> Result<u64> {
+        let database_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(conn)
+            .await?;
+        Ok(u64::try_from((deadline - database_now).num_milliseconds()).unwrap_or(0))
+    }
+
+    /// Retain the assignment and express its limit on the caller's monotonic
+    /// clock so subsequent I/O and commit waits need no wall-clock comparison.
+    pub async fn retained_freshness_deadline(
+        conn: &mut PgConnection,
+        fence: SensorWorkloadFence,
+    ) -> Result<Instant> {
+        let deadline = Self::retained_deadline(conn, fence).await?;
+        sample_freshness_deadline(conn, deadline).await
     }
 
     /// Repeat after any target wait while retaining lock_current_fence_workload's
@@ -667,6 +906,34 @@ impl SensorWorkloadRepository {
     }
 }
 
+async fn sample_freshness_deadline(
+    conn: &mut PgConnection,
+    deadline: DateTime<Utc>,
+) -> Result<Instant> {
+    // Starting before the query charges its whole round trip to the lease.
+    let sampling_started = Instant::now();
+    let database_now = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(conn)
+        .await?;
+    Ok(conservative_deadline(
+        sampling_started,
+        deadline,
+        database_now,
+    ))
+}
+
+fn conservative_deadline(
+    sampling_started: Instant,
+    deadline: DateTime<Utc>,
+    database_now: DateTime<Utc>,
+) -> Instant {
+    (deadline - database_now)
+        .to_std()
+        .ok()
+        .and_then(|remaining| sampling_started.checked_add(remaining))
+        .unwrap_or(sampling_started)
+}
+
 fn validate_lease_seconds(lease_seconds: i64) -> Result<()> {
     if !(1..=MAX_LEASE_SECONDS).contains(&lease_seconds) {
         return Err(Error::validation(format!(
@@ -678,7 +945,28 @@ fn validate_lease_seconds(lease_seconds: i64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_lease_seconds, MAX_LEASE_SECONDS};
+    use super::{conservative_deadline, validate_lease_seconds, MAX_LEASE_SECONDS};
+    use chrono::{DateTime, TimeDelta};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn sensor_deadline_accounts_for_time_spent_waiting() {
+        let database_now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let deadline = database_now + TimeDelta::milliseconds(900);
+        let start = Instant::now();
+        assert_eq!(
+            conservative_deadline(start, deadline, database_now),
+            start + Duration::from_millis(900)
+        );
+        assert_eq!(
+            conservative_deadline(
+                start,
+                database_now - TimeDelta::milliseconds(1),
+                database_now
+            ),
+            start
+        );
+    }
 
     #[test]
     fn lease_duration_must_be_positive() {

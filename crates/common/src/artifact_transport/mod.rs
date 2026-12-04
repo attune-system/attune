@@ -28,13 +28,19 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::AsyncRead;
 
 use crate::auth::WorkerTokenProvider;
 use crate::error::{Error, Result};
+
+/// A fresh PUT of the same bytes can reserve another proxy settlement window.
+pub const PROXY_UPLOAD_SETTLEMENT_EXPIRED: &str = "Proxy upload settlement expired";
+pub const DIRECT_UPLOAD_SETTLEMENT_EXPIRED: &str = "Direct artifact upload settlement expired";
+/// Retrying a log append can reserve this same sequence and body again.
+pub const LOG_UPLOAD_SETTLEMENT_EXPIRED: &str = "Log upload settlement expired";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DirectUploadRequest {
@@ -298,11 +304,24 @@ pub async fn sync_local_file_to_transport(
     file_path: &str,
     content_type: Option<&str>,
 ) -> Result<Option<u64>> {
-    let relative = ValidatedRelativePath::new(file_path)?;
     if transport.transport_mode() == "volume" {
+        ValidatedRelativePath::new(file_path)?;
         return Ok(None);
     }
+    let Some(local_path) = local_artifact_file_path(artifacts_dir, file_path).await? else {
+        return Ok(None);
+    };
+    let size = transport
+        .write_file_from_path(file_path, &local_path, content_type)
+        .await?;
+    Ok(Some(size))
+}
 
+async fn local_artifact_file_path(
+    artifacts_dir: &Path,
+    file_path: &str,
+) -> Result<Option<PathBuf>> {
+    let relative = ValidatedRelativePath::new(file_path)?;
     let local_path = match resolve_checked_path(artifacts_dir, &relative).await {
         Ok(path) => path,
         Err(Error::Io(message)) if message.contains("No such file or directory") => {
@@ -330,10 +349,7 @@ pub async fn sync_local_file_to_transport(
     }
     reject_hard_linked_regular_file(&local_path, &metadata)?;
 
-    let size = transport
-        .write_file_from_path(file_path, &local_path, content_type)
-        .await?;
-    Ok(Some(size))
+    Ok(Some(local_path))
 }
 
 #[cfg(test)]

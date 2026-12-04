@@ -95,6 +95,46 @@ async fn setup_db() -> attune_common::test_database::TestDatabase {
 }
 
 #[tokio::test]
+async fn sensor_download_retains_artifact_ownership() {
+    let pool = setup_db().await;
+    let fixture = ArtifactFixture::new("sensor_download_owner");
+    let mut input = fixture.create_input("sensor_download");
+    input.scope = OwnerType::Sensor;
+    let change = UpdateArtifactInput {
+        owner: Some(fixture.unique_owner("new_sensor")),
+        ..Default::default()
+    };
+    let outcome = async {
+        let artifact = ArtifactRepository::create(&pool, input).await?;
+        let mut receipt = pool.begin().await?;
+        let retained =
+            ArtifactRepository::find_metadata_by_id_for_share(&mut receipt, artifact.id).await?;
+
+        let mut writer = pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(&mut *writer)
+            .await?;
+        let update_while_retained =
+            ArtifactRepository::update(&mut *writer, artifact.id, change.clone()).await;
+        writer.rollback().await?;
+
+        receipt.commit().await?;
+        let updated = ArtifactRepository::update(&pool, artifact.id, change.clone()).await?;
+        Ok::<_, Error>((artifact, retained, update_while_retained, updated))
+    }
+    .await;
+    pool.cleanup().await.unwrap();
+    let (artifact, retained, update_while_retained, updated) = outcome.unwrap();
+
+    assert_eq!(retained.unwrap().owner, artifact.owner);
+    assert!(matches!(
+        update_while_retained,
+        Err(Error::Database(sqlx::Error::Database(error))) if error.code().as_deref() == Some("55P03")
+    ));
+    assert_eq!(Some(updated.owner), change.owner);
+}
+
+#[tokio::test]
 async fn log_pending_paths_are_version_scoped_when_artifact_refs_overlap() {
     let pool = setup_db().await;
     let fixture = ArtifactFixture::new("overlapping_log_paths");

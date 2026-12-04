@@ -4,10 +4,12 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::process::{ExitStatus, Output, Stdio};
+#[cfg(windows)]
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -42,8 +44,33 @@ pub struct SetupProcessTree {
     #[cfg(unix)]
     group: Option<libc::pid_t>,
     #[cfg(windows)]
-    job: crate::runtime_windows_process::WindowsProcessTree,
+    job: Arc<crate::runtime_windows_process::WindowsProcessTree>,
     child: Child,
+    reaped_and_drained: watch::Sender<bool>,
+}
+
+/// Retained observation of an owned setup tree after teardown has started.
+/// It cannot signal a process group or job.
+pub struct SetupExitObserver {
+    #[cfg(unix)]
+    group: Option<libc::pid_t>,
+    #[cfg(windows)]
+    job: Arc<crate::runtime_windows_process::WindowsProcessTree>,
+    reaped_and_drained: watch::Receiver<bool>,
+}
+
+impl SetupExitObserver {
+    pub fn is_stopped(&self) -> bool {
+        if !*self.reaped_and_drained.borrow() {
+            return false;
+        }
+        #[cfg(unix)]
+        return unix_group_is_stopped(self.group).unwrap_or(false);
+        #[cfg(windows)]
+        return self.job.is_stopped().unwrap_or(false);
+        #[cfg(not(any(unix, windows)))]
+        false
+    }
 }
 
 impl SetupProcessTree {
@@ -77,9 +104,20 @@ impl SetupProcessTree {
                     .ok_or_else(|| io::Error::other("No setup process group"))?,
             ),
             #[cfg(windows)]
-            job,
+            job: Arc::new(job),
             child,
+            reaped_and_drained: watch::channel(false).0,
         })
+    }
+
+    pub fn exit_observer(&self) -> SetupExitObserver {
+        SetupExitObserver {
+            #[cfg(unix)]
+            group: self.group,
+            #[cfg(windows)]
+            job: self.job.clone(),
+            reaped_and_drained: self.reaped_and_drained.subscribe(),
+        }
     }
 
     #[cfg(unix)]
@@ -228,10 +266,20 @@ impl SetupProcessTree {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let (report_read_error, mut read_errors) = mpsc::channel(2);
+        let mut stdout_drained = None;
+        let mut stderr_drained = None;
         let mut capture = Box::pin(async {
             tokio::join!(
-                capture_setup_pipe(stdout.read_to_end(&mut out), &report_read_error),
-                capture_setup_pipe(stderr.read_to_end(&mut err), &report_read_error),
+                async {
+                    stdout_drained = Some(
+                        capture_setup_pipe(stdout.read_to_end(&mut out), &report_read_error).await,
+                    );
+                },
+                async {
+                    stderr_drained = Some(
+                        capture_setup_pipe(stderr.read_to_end(&mut err), &report_read_error).await,
+                    );
+                },
             );
         });
         let mut capture_finished = false;
@@ -283,11 +331,51 @@ impl SetupProcessTree {
             .await;
 
         if !capture_finished {
-            capture_finished = timeout(SHUTDOWN_BUDGET, capture.as_mut()).await.is_ok();
+            let _ = timeout(SHUTDOWN_BUDGET, capture.as_mut()).await;
         }
+        drop(capture);
         // A capture error fails setup. A pipe still awaiting completion can
         // also indicate a live process outside the group or job.
-        let shutdown_confirmed = status.is_ok() && stopped && capture_finished;
+        let leader_reaped = status.is_ok();
+        let reaped_and_drained =
+            leader_reaped && stdout_drained == Some(true) && stderr_drained == Some(true);
+        self.reaped_and_drained.send_replace(reaped_and_drained);
+        let retry_job_stop = cfg!(windows) && !stopped;
+        if (!reaped_and_drained || retry_job_stop) && self.reaped_and_drained.receiver_count() != 0
+        {
+            // The observer keeps its quarantine while the owned leader and
+            // pipes settle. The foreground retains bytes already captured.
+            // The deferred drain discards further output and has no signal
+            // authority over the retired Unix group ID.
+            tokio::spawn(async move {
+                #[cfg(windows)]
+                let settle_job = async {
+                    if retry_job_stop {
+                        while self.job.stop_setup().await.is_err() {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                };
+                #[cfg(not(windows))]
+                let settle_job = std::future::ready(());
+                let settle = async {
+                    let (reaped, stdout, stderr, ()) = tokio::join!(
+                        async { leader_reaped || self.child.wait().await.is_ok() },
+                        confirm_setup_pipe_eof(&mut stdout, stdout_drained),
+                        confirm_setup_pipe_eof(&mut stderr, stderr_drained),
+                        settle_job,
+                    );
+                    reaped && stdout && stderr
+                };
+                tokio::select! {
+                    () = self.reaped_and_drained.closed() => {},
+                    confirmed = settle => {
+                        self.reaped_and_drained.send_replace(confirmed);
+                    }
+                }
+            });
+        }
+        let shutdown_confirmed = reaped_and_drained && stopped;
         let exit = if !shutdown_confirmed {
             SetupProcessExit::Unconfirmed
         } else if completion.is_err() {
@@ -297,7 +385,6 @@ impl SetupProcessTree {
         } else {
             SetupProcessExit::Natural
         };
-        drop(capture);
         // Preserve a known installer exit code even if forced teardown had to
         // finish the job, but never turn a forced stop into a successful setup.
         let result = leader.and(status).and_then(|status| {
@@ -328,18 +415,7 @@ impl LeaderExit for SetupProcessTree {
     async fn wait_for_leader(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            use tokio::signal::unix::{signal, SignalKind};
-
-            // Subscribe before inspecting the child. Signals can coalesce, so
-            // each notification prompts a check of this specific leader.
-            let mut child_exit = signal(SignalKind::child())?;
-            while !self.leader_has_exited()? {
-                child_exit
-                    .recv()
-                    .await
-                    .ok_or_else(|| io::Error::other("Setup process exit notifications stopped"))?;
-            }
-            Ok(())
+            wait_for_unix_child_exit(&self.child).await
         }
         #[cfg(not(unix))]
         self.child.wait().await.map(|_| ())
@@ -354,6 +430,35 @@ impl LeaderExit for SetupProcessTree {
         #[cfg(not(unix))]
         return self.child.try_wait().map(|status| status.is_some());
     }
+}
+
+/// Observe exit without reaping the owned leader or releasing its process group ID.
+#[cfg(unix)]
+pub fn unix_child_has_exited(child: &Child) -> io::Result<bool> {
+    match child.id() {
+        Some(pid) => unix_leader_exited(
+            libc::pid_t::try_from(pid)
+                .ok()
+                .filter(|pid| *pid > 1)
+                .ok_or_else(|| io::Error::other("No owned child PID"))?,
+        ),
+        None => Ok(true),
+    }
+}
+
+#[cfg(unix)]
+pub async fn wait_for_unix_child_exit(child: &Child) -> io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    // Subscribe before inspecting the child. Signals can coalesce.
+    let mut child_exit = signal(SignalKind::child())?;
+    while !unix_child_has_exited(child)? {
+        child_exit
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::other("Child process exit notifications stopped"))?;
+    }
+    Ok(())
 }
 
 async fn observe_action_leader(
@@ -385,10 +490,23 @@ async fn observe_action_leader(
 async fn capture_setup_pipe(
     read: impl Future<Output = io::Result<usize>>,
     errors: &mpsc::Sender<io::Error>,
-) {
-    if let Err(error) = read.await {
-        let _ = errors.try_send(error);
+) -> bool {
+    match read.await {
+        Ok(_) => true,
+        Err(error) => {
+            let _ = errors.try_send(error);
+            false
+        }
     }
+}
+
+async fn confirm_setup_pipe_eof(
+    pipe: &mut (impl tokio::io::AsyncRead + Unpin),
+    drained: Option<bool>,
+) -> bool {
+    // A failed capture preserved the original setup error. Retry the read
+    // for teardown alone and hold the fence if EOF remains unconfirmed.
+    drained == Some(true) || tokio::io::copy(pipe, &mut tokio::io::sink()).await.is_ok()
 }
 
 async fn wait_for_setup_capture(
@@ -412,7 +530,12 @@ impl Drop for SetupProcessTree {
     fn drop(&mut self) {
         #[cfg(unix)]
         self.terminate_group();
-        // The Windows job closes on drop and terminates any remaining members.
+        // An exit observer may still hold the Windows job after this owner
+        // drops. Request termination even when that handle stays open.
+        #[cfg(windows)]
+        if !self.job.is_stopped().unwrap_or(false) {
+            self.job.terminate();
+        }
     }
 }
 
@@ -642,6 +765,75 @@ mod tests {
         assert!(!finished);
         close_pipe.send(()).unwrap();
         timeout(SHUTDOWN_BUDGET, capture.as_mut()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn setup_teardown_can_confirm_eof_after_one_capture_error() {
+        struct PipeWithReadError {
+            recover: bool,
+            failed: bool,
+        }
+        impl tokio::io::AsyncRead for PipeWithReadError {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                if self.failed && self.recover {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                self.failed = true;
+                std::task::Poll::Ready(Err(io::Error::other("fixture pipe read error")))
+            }
+        }
+        for recover in [true, false] {
+            let mut pipe = PipeWithReadError {
+                recover,
+                failed: false,
+            };
+            let (report, mut errors) = mpsc::channel(1);
+            let drained = capture_setup_pipe(pipe.read_to_end(&mut Vec::new()), &report).await;
+            assert!(!drained);
+            assert_eq!(
+                errors.try_recv().unwrap().to_string(),
+                "fixture pipe read error"
+            );
+            assert_eq!(
+                confirm_setup_pipe_eof(&mut pipe, Some(drained)).await,
+                recover
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn setup_observer_recovers_when_a_delayed_pipe_closes() {
+        use std::os::fd::AsRawFd;
+
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60");
+        let tree = SetupProcessTree::spawn(command).unwrap();
+        let observer = tree.exit_observer();
+        let fd = tree.child.stdout.as_ref().unwrap().as_raw_fd();
+        let held_pipe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{fd}"))
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let collected = timeout(Duration::from_secs(5), tree.collect(&cancellation)).await;
+        let stopped_while_open = observer.is_stopped();
+        drop(held_pipe);
+        let stopped_after_close = timeout(
+            SHUTDOWN_BUDGET,
+            wait_until_stopped(|| Ok(observer.is_stopped())),
+        )
+        .await;
+
+        assert_eq!(collected.unwrap().1, SetupProcessExit::Unconfirmed);
+        assert!(!stopped_while_open);
+        stopped_after_close.unwrap().unwrap();
     }
 
     #[cfg(unix)]

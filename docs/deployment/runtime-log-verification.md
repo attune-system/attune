@@ -3,14 +3,24 @@
 Runtime logs use one of two byte backends. PostgreSQL stores artifact, stream,
 segment, cursor, and retention metadata for both backends.
 
-Sensor artifact clients require HTTPS for API requests unless the API URL
-matches `sensor.insecure_artifact_http_origin`. Clients do not follow redirects.
-Set the exception to a trusted private origin, including the port when it is
-nondefault. The development and distributable Compose services approve only
-`http://attune-api:8080`. This hop relies on the private network to protect the
-sensor bearer and log traffic. Both sensor log backends use the API to publish
-and seal immutable segments. Use HTTPS when the API connection crosses that
-network boundary.
+Networked staged sensor delivery requires HTTPS. Expose the API through a TLS
+reverse proxy and set the sensor's `ATTUNE_API_URL` to that HTTPS endpoint.
+Install the proxy's issuing CA in the sensor image or operating-system trust
+store when using a private CA. The included single-host Compose sensors share
+the API's network namespace and deliver over its literal loopback address.
+Recreate the sensors alongside the API when replacing that container.
+An approved HTTP `localhost` endpoint also works for same-host staging.
+The sensor client connects directly to IPv4 or IPv6 loopback addresses for
+that hostname.
+
+The database-backed sensor service validates staged delivery at startup in both
+`api` and `volume` transport modes. Before upgrading a manager that uses an
+approved remote HTTP origin, switch `ATTUNE_API_URL` to the HTTPS endpoint and
+install its issuing CA if needed. For an explicit loopback HTTP endpoint, set
+`sensor.insecure_artifact_http_origin`
+(`ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN`) to the exact origin, including
+its port. Both sensor log backends use the API to publish and seal immutable
+segments.
 
 Client-facing presigned uploads require HTTPS. When object storage uses an HTTP
 endpoint, the API proxies the upload through its configured storage connection.
@@ -35,10 +45,123 @@ deployment without a writable shared volume, set `artifacts.transport: api` on
 workers and configure every API replica with the same S3 or GCS bucket and
 prefix.
 
+Keep the filesystem object root writable only by the API and its maintenance
+service. Stored objects are created once. Perform out-of-band restores with
+the API and maintenance service stopped so a restore cannot change a body
+during verification or publication.
+
 The database-connected sensor service uses the sensor's current workload
-credential to append and seal its log segments and upload its staged files.
+credential to append and seal its log segments. For general staged files, the
+registered manager uses a separate delivery credential bound to the exact
+file version and current workload generation. Verify drain after disablement
+through the manager's file delivery and the published version's ready state.
+The drain and startup recovery publish completed staging in both shared-volume
+and API transport modes. Files stay pending while the sensor writes them to
+the local path.
+The manager uses the database timestamp from the pre-launch binding lookup to
+select older staging after starting the child. It retries lookup and delivery
+failures with backoff under its current lease. On service shutdown, the manager
+stops children before draining their files within a shared deadline. Individual
+sensor drains are limited to 30 seconds. After disablement, staged file
+publication and append or seal of already-bound runtime logs require time
+remaining on the existing workload lease.
+After confirming process teardown, the manager gives stdout and stderr up to
+five seconds within the drain window to reach EOF, flush, and seal. It retains
+the workload through that attempt. A timeout requests log-task abort. A missed
+join deadline or a failed seal reports incomplete shutdown.
+The manager handles up to four unexpected exits concurrently. A queued exit
+gets its own 30-second drain window once a slot opens. The stderr excerpt can
+use up to five seconds within that window while the workload is held. Fenced
+release has a separate five-second bound. Service shutdown retains its shared
+deadline.
+Reconciliation checks for confirmed process-group exit even when the sensor
+has no remaining demand. A targeted stop gives the process-row write and
+workload release separate deadlines.
+During shutdown, confirmed stops that arrive after the drain cutoff skip the
+log wait and use the remaining time to update process state and release their
+workload. A late handoff that arrives before the cutoff can still drain its
+staged files under its current workload fence.
+The manager runs output-task joins and runtime-directory cleanup alongside
+these operations and waits for local cleanup within the shutdown deadline.
+An unconfirmed stop retains the process and workload state. When reconciliation
+confirms the leader is reaped and its process group is gone, it resumes the
+original stop or crash handling. A failed rule-demand lookup leaves the crash
+pending for retry. A failed release after confirmed teardown is retried with
+the same fence before a restart or when reconciling a sensor with no demand.
+On Windows, the sensor starts inside a manager-owned job. The manager confirms
+that the job is empty before releasing the workload or cleaning the runtime.
+It retains the runtime and reports incomplete shutdown if the job cannot be
+confirmed empty.
+
+An API-only sensor manager keeps the log writers with each interrupted
+generation. It waits for them to stop before sending the terminal report. At
+the shutdown deadline, an unfinished writer is aborted and its generation
+remains unsettled.
+Service shutdown keeps the worker registered during the drain and starts
+teardown of registered children even while an admission is still settling.
+Shutdown cancels blocked admission before it sends a commit. An in-flight
+commit keeps its exact fence through acknowledgement or a release attempt within
+the same shutdown deadline. The child drain cutoff reserves time for database
+cleanup. Startup uses a 15-second lease and renews it while preparing the
+runtime. This also bounds the takeover wait if PostgreSQL commits an admission
+after the manager loses its acknowledgement and exhausts the shutdown budget.
+A confirmed stop can leave a stale process row or assignment if database
+cleanup reaches the shutdown deadline. Check the assignment lease to determine
+whether takeover is available. A stopped process row does not establish that
+the assignment was released.
+With a one-connection pool, shutdown bounds each release attempt and returns
+the connection between lock-contention retries so late stopped-state writes can
+reach PostgreSQL. The service
+returns an error if the manager cannot complete shutdown.
+A stopped sensor's drain waits for its previous recovery task to exit within
+the drain deadline. If that wait runs out, the staged files remain for retry.
+Shutdown gives pending uploads priority across the collected sensors and
+uses the remaining time to clean up local copies of published files.
+Background staged-file recovery streams through the API. The manager allows
+three concurrent recovery transfers and reserves a fourth slot for stopped
+sensors to drain. Drains can also use idle recovery slots. The manager returns
+the slot between files. While an upload is in flight, the manager refreshes
+the storage reservation every minute with an exact-version credential. It
+retries transient renewal failures within the confirmed reservation lifetime
+and stops the upload if renewal is rejected.
+PostgreSQL checks the settlement deadline when renewing a reservation or
+committing a completed upload.
+An upload can span credential renewals while the workload remains current.
+The API keeps verified bytes private until the manager completes the upload
+with fresh authority. The manager retains the local file until completion
+succeeds. An expired credential on a completion retry receives no size
+acknowledgement. Retry with fresh authority to confirm any publication already
+committed. Hashing and request-body streaming stop after five minutes without
+progress. Once the body is sent, the manager waits at most one hour for the
+storage acknowledgement while the reservation remains valid. A retry can reuse
+an already verified object.
+The sensor's default API URL connects directly to the loopback interface.
+Set `ATTUNE_API_URL` to an HTTPS endpoint when the API binds only to a
+non-loopback address.
+Approved plaintext sensor artifact origins also connect directly, independently
+of any forward proxy configured for HTTPS. Staged delivery requires HTTPS for
+every non-loopback API address, including explicitly approved plaintext origins.
+Direct HTTPS uploads to object storage honor the configured HTTP proxy
+independently of loopback API requests.
+Before upgrading a database-connected sensor manager, upgrade every API replica
+on its delivery route. During a mixed-fleet rollout, route upgraded managers
+only to replicas that support staged upload acceptance, renewal, and
+fingerprint-checked completion retries.
+Keep that route compatible until delivery drains. For a rollback to an API
+version without staged delivery, roll back the managers first and preserve
+unfinished staging for retry. A dedicated JWT audience confines the new
+credential to supporting API endpoints.
+Standalone Compose stores `/opt/attune/artifacts` in the sensor's private
+`sensor_standalone_staging` volume. Retain that volume during recreation and
+rollback. Before upgrading a container that still uses its writable layer for
+staging, stop the sensor and wait for its writers to exit. Check for unfinished
+files in the stopped container. If any remain, copy them to the new volume
+before recreating the container. Preserve their relative paths and sensor
+ownership.
 Ordinary Worker credentials can publish files allocated to an execution assigned
-to that worker. Artifact reads use identity, execution, or sensor authorization.
+to that worker. If a proxy upload outlasts settlement, the API transport retries
+once with the same size and digest under current delivery authority. Artifact
+reads use identity, execution, or sensor authorization.
 
 S3 buckets must have versioning enabled. Attune records each returned version ID
 and pins later reads and deletes to that version. API replicas may use separate
@@ -171,6 +294,7 @@ stream.
 post-exit drain and log settlement. Segment uploads and seals retry transient
 failures using `log_segment_retry_max_attempts`,
 `log_segment_retry_attempt_timeout_ms`, and the configured backoff settings.
+An expired segment reservation is retryable with the same sequence and bytes.
 Sealing preserves the exact final manifest on every retry. Shared-file appends
 are not retried because an append acknowledgement can be ambiguous.
 

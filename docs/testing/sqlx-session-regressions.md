@@ -79,6 +79,12 @@ startup guard can queue and flush rollback, making the backend idle. The caller
 must still return the exact recovery deadline error if acknowledgement never
 arrives. The test retains the held gate, absolute grace and durable quota checks.
 
+The sensor manager's `shutdown_releases_committed_admission_without_acknowledgement`
+test holds the COMMIT acknowledgement for one workload after PostgreSQL has
+committed it. An independent connection verifies bounded shutdown, release of
+the exact committed generation, and preservation of an unrelated workload
+owned by the same worker.
+
 ## Explicit HTTP publication broker prerequisites
 
 The `recorded_queue_execution_consumers_tests::collections::requested_publication`

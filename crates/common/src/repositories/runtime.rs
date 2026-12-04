@@ -699,6 +699,16 @@ impl Delete for WorkerRepository {
 }
 
 impl WorkerRepository {
+    pub(crate) fn matches_registration_incarnation(worker: &Worker, instance: uuid::Uuid) -> bool {
+        worker
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("registration_incarnation"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            == Some(instance)
+    }
+
     /// Hold a registration through the assigned execution claim. Replacement
     /// and cordoning cannot cross that transition with a stale worker boot.
     pub async fn find_registration_for_share(
@@ -787,24 +797,52 @@ impl WorkerRepository {
         Ok(())
     }
 
-    pub async fn heartbeat_incarnation(
+    /// Co-ordinate a registration transaction with cleanup after an uncertain
+    /// commit, including the first registration when the worker row is invisible.
+    pub async fn lock_registration(conn: &mut sqlx::PgConnection, name: &str) -> Result<()> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':worker-registration:' || $1, 0))")
+            .bind(name)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn deregister_unacknowledged_incarnation(
         pool: &sqlx::PgPool,
+        name: &str,
+        role: crate::models::WorkerRole,
+        incarnation: uuid::Uuid,
+    ) -> Result<()> {
+        let mut tx = pool.begin().await?;
+        Self::lock_registration(&mut tx, name).await?;
+        sqlx::query("UPDATE worker SET status = 'inactive', updated = NOW() WHERE name = $1 AND worker_role = $2 AND meta->>'registration_incarnation' = $3")
+            .bind(name)
+            .bind(role)
+            .bind(incarnation.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn heartbeat_incarnation<'e>(
+        executor: impl Executor<'e, Database = Postgres>,
         id: Id,
         incarnation: uuid::Uuid,
     ) -> Result<()> {
         sqlx::query("UPDATE worker SET status = 'active', last_heartbeat = NOW(), updated = NOW() WHERE id = $1 AND meta->>'registration_incarnation' = $2")
-            .bind(id).bind(incarnation.to_string()).execute(pool).await?;
+            .bind(id).bind(incarnation.to_string()).execute(executor).await?;
         Ok(())
     }
 
-    pub async fn update_incarnation_capabilities(
-        pool: &sqlx::PgPool,
+    pub async fn update_incarnation_capabilities<'e>(
+        executor: impl Executor<'e, Database = Postgres>,
         id: Id,
         incarnation: uuid::Uuid,
         capabilities: serde_json::Value,
     ) -> Result<()> {
         sqlx::query("UPDATE worker SET capabilities = $3, updated = NOW() WHERE id = $1 AND meta->>'registration_incarnation' = $2")
-            .bind(id).bind(incarnation.to_string()).bind(capabilities).execute(pool).await?;
+            .bind(id).bind(incarnation.to_string()).bind(capabilities).execute(executor).await?;
         Ok(())
     }
 

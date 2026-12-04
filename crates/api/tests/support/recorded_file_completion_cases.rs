@@ -307,9 +307,30 @@ async fn recorded_file_allocations_bind_worker_delivery_and_reject_impersonation
 #[tokio::test]
 async fn pending_destination_is_not_an_acquired_read_during_process_file_publication() -> Result<()>
 {
-    use attune_common::repositories::runtime_read::RuntimeReadRepository;
+    use futures::FutureExt;
+    use std::panic::{resume_unwind, AssertUnwindSafe};
     let fixture = fixture(true).await?;
-    delivery(&fixture).await?;
+    let outcome = AssertUnwindSafe(assert_pending_destination_remains_unreadable(&fixture))
+        .catch_unwind()
+        .await;
+    let cleanup = fixture.ctx.cleanup().await;
+    match outcome {
+        Ok(Ok(())) => cleanup,
+        outcome => {
+            if let Err(error) = cleanup {
+                eprintln!("Pending file fixture cleanup failed: {error}");
+            }
+            match outcome {
+                Ok(result) => result,
+                Err(panic) => resume_unwind(panic),
+            }
+        }
+    }
+}
+
+async fn assert_pending_destination_remains_unreadable(fixture: &Fixture) -> Result<()> {
+    use attune_common::repositories::runtime_read::RuntimeReadRepository;
+    delivery(fixture).await?;
     let response = fixture
         .ctx
         .post(
@@ -330,40 +351,15 @@ async fn pending_destination_is_not_an_acquired_read_during_process_file_publica
     .await?;
     // A write permit does not make the Pending body readable. Keep the ordinary
     // reader denial while authorizing publication's original sources instead.
-    assert!(!fixture
-        .ctx
-        .get(&path, Some(&fixture.token))
-        .await?
-        .status()
-        .is_success());
-    let after = RuntimeReadRepository::references_for_executions(
-        &fixture.ctx.pool,
-        &[fixture.credential.execution_id],
-    )
-    .await?;
-    assert_eq!(
-        before, after,
-        "denied Pending body reads must not become acquired inputs"
-    );
-    let bytes = b"original process output".to_vec();
-    assert_eq!(
-        raw(
-            &fixture,
-            "PUT",
-            &path,
-            &fixture.token,
-            "text/plain",
-            bytes.clone()
-        )
-        .await?,
-        axum::http::StatusCode::CREATED
-    );
-    // Standard grants publication and scoped artifact reads, not decrypt. Do
-    // not widen the producer merely to force its own Ready-body GET to pass.
-    assert_eq!(
-        fixture.ctx.get(&path, Some(&fixture.token)).await?.status(),
-        StatusCode::FORBIDDEN
-    );
+    for path in [
+        path.as_str(),
+        "/api/v1/internal/files/files/versions/unregistered-origin-fixture",
+    ] {
+        assert_eq!(
+            fixture.ctx.get(path, Some(&fixture.token)).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     use attune_common::repositories::identity::{
         CreateIdentityInput, CreatePermissionAssignmentInput, CreatePermissionSetInput,
         PermissionAssignmentRepository, PermissionSetRepository,
@@ -403,13 +399,52 @@ async fn pending_destination_is_not_an_acquired_read_during_process_file_publica
         &reader.login,
         &fixture.ctx.state.jwt_config,
     )?;
+    // The retained origin pins the destination version. It cannot authorize a
+    // disclosure while the pinned version is still Pending.
+    for method in ["GET", "HEAD"] {
+        assert_eq!(
+            raw(fixture, method, &path, &reader_token, "text/plain", vec![]).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            raw(fixture, method, &path, &fixture.token, "text/plain", vec![]).await?,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let after = RuntimeReadRepository::references_for_executions(
+        &fixture.ctx.pool,
+        &[fixture.credential.execution_id],
+    )
+    .await?;
+    assert_eq!(
+        before, after,
+        "denied Pending body reads must not become acquired inputs"
+    );
+    let bytes = b"original process output".to_vec();
+    assert_eq!(
+        raw(
+            fixture,
+            "PUT",
+            &path,
+            &fixture.token,
+            "text/plain",
+            bytes.clone()
+        )
+        .await?,
+        axum::http::StatusCode::CREATED
+    );
+    // Standard grants publication and scoped artifact reads, not decrypt. Do
+    // not widen the producer merely to force its own Ready-body GET to pass.
+    assert_eq!(
+        fixture.ctx.get(&path, Some(&fixture.token)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
     let delivered = ready_file_response(
         fixture.ctx.get(&path, Some(&reader_token)).await?,
         "independent scoped Ready reader",
     )
     .await?;
     assert_eq!(delivered.bytes().await?.as_slice(), bytes.as_slice());
-    fixture.ctx.cleanup().await?;
     Ok(())
 }
 

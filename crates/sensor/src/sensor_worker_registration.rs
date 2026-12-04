@@ -5,7 +5,7 @@
 //!
 //! Runtime detection uses the unified RuntimeDetector from common crate.
 
-use crate::sensor_manager::cancellable_command_output;
+use crate::sensor_manager::{cancellable_command_output, StoppedSensorCleanup};
 use attune_common::agent_runtime_detection::{detect_runtimes, DetectedRuntime};
 use attune_common::child_process_environment::ChildProcessEnvironment;
 use attune_common::config::Config;
@@ -44,6 +44,8 @@ pub struct SensorWorkerRegistration {
     child_environment: ChildProcessEnvironment,
     pool: PgPool,
     worker_id: Option<i64>,
+    registration_pending: bool,
+    capabilities_sync_pending: bool,
     incarnation: Uuid,
     worker_name: String,
     host: Option<String>,
@@ -277,6 +279,8 @@ impl SensorWorkerRegistration {
             child_environment: Default::default(),
             pool,
             worker_id: None,
+            registration_pending: false,
+            capabilities_sync_pending: false,
             incarnation: Uuid::new_v4(),
             worker_name,
             host,
@@ -291,33 +295,44 @@ impl SensorWorkerRegistration {
 
         info!("Registering sensor worker: {}", self.worker_name);
 
+        let input = CreateWorkerInput {
+            name: self.worker_name.clone(),
+            worker_type: WorkerType::Local,
+            runtime: None,
+            host: self.host.clone(),
+            port: None,
+            status: None,
+            capabilities: Some(serde_json::to_value(&self.capabilities)?),
+            meta: None,
+        };
+        let mut session = attune_common::db::SessionLease::acquire(&self.pool).await?;
+        session.begin_transaction().await?;
+        WorkerRepository::lock_registration(&mut session, &self.worker_name).await?;
+        self.registration_pending = true;
         let worker = WorkerRepository::register_incarnation(
-            &self.pool,
-            CreateWorkerInput {
-                name: self.worker_name.clone(),
-                worker_type: WorkerType::Local,
-                runtime: None,
-                host: self.host.clone(),
-                port: None,
-                status: None,
-                capabilities: Some(serde_json::to_value(&self.capabilities)?),
-                meta: None,
-            },
+            &mut *session,
+            input,
             WorkerRole::Sensor,
             self.incarnation,
         )
         .await?;
         let worker_id = worker.id;
-
+        session.commit_transaction().await?;
+        session.release_clean();
         self.worker_id = Some(worker_id);
+        self.registration_pending = false;
+        self.capabilities_sync_pending = false;
         Ok(worker_id)
     }
 
     /// Send heartbeat to update last_heartbeat timestamp
     pub async fn heartbeat(&self) -> Result<()> {
         if let Some(worker_id) = self.worker_id {
-            WorkerRepository::heartbeat_incarnation(&self.pool, worker_id, self.incarnation)
+            let mut session =
+                attune_common::db::SessionLease::acquire_autocommit(&self.pool).await?;
+            WorkerRepository::heartbeat_incarnation(&mut *session, worker_id, self.incarnation)
                 .await?;
+            session.release_clean();
 
             debug!("Sensor worker heartbeat sent");
         }
@@ -327,6 +342,16 @@ impl SensorWorkerRegistration {
 
     /// Mark sensor worker as inactive
     pub async fn deregister(&self) -> Result<()> {
+        if self.registration_pending {
+            WorkerRepository::deregister_unacknowledged_incarnation(
+                &self.pool,
+                &self.worker_name,
+                WorkerRole::Sensor,
+                self.incarnation,
+            )
+            .await?;
+            return Ok(());
+        }
         if let Some(worker_id) = self.worker_id {
             info!("Deregistering sensor worker: {}", self.worker_name);
 
@@ -360,14 +385,40 @@ impl SensorWorkerRegistration {
 
     /// Update sensor worker capabilities in the database
     pub async fn update_capabilities(&self) -> Result<()> {
+        self.persist_capabilities(&self.capabilities).await
+    }
+
+    pub(crate) async fn sync_capabilities<'a>(
+        &mut self,
+        updates: impl IntoIterator<Item = (&'a str, serde_json::Value)>,
+    ) -> Result<()> {
+        let mut capabilities = self.capabilities.clone();
+        capabilities.extend(updates.into_iter().map(|(key, value)| (key.into(), value)));
+        if self.capabilities_sync_pending || capabilities != self.capabilities {
+            // A cancelled write can commit without acknowledgement.
+            self.capabilities_sync_pending = true;
+            self.persist_capabilities(&capabilities).await?;
+            self.capabilities = capabilities;
+            self.capabilities_sync_pending = false;
+        }
+        Ok(())
+    }
+
+    async fn persist_capabilities(
+        &self,
+        capabilities: &HashMap<String, serde_json::Value>,
+    ) -> Result<()> {
         if let Some(worker_id) = self.worker_id {
+            let mut session =
+                attune_common::db::SessionLease::acquire_autocommit(&self.pool).await?;
             WorkerRepository::update_incarnation_capabilities(
-                &self.pool,
+                &mut *session,
                 worker_id,
                 self.incarnation,
-                serde_json::to_value(&self.capabilities)?,
+                serde_json::to_value(capabilities)?,
             )
             .await?;
+            session.release_clean();
 
             info!("Sensor worker capabilities updated");
         }
@@ -508,8 +559,8 @@ impl SensorWorkerRegistration {
                 )
                 .is_ok()
                 && !configured.is_disjoint(runtime_names)
-                && probe_registered_runtime_command(&version, &self.child_environment)
-                    .await
+                && probe_registered_runtime_command(&version, &self.child_environment, None)
+                    .await?
                     .is_some()
             {
                 verified
@@ -532,6 +583,7 @@ pub(crate) async fn select_sensor_version_interpreter(
     version: &RuntimeVersion,
     mut config: RuntimeExecutionConfig,
     child_environment: &ChildProcessEnvironment,
+    preparation: &StoppedSensorCleanup,
 ) -> Result<RuntimeExecutionConfig> {
     if version.runtime_ref == "core.nodejs"
         && config.lifecycle.is_none()
@@ -540,14 +592,15 @@ pub(crate) async fn select_sensor_version_interpreter(
         // The platform catalog supports both node<major> and node as
         // interpreter names for the same version. Use the locally verified
         // executable while retaining the installed launch arguments.
-        let binary = probe_registered_runtime_command(version, child_environment)
-            .await
-            .filter(|binary| binary == "node" || binary == &config.interpreter.binary)
-            .ok_or_else(|| {
-                attune_common::Error::validation(
-                    "No local interpreter passed verification for the selected Node.js version",
-                )
-            })?;
+        let binary =
+            probe_registered_runtime_command(version, child_environment, Some(preparation))
+                .await?
+                .filter(|binary| binary == "node" || binary == &config.interpreter.binary)
+                .ok_or_else(|| {
+                    attune_common::Error::validation(
+                        "No local interpreter passed verification for the selected Node.js version",
+                    )
+                })?;
         config.interpreter.binary = binary;
     }
     Ok(config)
@@ -556,9 +609,10 @@ pub(crate) async fn select_sensor_version_interpreter(
 async fn probe_registered_runtime_command(
     version: &RuntimeVersion,
     child_environment: &ChildProcessEnvironment,
-) -> Option<String> {
+    preparation: Option<&StoppedSensorCleanup>,
+) -> Result<Option<String>> {
     if !attune_common::runtime_detection::admit_legacy_version_probe(version, child_environment) {
-        return None;
+        return Ok(None);
     }
     let commands = version
         .distributions
@@ -590,12 +644,7 @@ async fn probe_registered_runtime_command(
             let Ok(process) = child_environment.sandbox_workload(process.into_std(), &[]) else {
                 continue;
             };
-            let Ok(Ok(output)) = tokio::time::timeout(
-                Duration::from_secs(10),
-                cancellable_command_output(&mut Command::from(process)),
-            )
-            .await
-            else {
+            let Some(output) = run_runtime_probe(Command::from(process), preparation).await? else {
                 continue;
             };
             let expected_exit = command
@@ -618,38 +667,33 @@ async fn probe_registered_runtime_command(
                     continue;
                 }
             }
-            return Some(binary.to_owned());
+            return Ok(Some(binary.to_owned()));
         }
-        return None;
+        return Ok(None);
     }
 
     let binary = version.parsed_execution_config().interpreter.binary;
     if binary.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut command = Command::new(&binary);
     child_environment.apply(command.as_std_mut());
     command.arg("--version");
     let Ok(command) = child_environment.sandbox_workload(command.into_std(), &[]) else {
-        return None;
+        return Ok(None);
     };
-    let Ok(Ok(output)) = tokio::time::timeout(
-        Duration::from_secs(10),
-        cancellable_command_output(&mut Command::from(command)),
-    )
-    .await
-    else {
-        return None;
+    let Some(output) = run_runtime_probe(Command::from(command), preparation).await? else {
+        return Ok(None);
     };
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    regex::Regex::new(r"(?:v|go)?(\d+(?:\.\d+){0,2})")
+    let matched = regex::Regex::new(r"(?:v|go)?(\d+(?:\.\d+){0,2})")
         .ok()
         .and_then(|pattern| pattern.captures(&combined))
         .and_then(|captures| captures.get(1))
@@ -658,8 +702,24 @@ async fn probe_registered_runtime_command(
                 version,
                 observed.as_str(),
             )
-        })
-        .then_some(binary)
+        });
+    Ok(matched.then_some(binary))
+}
+
+async fn run_runtime_probe(
+    mut command: Command,
+    preparation: Option<&StoppedSensorCleanup>,
+) -> Result<Option<std::process::Output>> {
+    let timeout = Duration::from_secs(10);
+    if let Some(preparation) = preparation {
+        return preparation.probe_runtime_command(command, timeout).await;
+    }
+    Ok(
+        tokio::time::timeout(timeout, cancellable_command_output(&mut command))
+            .await
+            .ok()
+            .and_then(std::result::Result::ok),
+    )
 }
 
 impl Drop for SensorWorkerRegistration {
@@ -881,6 +941,19 @@ mod tests {
         assert_eq!(observed.last_heartbeat, current.last_heartbeat);
         assert_eq!(observed.status, Some(WorkerStatus::Active));
         assert_eq!(observed.capabilities.unwrap()["replacement"], json!(true));
+        // Exercise cleanup using only the identity retained before COMMIT.
+        registration.worker_id = None;
+        registration.registration_pending = true;
+        registration.deregister().await.unwrap();
+        assert_eq!(
+            WorkerRepository::get_by_id(&pool, worker_id)
+                .await
+                .unwrap()
+                .status,
+            Some(WorkerStatus::Active)
+        );
+        replacement.worker_id = None;
+        replacement.registration_pending = true;
         replacement.deregister().await.unwrap();
         assert_eq!(
             WorkerRepository::get_by_id(&pool, worker_id)
@@ -892,6 +965,86 @@ mod tests {
         drop(registration);
         drop(replacement);
         database.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_metrics_write_retries_even_when_metrics_revert() {
+        use attune_common::repositories::FindById;
+        use sqlx::Connection;
+
+        let _lock = AGENT_ENV_LOCK.lock().await;
+        let (config, fixture_pool, database) = isolated_test_context().await;
+        let options = (*fixture_pool.connect_options())
+            .clone()
+            .options([("search_path", format!("{},public", database.schema()))]);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let mut registration = SensorWorkerRegistration::new(pool.clone(), &config);
+        registration.add_capability("sensor_processes_running".into(), json!(1));
+        let worker = registration.register(&config).await.unwrap();
+
+        let mut blocker = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        let mut blocked = blocker.begin().await.unwrap();
+        sqlx::query("SELECT id FROM worker WHERE id = $1 FOR UPDATE")
+            .bind(worker)
+            .execute(&mut *blocked)
+            .await
+            .unwrap();
+        let interrupted = {
+            let mut write = std::pin::pin!(
+                registration.sync_capabilities([("sensor_processes_running", json!(0))])
+            );
+            let observe = async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    )
+                    .fetch_one(&mut *blocked)
+                    .await?;
+                    if waiting {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = tokio::time::timeout(std::time::Duration::from_secs(3), observe) => matches!(result, Ok(Ok(()))),
+                _ = &mut write => false,
+            }
+        };
+        let reclaimed_slot = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool),
+        )
+        .await;
+        // Model a database write that committed without acknowledgement.
+        sqlx::query("UPDATE worker SET capabilities = jsonb_set(capabilities, '{sensor_processes_running}', '0') WHERE id = $1")
+            .bind(worker)
+            .execute(&mut *blocked)
+            .await
+            .unwrap();
+        blocked.commit().await.unwrap();
+        blocker.close().await.unwrap();
+
+        let synced = registration
+            .sync_capabilities([("sensor_processes_running", json!(1))])
+            .await;
+        let observed = WorkerRepository::get_by_id(&pool, worker).await;
+        drop(registration);
+        pool.close().await;
+        database.cleanup().await.unwrap();
+
+        assert!(interrupted);
+        assert_eq!(reclaimed_slot.unwrap().unwrap(), 1);
+        synced.unwrap();
+        assert_eq!(
+            observed.unwrap().capabilities.unwrap()["sensor_processes_running"],
+            json!(1)
+        );
     }
 
     #[tokio::test]

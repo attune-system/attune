@@ -171,6 +171,7 @@ async fn fresh_deployment_prepares_foreign_sensor_dispatch_and_retains_exact_pol
     let sensor = SensorRepository::find_by_ref(&ctx.pool, "fresh_sensor.source")
         .await?
         .ok_or("sensor missing")?;
+    let worker_instance = uuid::Uuid::new_v4();
     let worker = WorkerRepository::create(
         &ctx.pool,
         CreateWorkerInput {
@@ -181,7 +182,7 @@ async fn fresh_deployment_prepares_foreign_sensor_dispatch_and_retains_exact_pol
             port: None,
             status: Some(WorkerStatus::Active),
             capabilities: Some(json!({"runtimes":["fresh_sensor_native"]})),
-            meta: None,
+            meta: Some(json!({"registration_incarnation": worker_instance})),
         },
     )
     .await?;
@@ -198,7 +199,7 @@ async fn fresh_deployment_prepares_foreign_sensor_dispatch_and_retains_exact_pol
         AcquireSensorWorkloadInput {
             sensor_id: sensor.id,
             worker_id: worker.id,
-            worker_instance: uuid::Uuid::new_v4(),
+            worker_instance,
             lease_seconds: 300,
         },
         ctx.state.config.security.encryption_key.as_deref(),

@@ -7,8 +7,10 @@ use crate::models::{
     artifact::*,
     artifact_version::ArtifactVersion,
     enums::{
-        ArtifactClassification, ArtifactType, ArtifactVisibility, OwnerType, RetentionPolicyType,
+        ArtifactBodyState, ArtifactClassification, ArtifactType, ArtifactVisibility, OwnerType,
+        RetentionPolicyType,
     },
+    Id,
 };
 use crate::rbac::{Action, ExecutionScopeConstraint, Grant, OwnerConstraint, Resource};
 use crate::Result;
@@ -354,6 +356,27 @@ impl ArtifactRepository {
         ))
         .bind(id)
         .fetch_optional(executor)
+        .await
+        .map_err(Into::into)
+    }
+
+    pub async fn find_metadata_by_id_for_share(
+        connection: &mut PgConnection,
+        id: i64,
+    ) -> Result<Option<ArtifactMetadataRow>> {
+        // Use the publication lock order before pinning the parent and then
+        // its selected version. Concurrent readers can share both locks.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock_shared(hashtext('artifact_version'), hashtext($1::text))",
+        )
+        .bind(id.to_string())
+        .execute(&mut *connection)
+        .await?;
+        sqlx::query_as(&format!(
+            "SELECT {METADATA_SELECT_COLUMNS} FROM artifact WHERE id = $1 FOR SHARE"
+        ))
+        .bind(id)
+        .fetch_optional(connection)
         .await
         .map_err(Into::into)
     }
@@ -2817,14 +2840,15 @@ impl ArtifactVersionRepository {
             .map_err(Into::into)
     }
 
-    /// Find staged files for artifacts owned by a specific scope/owner.
-    /// Used by standalone sensor agents to copy locally staged sensor artifacts
-    /// back to the API-accessible artifact transport when a sensor process exits.
-    /// Runtime logs use their own append and seal protocol.
-    pub async fn find_staged_files_by_scope_and_owner<'e, E>(
+    /// Find a page of pending uploads or published versions that may still need local cleanup.
+    pub async fn find_sensor_file_delivery_candidates<'e, E>(
         executor: E,
-        scope: OwnerType,
         owner: &str,
+        created_before: Option<chrono::DateTime<chrono::Utc>>,
+        after_id: Id,
+        through_id: Id,
+        limit: i64,
+        body_state: Option<ArtifactBodyState>,
     ) -> Result<Vec<ArtifactVersion>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -2834,14 +2858,25 @@ impl ArtifactVersionRepository {
              FROM artifact_version av \
              JOIN artifact a ON a.id = av.artifact \
              WHERE av.file_path IS NOT NULL \
-               AND a.scope = $1 \
-               AND a.owner = $2 \
-               AND a.classification <> 'runtime_log'",
+               AND (av.body_state = 'pending' OR (av.body_state = 'ready' \
+                    AND av.provider_version IS NOT NULL AND av.sha256 IS NOT NULL)) \
+               AND av.execution IS NULL \
+               AND ($2::timestamptz IS NULL OR av.created < $2) \
+               AND a.scope = 'sensor' \
+               AND a.owner = $1 \
+               AND a.classification = 'general'
+               AND av.id > $3 AND av.id <= $4
+               AND ($6::artifact_body_state_enum IS NULL OR av.body_state = $6)
+             ORDER BY av.id LIMIT $5",
             Self::select_columns_with_alias("av")
         );
         sqlx::query_as::<_, ArtifactVersion>(&query)
-            .bind(scope)
             .bind(owner)
+            .bind(created_before)
+            .bind(after_id)
+            .bind(through_id)
+            .bind(limit)
+            .bind(body_state)
             .fetch_all(executor)
             .await
             .map_err(Into::into)

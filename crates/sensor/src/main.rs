@@ -4,7 +4,9 @@
 
 use anyhow::Result;
 use attune_common::{config::Config, observability};
-use attune_sensor::startup::{log_config_details, run_sensor_service, set_config_path};
+use attune_sensor::startup::{
+    log_config_details, run_sensor_service, run_with_sensor_runtime, set_config_path,
+};
 use clap::Parser;
 use tracing::info;
 
@@ -27,10 +29,9 @@ struct Args {
 
 fn main() -> Result<()> {
     attune_common::parent_process_protection::protect_service_parent()?;
-    run()
+    run_with_sensor_runtime(run())
 }
 
-#[tokio::main]
 async fn run() -> Result<()> {
     attune_common::auth::install_crypto_provider();
 

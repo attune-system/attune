@@ -13,6 +13,7 @@ use tokio::process::ChildStdout;
 use tracing::{info, warn};
 
 use attune_common::artifact_transport::ArtifactFileTransport;
+use attune_common::log_stream::{LogWriterTask, SegmentedLogWriter};
 use attune_common::manager_control::{LogChannel, ManagerControlClient, ManagerSession, OpenLog};
 use attune_common::models::enums::{ArtifactClassification, RetentionPolicyType};
 use attune_common::models::SensorWorkloadFence;
@@ -77,8 +78,31 @@ pub struct RotatingLogWriter {
     current_size: u64,
     config: SensorLogConfig,
     versioning: SensorLogVersioning,
-    writer: Option<attune_common::log_stream::SegmentedLogWriter>,
+    writer: Option<SegmentedLogWriter>,
+    completion: SegmentWriterCompletion,
     active_version: Option<i64>,
+    truncated: bool,
+}
+
+/// Retains the current writer while the pipe task allocates, rotates, or seals.
+#[derive(Clone, Default)]
+pub(crate) struct SegmentWriterCompletion(Arc<std::sync::Mutex<Option<LogWriterTask>>>);
+
+impl SegmentWriterCompletion {
+    pub(crate) fn retain_task(&self, task: LogWriterTask) {
+        *self.0.lock().unwrap() = Some(task);
+    }
+
+    /// Called only after the pipe task has been joined.
+    pub(crate) async fn abort_and_join(&self) -> anyhow::Result<()> {
+        let task = self.0.lock().unwrap().clone();
+        let Some(task) = task else {
+            return Ok(());
+        };
+        let result = task.abort_and_join().await;
+        self.0.lock().unwrap().take();
+        result.map_err(Into::into)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +149,9 @@ impl RotatingLogWriter {
             config,
             versioning: SensorLogVersioning::Local { pool, target },
             writer: None,
+            completion: Default::default(),
             active_version: None,
+            truncated: false,
         }
     }
 
@@ -150,7 +176,9 @@ impl RotatingLogWriter {
                 request: uuid::Uuid::new_v4(),
             },
             writer: None,
+            completion: Default::default(),
             active_version: None,
+            truncated: false,
         }
     }
 
@@ -159,19 +187,31 @@ impl RotatingLogWriter {
         &self.relative_path
     }
 
-    async fn ensure_writer(&mut self) -> anyhow::Result<()> {
-        if self.writer.is_none() {
-            self.allocate_new_version_file().await?;
-        }
-        Ok(())
+    pub(crate) fn completion(&self) -> SegmentWriterCompletion {
+        self.completion.clone()
+    }
+
+    fn install_writer(&mut self, writer: SegmentedLogWriter) {
+        self.completion.retain_task(writer.task_handle());
+        self.writer = Some(writer);
     }
 
     /// Write bytes to the log stream, rotating without buffering whole lines.
     pub async fn write_bytes(&mut self, mut bytes: &[u8]) -> anyhow::Result<()> {
         while !bytes.is_empty() {
-            self.ensure_writer().await?;
-            if self.config.max_files > 0 && self.current_size >= self.config.max_bytes.max(1) {
-                self.rotate().await?;
+            let ready = match self.writer {
+                None => self.allocate_new_version_file().await,
+                Some(_)
+                    if self.config.max_files > 0
+                        && self.current_size >= self.config.max_bytes.max(1) =>
+                {
+                    self.rotate().await
+                }
+                Some(_) => Ok(()),
+            };
+            if let Err(error) = ready {
+                self.truncated = true;
+                return Err(error);
             }
 
             let take = if self.config.max_files > 0 {
@@ -186,35 +226,38 @@ impl RotatingLogWriter {
             } else {
                 bytes.len()
             };
-            if let (SensorLogVersioning::Local { pool, .. }, Some(generation), Some(version)) = (
-                &self.versioning,
-                self.config.generation_binding_id,
-                self.active_version,
-            ) {
-                let mut connection = pool.acquire().await?;
-                attune_common::repositories::sensor_schema::SensorSchemaRepository::attach_current_log_deliveries(
-                    &mut connection, version, generation).await?;
+            if let Err(error) = self.write_active(&bytes[..take]).await {
+                self.truncated = true;
+                return Err(error);
             }
-            self.writer
-                .as_ref()
-                .expect("writer allocated")
-                .write_all(&bytes[..take])
-                .await?;
             self.current_size = self.current_size.saturating_add(take as u64);
             bytes = &bytes[take..];
         }
         Ok(())
     }
 
-    async fn rotate(&mut self) -> anyhow::Result<()> {
-        self.seal_active().await?;
-        self.allocate_new_version_file().await?;
+    async fn write_active(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        if let (SensorLogVersioning::Local { pool, .. }, Some(generation), Some(version)) = (
+            &self.versioning,
+            self.config.generation_binding_id,
+            self.active_version,
+        ) {
+            let mut connection = pool.acquire().await?;
+            attune_common::repositories::sensor_schema::SensorSchemaRepository::attach_current_log_deliveries(
+                &mut connection, version, generation).await?;
+        }
+        self.writer
+            .as_ref()
+            .expect("writer allocated")
+            .write_all(bytes)
+            .await?;
         Ok(())
     }
 
-    /// Flush and close the underlying file.
-    pub async fn close(&mut self) -> anyhow::Result<()> {
-        self.seal_active().await
+    async fn rotate(&mut self) -> anyhow::Result<()> {
+        self.close(false).await?;
+        self.allocate_new_version_file().await?;
+        Ok(())
     }
 
     async fn allocate_new_version_file(&mut self) -> anyhow::Result<()> {
@@ -250,14 +293,11 @@ impl RotatingLogWriter {
                     max_segment_bytes: log.segment_bytes,
                     ..self.config.segment_writer
                 };
-                self.writer = Some(attune_common::log_stream::SegmentedLogWriter::new(
-                    self.transport.clone(),
-                    log.version,
-                    cfg,
-                )?);
+                let writer = SegmentedLogWriter::new(self.transport.clone(), log.version, cfg)?;
+                *request = uuid::Uuid::new_v4();
+                self.install_writer(writer);
                 self.active_version = Some(log.version);
                 self.current_size = 0;
-                *request = uuid::Uuid::new_v4();
                 return Ok(());
             }
             SensorLogVersioning::Local { pool, target } => (pool, target),
@@ -303,7 +343,7 @@ impl RotatingLogWriter {
             self.config.segment_writer.flush_interval_ms,
         )
         .await?;
-        self.writer = Some(attune_common::log_stream::SegmentedLogWriter::new(
+        self.install_writer(SegmentedLogWriter::new(
             self.transport.clone(),
             version.id,
             self.config.segment_writer,
@@ -314,128 +354,124 @@ impl RotatingLogWriter {
         Ok(())
     }
 
-    async fn seal_active(&mut self) -> anyhow::Result<()> {
+    /// Flush and seal the stream, recording interruptions as truncation.
+    pub async fn close(&mut self, truncated: bool) -> anyhow::Result<()> {
         let Some(writer) = self.writer.take() else {
             return Ok(());
         };
-        writer.seal(false).await?;
+        let sealed = writer.seal(truncated || self.truncated).await;
+        self.completion.0.lock().unwrap().take();
+        sealed?;
+        self.truncated = false;
         self.active_version = None;
         Ok(())
     }
 }
 
 /// Spawn a task that reads a sensor's stdout and writes to a rotating log file.
-pub fn spawn_stdout_log_task(
-    mut stdout: ChildStdout,
+pub(crate) fn spawn_stdout_log_task(
+    stdout: ChildStdout,
     sensor_ref: String,
     transport: Arc<dyn ArtifactFileTransport>,
     log_config: SensorLogConfig,
     pool: sqlx::PgPool,
     artifact_target: SensorLogArtifactTarget,
     mirror_source: Option<RuntimeLogSource>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut mirror = mirror_source
+) -> (
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    SegmentWriterCompletion,
+) {
+    let writer = RotatingLogWriter::new_versioned(
+        transport,
+        &sensor_ref,
+        "stdout",
+        log_config,
+        pool,
+        artifact_target,
+    );
+    let completion = writer.completion();
+    let pipe = tokio::spawn(async move {
+        let mirror = mirror_source
             .map(|source| RuntimeLogMirror::new(source, RuntimeLogStream::Stdout, None));
-        let mut writer = RotatingLogWriter::new_versioned(
-            transport,
-            &sensor_ref,
-            "stdout",
-            log_config,
-            pool,
-            artifact_target,
-        );
-        let mut buffer = vec![0_u8; 64 * 1024];
-
-        loop {
-            let read = match stdout.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(error) => {
-                    warn!(%error, sensor_ref = %sensor_ref, "Failed to read sensor stdout");
-                    break;
-                }
-            };
-            let bytes = &buffer[..read];
-            if let Err(e) = writer.write_bytes(bytes).await {
-                warn!("Failed to write sensor {} stdout log: {}", sensor_ref, e);
-            }
-            if let Some(active_mirror) = mirror.as_mut() {
-                if let Err(error) = active_mirror.push(bytes) {
-                    warn!(%error, sensor_ref = %sensor_ref, "Failed to mirror sensor stdout");
-                    mirror = None;
-                }
-            }
-        }
-
-        if let Some(mirror) = mirror.as_mut() {
-            if let Err(error) = mirror.finish() {
-                warn!(%error, sensor_ref = %sensor_ref, "Failed to finish mirrored sensor stdout");
-            }
-        }
-
-        if let Err(error) = writer.close().await {
-            warn!("Failed to seal sensor {} stdout log: {}", sensor_ref, error);
-        }
-        info!("Sensor {} stdout stream closed", sensor_ref);
-    })
+        drain_sensor_log(stdout, writer, mirror, &sensor_ref, "stdout").await
+    });
+    (pipe, completion)
 }
 
 /// Spawn a task that reads a sensor's stderr and writes to a rotating log file.
-pub fn spawn_stderr_log_task(
-    mut stderr: tokio::process::ChildStderr,
+pub(crate) fn spawn_stderr_log_task(
+    stderr: tokio::process::ChildStderr,
     sensor_ref: String,
     transport: Arc<dyn ArtifactFileTransport>,
     log_config: SensorLogConfig,
     pool: sqlx::PgPool,
     artifact_target: SensorLogArtifactTarget,
     mirror_source: Option<RuntimeLogSource>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut mirror = mirror_source
+) -> (
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    SegmentWriterCompletion,
+) {
+    let writer = RotatingLogWriter::new_versioned(
+        transport,
+        &sensor_ref,
+        "stderr",
+        log_config,
+        pool,
+        artifact_target,
+    );
+    let completion = writer.completion();
+    let pipe = tokio::spawn(async move {
+        let mirror = mirror_source
             .map(|source| RuntimeLogMirror::new(source, RuntimeLogStream::Stderr, None));
-        let mut writer = RotatingLogWriter::new_versioned(
-            transport,
-            &sensor_ref,
-            "stderr",
-            log_config,
-            pool,
-            artifact_target,
-        );
-        let mut buffer = vec![0_u8; 64 * 1024];
+        drain_sensor_log(stderr, writer, mirror, &sensor_ref, "stderr").await
+    });
+    (pipe, completion)
+}
 
-        loop {
-            let read = match stderr.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(error) => {
-                    warn!(%error, sensor_ref = %sensor_ref, "Failed to read sensor stderr");
-                    break;
-                }
-            };
-            let bytes = &buffer[..read];
-            if let Err(e) = writer.write_bytes(bytes).await {
-                warn!("Failed to write sensor {} stderr log: {}", sensor_ref, e);
+async fn drain_sensor_log(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    mut writer: RotatingLogWriter,
+    mut mirror: Option<RuntimeLogMirror>,
+    sensor_ref: &str,
+    stream: &str,
+) -> anyhow::Result<()> {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut failure = None;
+    let mut interrupted = false;
+    loop {
+        let read = match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) => {
+                warn!(%error, sensor_ref, stream, "Failed to read sensor log");
+                interrupted = true;
+                failure.get_or_insert(error.into());
+                break;
             }
-            if let Some(active_mirror) = mirror.as_mut() {
-                if let Err(error) = active_mirror.push(bytes) {
-                    warn!(%error, sensor_ref = %sensor_ref, "Failed to mirror sensor stderr");
-                    mirror = None;
-                }
+        };
+        let bytes = &buffer[..read];
+        if let Err(error) = writer.write_bytes(bytes).await {
+            warn!(%error, sensor_ref, stream, "Failed to write sensor log");
+            failure.get_or_insert(error);
+        }
+        if let Some(active_mirror) = mirror.as_mut() {
+            if let Err(error) = active_mirror.push(bytes) {
+                warn!(%error, sensor_ref, stream, "Failed to mirror sensor log");
+                mirror = None;
             }
         }
-
-        if let Some(mirror) = mirror.as_mut() {
-            if let Err(error) = mirror.finish() {
-                warn!(%error, sensor_ref = %sensor_ref, "Failed to finish mirrored sensor stderr");
-            }
+    }
+    if let Some(mirror) = mirror.as_mut() {
+        if let Err(error) = mirror.finish() {
+            warn!(%error, sensor_ref, stream, "Failed to finish mirrored sensor log");
         }
-
-        if let Err(error) = writer.close().await {
-            warn!("Failed to seal sensor {} stderr log: {}", sensor_ref, error);
-        }
-        info!("Sensor {} stderr stream closed", sensor_ref);
-    })
+    }
+    let sealed = writer.close(interrupted).await;
+    if let Err(error) = &sealed {
+        warn!(%error, sensor_ref, stream, "Failed to seal sensor log");
+    }
+    info!(sensor_ref, stream, "Sensor log stream closed");
+    failure.map_or(sealed, Err)
 }
 
 /// Register sensor log artifacts in the database so they are discoverable
@@ -533,6 +569,76 @@ pub async fn register_sensor_log_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_allocation_failure_retains_truncation() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+            .unwrap();
+        pool.close().await;
+        let transport = Arc::new(attune_common::artifact_transport::VolumeTransport::new(
+            directory.path().to_str().unwrap(),
+        ));
+        let mut writer = RotatingLogWriter::new_versioned(
+            transport,
+            "fixture.sensor",
+            "stdout",
+            SensorLogConfig::default(),
+            pool,
+            SensorLogArtifactTarget {
+                artifact_id: 1,
+                artifact_ref: "sensor.fixture.sensor.stdout".into(),
+                sensor_ref: "fixture.sensor".into(),
+                stream: "stdout".into(),
+            },
+        );
+        assert!(writer.write_bytes(b"lost opening bytes").await.is_err());
+        assert!(writer.writer.is_none());
+        writer.close(false).await.unwrap();
+        assert!(writer.truncated);
+    }
+
+    #[tokio::test]
+    async fn aborted_seal_keeps_the_segment_task_joinable() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(attune_common::artifact_transport::VolumeTransport::new(
+            directory.path().to_str().unwrap(),
+        ));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let config = SensorLogConfig::default();
+        let segment = SegmentedLogWriter::new(transport.clone(), 1, config.segment_writer).unwrap();
+        let mut writer = RotatingLogWriter::new_versioned(
+            transport,
+            "fixture.sensor",
+            "stdout",
+            config,
+            pool,
+            SensorLogArtifactTarget {
+                artifact_id: 1,
+                artifact_ref: "sensor.fixture.sensor.stdout".into(),
+                sensor_ref: "fixture.sensor".into(),
+                stream: "stdout".into(),
+            },
+        );
+        writer.install_writer(segment);
+        let completion = writer.completion();
+        {
+            let mut sealing = std::pin::pin!(writer.close(false));
+            assert!(futures::poll!(sealing.as_mut()).is_pending());
+        }
+        assert!(completion.0.lock().unwrap().is_some());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            completion.abort_and_join(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(completion.0.lock().unwrap().is_none());
+    }
 
     #[test]
     fn sensor_log_defaults_keep_four_versions() {

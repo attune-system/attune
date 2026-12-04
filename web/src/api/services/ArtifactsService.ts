@@ -290,8 +290,11 @@ export class ArtifactsService {
    * If it already exists, the execution link is updated (if provided).
    * Then a new file-backed version is allocated and the `file_path` is returned.
    *
-   * The caller writes the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}` on the
-   * shared volume — no HTTP upload needed.
+   * Write the file to `$ATTUNE_ARTIFACTS_DIR/{file_path}`. For sensor files,
+   * ordinary reads return 409 until the Sensor Manager publishes the file
+   * during drain or recovery. In shared-volume mode, the owning sensor can
+   * publish the file sooner with `POST /api/v1/internal/artifacts/complete/{file_path}`.
+   * Identity callers use the multipart upload endpoint.
    * @returns any File version allocated
    * @throws ApiError
    */
@@ -378,7 +381,7 @@ export class ArtifactsService {
       body: requestBody,
       mediaType: "application/json",
       errors: {
-        400: `Invalid request (non-file-backed artifact type)`,
+        400: `Artifact cannot use shared-file allocation`,
       },
     });
   }
@@ -847,7 +850,7 @@ export class ArtifactsService {
       },
       errors: {
         404: `Artifact not found or no versions`,
-        409: `Authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)`,
+        409: `Ordinary file is unpublished, or an authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)`,
         416: `Requested range is not satisfiable`,
       },
     });
@@ -959,16 +962,21 @@ export class ArtifactsService {
    * The endpoint:
    * 1. Streams committed immutable log segments when the version has an
    * object-segment log stream.
-   * 2. Otherwise, waits for the allocated file and tails appended bytes.
-   * 3. When no new bytes have appeared for several consecutive checks **and** the
-   * linked execution (if any) has reached a terminal status, it sends a `done`
-   * event and the stream ends.
-   * 4. If the client disconnects the stream is cleaned up automatically.
+   * 2. For published objects, emits a UTF-8 text preview as `content` and
+   * `append` chunks, then `done` at EOF. Recorded credentials can preview
+   * published files with a `text/` content type prefix or `application/json`.
+   * Use the download endpoint for other recorded files or for exact bytes.
+   * 3. For eligible shared files, waits for the file and tails appended bytes.
+   * 4. Attached shared logs end with `done` after sealing and draining their final
+   * bytes. Other shared-file tails end after several idle checks once the linked
+   * execution finishes, or after an idle grace period when there is no execution.
+   * 5. If the client disconnects the stream is cleaned up automatically.
    *
    * **Event types** (SSE `event:` field):
-   * - `content`  – full file content up to the current offset (sent once)
-   * - `append`   – incremental bytes appended since the last event
-   * - `waiting`  – file does not exist yet; sent periodically while waiting
+   * - `content`  – initial text chunk
+   * - `append`   – subsequent text chunk
+   * - `waiting`  – an eligible shared file is being opened or was truncated.
+   * Replace the preview buffer on the next `content` event.
    * - `done`     – no more data expected; stream will close
    * - `error`    – something went wrong; `data` contains a human-readable message
    * @returns any SSE stream of file content
@@ -1000,6 +1008,7 @@ export class ArtifactsService {
       errors: {
         401: `Unauthorized`,
         404: `Artifact not found or not file-backed`,
+        409: `Artifact file has not been published`,
       },
     });
   }
@@ -1136,6 +1145,7 @@ export class ArtifactsService {
    * receiving the response. The worker finalizes `size_bytes` after execution.
    *
    * Only applicable to file-type artifacts (FileBinary, FileDatatable, FileText, Log).
+   * Identity callers use the multipart upload endpoint instead.
    * @returns any File version allocated
    * @throws ApiError
    */
@@ -1222,7 +1232,7 @@ export class ArtifactsService {
       body: requestBody,
       mediaType: "application/json",
       errors: {
-        400: `Artifact type is not file-based`,
+        400: `Artifact cannot use shared-file allocation`,
         404: `Artifact not found`,
       },
     });
@@ -1593,7 +1603,7 @@ export class ArtifactsService {
       },
       errors: {
         404: `Artifact, version, or content not found`,
-        409: `Authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)`,
+        409: `Ordinary file is unpublished, or an authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)`,
         416: `Requested range is not satisfiable`,
       },
     });

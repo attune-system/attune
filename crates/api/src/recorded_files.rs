@@ -9,11 +9,13 @@ use attune_common::{
     repositories::{artifact::ArtifactRepository, runtime_target::RuntimeTarget},
 };
 use sqlx::PgConnection;
+use std::time::Instant;
 
 pub(crate) struct FileMutationProof {
     pub log_delivery: Option<attune_common::repositories::log_delivery::LogDeliveryFence>,
     pub workflow_log: Option<attune_common::repositories::workflow_log_outbox::WorkflowLogEffect>,
     pub credential_deadline: i64,
+    pub sensor_deadline: Option<Instant>,
     pub process: Option<ValidatedRuntimeAuthority>,
     pub process_delivery: Option<DeliveryEffectFence>,
     pub worker: Option<(DeliveryContext, DeliveryPermit, DeliveryEffectFence)>,
@@ -39,8 +41,9 @@ impl FileMutationProof {
         &self,
         transaction: sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> ApiResult<()> {
+        self.ensure_fresh()?;
         transaction.commit().await?;
-        self.ensure_fresh()
+        Ok(())
     }
     pub(crate) fn ensure_fresh(&self) -> ApiResult<()> {
         if let Some(fence) = &self.log_delivery {
@@ -60,6 +63,14 @@ impl FileMutationProof {
         }
         if let Some(budget) = &self.file_origin_budget {
             budget.ensure_receipts_fresh()?;
+        }
+        if self
+            .sensor_deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            return Err(ApiError::Forbidden(
+                "Sensor workload expired before file delivery".into(),
+            ));
         }
         require_credential_fresh(self.credential_deadline)
     }
@@ -146,6 +157,60 @@ mod freshness_tests {
         assert!(super::require_credential_fresh(chrono::Utc::now().timestamp() - 1).is_err());
         assert!(super::require_credential_fresh(i64::MAX).is_ok());
     }
+
+    #[tokio::test]
+    async fn expired_sensor_delivery_rolls_back_before_commit() {
+        use attune_common::{config::Config, test_database::TestDatabase};
+        use sqlx::Connection;
+
+        let config_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.test.yaml");
+        let config = Config::load_from_file(config_path).expect("test config");
+        let database = TestDatabase::create(&config.database)
+            .await
+            .expect("test database")
+            .with_cleanup_on_drop();
+        use futures::FutureExt;
+        let probe = std::panic::AssertUnwindSafe(async {
+            let mut conn = database.pool().acquire().await.unwrap();
+            let mut transaction = conn.begin().await.unwrap();
+            sqlx::query("CREATE TEMP TABLE sensor_delivery_commit_probe (id BIGINT)")
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            let proof = super::FileMutationProof {
+                log_delivery: None,
+                workflow_log: None,
+                credential_deadline: i64::MAX,
+                sensor_deadline: Some(std::time::Instant::now()),
+                process: None,
+                process_delivery: None,
+                worker: None,
+                file_origin_budget: None,
+            };
+            assert!(matches!(
+                proof.commit(transaction).await,
+                Err(crate::middleware::ApiError::Forbidden(_))
+            ));
+            let committed: bool = sqlx::query_scalar(
+                "SELECT to_regclass('pg_temp.sensor_delivery_commit_probe') IS NOT NULL",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+            assert!(!committed);
+            drop(conn);
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = database.cleanup().await;
+        if let Err(error) = &cleanup {
+            eprintln!("Sensor delivery rollback fixture cleanup failed: {error}");
+        }
+        if let Err(panic) = probe {
+            std::panic::resume_unwind(panic);
+        }
+        cleanup.unwrap();
+    }
 }
 pub(crate) async fn authorize_body_mutation(
     conn: &mut PgConnection,
@@ -169,9 +234,17 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(crate) struct WorkerDeliveryConsumer;
 
+/// Internal artifact body upload and completion.
+#[derive(Clone, Copy)]
+pub(crate) struct SensorFileDeliveryConsumer;
+
 /// Exact object-log append and seal only; excludes generic file APIs.
 #[derive(Clone, Copy)]
 pub(crate) struct LogDeliveryConsumer;
+
+/// These handlers verify an existing runtime log's exact sensor generation.
+#[derive(Clone, Copy)]
+pub(crate) struct SensorBoundLogMutation;
 
 /// Arbitrary version metadata is a second unstructured payload channel. Until
 /// it has a distinct encrypted/provenance-bound projection, admitted file APIs

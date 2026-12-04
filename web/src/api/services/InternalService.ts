@@ -28,7 +28,9 @@ export class InternalService {
       errors: {
         400: `Invalid file path`,
         401: `Unauthorized`,
+        403: `File access denied, including a protected Pending file without a published body proof`,
         404: `File not found`,
+        409: `Ordinary file is awaiting publication`,
         416: `Requested range is not satisfiable`,
       },
     });
@@ -61,6 +63,7 @@ export class InternalService {
       errors: {
         400: `Invalid file path`,
         401: `Unauthorized`,
+        409: `File conflicts with its reservation or proxy settlement expired`,
         413: `Payload too large`,
       },
     });
@@ -113,7 +116,9 @@ export class InternalService {
       errors: {
         400: `Invalid file path`,
         401: `Unauthorized`,
+        403: `File access denied, including a protected Pending file without a published body proof`,
         404: `File not found`,
+        409: `Ordinary file is awaiting publication`,
       },
     });
   }

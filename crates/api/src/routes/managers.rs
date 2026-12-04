@@ -46,6 +46,10 @@ pub(crate) fn routes() -> Router<SharedState> {
             post(super::manager_sensors::start),
         )
         .route(
+            "/internal/managers/sensors/start-cancellations",
+            post(super::manager_sensors::cancel_start),
+        )
+        .route(
             "/internal/managers/sensor-workloads/{workload}/{generation}",
             post(super::manager_sensors::renew).delete(super::manager_sensors::release),
         )

@@ -187,6 +187,28 @@ administer identities, roles, permission sets, assignments, or integration token
 Dedicated sensor and worker APIs continue to enforce their own signed scopes,
 workload generations, worker assignments, and recorded consumer restrictions.
 
+The database-connected sensor manager uses a separate file-delivery credential
+to drain staged general artifacts. Each credential binds an allocated version
+to the registered process incarnation and its current sensor workload
+generation. A manager can finish a staged version after disablement within the
+remaining lease. The manager stops periodic renewal when a sensor is disabled
+or otherwise ineligible. The credential authorizes internal upload, exact-version
+reservation renewal, and completion. The sensor child credential still requires
+an enabled, nonretired sensor for ordinary API calls. An already-bound runtime
+log can append or seal while its exact workload generation still holds the
+lease after disablement. Protected logs retain their dedicated disclosure
+rules.
+The manager uses the database timestamp from the pre-launch binding lookup to
+select prior staged versions after startup. A background task retries them with
+backoff while the assignment is current. The manager renews the pending object
+reservation with fresh exact-version authority during transfer. Publication
+separately retains the same assignment and verifies the stored bytes and
+current credential. The manager cancels and joins recovery before draining on
+stop. After an interrupted pass, the next pass begins after the
+last attempted version and wraps around. Published files can be revisited to
+finish staging cleanup.
+Pending bytes available only on an inaccessible node remain unpublished.
+
 ## Execution authority
 
 Execution authority is persisted in `execution_authority_selection`, independently

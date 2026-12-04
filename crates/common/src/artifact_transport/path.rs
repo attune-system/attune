@@ -74,6 +74,14 @@ fn symlink_error(path: &Path) -> Error {
     ))
 }
 
+#[cfg(any(unix, windows))]
+fn hard_link_error(path: &Path) -> Error {
+    Error::PermissionDenied(format!(
+        "Artifact path is a hard-linked regular file: '{}'",
+        path.display()
+    ))
+}
+
 /// Reject a regular file that has another hard link on Unix.
 ///
 /// Artifact authorization is path-based, so allowing two paths to address the
@@ -84,10 +92,7 @@ pub fn reject_hard_linked_regular_file(path: &Path, metadata: &std::fs::Metadata
         use std::os::unix::fs::MetadataExt;
 
         if metadata.is_file() && metadata.nlink() > 1 {
-            return Err(Error::PermissionDenied(format!(
-                "Artifact path is a hard-linked regular file: '{}'",
-                path.display()
-            )));
+            return Err(hard_link_error(path));
         }
     }
 
@@ -95,6 +100,152 @@ pub fn reject_hard_linked_regular_file(path: &Path, metadata: &std::fs::Metadata
     let _ = (path, metadata);
 
     Ok(())
+}
+
+/// Open a regular staged file without following links beneath the trusted root.
+pub(super) async fn open_staged_file(
+    root: PathBuf,
+    relative: ValidatedRelativePath,
+) -> Result<Option<tokio::fs::File>> {
+    let file = tokio::task::spawn_blocking(move || {
+        let path = root.join(relative.as_path());
+        let file = match root
+            .canonicalize()
+            .and_then(|root| open_staged_file_beneath(&root, &relative))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(Error::io(format!(
+                    "Cannot open staged artifact '{}': {error}",
+                    path.display()
+                )))
+            }
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|error| Error::io(error.to_string()))?;
+        if !metadata.is_file() {
+            return Err(Error::validation("Staged artifact must be a regular file"));
+        }
+        reject_hard_linked_regular_file(&path, &metadata)?;
+        #[cfg(windows)]
+        reject_windows_staged_hard_link(&path, &file)?;
+        Ok(Some(file))
+    })
+    .await
+    .map_err(|error| Error::io(error.to_string()))??;
+    Ok(file.map(tokio::fs::File::from_std))
+}
+
+#[cfg(windows)]
+fn reject_windows_staged_hard_link(path: &Path, file: &std::fs::File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    // Inspect the same handle that the staged upload will read.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns a live handle and `info` is a writable record.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(Error::io(format!(
+            "Cannot inspect staged artifact '{}': {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(hard_link_error(path));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_staged_file_beneath(
+    root: &Path,
+    relative: &ValidatedRelativePath,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+
+    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = open(root, directory_flags, Mode::empty())?;
+    let path = relative.as_path();
+    for component in path.parent().expect("validated relative path").components() {
+        directory = openat(
+            &directory,
+            component.as_os_str(),
+            directory_flags,
+            Mode::empty(),
+        )?;
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = openat(
+        directory,
+        path.file_name().expect("validated relative path"),
+        flags,
+        Mode::empty(),
+    )?;
+    Ok(file.into())
+}
+
+#[cfg(windows)]
+fn open_staged_file_beneath(
+    root: &Path,
+    relative: &ValidatedRelativePath,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let open = |path: &Path, directory: bool| {
+        // Parent handles remain open without delete sharing, pinning the
+        // pathname while the next component is opened and inspected.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | if directory { 0 } else { FILE_SHARE_WRITE })
+            .custom_flags(
+                FILE_FLAG_OPEN_REPARSE_POINT
+                    | if directory {
+                        FILE_FLAG_BACKUP_SEMANTICS
+                    } else {
+                        0
+                    },
+            )
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (directory && !metadata.is_dir())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Invalid staged artifact path component",
+            ));
+        }
+        Ok(file)
+    };
+    let mut path = root.to_owned();
+    let mut parents = vec![open(&path, true)?];
+    for component in relative
+        .as_path()
+        .parent()
+        .expect("validated relative path")
+        .components()
+    {
+        path.push(component.as_os_str());
+        parents.push(open(&path, true)?);
+    }
+    open(&root.join(relative.as_path()), false)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_staged_file_beneath(_: &Path, _: &ValidatedRelativePath) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Secure staged files are unsupported on this platform",
+    ))
 }
 
 /// Resolve a validated artifact path and reject every existing symlink component.
@@ -256,5 +407,47 @@ mod tests {
             assert!(ValidatedRelativePath::new(invalid).is_err(), "{invalid}");
         }
         assert!(ValidatedRelativePath::new("not..a-parent/file").is_ok());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn staged_file_requires_a_single_hard_link() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("staged.txt");
+        std::fs::write(&staged, b"fixture").unwrap();
+        let open = || {
+            open_staged_file(
+                root.path().to_owned(),
+                ValidatedRelativePath::new("staged.txt").unwrap(),
+            )
+        };
+        let single = open().await.unwrap().unwrap();
+        drop(single);
+
+        std::fs::hard_link(staged, root.path().join("second-name.txt")).unwrap();
+        assert!(matches!(open().await, Err(Error::PermissionDenied(_))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_file_beneath_a_linked_root_keeps_the_selected_file_after_a_rename() {
+        use tokio::io::AsyncReadExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let alias = root.path().join("artifacts");
+        std::os::unix::fs::symlink(&storage, &alias).unwrap();
+        let path = storage.join("staged.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let mut file = open_staged_file(alias, ValidatedRelativePath::new("staged.txt").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::rename(&path, storage.join("previous.txt")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"original");
     }
 }
