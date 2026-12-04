@@ -3320,6 +3320,7 @@ mod tests {
         ] {
             let compose: serde_yaml_ng::Value = serde_yaml_ng::from_str(compose).unwrap();
             let service = &compose["services"][service];
+            assert_eq!(service["init"].as_bool(), Some(true));
             assert_eq!(service["network_mode"].as_str(), Some("service:api"));
             let env = &service["environment"];
             let url = env["ATTUNE_API_URL"].as_str().unwrap();

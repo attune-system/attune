@@ -20,7 +20,7 @@ use std::{
     ops::Range,
     path::{Path as StdPath, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_util::io::ReaderStream;
 
@@ -107,7 +107,23 @@ pub struct StagedObjectVerification {
 struct FilesystemUploadFence {
     _file: tokio::fs::File,
     path: PathBuf,
+    snapshot: FilesystemObjectSnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct FilesystemObjectSnapshot {
     metadata: std::fs::Metadata,
+    #[cfg(windows)]
+    windows: WindowsFileSnapshot,
+}
+
+/// The exact storage observation that failed a staged upload's digest check.
+/// The verification handle is released before a conditional retirement can
+/// rename the file on Windows.
+#[derive(Debug, Clone)]
+pub struct RejectedStagedObject {
+    object: StoredObject,
+    filesystem: Option<FilesystemObjectSnapshot>,
 }
 
 impl StagedObjectVerification {
@@ -116,12 +132,19 @@ impl StagedObjectVerification {
         self.filesystem.is_some()
     }
 
+    pub fn reject_if_different(&self, expected: &StoredObject) -> Option<RejectedStagedObject> {
+        (self.object != *expected).then(|| RejectedStagedObject {
+            object: self.object.clone(),
+            filesystem: self.filesystem.as_ref().map(|fence| fence.snapshot.clone()),
+        })
+    }
+
     pub async fn ensure_unchanged(&self) -> Result<(), BlobStoreError> {
         if let Some(fence) = &self.filesystem {
             let metadata = tokio::fs::metadata(&fence.path)
                 .await
                 .map_err(local_object_error)?;
-            if !same_local_object(&fence.metadata, &metadata) {
+            if !same_local_object(&fence.snapshot.metadata, &metadata) {
                 return Err(BlobStoreError::VersionMismatch);
             }
         }
@@ -143,6 +166,10 @@ fn same_local_object(before: &std::fs::Metadata, after: &std::fs::Metadata) -> b
             return false;
         }
     }
+    same_local_length_and_mtime(before, after)
+}
+
+fn same_local_length_and_mtime(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     after.is_file()
         && before.len() == after.len()
         && before
@@ -150,6 +177,82 @@ fn same_local_object(before: &std::fs::Metadata, after: &std::fs::Metadata) -> b
             .ok()
             .zip(after.modified().ok())
             .is_some_and(|(before, after)| before == after)
+}
+
+impl FilesystemObjectSnapshot {
+    fn read(file: &std::fs::File) -> std::io::Result<Self> {
+        Ok(Self {
+            metadata: file.metadata()?,
+            #[cfg(windows)]
+            windows: WindowsFileSnapshot::read(file)?,
+        })
+    }
+
+    fn unchanged(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        if self.windows.change_time != other.windows.change_time {
+            return false;
+        }
+        same_local_object(&self.metadata, &other.metadata) && self.same_file_after_rename(other)
+    }
+
+    fn same_file_after_rename(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (self.metadata.dev(), self.metadata.ino())
+                != (other.metadata.dev(), other.metadata.ino())
+            {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        if self.windows.identity != other.windows.identity {
+            return false;
+        }
+        same_local_length_and_mtime(&self.metadata, &other.metadata)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct WindowsFileSnapshot {
+    identity: (u32, u64),
+    change_time: i64,
+}
+
+#[cfg(windows)]
+impl WindowsFileSnapshot {
+    fn read(file: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+        };
+        let mut identity = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+        // The caller owns the live handle and the OS initializes the records on success.
+        unsafe {
+            if GetFileInformationByHandle(file.as_raw_handle(), identity.as_mut_ptr()) == 0
+                || GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    basic.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let identity = identity.assume_init();
+            Ok(Self {
+                identity: (
+                    identity.dwVolumeSerialNumber,
+                    (u64::from(identity.nFileIndexHigh) << 32) | u64::from(identity.nFileIndexLow),
+                ),
+                change_time: basic.assume_init().ChangeTime,
+            })
+        }
+    }
 }
 
 fn local_object_error(error: std::io::Error) -> BlobStoreError {
@@ -318,6 +421,19 @@ pub trait BlobStore: Send + Sync {
                 object,
                 filesystem: None,
             }))
+    }
+
+    /// Retire a verified corrupt mutable object. A different observation must
+    /// never authorize removing a replacement at the same key.
+    async fn retire_rejected_staged_object(
+        &self,
+        _rejected: &RejectedStagedObject,
+        _lease_deadline: Instant,
+        _credential_deadline: i64,
+    ) -> Result<(), BlobStoreError> {
+        Err(BlobStoreError::Backend(
+            "Conditional staged object retirement is unsupported".into(),
+        ))
     }
 
     async fn delete(
@@ -1123,6 +1239,22 @@ impl FilesystemBlobStore {
             mutation_lock: tokio::sync::Mutex::new(()),
         })
     }
+
+    async fn verify_installed_object(
+        &self,
+        expected: StoredObject,
+    ) -> Result<StoredObject, BlobStoreError> {
+        // The process-local publication mutex cannot fence a second store
+        // instance. Hash the exact observed file after releasing that mutex.
+        let verification = self
+            .verify_staged_object(&expected.key, &expected.provider_version)
+            .await?
+            .ok_or(BlobStoreError::NotFound)?;
+        if verification.object != expected {
+            return Err(BlobStoreError::DigestMismatch);
+        }
+        Ok(verification.object)
+    }
 }
 
 pub struct S3BlobStore {
@@ -1295,9 +1427,11 @@ impl BlobStore for FilesystemBlobStore {
         body: BlobBody,
         expected_sha256: [u8; 32],
     ) -> Result<StoredObject, BlobStoreError> {
-        self.inner
+        let installed = self
+            .inner
             .put_with_publication_lock(key, body, expected_sha256, self.mutation_lock.lock())
-            .await
+            .await?;
+        self.verify_installed_object(installed).await
     }
 
     async fn put_file_atomic(
@@ -1362,7 +1496,7 @@ impl BlobStore for FilesystemBlobStore {
     ) -> Result<Option<StagedObjectVerification>, BlobStoreError> {
         let path = self.root.join(key.as_str());
         let open_path = path.clone();
-        let mut file = match tokio::task::spawn_blocking(move || {
+        let (mut file, snapshot) = match tokio::task::spawn_blocking(move || {
             let mut options = std::fs::OpenOptions::new();
             options.read(true);
             #[cfg(windows)]
@@ -1375,17 +1509,17 @@ impl BlobStore for FilesystemBlobStore {
             }
             let file = options.open(open_path)?;
             file.try_lock_shared().map_err(std::io::Error::from)?;
-            Ok::<_, std::io::Error>(file)
+            let snapshot = FilesystemObjectSnapshot::read(&file)?;
+            Ok::<_, std::io::Error>((file, snapshot))
         })
         .await
         .map_err(|error| BlobStoreError::Backend(error.to_string()))?
         {
-            Ok(file) => tokio::fs::File::from_std(file),
+            Ok((file, snapshot)) => (tokio::fs::File::from_std(file), snapshot),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(local_object_error(error)),
         };
-        let metadata = file.metadata().await.map_err(local_object_error)?;
-        if !metadata.is_file() {
+        if !snapshot.metadata.is_file() {
             return Err(BlobStoreError::VersionMismatch);
         }
         let body = ReaderStream::with_capacity(&mut file, 64 * 1024)
@@ -1401,7 +1535,7 @@ impl BlobStore for FilesystemBlobStore {
             filesystem: Some(FilesystemUploadFence {
                 _file: file,
                 path,
-                metadata,
+                snapshot,
             }),
         };
         verification.ensure_unchanged().await?;
@@ -1409,6 +1543,34 @@ impl BlobStore for FilesystemBlobStore {
             return Err(BlobStoreError::VersionMismatch);
         }
         Ok(Some(verification))
+    }
+
+    async fn retire_rejected_staged_object(
+        &self,
+        rejected: &RejectedStagedObject,
+        lease_deadline: Instant,
+        credential_deadline: i64,
+    ) -> Result<(), BlobStoreError> {
+        let snapshot = rejected.filesystem.clone().ok_or_else(|| {
+            BlobStoreError::Backend(
+                "Conditional retirement requires a filesystem observation".into(),
+            )
+        })?;
+        let source = self.root.join(rejected.object.key.as_str());
+        let lock_wait = lease_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(5));
+        let _guard = tokio::time::timeout(lock_wait, self.mutation_lock.lock())
+            .await
+            .map_err(|_| BlobStoreError::Backend("Filesystem retirement lock timed out".into()))?;
+        // The caller joins this operation under its database publication fences.
+        // Keep the rename, identity check, and removal together even if the
+        // initiating request disconnects.
+        tokio::task::spawn_blocking(move || {
+            retire_local_observation(&source, &snapshot, lease_deadline, credential_deadline)
+        })
+        .await
+        .map_err(|error| BlobStoreError::Backend(error.to_string()))?
     }
 
     async fn delete(
@@ -1457,6 +1619,64 @@ impl BlobStore for FilesystemBlobStore {
             .map_err(|error| BlobStoreError::Backend(error.to_string()))
     }
 }
+
+fn retire_local_observation(
+    source: &StdPath,
+    rejected: &FilesystemObjectSnapshot,
+    lease_deadline: Instant,
+    credential_deadline: i64,
+) -> Result<(), BlobStoreError> {
+    let open = |path: &StdPath| {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+            // Keep the reopened file pinned and exclude writers while still
+            // permitting the quarantine rename and delete on our own handles.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+        options.open(path)
+    };
+    let file = match open(source) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(local_object_error(error)),
+    };
+    #[cfg(unix)]
+    file.try_lock_shared()
+        .map_err(std::io::Error::from)
+        .map_err(local_object_error)?;
+    let current = FilesystemObjectSnapshot::read(&file).map_err(local_object_error)?;
+    if !rejected.unchanged(&current) {
+        return Err(BlobStoreError::VersionMismatch);
+    }
+    let quarantine = source.with_file_name(format!(".attune-delete-{}", rand::random::<u64>()));
+    if lease_deadline <= Instant::now() || credential_deadline <= chrono::Utc::now().timestamp() {
+        return Err(BlobStoreError::Interrupted(
+            "Staged receipt retirement authority expired".into(),
+        ));
+    }
+    match std::fs::rename(source, &quarantine) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(local_object_error(error)),
+    }
+    let moved = open(&quarantine).and_then(|file| FilesystemObjectSnapshot::read(&file));
+    if !moved.is_ok_and(|moved| current.same_file_after_rename(&moved)) {
+        // A second store instance changed the path between opening and
+        // renaming. Restore the moved file only if no newer object owns it.
+        match std::fs::hard_link(&quarantine, source) {
+            Ok(()) => std::fs::remove_file(quarantine).map_err(local_object_error)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(local_object_error(error)),
+        }
+        return Err(BlobStoreError::VersionMismatch);
+    }
+    std::fs::remove_file(quarantine).map_err(local_object_error)
+}
+
 macro_rules! delegate_cloud_blob_store {
     ($store:ty) => {
         #[async_trait]
@@ -2535,6 +2755,85 @@ mod tests {
     async fn filesystem_passes_contract() {
         let directory = tempfile::tempdir().unwrap();
         contract(&FilesystemBlobStore::new(directory.path()).unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn filesystem_put_verifies_the_bytes_at_the_observed_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let key = ObjectKey::new("artifact-observation").unwrap();
+        let bytes = Bytes::from_static(b"second");
+        let observed = store
+            .put(&key, body_from_bytes(bytes.clone()), sha256(&bytes))
+            .await
+            .unwrap();
+        let inconsistent = StoredObject {
+            sha256: sha256(b"first!"),
+            ..observed.clone()
+        };
+        assert!(matches!(
+            store.verify_installed_object(inconsistent).await,
+            Err(BlobStoreError::DigestMismatch)
+        ));
+        assert_eq!(
+            store
+                .verify_installed_object(observed.clone())
+                .await
+                .unwrap(),
+            observed
+        );
+    }
+
+    #[tokio::test]
+    async fn filesystem_retirement_preserves_a_corrected_observation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FilesystemBlobStore::new(directory.path()).unwrap();
+        let key = ObjectKey::new("artifact-repair").unwrap();
+        let bytes = Bytes::from_static(b"stale");
+        let original = store
+            .put(&key, body_from_bytes(bytes.clone()), sha256(&bytes))
+            .await
+            .unwrap();
+        let corrected = b"valid";
+        let expected = StoredObject {
+            sha256: sha256(corrected),
+            ..original.clone()
+        };
+        let rejected = store
+            .verify_staged_object(&key, &original.provider_version)
+            .await
+            .unwrap()
+            .unwrap()
+            .reject_if_different(&expected)
+            .unwrap();
+        let path = directory.path().join(key.as_str());
+        assert!(matches!(
+            store
+                .retire_rejected_staged_object(
+                    &rejected,
+                    Instant::now() + Duration::from_secs(5),
+                    0
+                )
+                .await,
+            Err(BlobStoreError::Interrupted(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes.as_ref());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        std::fs::write(&path, corrected).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert!(matches!(
+            store
+                .retire_rejected_staged_object(
+                    &rejected,
+                    Instant::now() + Duration::from_secs(5),
+                    i64::MAX
+                )
+                .await,
+            Err(BlobStoreError::VersionMismatch)
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), corrected);
     }
 
     #[tokio::test]

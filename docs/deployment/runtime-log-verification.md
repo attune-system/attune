@@ -115,6 +115,8 @@ reach PostgreSQL. The service
 returns an error if the manager cannot complete shutdown.
 A stopped sensor's drain waits for its previous recovery task to exit within
 the drain deadline. If that wait runs out, the staged files remain for retry.
+Shutdown gives pending uploads priority across the collected sensors and
+uses the remaining time to clean up local copies of published files.
 Background staged-file recovery streams through the API. The manager allows
 three concurrent recovery transfers and reserves a fourth slot for stopped
 sensors to drain. Drains can also use idle recovery slots. The manager returns

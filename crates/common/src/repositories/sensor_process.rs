@@ -49,6 +49,22 @@ const RETAIN_PROCESS_GENERATION: &str = "SELECT 1
       )
     FOR KEY SHARE OF assignment";
 
+// An expired assignment on the same worker can still name a newer incarnation
+// that never replaced the old process row. Retain the expiry check against
+// concurrent renewal, in addition to excluding a new admission.
+const RETAIN_EXPIRED_SAME_WORKER_REPLACEMENT: &str = "SELECT 1
+    FROM target_fence AS target
+    JOIN sensor_workload_assignment AS assignment
+      ON assignment.workload = (target.fence->>'workload_id')::bigint
+    JOIN sensor_workload AS workload ON workload.id = assignment.workload
+    WHERE workload.sensor = target.sensor
+      AND assignment.worker = (target.fence->>'worker_id')::bigint
+      AND assignment.generation >= (target.fence->>'generation')::bigint
+      AND (assignment.generation > (target.fence->>'generation')::bigint
+           OR assignment.worker_instance <> (target.fence->>'worker_instance')::uuid)
+      AND assignment.lease_expires_at <= clock_timestamp()
+    FOR SHARE OF assignment";
+
 #[derive(Debug, Clone)]
 pub struct UpsertSensorProcessStartInput {
     pub sensor: Id,
@@ -213,7 +229,8 @@ impl SensorProcessRepository {
     {
         let process = sqlx::query_as::<_, SensorProcess>(&format!(
             "WITH target_fence AS (SELECT $4::bigint AS sensor, $6::jsonb AS fence, TRUE AS stopping),
-                  retained AS MATERIALIZED ({RETAIN_PROCESS_GENERATION})
+                  retained AS MATERIALIZED ({RETAIN_PROCESS_GENERATION}),
+                  expired_replacement AS MATERIALIZED ({RETAIN_EXPIRED_SAME_WORKER_REPLACEMENT})
              UPDATE sensor_process
              SET status = $1,
                  pid = NULL,
@@ -222,7 +239,9 @@ impl SensorProcessRepository {
                  active_rule_count = COALESCE($3, active_rule_count),
                  updated = NOW()
              WHERE sensor = $4 AND worker = $5
-               AND ($6::jsonb IS NULL OR (meta->'workload_fence' = $6 AND EXISTS (SELECT 1 FROM retained)))
+               AND ($6::jsonb IS NULL OR (
+                    meta->'workload_fence' = $6 AND (EXISTS (SELECT 1 FROM retained)
+                        OR EXISTS (SELECT 1 FROM expired_replacement))))
              RETURNING {SELECT_COLUMNS}"
         ))
         .bind(SensorProcessStatus::Stopped)

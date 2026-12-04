@@ -14,8 +14,8 @@ use anyhow::{anyhow, Context, Result};
 use attune_common::artifact_transport::{ApiTransport, ArtifactFileTransport, VolumeTransport};
 use attune_common::auth::WorkerTokenProvider;
 use attune_common::models::{
-    runtime::RuntimeExecutionConfig, Id, OwnedSensorWorkload, Sensor, SensorProcess,
-    SensorProcessStatus, SensorWorkloadFence, Trigger,
+    runtime::RuntimeExecutionConfig, ArtifactBodyState, Id, OwnedSensorWorkload, Sensor,
+    SensorProcess, SensorProcessStatus, SensorWorkloadFence, Trigger,
 };
 use attune_common::mq::{Connection, Publisher, PublisherConfig};
 use attune_common::pack_transport::PackFileTransport;
@@ -86,6 +86,8 @@ const SENSOR_WORKLOAD_STOP_RESERVE: Duration = Duration::from_secs(
 const SENSOR_PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const SENSOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(840);
 const SENSOR_FILE_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+const STAGED_FILE_SYNC_ORDER: [ArtifactBodyState; 2] =
+    [ArtifactBodyState::Pending, ArtifactBodyState::Ready];
 const SENSOR_FILE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SENSOR_FILE_RECOVERY_RETRY_INITIAL: Duration = Duration::from_secs(5);
 const SENSOR_FILE_RECOVERY_RETRY_MAX: Duration = Duration::from_secs(60);
@@ -1295,7 +1297,7 @@ struct SensorManagerInner {
     runtime_envs_dir: String,
     pack_transport: Arc<dyn PackFileTransport>,
     local_pack_revisions: RwLock<HashMap<String, PackRevision>>,
-    staged_file_cursors: Mutex<HashMap<Id, Id>>,
+    staged_file_cursors: Mutex<HashMap<(Id, ArtifactBodyState), Id>>,
     staged_file_recovery_slots: tokio::sync::Semaphore,
     staged_file_drain_slot: tokio::sync::Semaphore,
     pack_sync_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -2082,11 +2084,12 @@ impl SensorManager {
 
             // The closed launch gate and the removed, confirmed instances
             // give this batch exclusive ownership while lifecycle work exits.
-            self.drain_shutdown_sensor_files(&confirmed, drain_deadline)
+            let ready_deadlines = self
+                .drain_shutdown_pending_files(&confirmed, drain_deadline)
                 .await;
-            confirmed
+            (confirmed, ready_deadlines)
         };
-        let (shutdown_guard, mut instances) = tokio::join!(
+        let (shutdown_guard, (mut instances, mut ready_deadlines)) = tokio::join!(
             self.wait_for_shutdown_until(
                 drain_deadline,
                 |shutdown| shutdown.drain,
@@ -2136,7 +2139,11 @@ impl SensorManager {
             self.remember_shutdown_work(workload.fence(), sensor_ref, None, true, None);
         }
 
-        self.drain_shutdown_sensor_files(&instances[already_drained..], drain_deadline)
+        ready_deadlines.extend(
+            self.drain_shutdown_pending_files(&instances[already_drained..], drain_deadline)
+                .await,
+        );
+        self.drain_shutdown_ready_files(&instances, &ready_deadlines, drain_deadline)
             .await;
 
         let cleanup = self.finish_sensor_shutdown(&instances, &budget, true);
@@ -4705,7 +4712,10 @@ impl SensorManager {
         };
         // A late handoff uses the same connection budget as the main batch.
         let instances = std::slice::from_ref(&instance);
-        self.drain_shutdown_sensor_files(instances, budget.log_deadline)
+        let ready_deadlines = self
+            .drain_shutdown_pending_files(instances, budget.log_deadline)
+            .await;
+        self.drain_shutdown_ready_files(instances, &ready_deadlines, budget.log_deadline)
             .await;
         self.finish_sensor_shutdown(instances, &budget, false).await;
     }
@@ -4841,30 +4851,81 @@ impl SensorManager {
         result.context("Sensor runtime preparation failed")
     }
 
-    async fn drain_shutdown_sensor_files(&self, instances: &[SensorInstance], deadline: Instant) {
+    async fn drain_shutdown_pending_files(
+        &self,
+        instances: &[SensorInstance],
+        deadline: Instant,
+    ) -> HashMap<SensorWorkloadFence, Instant> {
         use futures::StreamExt;
 
         if instances.is_empty() || Instant::now() >= deadline {
-            return;
+            return HashMap::new();
         }
+        // Scan pending uploads while lifecycle handoffs settle. Ready cleanup
+        // runs after both the initial and the handed-off pending scans.
         let mut jobs = Vec::with_capacity(instances.len());
         for instance in instances {
-            jobs.push(self.drain_sensor_files_once(
-                &instance.sensor,
-                &instance.workload,
-                instance.staged_recovery_stopped.as_ref(),
-                deadline,
-            ));
+            jobs.push(async move {
+                let deadline = deadline.min(Instant::now() + SENSOR_FILE_SYNC_TIMEOUT);
+                self.drain_sensor_file_states(
+                    &instance.sensor,
+                    &instance.workload,
+                    instance.staged_recovery_stopped.as_ref(),
+                    &[ArtifactBodyState::Pending],
+                    deadline,
+                )
+                .await
+                .then_some((instance.workload.fence(), deadline))
+            });
         }
         let drain = futures::stream::iter(jobs)
             .buffer_unordered(SENSOR_FILE_RECOVERY_CONCURRENCY)
-            .for_each(|()| std::future::ready(()));
+            .filter_map(std::future::ready)
+            .collect();
+        match self
+            .wait_for_shutdown_until(deadline, |shutdown| shutdown.drain, drain)
+            .await
+        {
+            Some(ready_deadlines) => ready_deadlines,
+            None => {
+                warn!("Shutdown staged file drain reached its deadline");
+                HashMap::new()
+            }
+        }
+    }
+
+    async fn drain_shutdown_ready_files(
+        &self,
+        instances: &[SensorInstance],
+        ready_deadlines: &HashMap<SensorWorkloadFence, Instant>,
+        deadline: Instant,
+    ) {
+        use futures::StreamExt;
+
+        let mut jobs = Vec::with_capacity(ready_deadlines.len());
+        for instance in instances {
+            let Some(&deadline) = ready_deadlines.get(&instance.workload.fence()) else {
+                continue;
+            };
+            if Instant::now() < deadline {
+                jobs.push(self.drain_sensor_file_states(
+                    &instance.sensor,
+                    &instance.workload,
+                    instance.staged_recovery_stopped.as_ref(),
+                    &[ArtifactBodyState::Ready],
+                    deadline,
+                ));
+            }
+        }
+        let drain = futures::stream::iter(jobs)
+            .buffer_unordered(SENSOR_FILE_RECOVERY_CONCURRENCY)
+            .for_each(|_| std::future::ready(()));
         if self
             .wait_for_shutdown_until(deadline, |shutdown| shutdown.drain, drain)
             .await
             .is_none()
         {
-            warn!("Shutdown staged file drain reached its deadline");
+            warn!("Shutdown published staging cleanup reached its deadline");
         }
     }
 
@@ -4875,29 +4936,51 @@ impl SensorManager {
         staged_recovery_stopped: Option<&CancellationToken>,
         deadline: Instant,
     ) {
-        let now = Instant::now();
-        let deadline = deadline.min(now + SENSOR_FILE_SYNC_TIMEOUT);
-        if now >= deadline {
+        self.drain_sensor_file_states(
+            sensor,
+            workload,
+            staged_recovery_stopped,
+            &STAGED_FILE_SYNC_ORDER,
+            deadline.min(Instant::now() + SENSOR_FILE_SYNC_TIMEOUT),
+        )
+        .await;
+    }
+
+    async fn drain_sensor_file_states(
+        &self,
+        sensor: &Sensor,
+        workload: &OwnedSensorWorkload,
+        staged_recovery_stopped: Option<&CancellationToken>,
+        states: &[ArtifactBodyState],
+        deadline: Instant,
+    ) -> bool {
+        if Instant::now() >= deadline {
             warn!(sensor_ref = %sensor.r#ref, "Staged file synchronization budget was exhausted");
-            return;
+            return false;
         }
         if let Some(stopped) = staged_recovery_stopped {
             if timeout_at(deadline, stopped.cancelled()).await.is_err() {
                 warn!(sensor_ref = %sensor.r#ref, "Staged file recovery did not stop before drain cutoff");
-                return;
+                return false;
             }
         }
-        match timeout_at(
-            deadline,
-            self.attempt_staged_sensor_files(sensor, workload, None, true),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                warn!(sensor_ref = %sensor.r#ref, %error, "Could not list staged files during drain")
+        let drain = async {
+            for &state in states {
+                self.attempt_staged_sensor_files(sensor, workload, None, state, true)
+                    .await?;
             }
-            Err(_) => warn!(sensor_ref = %sensor.r#ref, "Staged file synchronization timed out"),
+            Ok::<_, anyhow::Error>(())
+        };
+        match timeout_at(deadline, drain).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                warn!(sensor_ref = %sensor.r#ref, %error, "Could not list staged files during drain");
+                false
+            }
+            Err(_) => {
+                warn!(sensor_ref = %sensor.r#ref, "Staged file synchronization timed out");
+                false
+            }
         }
     }
 
@@ -4909,9 +4992,22 @@ impl SensorManager {
     ) {
         let mut retry_delay = SENSOR_FILE_RECOVERY_RETRY_INITIAL;
         loop {
-            let result = self
-                .attempt_staged_sensor_files(sensor, workload, Some(created_before), false)
-                .await;
+            let result = async {
+                let mut retry_needed = false;
+                for state in STAGED_FILE_SYNC_ORDER {
+                    retry_needed |= self
+                        .attempt_staged_sensor_files(
+                            sensor,
+                            workload,
+                            Some(created_before),
+                            state,
+                            false,
+                        )
+                        .await?;
+                }
+                Ok::<_, anyhow::Error>(retry_needed)
+            }
+            .await;
             match result {
                 Ok(false) => return,
                 Ok(true) => {}
@@ -4929,17 +5025,19 @@ impl SensorManager {
         sensor: &Sensor,
         workload: &OwnedSensorWorkload,
         created_before: Option<DateTime<Utc>>,
+        body_state: ArtifactBodyState,
         draining: bool,
     ) -> Result<bool> {
         use sqlx::Connection;
 
         const PAGE_SIZE: i64 = 64;
+        let cursor_key = (sensor.id, body_state);
         let last_attempt = self
             .inner
             .staged_file_cursors
             .lock()
             .await
-            .get(&sensor.id)
+            .get(&cursor_key)
             .copied()
             .unwrap_or(0);
         let mut retry_needed = false;
@@ -4965,6 +5063,7 @@ impl SensorManager {
                             after_id,
                             through_id,
                             PAGE_SIZE,
+                            Some(body_state),
                         )
                         .await?
                     } else {
@@ -4978,7 +5077,7 @@ impl SensorManager {
                 let Some(last) = versions.last() else { break };
                 after_id = last.id;
                 retry_needed |= self
-                    .sync_staged_sensor_files(sensor, workload, &versions, draining)
+                    .sync_staged_sensor_files(sensor, workload, &versions, body_state, draining)
                     .await;
                 if versions.len() < PAGE_SIZE as usize {
                     break;
@@ -4989,7 +5088,7 @@ impl SensorManager {
             .staged_file_cursors
             .lock()
             .await
-            .remove(&sensor.id);
+            .remove(&cursor_key);
         Ok(retry_needed)
     }
 
@@ -4998,6 +5097,7 @@ impl SensorManager {
         sensor: &Sensor,
         workload: &OwnedSensorWorkload,
         versions: &[attune_common::models::ArtifactVersion],
+        body_state: ArtifactBodyState,
         draining: bool,
     ) -> bool {
         let base_dir = self.inner.artifact_transport.base_dir();
@@ -5012,7 +5112,7 @@ impl SensorManager {
                 .staged_file_cursors
                 .lock()
                 .await
-                .insert(sensor.id, version.id);
+                .insert((sensor.id, body_state), version.id);
             let Some(file_path) = version.file_path.as_deref() else {
                 continue;
             };
@@ -5057,7 +5157,7 @@ impl SensorManager {
                     .api_client
                     .staged_file_transport(&delivery, base_dir, SENSOR_FILE_UPLOAD_IDLE_TIMEOUT)
                     .context("Could not authorize delivery")?;
-                if version.body_state == Some(attune_common::models::ArtifactBodyState::Ready) {
+                if body_state == ArtifactBodyState::Ready {
                     let size = version
                         .size_bytes
                         .and_then(|size| u64::try_from(size).ok())
@@ -8234,7 +8334,13 @@ mod tests {
             let versions = [version];
             assert!(
                 manager
-                    .sync_staged_sensor_files(&sensor, &workload, &versions, false,)
+                    .sync_staged_sensor_files(
+                        &sensor,
+                        &workload,
+                        &versions,
+                        ArtifactBodyState::Pending,
+                        false,
+                    )
                     .await
             );
             assert!(retry_source.is_file());
@@ -8246,7 +8352,13 @@ mod tests {
                 .unwrap();
             assert!(
                 !manager
-                    .sync_staged_sensor_files(&sensor, &workload, &versions, true,)
+                    .sync_staged_sensor_files(
+                        &sensor,
+                        &workload,
+                        &versions,
+                        ArtifactBodyState::Pending,
+                        true,
+                    )
                     .await
             );
         });
@@ -9339,29 +9451,68 @@ mod tests {
         )
         .await
         .unwrap();
-        let version = ArtifactVersionRepository::create_file_backed(
+        let allocate = || {
+            ArtifactVersionRepository::create_file_backed(
+                pool,
+                artifact.id,
+                &artifact.r#ref,
+                "text/plain".into(),
+                None,
+                None,
+                None,
+            )
+        };
+        const BODY: &[u8] = b"completed volume file";
+        let published = allocate().await.unwrap();
+        ArtifactVersionRepository::mark_body_ready(
             pool,
-            artifact.id,
-            &artifact.r#ref,
-            "text/plain".into(),
-            None,
-            None,
-            None,
+            published.id,
+            "e:published-drain-fixture",
+            BODY.len() as i64,
+            &attune_common::runtime_cache::sha256_bytes(BODY),
         )
         .await
+        .unwrap()
         .unwrap();
+        let version = allocate().await.unwrap();
         let path = version.file_path.unwrap();
+        let published_path = published.file_path.unwrap();
         let base_dir = fixture.manager.inner.artifact_transport.base_dir();
         let source = std::path::Path::new(base_dir).join(&path);
-        fs::create_dir_all(source.parent().unwrap()).await.unwrap();
-        const BODY: &[u8] = b"completed volume file";
-        fs::write(&source, BODY).await.unwrap();
+        let published_source = std::path::Path::new(base_dir).join(&published_path);
+        for staged in [&source, &published_source] {
+            fs::create_dir_all(staged.parent().unwrap()).await.unwrap();
+            fs::write(staged, BODY).await.unwrap();
+        }
         let server_pool = pool.clone();
+        let (pending_sent, pending_received) = tokio::sync::oneshot::channel();
         let mut server = tokio::spawn(async move {
-            for (method, route, status) in [
-                ("POST", "artifacts/complete-staged", "409 Conflict"),
-                ("PUT", "files", "202 Accepted"),
-                ("POST", "artifacts/complete-staged", "200 OK"),
+            let mut pending_sent = Some(pending_sent);
+            // The Ready version has the lower ID and still has a local copy.
+            // The newer Pending upload must get the first transfer slot.
+            for (method, route, status, path, expected_version) in [
+                (
+                    "POST",
+                    "artifacts/complete-staged",
+                    "409 Conflict",
+                    &path,
+                    version.id,
+                ),
+                ("PUT", "files", "202 Accepted", &path, version.id),
+                (
+                    "POST",
+                    "artifacts/complete-staged",
+                    "200 OK",
+                    &path,
+                    version.id,
+                ),
+                (
+                    "POST",
+                    "artifacts/complete",
+                    "200 OK",
+                    &published_path,
+                    published.id,
+                ),
             ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
@@ -9386,7 +9537,7 @@ mod tests {
                             .unwrap()
                             .unwrap();
                         assert_eq!(delivery.fence, fence);
-                        assert_eq!(delivery.version, version.id);
+                        assert_eq!(delivery.version, expected_version);
                         authorized = true;
                     }
                 }
@@ -9408,10 +9559,13 @@ mod tests {
                 };
                 let response = format!("HTTP/1.1 {status}\r\nx-attune-size: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", BODY.len(), response_body.len());
                 stream.write_all(response.as_bytes()).await.unwrap();
+                if route == "artifacts/complete-staged" && status == "200 OK" {
+                    let _ = pending_sent.take().unwrap().send(());
+                }
             }
         });
         let manager = fixture.manager.clone();
-        let (served, shutdown) = if late_handoff {
+        let (served, shutdown, pending_while_blocked) = if late_handoff {
             let mut instance = manager.inner.sensors.write().await.remove(&id).unwrap();
             instance
                 .stop(
@@ -9433,6 +9587,7 @@ mod tests {
             (
                 served,
                 manager.stop(Instant::now() + Duration::from_secs(3)).await,
+                None,
             )
         } else {
             let lifecycle = manager.inner.lifecycle_gate.read().await;
@@ -9442,17 +9597,21 @@ mod tests {
                     .stop(Instant::now() + Duration::from_secs(6))
                     .await
             });
-            let served = timeout(Duration::from_secs(4), &mut server).await;
+            let pending_while_blocked = timeout(Duration::from_secs(4), pending_received).await;
             drop(lifecycle);
-            (served, shutdown.await.unwrap())
+            let served = timeout(Duration::from_secs(4), &mut server).await;
+            (served, shutdown.await.unwrap(), Some(pending_while_blocked))
         };
         if served.is_err() {
             server.abort();
             let _ = server.await;
         }
-        let removed = !source.exists();
+        let removed = !source.exists() && !published_source.exists();
         let fence_current = SensorWorkloadRepository::is_current_fence(pool, fence).await;
         fixture.database.cleanup().await.unwrap();
+        if let Some(pending) = pending_while_blocked {
+            pending.unwrap().unwrap();
+        }
         served.unwrap().unwrap();
         assert!(removed);
         assert!(!fence_current.unwrap());
@@ -12371,6 +12530,46 @@ mod tests {
         assert_eq!(process.status, previous_process.status);
         assert_eq!(process.last_stopped_at, previous_process.last_stopped_at);
         assert_eq!(process.updated, previous_process.updated);
+
+        // Expire the same-worker replacement before it has written a process
+        // row. Its retained assignment must not strand the departed PID.
+        sqlx::query(
+            "UPDATE sensor_workload_assignment
+             SET lease_expires_at = clock_timestamp() - INTERVAL '1 second'
+             WHERE workload = $1 AND generation = $2",
+        )
+        .bind(replacement.workload_id)
+        .bind(replacement.generation)
+        .execute(pool)
+        .await
+        .unwrap();
+        let stopped_after_expiry = fixture
+            .manager
+            .persist_sensor_process_stopped(&instance.sensor, old_fence, None)
+            .await;
+        let repaired =
+            SensorProcessRepository::find_by_sensor_and_worker(pool, sensor, fixture.worker_id)
+                .await;
+
+        let AcquireSensorWorkloadOutcome::Acquired(lease) =
+            SensorWorkloadRepository::acquire_or_renew(
+                pool,
+                AcquireSensorWorkloadInput {
+                    sensor_id: sensor,
+                    worker_id: replacement.worker_id,
+                    worker_instance: replacement.worker_instance,
+                    lease_seconds: 60,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expired replacement lease was not reacquired");
+        };
+        let replacement = SensorWorkloadRepository::begin_process(pool, lease)
+            .await
+            .unwrap()
+            .unwrap();
         fixture
             .manager
             .persist_sensor_process_started(
@@ -12502,6 +12701,14 @@ mod tests {
             .await
             .unwrap();
         fixture.database.cleanup().await.unwrap();
+        stopped_after_expiry.unwrap();
+        let repaired = repaired.unwrap().unwrap();
+        assert_eq!(repaired.status, SensorProcessStatus::Stopped);
+        assert_eq!(repaired.pid, None);
+        assert_eq!(
+            repaired.consecutive_failures,
+            previous_process.consecutive_failures
+        );
     }
 
     #[cfg(unix)]
@@ -12550,8 +12757,13 @@ mod tests {
             .execute(&mut *locked)
             .await
             .unwrap();
-        let mut lookup =
-            Box::pin(manager.attempt_staged_sensor_files(&sensor, &workload, None, true));
+        let mut lookup = Box::pin(manager.attempt_staged_sensor_files(
+            &sensor,
+            &workload,
+            None,
+            ArtifactBodyState::Pending,
+            true,
+        ));
         let blocked = tokio::select! {
             result = &mut lookup => Err(anyhow!("Staged file lookup returned before blocking: {result:?}")),
             ready = wait_for_blocked_shutdown_query(&mut locked) => ready,

@@ -74,6 +74,14 @@ fn symlink_error(path: &Path) -> Error {
     ))
 }
 
+#[cfg(any(unix, windows))]
+fn hard_link_error(path: &Path) -> Error {
+    Error::PermissionDenied(format!(
+        "Artifact path is a hard-linked regular file: '{}'",
+        path.display()
+    ))
+}
+
 /// Reject a regular file that has another hard link on Unix.
 ///
 /// Artifact authorization is path-based, so allowing two paths to address the
@@ -84,10 +92,7 @@ pub fn reject_hard_linked_regular_file(path: &Path, metadata: &std::fs::Metadata
         use std::os::unix::fs::MetadataExt;
 
         if metadata.is_file() && metadata.nlink() > 1 {
-            return Err(Error::PermissionDenied(format!(
-                "Artifact path is a hard-linked regular file: '{}'",
-                path.display()
-            )));
+            return Err(hard_link_error(path));
         }
     }
 
@@ -124,11 +129,36 @@ pub(super) async fn open_staged_file(
             return Err(Error::validation("Staged artifact must be a regular file"));
         }
         reject_hard_linked_regular_file(&path, &metadata)?;
+        #[cfg(windows)]
+        reject_windows_staged_hard_link(&path, &file)?;
         Ok(Some(file))
     })
     .await
     .map_err(|error| Error::io(error.to_string()))??;
     Ok(file.map(tokio::fs::File::from_std))
+}
+
+#[cfg(windows)]
+fn reject_windows_staged_hard_link(path: &Path, file: &std::fs::File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    // Inspect the same handle that the staged upload will read.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns a live handle and `info` is a writable record.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(Error::io(format!(
+            "Cannot inspect staged artifact '{}': {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(hard_link_error(path));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -377,6 +407,25 @@ mod tests {
             assert!(ValidatedRelativePath::new(invalid).is_err(), "{invalid}");
         }
         assert!(ValidatedRelativePath::new("not..a-parent/file").is_ok());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn staged_file_requires_a_single_hard_link() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("staged.txt");
+        std::fs::write(&staged, b"fixture").unwrap();
+        let open = || {
+            open_staged_file(
+                root.path().to_owned(),
+                ValidatedRelativePath::new("staged.txt").unwrap(),
+            )
+        };
+        let single = open().await.unwrap().unwrap();
+        drop(single);
+
+        std::fs::hard_link(staged, root.path().join("second-name.txt")).unwrap();
+        assert!(matches!(open().await, Err(Error::PermissionDenied(_))));
     }
 
     #[cfg(unix)]

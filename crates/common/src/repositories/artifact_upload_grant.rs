@@ -181,24 +181,50 @@ impl ArtifactUploadGrantRepository {
 
     pub async fn record_staged_version(
         pool: &PgPool,
-        id: i64,
+        token: Uuid,
         provider_version: &str,
         expires_at: DateTime<Utc>,
         previous_version: Option<&str>,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE artifact_upload_grant SET staged_provider_version = $2
-             WHERE id = $1 AND segment_sequence IS NULL
+             WHERE token = $1 AND segment_sequence IS NULL
                AND state = 'issued' AND settle_until > clock_timestamp()
                AND expires_at = $3
                AND (staged_provider_version IS NOT DISTINCT FROM $4
                     OR staged_provider_version = $2)",
         )
-        .bind(id)
+        .bind(token)
         .bind(provider_version)
         .bind(expires_at)
         .bind(previous_version)
         .execute(pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Invalidate the reservation identity as well as its provider receipt.
+    /// A PUT admitted before retirement cannot acknowledge the old object.
+    pub async fn retire_staged_receipt(
+        tx: &mut Transaction<'_, Postgres>,
+        grant: &ArtifactUploadGrant,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE artifact_upload_grant SET token = $2, staged_provider_version = NULL
+             WHERE token = $1 AND artifact_version = $3 AND segment_sequence IS NULL
+               AND state IN ('issued', 'expired') AND expires_at = $4
+               AND object_key = $5 AND staged_provider_version = $6
+               AND expected_size = $7 AND expected_sha256 = $8",
+        )
+        .bind(grant.token)
+        .bind(Uuid::new_v4())
+        .bind(grant.artifact_version)
+        .bind(grant.expires_at)
+        .bind(&grant.object_key)
+        .bind(&grant.staged_provider_version)
+        .bind(grant.expected_size)
+        .bind(&grant.expected_sha256)
+        .execute(&mut **tx)
         .await?;
         Ok(result.rows_affected() == 1)
     }

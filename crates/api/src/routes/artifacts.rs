@@ -2048,6 +2048,18 @@ async fn authorize_artifact_delivery_with_receipts(
     if ordinary_sensor {
         let fence = user.sensor_workload_fence().map_err(|_| denied())?;
         held.retain_sensor_workload(fence).await?;
+        let parent =
+            ArtifactRepository::find_metadata_by_id_for_share(held.connection(), artifact.id)
+                .await?
+                .ok_or_else(denied)?;
+        if parent.r#ref != artifact.r#ref
+            || parent.scope != artifact.scope
+            || parent.owner != artifact.owner
+            || parent.r#type != artifact.r#type
+            || parent.classification != artifact.classification
+        {
+            return Err(denied());
+        }
     }
     let pinned = ArtifactVersionRepository::find_pinned_for_share(held.connection(), selected.id)
         .await?

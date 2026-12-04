@@ -1,7 +1,8 @@
 //! Instance-owned resource admission and joined file-publication tasks.
 //! Cancellation stops a local task, never certifies provider settlement.
 use attune_common::blob_store::{
-    BlobStore, BlobStoreError, ObjectKey, ProviderVersion, StagedObjectVerification, StoredObject,
+    BlobStore, BlobStoreError, ObjectKey, ProviderVersion, RejectedStagedObject,
+    StagedObjectVerification, StoredObject,
 };
 use std::{
     collections::HashMap,
@@ -28,6 +29,7 @@ const MAX_STAGED_VERIFICATIONS: usize = 32;
 #[derive(Debug, Clone)]
 pub(crate) enum StagedVerificationError {
     Storage(BlobStoreError),
+    Rejected(Box<RejectedStagedObject>),
     Unavailable,
 }
 
@@ -184,9 +186,13 @@ impl FileTransfers {
         self.verify_staged(key, async move {
             let proof = store
                 .verify_staged_object(&expected.key, &expected.provider_version)
-                .await?;
-            if proof.as_ref().is_some_and(|proof| proof.object != expected) {
-                return Err(BlobStoreError::DigestMismatch);
+                .await
+                .map_err(StagedVerificationError::Storage)?;
+            if let Some(rejected) = proof
+                .as_ref()
+                .and_then(|proof| proof.reject_if_different(&expected))
+            {
+                return Err(StagedVerificationError::Rejected(Box::new(rejected)));
             }
             Ok(proof)
         })
@@ -196,7 +202,7 @@ impl FileTransfers {
     async fn verify_staged(
         &self,
         key: VerificationKey,
-        verify: impl Future<Output = Result<Option<StagedObjectVerification>, BlobStoreError>>
+        verify: impl Future<Output = Result<Option<StagedObjectVerification>, StagedVerificationError>>
             + Send
             + 'static,
     ) -> VerificationResult {
@@ -230,8 +236,7 @@ impl FileTransfers {
                         _ = cancel.cancelled() => Err(StagedVerificationError::Unavailable),
                         result = tokio::time::timeout(attune_common::sensor_file_delivery::TOKEN_TTL, verify) => {
                             result.map_err(|_| StagedVerificationError::Unavailable)
-                                .and_then(|proof| proof.map(|proof| proof.map(Arc::new))
-                                    .map_err(StagedVerificationError::Storage))
+                                .and_then(|proof| proof.map(|proof| proof.map(Arc::new)))
                         }
                     };
                     let reuse = matches!(&result, Ok(Some(proof)) if proof.can_revalidate());

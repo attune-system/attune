@@ -104,6 +104,30 @@ impl ObjectMaintenanceRepository {
         Ok(())
     }
 
+    /// Retain the locator for a replacement upload while clearing only the
+    /// provider version being retired. The caller holds capture and Pending
+    /// artifact/grant fences until the old provider object is settled.
+    pub async fn reset_retired_upload(
+        conn: &mut PgConnection,
+        key: &str,
+        provider_version: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO object_maintenance_ledger (object_key, object_kind) VALUES ($1, 'artifact')
+             ON CONFLICT (object_key) DO UPDATE SET provider_version = NULL, size_bytes = NULL,
+                 state = 'uploading', eligible_at = NULL, updated = NOW(), last_error = NULL
+             WHERE object_maintenance_ledger.object_kind = 'artifact'
+               AND object_maintenance_ledger.state <> 'deleting'
+               AND (object_maintenance_ledger.provider_version IS NULL
+                    OR object_maintenance_ledger.provider_version = $2)",
+        )
+        .bind(key)
+        .bind(provider_version)
+        .execute(conn)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn stale_uploads(
         pool: &PgPool,
         cutoff: DateTime<Utc>,

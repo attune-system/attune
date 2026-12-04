@@ -26,7 +26,7 @@ use attune_common::artifact_transport::{
 };
 use attune_common::blob_store::{
     body_from_bytes, body_from_file, hash_file, verify_reader, BlobBody, BlobReader,
-    BlobStoreError, ByteRange, DirectUploadSpec, ObjectKey, ProviderVersion,
+    BlobStoreError, ByteRange, DirectUploadSpec, ObjectKey, ProviderVersion, RejectedStagedObject,
     StagedObjectVerification, StoredObject,
 };
 use attune_common::models::{
@@ -803,7 +803,9 @@ async fn complete_file_with_fingerprint(
             size,
             sha256: digest,
         };
-        let proof = verify_mutable_staged_object(&state, &expected, false).await?;
+        let proof = verify_mutable_staged_object(&state, &expected)
+            .await
+            .map_err(|error| map_staged_verification_error(error, false))?;
         Some((expected, proof))
     } else {
         None
@@ -1462,8 +1464,23 @@ async fn complete_artifact_upload(
                 size: expected_size,
                 sha256: expected_digest,
             };
-            staged_verification =
-                verify_mutable_staged_object(state, &expected, refresh_receipt).await?;
+            staged_verification = match verify_mutable_staged_object(state, &expected).await {
+                Ok(proof) => proof,
+                Err(StagedVerificationError::Rejected(rejected)) if refresh_receipt => {
+                    retire_pending_staged_receipt(state, user, version, grant, Some(rejected))
+                        .await?;
+                    return Err(settlement_expired());
+                }
+                Err(StagedVerificationError::Storage(BlobStoreError::NotFound))
+                    if refresh_receipt =>
+                {
+                    // The previous retirement can have deleted the exact
+                    // object without acknowledging the database commit.
+                    retire_pending_staged_receipt(state, user, version, grant, None).await?;
+                    return Err(settlement_expired());
+                }
+                Err(error) => return Err(map_staged_verification_error(error, refresh_receipt)),
+            };
             expected
         }
         ArtifactUploadCompletion::Direct(provider_version) => {
@@ -1614,47 +1631,140 @@ async fn complete_artifact_upload(
 async fn verify_mutable_staged_object(
     state: &AppState,
     expected: &StoredObject,
-    refresh_receipt: bool,
-) -> Result<Option<Arc<StagedObjectVerification>>, (StatusCode, String)> {
+) -> Result<Option<Arc<StagedObjectVerification>>, StagedVerificationError> {
     if state.blob_store.has_immutable_versions() {
         return Ok(None);
     }
     // A mutable provider version locates the file. Only a verified digest and
     // the retained filesystem observation can confirm the bytes.
-    let unavailable = || {
-        let message = if refresh_receipt {
-            STAGED_UPLOAD_RECEIPT_REQUIRED
-        } else {
-            "Verified staged object is unavailable or contains different bytes"
-        };
-        (StatusCode::CONFLICT, message.into())
-    };
     let proof = state
         .file_transfers
         .verify_staged_object(state.blob_store.clone(), expected)
-        .await
-        .map_err(|error| match error {
-            StagedVerificationError::Storage(
-                BlobStoreError::NotFound | BlobStoreError::VersionMismatch,
-            ) => unavailable(),
-            StagedVerificationError::Storage(BlobStoreError::DigestMismatch) => (
-                StatusCode::CONFLICT,
-                "Verified staged object is unavailable or contains different bytes".into(),
-            ),
-            StagedVerificationError::Storage(error) => map_blob_error(error),
-            StagedVerificationError::Unavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Staged object verification did not finish; retry completion".into(),
-            ),
-        })?
-        .ok_or_else(unavailable)?;
-    if proof.object != *expected {
-        return Err((
-            StatusCode::CONFLICT,
-            "Verified staged object is unavailable or contains different bytes".into(),
-        ));
+        .await?
+        .ok_or(StagedVerificationError::Storage(BlobStoreError::NotFound))?;
+    if let Some(rejected) = proof.reject_if_different(expected) {
+        return Err(StagedVerificationError::Rejected(Box::new(rejected)));
     }
     Ok(Some(proof))
+}
+
+fn map_staged_verification_error(
+    error: StagedVerificationError,
+    refresh_receipt: bool,
+) -> (StatusCode, String) {
+    match error {
+        StagedVerificationError::Storage(
+            BlobStoreError::NotFound | BlobStoreError::VersionMismatch,
+        ) if refresh_receipt => (StatusCode::CONFLICT, STAGED_UPLOAD_RECEIPT_REQUIRED.into()),
+        StagedVerificationError::Rejected(_)
+        | StagedVerificationError::Storage(
+            BlobStoreError::DigestMismatch
+            | BlobStoreError::NotFound
+            | BlobStoreError::VersionMismatch,
+        ) => (
+            StatusCode::CONFLICT,
+            "Verified staged object is unavailable or contains different bytes".into(),
+        ),
+        StagedVerificationError::Storage(error) => map_blob_error(error),
+        StagedVerificationError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Staged object verification did not finish; retry completion".into(),
+        ),
+    }
+}
+
+async fn retire_pending_staged_receipt(
+    state: &Arc<AppState>,
+    user: &AuthenticatedUser,
+    version: attune_common::models::ArtifactVersion,
+    grant: ArtifactUploadGrant,
+    rejected: Option<Box<RejectedStagedObject>>,
+) -> Result<(), (StatusCode, String)> {
+    let retry = || -> (StatusCode, String) {
+        (
+            StatusCode::CONFLICT,
+            "Staged receipt changed; retry completion".into(),
+        )
+    };
+    let provider = grant.staged_provider_version.as_deref().ok_or_else(retry)?;
+    let lease = state
+        .file_transfers
+        .upload(None)
+        .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+    let (tx, effect) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut tx = state.db.begin().await.map_err(map_sqlx_error)?;
+        FileEvidenceRetentionRepository::lock_capture(&mut tx)
+            .await
+            .map_err(map_transport_error)?;
+        let effect = authorize_version_mutation(state, &mut tx, user, &version).await?;
+        let locked = ArtifactVersionRepository::find_by_id_for_update(&mut tx, version.id)
+            .await
+            .map_err(map_repository_error)?
+            .ok_or_else(retry)?;
+        if locked.body_state != Some(ArtifactBodyState::Pending)
+            || locked.object_key.as_deref() != Some(grant.object_key.as_str())
+            || locked.file_path != version.file_path
+        {
+            return Err(retry());
+        }
+        if !ArtifactUploadGrantRepository::retire_staged_receipt(&mut tx, &grant)
+            .await
+            .map_err(map_repository_error)?
+            || !ObjectMaintenanceRepository::reset_retired_upload(
+                &mut tx,
+                &grant.object_key,
+                provider,
+            )
+            .await
+            .map_err(map_repository_error)?
+        {
+            return Err(retry());
+        }
+        effect
+            .ensure_fresh_on(&mut tx)
+            .await
+            .map_err(map_api_error)?;
+        Ok((tx, effect))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Staged receipt retirement admission timed out".into(),
+        )
+    })??;
+
+    let store = state.blob_store.clone();
+    // Hold the database fences through conditional retirement and COMMIT even
+    // if the HTTP request goes away. If COMMIT fails after retirement, a fresh
+    // attempt observes a missing file and can finish retiring the old receipt.
+    state
+        .file_transfers
+        .finish_publication(lease, async move {
+            if let Some(rejected) = rejected {
+                effect.ensure_fresh().map_err(map_api_error)?;
+                let deadline = effect.sensor_deadline.ok_or_else(|| {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "Sensor workload authority is unavailable".into(),
+                    )
+                })?;
+                let retirement = store
+                    .retire_rejected_staged_object(&rejected, deadline, effect.credential_deadline)
+                    .await;
+                effect.ensure_fresh().map_err(map_api_error)?;
+                retirement.map_err(map_blob_error)?;
+            }
+            effect.commit(tx).await.map_err(map_api_error)?;
+            effect.ensure_fresh().map_err(map_api_error)
+        })
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Staged receipt retirement failed: {error}"),
+            )
+        })?
 }
 
 async fn recheck_staged_verification(
@@ -3798,7 +3908,7 @@ async fn publish_stream_owned(
         if let Some(grant) = reservation.grant {
             let recorded = ArtifactUploadGrantRepository::record_staged_version(
                 &state.db,
-                grant.id,
+                grant.token,
                 stored.provider_version.as_stored(),
                 grant.expires_at,
                 grant.staged_provider_version.as_deref(),

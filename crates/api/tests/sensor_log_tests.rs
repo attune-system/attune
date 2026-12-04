@@ -620,6 +620,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         0,
         i64::MAX,
         10,
+        Some(attune_common::models::ArtifactBodyState::Pending),
     )
     .await?;
     assert_eq!(staged.len(), 1);
@@ -692,6 +693,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         0,
         i64::MAX,
         10,
+        Some(attune_common::models::ArtifactBodyState::Ready),
     )
     .await?;
     assert_eq!(candidates.len(), 1);
@@ -775,6 +777,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         0,
         i64::MAX,
         10,
+        None,
     )
     .await?;
     assert_eq!(
@@ -791,6 +794,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         0,
         i64::MAX,
         1,
+        None,
     )
     .await?;
     assert_eq!(
@@ -804,6 +808,7 @@ async fn sensor_artifact_delivery_case(fixture: &SensorLogFixture) -> helpers::R
         staged[0].id,
         i64::MAX,
         1,
+        None,
     )
     .await?;
     assert_eq!(
@@ -1287,6 +1292,7 @@ async fn sensor_allocation_commit_case(fixture: &SensorLogFixture) -> helpers::R
         0,
         i64::MAX,
         10,
+        Some(attune_common::models::ArtifactBodyState::Pending),
     )
     .await?;
     assert_eq!(staged.len(), 1);
@@ -1888,6 +1894,15 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         panic!("sensor staging fixture must use filesystem storage");
     };
     let object_path = root.join(&refreshed.object_key);
+    // Simulate a lost receipt-retirement commit after the provider removed
+    // the object but the ledger still retained its old version.
+    attune_common::repositories::ObjectMaintenanceRepository::record_uploaded(
+        &ctx.pool,
+        &refreshed.object_key,
+        refreshed.staged_provider_version.as_deref().unwrap(),
+        refreshed.expected_size,
+    )
+    .await?;
     std::fs::remove_file(&object_path)?;
     let missing = app.clone().oneshot(resume(&digest)?).await?;
     assert_eq!(missing.status(), StatusCode::CONFLICT);
@@ -1909,6 +1924,7 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
     let modified = file.metadata()?.modified()?;
     std::fs::write(&object_path, vec![0; bytes.len()])?;
     file.set_modified(modified)?;
+    drop(file);
     assert_eq!(
         app.clone()
             .oneshot(upload(path, &credential, true)?)
@@ -1924,8 +1940,43 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         .await?
         .unwrap();
     assert_eq!(still_pending.body_state, Some(ArtifactBodyState::Pending));
-    std::fs::write(&object_path, bytes)?;
-    file.set_modified(modified)?;
+    let staging_path = std::path::Path::new(&ctx.state.config.artifacts_dir).join(path);
+    std::fs::write(&staging_path, bytes)?;
+    let repair = app.clone().oneshot(resume(&digest)?).await?;
+    assert_eq!(repair.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        axum::body::to_bytes(repair.into_body(), 1024).await?,
+        attune_common::sensor_file_delivery::STAGED_UPLOAD_RECEIPT_REQUIRED
+    );
+    assert!(object_path
+        .metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound));
+    assert_eq!(std::fs::read(&staging_path)?, bytes);
+    let retired = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
+        .await?
+        .unwrap();
+    assert_ne!(retired.token, refreshed.token);
+    assert!(retired.staged_provider_version.is_none());
+    assert!(
+        !ArtifactUploadGrantRepository::record_staged_version(
+            &ctx.pool,
+            refreshed.token,
+            refreshed.staged_provider_version.as_deref().unwrap(),
+            refreshed.expires_at,
+            None,
+        )
+        .await?
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(upload(path, &credential, true)?)
+            .await?
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let repaired = ArtifactUploadGrantRepository::find_by_artifact_version(&ctx.pool, *id)
+        .await?
+        .unwrap();
     assert_eq!(
         app.clone().oneshot(resume(&digest)?).await?.status(),
         StatusCode::OK
@@ -1934,11 +1985,13 @@ async fn manager_staged_delivery_case(fixture: &SensorLogFixture) -> helpers::Re
         .await?
         .unwrap();
     assert_eq!(ready.body_state, Some(ArtifactBodyState::Ready));
-    assert_eq!(ready.provider_version, refreshed.staged_provider_version);
+    assert_eq!(ready.provider_version, repaired.staged_provider_version);
     #[cfg(unix)]
     {
         // A Ready retry can reuse the original verified handle. A same-size
         // edit with a restored timestamp must still invalidate that proof.
+        let file = std::fs::File::options().write(true).open(&object_path)?;
+        let modified = file.metadata()?.modified()?;
         std::fs::write(&object_path, vec![0; bytes.len()])?;
         file.set_modified(modified)?;
         let changed = app.clone().oneshot(complete()?).await?;

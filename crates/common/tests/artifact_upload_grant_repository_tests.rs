@@ -81,7 +81,11 @@ async fn staged_receipts_preserve_the_active_reservation_and_observed_version() 
         .unwrap();
         let record = |provider, expiry, previous| {
             ArtifactUploadGrantRepository::record_staged_version(
-                pool, grant.id, provider, expiry, previous,
+                pool,
+                grant.token,
+                provider,
+                expiry,
+                previous,
             )
         };
         assert!(record("v:first", grant.expires_at, None).await.unwrap());
