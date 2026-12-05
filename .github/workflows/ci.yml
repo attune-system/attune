@@ -282,6 +282,12 @@ jobs:
       - name: Enable Rust compiler cache
         if: steps.rust_cache.outcome == 'success'
         run: |
+          # A remote cache error can prevent sccache from starting, before
+          # SCCACHE_IGNORE_SERVER_IO_ERROR can fall back to rustc.
+          if ! SCCACHE_GHA_ENABLED=true sccache --start-server; then
+            echo "::warning::Rust compiler cache failed to start; compiling without sccache."
+            exit 0
+          fi
           {
             echo "SCCACHE_GHA_ENABLED=true"
             echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
