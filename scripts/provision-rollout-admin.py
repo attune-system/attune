@@ -101,8 +101,10 @@ def transfer_installation(cur, root, inventory):
     schema = sql.Identifier(inventory['schema'])
     cur.execute((root / 'deployment/rollout-admin/transfer-installation-ownership.sql').read_text())
     cur.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(inventory['owner']['name'])))
-    cur.execute(sql.SQL('SET LOCAL search_path TO {}, pg_catalog, pg_temp').format(schema))
+    cur.execute(sql.SQL('SET LOCAL search_path TO {}, pg_temp').format(schema))
     cur.execute((root / 'deployment/rollout-admin/consumer-observations.candidate.sql').read_text())
+    if 'cache_owner' in inventory:
+        cur.execute((root / 'deployment/rollout-admin/cache-partition-creation.candidate.sql').read_text())
     cur.execute('RESET ROLE')
     cur.execute('SET LOCAL search_path TO pg_catalog, pg_temp')
 

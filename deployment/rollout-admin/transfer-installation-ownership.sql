@@ -8,6 +8,9 @@ DECLARE
     ns RECORD;
     legacy RECORD;
     owner_role RECORD;
+    cache_owner RECORD;
+    cache_parent OID;
+    cache_leaf_names TEXT[];
     installation UUID;
     relation RECORD;
     routine RECORD;
@@ -15,7 +18,7 @@ DECLARE
     marker REGCLASS := to_regclass('public._attune_migration_runner');
 BEGIN
     SELECT document INTO STRICT manifest FROM pg_temp.rollout_provision_input;
-    IF (SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(manifest) AS key)
+    IF (SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(manifest - 'cache_owner') AS key)
         IS DISTINCT FROM ARRAY['database', 'database_oid', 'installation', 'legacy',
             'owner', 'schema', 'schema_oid', 'version']
         OR manifest->>'version' IS DISTINCT FROM '1'
@@ -63,6 +66,41 @@ BEGIN
         RAISE EXCEPTION 'Wrong installation or transport already installed';
     END IF;
 
+    IF manifest ? 'cache_owner' THEN
+        SELECT * INTO STRICT cache_owner FROM pg_roles
+        WHERE rolname = manifest->'cache_owner'->>'name'
+            AND oid = (manifest->'cache_owner'->>'oid')::OID;
+        IF cache_owner.oid IN (legacy.oid, owner_role.oid) OR cache_owner.rolcanlogin
+            OR cache_owner.rolsuper OR cache_owner.rolcreatedb OR cache_owner.rolcreaterole
+            OR cache_owner.rolbypassrls OR cache_owner.rolreplication
+            OR EXISTS (SELECT 1 FROM pg_auth_members WHERE member=cache_owner.oid OR roleid=cache_owner.oid)
+        THEN
+            RAISE EXCEPTION 'Cache ownership requires a distinct, unused NOLOGIN role';
+        END IF;
+        EXECUTE format('LOCK TABLE ONLY %I.cache_entry IN ACCESS EXCLUSIVE MODE', ns.nspname);
+        SELECT parent.oid INTO STRICT cache_parent
+        FROM pg_class AS parent
+        JOIN pg_partitioned_table AS partitioned ON partitioned.partrelid = parent.oid
+        WHERE parent.relnamespace = ns.oid AND parent.relname = 'cache_entry'
+            AND parent.relowner = legacy.oid AND partitioned.partstrat = 'l'
+            AND partitioned.partnatts = 1 AND partitioned.partdefid = 0
+            AND pg_get_partkeydef(parent.oid) = 'LIST (generation)';
+        IF EXISTS (
+            SELECT 1 FROM pg_inherits AS edge JOIN pg_class AS leaf ON leaf.oid=edge.inhrelid
+            WHERE edge.inhparent=cache_parent
+              AND (leaf.relnamespace<>ns.oid OR leaf.relowner<>legacy.oid OR leaf.relkind<>'r'
+                   OR edge.inhdetachpending OR leaf.relname !~ '^cache_entry_g_[1-9][0-9]*$'
+                   OR pg_get_expr(leaf.relpartbound,leaf.oid) IS DISTINCT FROM
+                      format('FOR VALUES IN (%L)', substring(leaf.relname FROM '[0-9]+$')))
+        ) THEN
+            RAISE EXCEPTION 'Unexpected cache partition ownership, shape or bounds';
+        END IF;
+        SELECT COALESCE(array_agg(leaf.relname::text ORDER BY leaf.oid), ARRAY[]::text[])
+        INTO cache_leaf_names
+        FROM pg_inherits AS edge JOIN pg_class AS leaf ON leaf.oid=edge.inhrelid
+        WHERE edge.inhparent=cache_parent;
+    END IF;
+
     EXECUTE format('ALTER DATABASE %I OWNER TO %I', db.datname, owner_role.rolname);
     EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC, %I', db.datname, legacy.rolname);
     EXECUTE format('ALTER SCHEMA %I OWNER TO %I', ns.nspname, owner_role.rolname);
@@ -101,6 +139,12 @@ BEGIN
             CASE data_type.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END,
             ns.nspname, data_type.typname, owner_role.rolname);
     END LOOP;
+    IF cache_parent IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE %I.cache_entry OWNER TO %I', ns.nspname, cache_owner.rolname);
+        FOR relation IN SELECT unnest(cache_leaf_names) AS relname LOOP
+            EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', ns.nspname, relation.relname, cache_owner.rolname);
+        END LOOP;
+    END IF;
     IF marker IS NOT NULL THEN
         IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = marker AND relkind = 'r' AND relowner = legacy.oid) THEN
             RAISE EXCEPTION 'Unexpected migration runner marker owner';

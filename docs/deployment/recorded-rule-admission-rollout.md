@@ -24,8 +24,7 @@ database, catalog, credentials and Helm release throughout the cutover.
    the complete existing history to the source of the deployed migration
    image. Identify objects and grants outside the target schema as well.
 2. Provision a certificate-verified TLS endpoint for the DBA and the offline
-   operator. Revision 51 had PostgreSQL TLS disabled. The provisioning driver
-   and rollout CLI enforce `sslmode=verify-full`. Rehearse runtime clients
+   operator. The provisioning driver and rollout CLI enforce `sslmode=verify-full`. Rehearse runtime clients
    with their final database network and TLS configuration as well.
 3. Inventory the exact application DML, function, sequence and lock grants for
    each service, including triggers, object/log transport, cache and retention.
@@ -46,26 +45,21 @@ database, catalog, credentials and Helm release throughout the cutover.
    preserves them under the new ownership. See the [native maintenance candidate](../../deployment/rollout-admin/runtime-grants.md#recorded-rollout-with-native-maintenance)
    for its current scope. The [cache role profile](../../deployment/rollout-admin/cache-runtime-profile.md)
    explains the two-API creator roster and the non-reporting maintenance login.
-   Rehearse the separate, in-place cache ownership transition for the existing
+   Rehearse the optional in-place cache ownership transfer for the existing
    `cache_entry` parent and every generation leaf. Capture their exact OIDs,
    bounds and usage before and after, and preserve all cache generation rows.
    The cache grant supplement checks the resulting ownership before granting access.
 
-Revision 51 on the target cluster has two APIs, one executor on
-`hp-elitedesk-a`, one notifier, one direct action worker, one sensor and one
-supervisor. Its `attune_v0112` database has a Docker runner claim. Retain the
-existing object storage and PVC posture, Bubblewrap node selector, pod and
-container security settings, and ingress/TLS configuration. Set
-`executor.nodeSelector.kubernetes.io/hostname` to `hp-elitedesk-a` and
-`sensorWorkers[].apiUrl` to the existing HTTPS ingress
-`https://attune.rdrx.app` in the private Helm values. For both existing worker
-pools, retain the node selector and `ATTUNE_WORKLOAD_SANDBOX=bubblewrap` and set
-`bubblewrapProfiles.appArmor` to `attune-bubblewrap-v2` and
-`bubblewrapProfiles.seccomp` to `attune/bubblewrap-containerd-2.3.7.json`.
-The chart renders these with private pod users and the unmasked proc mount
-needed by this Bubblewrap configuration. Verify the rendered
-diff against the deployed workload spec because manual Deployment patches
-do not carry over to StatefulSets.
+Inventory the exact current replica counts and placement. Retain the existing
+object storage and PVC posture, Bubblewrap node selector, pod and container
+security settings, and ingress/TLS configuration. Use `executor.nodeSelector`
+for the approved executor placement and `sensorWorkers[].apiUrl` for the
+existing sensor HTTPS ingress. For Bubblewrap pools retain
+`ATTUNE_WORKLOAD_SANDBOX=bubblewrap` and use `bubblewrapProfiles.appArmor`
+and `bubblewrapProfiles.seccomp` for the node-local profiles. The chart renders
+private pod users and the unmasked proc mount for this configuration. Compare
+the rendered pods against the deployed workloads because manual Deployment
+patches do not carry over to StatefulSets.
 
 ## Move ownership once
 
@@ -88,7 +82,7 @@ Create the following owner-0600 inventory with externally verified values.
 ```json
 {
   "version": 1,
-  "database": "attune_v0112",
+  "database": "attune",
   "database_oid": 10001,
   "installation": "00000000-0000-0000-0000-000000000001",
   "schema": "attune",
@@ -110,6 +104,13 @@ The driver verifies both the original and final ledger in one transaction. It
 transfers the target database, installation schema, supported schema-local
 objects and runner claim to the NOLOGIN owner, revokes PUBLIC and legacy
 CONNECT to the target, and installs the observation transport as that owner.
+For a cache-enabled cutover, add `cache_owner` to the ownership inventory as
+the exact `{name, oid}` of a separate unused NOLOGIN role. The same transaction
+transfers the cache parent and attached leaves in place and installs the cache
+creation candidate. Apply the separate cache grant profile before serving
+traffic. Keep the supervisor native DDL profile and its invoker grants under
+the same offline change window.
+
 Other databases and the legacy login's cluster-wide status are outside that
 transaction. This matters if the legacy role owns a previous Attune database.
 If the driver reports failure or the connection drops during commit, inspect
