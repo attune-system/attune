@@ -63,7 +63,8 @@ process-hygiene and executable-sink inventories certify these seven consumers.
 The catalog identifies the schema contract. The offline rollout operator
 separately stages the exact expected replicas and boots. The
 `execution_authority::consumer_contract` protocol validates role-local evidence
-against that membership. See the [offline provisioning procedure](../../deployment/rollout-admin/README.md).
+against that membership. See the [offline provisioning procedure](../../deployment/rollout-admin/README.md)
+and [Helm rollout runbook](../deployment/recorded-rule-admission-rollout.md).
 
 ### Candidate PostgreSQL observation transport
 

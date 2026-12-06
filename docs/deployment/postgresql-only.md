@@ -53,6 +53,9 @@ checksums is not a schema migration.
 
 ## Database roles for native maintenance
 
+For an existing shared-owner Helm deployment with recorded rule admission,
+see the [ownership cutover and rollout procedure](recorded-rule-admission-rollout.md).
+
 The migration and supervisor roles need ownership of the managed parents or
 effective membership in their owner roles, plus `USAGE` and `CREATE` on the
 application schema. Maintenance creates, alters, attaches, and drops schema-local

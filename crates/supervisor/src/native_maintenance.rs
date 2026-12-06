@@ -81,11 +81,15 @@ impl SupervisorService {
                                 "attempted": result.attempted, "created": result.created,
                                 "rows_moved": result.rows_moved,
                                 "deferred_over_budget": result.deferred_over_budget,
+                                "deferred_pinned": result.deferred_pinned,
                                 "lock_retries": result.lock_retries,
                                 "deferred_deadline": result.deferred_deadline,
                                 "budget_exhausted": result.budget_exhausted,
                             });
-                            if !success || result.deferred_over_budget > 0 {
+                            if !success
+                                || result.deferred_over_budget > 0
+                                || result.deferred_pinned > 0
+                            {
                                 self.report_native_problem("partition_deferred", details.clone())
                                     .await;
                             }

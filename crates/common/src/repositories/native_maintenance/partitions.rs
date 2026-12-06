@@ -20,6 +20,8 @@ pub enum PartitionRepairOutcome {
     DeferredOverBudget {
         rows_at_least: i64,
     },
+    /// File evidence pins prevent the DEFAULT rows from moving.
+    DeferredPinned,
     DeferredBusy,
     DeferredDeadline,
 }
@@ -30,6 +32,7 @@ pub struct PartitionCycleResult {
     pub created: i64,
     pub rows_moved: i64,
     pub deferred_over_budget: i64,
+    pub deferred_pinned: i64,
     pub lock_retries: i64,
     pub deferred_deadline: i64,
     pub budget_exhausted: bool,
@@ -300,6 +303,7 @@ impl PartitionRepository {
                         rows_moved: row.rows_moved,
                     },
                     "already_present" => PartitionRepairOutcome::AlreadyPresent,
+                    "deferred_pinned" => PartitionRepairOutcome::DeferredPinned,
                     "deferred_over_budget" => PartitionRepairOutcome::DeferredOverBudget {
                         rows_at_least: row.rows_moved,
                     },
@@ -558,6 +562,7 @@ fn record(result: &mut PartitionCycleResult, outcome: PartitionRepairOutcome) {
         }
         PartitionRepairOutcome::AlreadyPresent => {}
         PartitionRepairOutcome::DeferredOverBudget { .. } => result.deferred_over_budget += 1,
+        PartitionRepairOutcome::DeferredPinned => result.deferred_pinned += 1,
         PartitionRepairOutcome::DeferredBusy => result.lock_retries += 1,
         PartitionRepairOutcome::DeferredDeadline => result.deferred_deadline += 1,
     }

@@ -61,8 +61,8 @@ for the hostname and trust bundle requirements.
 ```
 
 `maintenance` may be null to provision API alone. The driver uses one direct DBA
-transaction, validates the exact installed SQLx checksums against repository
-migrations, and commits grants only if all checks pass. No credential goes in
+transaction, validates the exact installed SQLx or Docker runner history against repository
+migrations, and commits grants only if all checks pass. The Docker runner's claim and history stay in place. No credential goes in
 argv/environment; output contains only a fixed result code. A lost commit
 acknowledgement requires inspecting exact state; never blindly repair it.
 
@@ -76,6 +76,25 @@ pin/lifecycle operations, plus platform catalog compatibility reads. This is a
 Full API configuration, MQ and storage remain external prerequisites. The strict
 rollout verifier is unaffected. The database-owned intent still requires the
 normal admission → parent → namespace lock order; raw creation calls deny.
+
+The primary `api` entry and optional `api_peers` array contain exact DBA-owned
+`{name, oid}` pairs. A private owner-controlled roster and the exact direct
+function grants fence creation to those logins. Each login must still supply
+its own transaction-bound intent. Membership, public grants, and unexpected
+creator grants are denied. For rotation, drain the removed login, then remove
+its creator grant and roster entry together using the DBA role. Review its
+other runtime grants before retiring it.
+
+A disposable PostgreSQL 18 Docker-ledger run retained all 218 migration
+records. Both API logins created live backing generations, and the separate
+maintenance login ran cache statistics. An unlisted third creator grant caused
+creation to fail with `42501` and the attempted namespace insert rolled back.
+
+The optional maintenance login inherits the cache owner for reclamation and
+statistics. On a recorded installation list that same exact `{name, oid}`
+entry as `cache_maintenance` in the rollout inventory and keep it in
+`runtimes`. Provisioning checks its direct INHERIT-only membership and denies
+reporting EXECUTE. Reporting logins stay membership-free.
 
 ## Opt-in Compose invocation
 

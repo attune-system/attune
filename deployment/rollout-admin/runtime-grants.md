@@ -46,3 +46,57 @@ DDL separation design must be approved before a production profile can satisfy
 both cache functionality and rollout verification. Current source posture is
 explicitly denied; an isolated no-DDL role fixture is the only passing posture
 validated by this slice.
+
+## Recorded rollout with native maintenance
+
+The optional [native-maintenance candidate](native-maintenance.candidate.sql)
+keeps the existing partition function interfaces. It wraps repair in the
+exclusive file-evidence gate and gives the two entrypoints a fixed search path.
+The private repair function is callable only by the installation owner. Expiry
+still checks file-evidence pins and removes the corresponding summary coverage
+in the same transaction. Native parents and leaves stay with the installation
+owner. New leaf creation targets the installation schema.
+
+On a disposable restore, first use the ownership transfer runbook. In one
+direct DBA transaction, assume the NOLOGIN installation owner locally, set the
+installation schema first on the local search path, and apply the candidate.
+Grant EXECUTE on these two signatures directly to the inventoried supervisor
+login before committing. Bind these grants to its verified role OID and retain
+the normal connection, schema USAGE, and table and sequence grants separately.
+
+```sql
+GRANT EXECUTE ON FUNCTION
+    native_partition_ensure_day(native_partition_parent, timestamptz, bigint),
+    native_partition_expire(native_partition_parent, bigint, timestamptz)
+TO supervisor_login;
+```
+
+The API, executor, notifier, action worker, sensor, and rollout operator do not
+receive either entrypoint. These signatures take the day, repair budget or
+expiry cutoff supplied by the supervisor. Review that supervisor authority and
+its runtime retention configuration before enabling the profile. The normal
+supervisor loop retains its repository-owned transaction, timeout, scheduler
+and cancellation controls.
+
+The [native profile smoke runner](../../scripts/test-native-maintenance-profile.sh)
+contains the tested supervisor grants for partition and summary scheduling,
+reconciliation, source and DEFAULT reads, summary writes, startup state and
+audit. This covers native jobs with ordinary row retention, cache cleanup and
+corrective maintenance disabled in the fixture. Those other supervisor paths
+require separate grants and validation.
+
+On disposable PostgreSQL 18 the runner applied all 218 Docker migrations and
+installed the candidate. SQL probes verified that the separate supervisor
+could repair DEFAULT rows after evidence cleanup, that a pinned DEFAULT row
+returned `deferred_pinned` without moving, that a pin prevented leaf expiry,
+and that expiry resumed after cleanup. The API and supervisor calls to
+unauthorized functions were denied. The published supervisor then created
+future leaves and completed both normal partition and summary jobs under its
+separate login. Its test had no pinned backlog during the service run. Use a
+supervisor built with `DeferredPinned` handling before enabling the candidate
+for a live backlog.
+
+Remaining checks include conflicting ownership and grants, timeout and
+cancellation through the built supervisor, and subsequent migration
+compatibility. The candidate stays offline and outside the ledger while
+these checks and the independent cache and per-service grant work are pending.

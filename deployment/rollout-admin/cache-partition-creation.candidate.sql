@@ -1,5 +1,13 @@
 -- Candidate for forward migration 9. Test transactionally before first application.
 -- Private synchronous DDL intent, not a runtime/API authority grant or work receipt.
+-- The DBA owns the exact set of direct API callers. A login can prove
+-- its own intent, but cannot grant another login cache creation rights.
+CREATE TABLE cache_partition_creator_principal (
+    principal OID PRIMARY KEY,
+    login NAME NOT NULL UNIQUE
+);
+REVOKE ALL ON cache_partition_creator_principal FROM PUBLIC;
+
 CREATE TABLE cache_partition_creation_intent (
  generation BIGINT PRIMARY KEY REFERENCES cache_generation(id) ON DELETE CASCADE,
  installation UUID NOT NULL, namespace BIGINT NOT NULL,
@@ -28,7 +36,18 @@ BEGIN
  OR EXISTS(SELECT 1 FROM pg_namespace n CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl,acldefault('n',n.nspowner))) a WHERE n.oid IN (app.oid,'pg_catalog'::regnamespace) AND a.privilege_type='CREATE' AND a.grantee<>n.nspowner)
  OR NOT EXISTS(SELECT 1 FROM pg_roles WHERE oid=caller AND rolcanlogin AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls AND NOT rolreplication)
  OR EXISTS(SELECT 1 FROM pg_auth_members WHERE member=caller)
- OR EXISTS(SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.oid='create_cache_generation_partition(bigint)'::regprocedure AND (a.grantee NOT IN (app.nspowner,caller) OR (a.grantee=caller AND a.is_grantable)))
+ OR NOT EXISTS(SELECT 1 FROM cache_partition_creator_principal WHERE principal=caller AND login=session_user)
+ OR EXISTS(
+     SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a
+     WHERE p.oid='create_cache_generation_partition(bigint)'::regprocedure AND a.grantee<>app.nspowner
+       AND (a.is_grantable OR NOT EXISTS (
+           SELECT 1 FROM cache_partition_creator_principal c JOIN pg_roles r
+             ON r.oid=c.principal AND r.rolname=c.login
+           WHERE c.principal=a.grantee AND r.rolcanlogin AND NOT r.rolsuper
+             AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT r.rolbypassrls
+             AND NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE member=r.oid OR roleid=r.oid)
+       ))
+ )
  OR NOT EXISTS(SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.oid='create_cache_generation_partition(bigint)'::regprocedure AND a.grantee=caller AND a.privilege_type='EXECUTE' AND NOT a.is_grantable)
  THEN RAISE EXCEPTION 'Cache partition context denied' USING ERRCODE='42501'; END IF;
  IF NOT EXISTS(SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND classid=7821101 AND objid=0 AND objsubid=2 AND mode='ExclusiveLock' AND granted)

@@ -16,13 +16,15 @@ A DBA/IaC system must first own the exact existing role **names and cluster OIDs
 Do not derive an inventory by finding a role with a convenient name. Credentials
 and role creation/secret rotation stay in the external DBA secret manager. Keep
 owner, migrator, cache DDL owner, runtime logins, rollout capability and rollout
-operator distinct. Schema ownership and SQLx migrations must already be correct.
+operator distinct. Schema ownership and runner history must already be correct.
 The dedicated installation owner and cache owner/capability are NOLOGIN; the
 migrator can SET the installation owner through one direct, non-inheritable,
 non-admin membership. Runtime roles may not assume either owner or the capability.
 The cache owner is a separately inventoried DDL principal, **not granted to the
 runtime by these assets**. This does not implement a cache DDL broker or ownership
 transfer. A future separately approved DDL separation design is required.
+
+For a legacy shared owner, follow the [recorded rule rollout runbook](../../docs/deployment/recorded-rule-admission-rollout.md) for the separate one-shot ownership transfer.
 
 Run `inventory.sql` on an explicit DBA connection to capture exact live role
 attributes/OIDs, membership options, schema/table/column/function ACLs and function
@@ -89,7 +91,7 @@ mutations against these transactions.
 Standalone `compose.yaml` has only profile `offline-rollout`, no dependencies,
 no service environment, no automatic migration, healthcheck disabled and no
 restart/retry. Supply an immutable API image digest; do not use the default
-shared-owner Compose database credentials. Run on an existing SQLx-ledger
+shared-owner Compose database credentials. Run on an existing ledger-verified
 installation reachable through its explicit network URL with verified TLS.
 With a private CA, place its PEM in the read-only input bind and reference
 `/private/ca.pem` in the credential URL. The bind sources must
@@ -141,8 +143,9 @@ python3 scripts/render-rollout-job.py --name UNIQUE_ACTIVATE --namespace OWNED_N
 ```
 
 Rendering is not applying. Exact boot IDs/release digest must come from deployment;
-no asset discovers replicas or self-elects boots. SQLx ledger remains mandatory;
-Docker/manual ledger conversion is not attempted.
+no asset discovers replicas or self-elects boots. Verified SQLx and Docker-ledger
+installations retain their respective runners and exact history. The Docker
+profile requires the forward ledger-projection migration and matching CLI.
 
 ## Recorded consumer startup
 
