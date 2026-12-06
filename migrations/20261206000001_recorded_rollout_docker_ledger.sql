@@ -1,5 +1,25 @@
 -- Project the existing runner's verified checksums for the offline operator.
 -- The runner tables remain the authoritative history. Do not adopt or write rows.
+DO $install$
+DECLARE
+    install_schema NAME;
+    ledger_search_path TEXT := current_setting('search_path');
+BEGIN
+    -- The embedded SQLx runner can put its public history before the actual
+    -- installation schema. Pin this function to the installation, then restore
+    -- the caller's search path so the runner records the same history.
+    SELECT n.nspname INTO STRICT install_schema
+    FROM pg_catalog.pg_namespace AS n
+    JOIN pg_catalog.pg_class AS identity ON identity.relnamespace = n.oid
+    JOIN pg_catalog.pg_proc AS capability ON capability.pronamespace = n.oid
+    WHERE n.nspname = ANY(pg_catalog.current_schemas(false))
+        AND identity.relname = 'recorded_rollout_installation_identity'
+        AND identity.relkind = 'r' AND identity.relowner = current_user::regrole
+        AND capability.proname = 'recorded_rollout_operator_role'
+        AND capability.pronargs = 0 AND capability.proowner = identity.relowner;
+    PERFORM pg_catalog.set_config('search_path',
+        pg_catalog.format('%I, pg_catalog, pg_temp', install_schema), true);
+
 CREATE OR REPLACE FUNCTION recorded_rollout_admin_ledger()
 RETURNS TABLE(version BIGINT, checksum BYTEA, success BOOLEAN)
 LANGUAGE plpgsql SECURITY DEFINER AS $ledger$
@@ -68,8 +88,7 @@ BEGIN
         FROM _migrations AS m ORDER BY m.filename;
 END $ledger$;
 
-DO $path$
-BEGIN
-    EXECUTE format('ALTER FUNCTION recorded_rollout_admin_ledger() SET search_path TO pg_catalog, %I, pg_temp',
-        current_schema());
-END $path$;
+    EXECUTE pg_catalog.format('ALTER FUNCTION %I.recorded_rollout_admin_ledger() SET search_path TO pg_catalog, %I, pg_temp',
+        install_schema, install_schema);
+    PERFORM pg_catalog.set_config('search_path', ledger_search_path, true);
+END $install$;

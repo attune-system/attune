@@ -18,6 +18,13 @@ Jobs. Disable any automation that would recreate those clients while the
 operator is working. Hold an external change lock over the application
 database, catalog, credentials and Helm release throughout the cutover.
 
+For a logical backup, restore into a new disposable database in three ordered
+`pg_restore` invocations using `--section=pre-data`, `--section=data`, and
+`--section=post-data`. Wait for the data phase to finish before loading indexes,
+constraints, and triggers in the final phase. A single parallel restore can
+install a parent trigger while a child partition is still loading. Keep the
+archive until the restore and the custody checks have passed.
+
 1. Capture `deployment/rollout-admin/inventory.sql` from a direct DBA
    connection. Match the target database, schema, installation UUID and role
    names and OIDs to DBA custody. Check the migration runner claim and compare
@@ -59,7 +66,11 @@ existing sensor HTTPS ingress. For Bubblewrap pools retain
 and `bubblewrapProfiles.seccomp` for the node-local profiles. The chart renders
 private pod users and the unmasked proc mount for this configuration. Compare
 the rendered pods against the deployed workloads because manual Deployment
-patches do not carry over to StatefulSets.
+patches do not carry over to StatefulSets. Check the executable paths selected by
+the restored runtime versions. Revision 51 mounts a `node22` compatibility
+launcher in the sensor Pod, and the worker runtime image only provides `node`.
+Include that launcher in the approved sensor runtime image or preserve its mount
+in the new Pod specification before resuming the sensors.
 
 ## Move ownership once
 
@@ -120,8 +131,13 @@ Current ownership and transport checks deliberately reject a second transfer.
 Grant CONNECT explicitly to the approved clients, including the offline
 migrator, rollout login, reporters, sensor, supervisor, and required
 monitoring or backup roles. Grant the migrator direct SET-only access to the
-installation owner. Run future schema changes through the same migration
-runner and ledger under the installation owner using the offline migrator.
+installation owner. Configure that login to assume the owner on every connection
+to the target database using `ALTER ROLE migrator IN DATABASE target SET role =
+'installation_owner'`, substituting the inventoried names. The migration runners
+inherit that database-scoped setting when they connect. Before the next schema
+change, verify that `session_user` is the migrator and `current_user` is the
+installation owner over the same connection path the runner will use. Keep
+using the original migration runner and ledger.
 Run the existing rollout provisioning driver in configure mode and verify
 the result through `attune-rollout-admin verify-provisioning`. Keep the DBA,
 migrator, capability and operator credentials out of application Pods.
@@ -136,7 +152,10 @@ migrator, capability and operator credentials out of application Pods.
    members need separate entries, logins and Secrets. The sensor and supervisor
    need separate database credentials and have no observation membership.
 2. Use the offline CLI to stage the operator's membership manifest and retain
-   the receipt in private custody. In a direct DBA transaction bind each
+   the receipt in private custody. The receipt expires 15 minutes after staging.
+   If it expires while the cohort is quiesced, confirm the active predecessor
+   is still the intended one, then stage the same manifest with a new receipt
+   path before activating. In a direct DBA transaction bind each
    staged `(generation, instance, boot, login)` with
    `bind_recorded_consumer(uuid, uuid, uuid, name)`. Confirm the exact role OID
    before binding. Grant each bound login schema USAGE and EXECUTE on

@@ -31,6 +31,62 @@ use attune_common::{
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
+#[tokio::test]
+async fn rollout_ledger_function_stays_in_installation_schema_with_public_history() {
+    helpers::init_test_env();
+    let config = attune_common::config::Config::load_from_file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config.test.yaml"
+    ))
+    .unwrap();
+    let db = TestDatabase::create_before_with_history(
+        &config.database,
+        "20261206000001_recorded_rollout_docker_ledger.sql",
+    )
+    .await
+    .unwrap();
+    let check = async {
+        let mut connection = db.pool().acquire().await?;
+        sqlx::query("ALTER TABLE _sqlx_migrations SET SCHEMA public")
+            .execute(&mut *connection)
+            .await?;
+        let history = "SELECT version, checksum FROM public._sqlx_migrations ORDER BY version";
+        let before: Vec<(i64, Vec<u8>)> = sqlx::query_as(history)
+            .fetch_all(&mut *connection)
+            .await?;
+        sqlx::query("SELECT set_config('search_path', format('public, %I', $1::text), false)")
+            .bind(db.schema())
+            .execute(&mut *connection)
+            .await?;
+        sqlx::migrate!("../../migrations")
+            .run(&mut *connection)
+            .await?;
+        let after: Vec<(i64, Vec<u8>)> = sqlx::query_as(history)
+            .fetch_all(&mut *connection)
+            .await?;
+        let (path_preserved, installed_once): (bool, bool) = sqlx::query_as(
+            "SELECT current_setting('search_path') = format('public, %I', $1::text),
+                to_regprocedure('public.recorded_rollout_admin_ledger()') IS NULL
+                AND EXISTS (SELECT 1 FROM pg_proc
+                    WHERE oid=to_regprocedure(format('%I.recorded_rollout_admin_ledger()', $1::text))
+                      AND proconfig=ARRAY[format('search_path=pg_catalog, %I, pg_temp', $1::text)])",
+        )
+        .bind(db.schema())
+        .fetch_one(&mut *connection)
+        .await?;
+        Ok::<_, sqlx::Error>(
+            path_preserved
+                && installed_once
+                && after.len() == before.len() + 1
+                && after.starts_with(&before)
+                && after.last().is_some_and(|(version, _)| *version == 20261206000001),
+        )
+    }
+    .await;
+    db.cleanup().await.unwrap();
+    assert!(check.unwrap());
+}
+
 fn membership() -> ExpectedMembership {
     ExpectedMembership {
         snapshot: ContractSnapshot {

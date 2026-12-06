@@ -11,6 +11,7 @@ DECLARE
     cache_owner RECORD;
     cache_parent OID;
     cache_leaf_names TEXT[];
+    identity_table OID;
     installation UUID;
     relation RECORD;
     routine RECORD;
@@ -50,16 +51,20 @@ BEGIN
     THEN
         RAISE EXCEPTION 'Ownership or quiescence precondition failed';
     END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_proc
-        WHERE pronamespace = ns.oid AND proname = 'recorded_rollout_installation'
-            AND pronargs = 0 AND proowner = legacy.oid
-            AND proconfig = ARRAY[format('search_path=pg_catalog, %I, pg_temp', ns.nspname)]
-    ) THEN
-        RAISE EXCEPTION 'Untrusted installation identity helper';
+    -- Inspect the singleton without invoking any routine owned by the legacy login.
+    SELECT c.oid INTO STRICT identity_table FROM pg_class AS c
+    WHERE c.relnamespace = ns.oid AND c.relname = 'recorded_rollout_installation_identity'
+        AND c.relkind = 'r' AND c.relowner = legacy.oid
+        AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity;
+    IF (SELECT count(*) FROM pg_attribute
+        WHERE attrelid = identity_table AND attnum > 0 AND NOT attisdropped
+            AND ((attname = 'id' AND atttypid = 'bigint'::regtype)
+                OR (attname = 'installation' AND atttypid = 'uuid'::regtype))) <> 2
+    THEN
+        RAISE EXCEPTION 'Untrusted installation identity table';
     END IF;
-    EXECUTE format('SELECT (%I.recorded_rollout_installation()->>''uuid'')::UUID', ns.nspname)
-        INTO installation;
+    EXECUTE format('SELECT installation FROM ONLY %I.recorded_rollout_installation_identity WHERE id = 1',
+        ns.nspname) INTO STRICT installation;
     IF installation IS NULL OR installation IS DISTINCT FROM (manifest->>'installation')::UUID
         OR to_regclass(format('%I.recorded_consumer_binding', ns.nspname)) IS NOT NULL
     THEN
