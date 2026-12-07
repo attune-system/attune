@@ -92,6 +92,13 @@ on `create_cache_generation_partition(bigint)` and remove the matching roster
 entry by its inventoried role name and OID in the same transaction. Keep the
 disabled login fenced while reconciling the roster.
 
+Before rerunning provisioning, update the saved cache and rollout inventories.
+Remove the disabled role from `api_peers`, or replace `api` with a remaining or
+newly approved creator if the primary was disabled. List each creator once.
+Remove or replace the same role in the rollout inventory's `runtimes` and in
+the offline operator's `runtime_roles` list before verification. If the role
+also reported readiness, follow the [cohort replacement procedure](../../docs/deployment/recorded-rule-admission-rollout.md#replace-a-process-and-recover).
+
 A disposable PostgreSQL 18 Docker-ledger run retained all 218 migration
 records. Both API logins created live backing generations, and the separate
 maintenance login ran cache statistics. An unlisted third creator grant caused
