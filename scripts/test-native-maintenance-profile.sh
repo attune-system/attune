@@ -112,6 +112,11 @@ DO $test$
 DECLARE partition_id BIGINT;
 BEGIN
  SELECT id INTO STRICT partition_id FROM native_partition_registry WHERE parent='event' AND lower_bound='2000-02-01';
+ BEGIN
+    PERFORM native_partition_expire_private('event',partition_id,'2000-02-02');
+    RAISE EXCEPTION 'private expiry function permitted';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
  IF native_partition_expire('event',partition_id,'2000-02-02') OR
     (SELECT count(*) FROM event WHERE trigger_ref='native.profile.fixture') <> 1 THEN
    RAISE EXCEPTION 'expiry dropped pinned data';
@@ -124,6 +129,33 @@ SET search_path=attune,pg_temp;
 UPDATE file_evidence_owner SET metadata_gone=true,object_done=true,staging_done=true WHERE version=900002;
 DELETE FROM file_evidence_owner WHERE version=900002;
 SQL
+for isolation in 'REPEATABLE READ' 'SERIALIZABLE'; do
+pg -h localhost -U trial_supervisor -d native_trial -v isolation="$isolation" <<'SQL' | tee -a "$out/validation.log"
+BEGIN ISOLATION LEVEL :isolation;
+SET LOCAL search_path = attune, pg_temp;
+DO $test$
+DECLARE partition_id BIGINT;
+BEGIN
+ SELECT id INTO STRICT partition_id FROM native_partition_registry WHERE parent='event' AND lower_bound='2000-02-01';
+ BEGIN
+    PERFORM native_partition_expire('event',partition_id,'2000-02-02');
+    RAISE EXCEPTION 'expiry accepted a fixed snapshot';
+ EXCEPTION WHEN SQLSTATE '25000' THEN NULL;
+ END;
+ BEGIN
+    PERFORM native_partition_ensure_day('event','2000-02-03',100);
+    RAISE EXCEPTION 'repair accepted a fixed snapshot';
+ EXCEPTION WHEN SQLSTATE '25000' THEN NULL;
+ END;
+ IF NOT EXISTS (SELECT 1 FROM event WHERE trigger_ref='native.profile.fixture') OR
+    EXISTS (SELECT 1 FROM native_partition_registry WHERE parent='event' AND lower_bound='2000-02-03') THEN
+    RAISE EXCEPTION 'fixed-snapshot call changed partition data or registry';
+ END IF;
+ RAISE NOTICE 'repair and expiry denied under %', current_setting('transaction_isolation');
+END $test$;
+ROLLBACK;
+SQL
+done
 pg -h localhost -U trial_supervisor -d native_trial <<'SQL' | tee -a "$out/validation.log"
 SET search_path = attune, pg_temp;
 DO $test$

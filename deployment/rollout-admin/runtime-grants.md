@@ -52,10 +52,12 @@ validated by this slice.
 The optional [native-maintenance candidate](native-maintenance.candidate.sql)
 keeps the existing partition function interfaces. It wraps repair in the
 exclusive file-evidence gate and gives the two entrypoints a fixed search path.
-The private repair function is callable only by the installation owner. Expiry
-still checks file-evidence pins and removes the corresponding summary coverage
-in the same transaction. Native parents and leaves stay with the installation
-owner. New leaf creation targets the installation schema.
+Both entrypoints require `READ COMMITTED` so their pin checks can see commits
+from writers that held the evidence lock first. Only the installation owner
+can call the underlying repair and expiry functions directly. Expiry checks
+file-evidence pins and removes summary coverage in the same transaction.
+Native parents and leaves stay with the installation owner. New leaf creation
+targets the installation schema.
 
 On a disposable restore, first use the ownership transfer runbook. In one
 direct DBA transaction, assume the NOLOGIN installation owner locally, set the
@@ -89,8 +91,9 @@ On disposable PostgreSQL 18 the runner applied all 218 Docker migrations and
 installed the candidate. SQL probes verified that the separate supervisor
 could repair DEFAULT rows after evidence cleanup, that a pinned DEFAULT row
 returned `deferred_pinned` without moving, that a pin prevented leaf expiry,
-and that expiry resumed after cleanup. The API and supervisor calls to
-unauthorized functions were denied. The published supervisor then created
+and that expiry resumed after cleanup. Both entrypoints reject `REPEATABLE READ`
+and `SERIALIZABLE`. The API and supervisor calls to unauthorized functions
+were denied. The published supervisor then created
 future leaves and completed both normal partition and summary jobs under its
 separate login. Its test had no pinned backlog during the service run. Use a
 supervisor built with `DeferredPinned` handling before enabling the candidate

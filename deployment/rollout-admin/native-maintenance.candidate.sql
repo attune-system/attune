@@ -49,8 +49,7 @@ BEGIN
         IF target.proname = 'native_partition_ensure_day' THEN
             EXECUTE format('ALTER FUNCTION %s RENAME TO native_partition_ensure_day_private', target.signature);
         ELSE
-            EXECUTE format('ALTER FUNCTION %s SET search_path TO %I, pg_temp', target.signature, installation_schema);
-            EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER', target.signature);
+            EXECUTE format('ALTER FUNCTION %s RENAME TO native_partition_expire_private', target.signature);
         END IF;
         checked := checked + 1;
     END LOOP;
@@ -65,6 +64,9 @@ BEGIN
         RETURNS TABLE(outcome text, rows_moved bigint)
         LANGUAGE plpgsql SECURITY DEFINER SET search_path TO %I, pg_temp AS $body$
         BEGIN
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'Native maintenance requires READ COMMITTED' USING ERRCODE = '25000';
+            END IF;
             PERFORM file_evidence_gc_entry();
             -- The event DELETE guard suppresses pinned rows during a physical
             -- move. Defer before DDL rather than fail DEFAULT bound validation
@@ -87,11 +89,30 @@ BEGIN
         END
         $body$
     $wrapper$, installation_schema);
+    -- The private expiry routine takes the evidence lock before checking pins.
+    -- READ COMMITTED lets its subsequent statements see pins committed by a
+    -- writer that held the lock first.
+    EXECUTE format($wrapper$
+        CREATE FUNCTION native_partition_expire(managed native_partition_parent, registry_id bigint, cutoff timestamptz)
+        RETURNS boolean
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path TO %I, pg_temp AS $body$
+        BEGIN
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'Native maintenance requires READ COMMITTED' USING ERRCODE = '25000';
+            END IF;
+            RETURN native_partition_expire_private(managed, registry_id, cutoff);
+        END
+        $body$
+    $wrapper$, installation_schema);
     REVOKE ALL ON FUNCTION native_partition_ensure_day(native_partition_parent,timestamptz,bigint) FROM PUBLIC;
+    REVOKE ALL ON FUNCTION native_partition_expire(native_partition_parent,bigint,timestamptz) FROM PUBLIC;
     IF EXISTS (
         SELECT 1 FROM pg_catalog.pg_proc AS p
         CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) AS acl
-        WHERE p.oid = 'native_partition_ensure_day(native_partition_parent,timestamptz,bigint)'::REGPROCEDURE
+        WHERE p.oid IN (
+            'native_partition_ensure_day(native_partition_parent,timestamptz,bigint)'::REGPROCEDURE,
+            'native_partition_expire(native_partition_parent,bigint,timestamptz)'::REGPROCEDURE
+        )
             AND acl.grantee <> installation_owner
     ) THEN
         RAISE EXCEPTION 'Unexpected native-maintenance wrapper grants' USING ERRCODE = '42501';
