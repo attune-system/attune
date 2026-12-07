@@ -4,14 +4,14 @@ DO $provision$
 DECLARE d JSONB; s NAME; entry JSONB; r RECORD; role_name NAME; owner_id OID;
  cap NAME; op NAME; old_op NAME; old_id OID; installation UUID; names TEXT[] := '{}';
  cache_profile BOOLEAN;
- cache_owner_id OID;
+ cache_owner_id OID; maintenance_id OID; reporter_function OID;
  tables TEXT[] := ARRAY['recorded_rollout_generation','recorded_rollout_active','recorded_rollout_installation_identity','recorded_rollout_offline_receipt','recorded_rollout_receipt_terminal'];
  fn TEXT; t TEXT;
 BEGIN
  SELECT document INTO STRICT d FROM pg_temp.rollout_provision_input;
  cache_profile := d ? 'cache_runtime_profile';
  IF (cache_profile AND d->'cache_runtime_profile' IS DISTINCT FROM 'true'::JSONB)
- OR (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(d - 'cache_runtime_profile') k) IS DISTINCT FROM ARRAY['cache_owner','capability','installation','migrator','operation','operator','owner','previous_operator','runtimes','schema','version']::TEXT[] OR d->>'version'<>'1' OR d->>'operation' NOT IN ('configure','rotate')
+ OR (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(d - 'cache_runtime_profile' - 'cache_maintenance') k) IS DISTINCT FROM ARRAY['cache_owner','capability','installation','migrator','operation','operator','owner','previous_operator','runtimes','schema','version']::TEXT[] OR d->>'version'<>'1' OR d->>'operation' NOT IN ('configure','rotate')
  OR jsonb_array_length(d->'runtimes') NOT BETWEEN 1 AND 64 THEN RAISE EXCEPTION 'Invalid provisioning inventory'; END IF;
  s:=(d->>'schema')::NAME;
  IF s::TEXT<>d->>'schema' OR s::TEXT !~ '^[a-z][a-z0-9_]{0,62}$' THEN RAISE EXCEPTION 'Invalid installation schema'; END IF;
@@ -58,11 +58,25 @@ BEGIN
    WHERE h.inhparent=to_regclass(format('%I.cache_entry',s)) AND c.relowner<>cache_owner_id
   ) THEN RAISE EXCEPTION 'Exact installed cache ownership posture required'; END IF;
  END IF;
+ IF d ? 'cache_maintenance' THEN
+  IF NOT cache_profile OR jsonb_typeof(d->'cache_maintenance') IS DISTINCT FROM 'object'
+   OR NOT EXISTS(SELECT 1 FROM jsonb_array_elements(d->'runtimes') runtime WHERE runtime=d->'cache_maintenance')
+  THEN RAISE EXCEPTION 'Exact cache maintenance runtime required'; END IF;
+  maintenance_id:=(d->'cache_maintenance'->>'oid')::OID;
+  reporter_function:=to_regprocedure(format('%I.report_recorded_consumer(jsonb,uuid,uuid,uuid,integer,bigint,boolean)',s));
+  IF reporter_function IS NULL OR has_function_privilege(maintenance_id,reporter_function,'EXECUTE')
+   OR NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE member=maintenance_id AND roleid=cache_owner_id AND inherit_option AND NOT set_option AND NOT admin_option)
+   OR EXISTS(SELECT 1 FROM pg_auth_members WHERE roleid=maintenance_id)
+  THEN RAISE EXCEPTION 'Cache maintenance must have only direct, non-reporting cache ownership'; END IF;
+ END IF;
  IF NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE member=(d->'migrator'->>'oid')::OID AND roleid=owner_id AND NOT admin_option AND NOT inherit_option AND set_option)
  OR EXISTS(SELECT 1 FROM pg_auth_members WHERE member=(d->'migrator'->>'oid')::OID AND roleid<>owner_id) THEN RAISE EXCEPTION 'Exact offline migrator SET membership required'; END IF;
  FOR entry IN SELECT value FROM jsonb_array_elements(d->'runtimes') LOOP
   role_name:=(entry->>'name')::NAME;
-  IF EXISTS(SELECT 1 FROM pg_auth_members WHERE member=(entry->>'oid')::OID) OR has_schema_privilege(role_name,s,'CREATE') OR has_database_privilege(role_name,current_database(),'CREATE') THEN RAISE EXCEPTION 'Runtime DDL/role posture conflicts'; END IF;
+  IF EXISTS(SELECT 1 FROM pg_auth_members WHERE member=(entry->>'oid')::OID
+     AND NOT (member IS NOT DISTINCT FROM maintenance_id AND roleid=cache_owner_id
+         AND inherit_option AND NOT set_option AND NOT admin_option))
+      OR has_schema_privilege(role_name,s,'CREATE') OR has_database_privilege(role_name,current_database(),'CREATE') THEN RAISE EXCEPTION 'Runtime DDL/role posture conflicts'; END IF;
   FOREACH t IN ARRAY tables LOOP
    IF has_table_privilege(role_name,format('%I.%I',s,t),'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(role_name,format('%I.%I',s,t),'INSERT,UPDATE,REFERENCES') OR (t IN ('recorded_rollout_offline_receipt','recorded_rollout_receipt_terminal') AND has_any_column_privilege(role_name,format('%I.%I',s,t),'SELECT')) THEN RAISE EXCEPTION 'Runtime rollout privileges forbidden'; END IF;
   END LOOP;
@@ -70,7 +84,7 @@ BEGIN
    IF has_function_privilege(role_name,fn,'EXECUTE') THEN RAISE EXCEPTION 'Runtime mutation execute forbidden'; END IF;
   END LOOP;
  END LOOP;
- IF NOT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=s AND c.relname='_sqlx_migrations' AND c.relkind='r' AND c.relowner=owner_id AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity) THEN RAISE EXCEPTION 'Trusted SQLx ledger required'; END IF;
+ IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=s AND c.relname IN ('_sqlx_migrations','_migrations') AND c.relkind='r' AND c.relowner=owner_id AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity)<>1 THEN RAISE EXCEPTION 'Trusted migration ledger required'; END IF;
  -- Prove helper provenance BEFORE executing it. Do not transfer object ownership.
  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=s AND p.proname IN ('recorded_rollout_installation','recorded_rollout_operator_role') AND p.proowner=owner_id AND p.proconfig=ARRAY[format('search_path=pg_catalog, %I, pg_temp',s)])<>2 THEN RAISE EXCEPTION 'Untrusted installation helpers'; END IF;
  EXECUTE format('SELECT %I.recorded_rollout_operator_role()',s) INTO role_name;

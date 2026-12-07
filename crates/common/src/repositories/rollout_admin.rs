@@ -67,8 +67,9 @@ impl RolloutAdminRepository {
             "recorded_rollout_offline_receipt",
             "recorded_rollout_receipt_terminal",
             "_sqlx_migrations",
+            "_migrations",
         ];
-        let owned:bool=sqlx::query_scalar("SELECT pg_catalog.count(*)=6 AND pg_catalog.bool_and(c.relowner=n.nspowner AND c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname::pg_catalog.text=$1::pg_catalog.text AND c.relname::pg_catalog.text=ANY($2::pg_catalog.text[])").bind(schema).bind(tables.to_vec()).fetch_one(&mut *conn).await?;
+        let owned:bool=sqlx::query_scalar("SELECT pg_catalog.count(*)=6 AND pg_catalog.count(*) FILTER (WHERE c.relname::pg_catalog.text=ANY(ARRAY['_sqlx_migrations'::pg_catalog.text,'_migrations'::pg_catalog.text]))=1 AND pg_catalog.bool_and(c.relowner=n.nspowner AND c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname::pg_catalog.text=$1::pg_catalog.text AND c.relname::pg_catalog.text=ANY($2::pg_catalog.text[])").bind(schema).bind(tables.to_vec()).fetch_one(&mut *conn).await?;
         if !owned {
             return Err(denied());
         }

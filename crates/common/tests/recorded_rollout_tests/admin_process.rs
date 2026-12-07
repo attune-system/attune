@@ -171,6 +171,13 @@ pub(super) async fn provision(f: &mut Fixture) {
     for statement in relations.into_iter().chain(functions) {
         sqlx::query(&statement).execute(&*f.db).await.unwrap();
     }
+    // The runner claim stays in public and follows the ledger's owner at cutover.
+    sqlx::query(&format!(
+        "ALTER TABLE public._attune_migration_runner OWNER TO {owner}"
+    ))
+    .execute(&*f.db)
+    .await
+    .unwrap();
     sqlx::query(&format!(
         "ALTER SCHEMA \"{}\" OWNER TO {owner}",
         f.db.schema()
