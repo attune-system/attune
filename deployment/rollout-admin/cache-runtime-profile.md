@@ -85,6 +85,13 @@ creator grants are denied. For rotation, drain the removed login, then remove
 its creator grant and roster entry together using the DBA role. Review its
 other runtime grants before retiring it.
 
+If emergency containment disables a creator login first, its remaining creator
+grant can block new backing partitions for healthy peers. Existing backing
+partitions remain readable. To restore creation, have the DBA revoke EXECUTE
+on `create_cache_generation_partition(bigint)` and remove the matching roster
+entry by its inventoried role name and OID in the same transaction. Keep the
+disabled login fenced while reconciling the roster.
+
 A disposable PostgreSQL 18 Docker-ledger run retained all 218 migration
 records. Both API logins created live backing generations, and the separate
 maintenance login ran cache statistics. An unlisted third creator grant caused

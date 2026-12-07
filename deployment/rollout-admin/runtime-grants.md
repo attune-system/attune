@@ -76,9 +76,16 @@ TO supervisor_login;
 The API, executor, notifier, action worker, sensor, and rollout operator do not
 receive either entrypoint. These signatures take the day, repair budget or
 expiry cutoff supplied by the supervisor. Review that supervisor authority and
-its runtime retention configuration before enabling the profile. The normal
-supervisor loop retains its repository-owned transaction, timeout, scheduler
-and cancellation controls.
+its runtime retention configuration before enabling the profile. A direct SQL
+caller with the supervisor login can pass a cutoff that expires eligible leaves
+earlier than configured retention. Pin and partition integrity checks still
+apply. The normal supervisor loop retains its repository-owned transaction,
+timeout, scheduler and cancellation controls.
+
+Partition schedule `last_success` can advance while a pinned DEFAULT day still
+needs repair. Check the completion audit's `deferred_pinned` count or the
+`partition_deferred` diagnostic for that backlog. The next scheduled sweep can
+retry after the pins clear.
 
 The [native profile smoke runner](../../scripts/test-native-maintenance-profile.sh)
 contains the tested supervisor grants for partition and summary scheduling,
