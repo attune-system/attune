@@ -1517,7 +1517,7 @@ mod tests {
         for (method, path) in [
             ("get", "/auth/oidc/login"),
             ("get", "/auth/callback"),
-            ("get", "/auth/logout"),
+            ("post", "/auth/logout"),
             ("post", "/auth/session/logout"),
             ("post", "/auth/exchange"),
             ("post", "/auth/internal/sensor-token"),

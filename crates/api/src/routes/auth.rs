@@ -145,7 +145,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/oidc/device/poll", post(oidc_device_poll))
         .route("/callback", get(oidc_callback))
         .route("/ldap/login", post(ldap_login))
-        .route("/logout", get(logout))
+        .route("/logout", post(logout))
         .route("/register", post(register))
         .route("/refresh", post(refresh_token))
         .route("/session/logout", post(logout_session))
@@ -1170,18 +1170,33 @@ pub async fn ldap_login(
 }
 
 /// Logout the current browser session and optionally redirect through the provider logout flow.
+///
+/// Submit a same-origin browser POST. The browser supplies Sec-Fetch-Site.
 #[utoipa::path(
-    get,
+    post,
     path = "/auth/logout",
     tag = "auth",
     responses(
-        (status = 307, description = "Redirect after clearing the browser session")
+        (status = 303, description = "Navigate with GET after clearing the browser session"),
+        (status = 403, description = "Same-origin browser request required")
     )
 )]
 pub async fn logout(
     State(state): State<SharedState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // Browsers set this header from the initiating origin, including redirects.
+    // Require an exact origin match even when cookies are sent by a same-site origin.
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|site| site.to_str().ok())
+        != Some("same-origin")
+    {
+        return Err(ApiError::Forbidden(
+            "Browser logout requires a same-origin request".into(),
+        ));
+    }
+
     if let Some(token) = get_cookie_value(&headers, REFRESH_COOKIE_NAME) {
         InteractiveSessionRepository::revoke(&state.db, &token).await?;
     }
@@ -1194,11 +1209,11 @@ pub async fn logout(
 
     let response = if oidc_enabled && has_oidc_session(&headers) {
         let logout_redirect = build_logout_redirect(&state, &headers).await?;
-        let mut response = Redirect::temporary(&logout_redirect.redirect_url).into_response();
+        let mut response = Redirect::to(&logout_redirect.redirect_url).into_response();
         apply_cookies_to_headers(response.headers_mut(), &logout_redirect.cookies)?;
         response
     } else {
-        let mut response = Redirect::temporary("/login").into_response();
+        let mut response = Redirect::to("/login").into_response();
         apply_cookies_to_headers(
             response.headers_mut(),
             &crate::auth::oidc::clear_auth_cookies(),

@@ -11,7 +11,7 @@ from ...types import Response
 def _get_kwargs() -> dict[str, Any]:
 
     _kwargs: dict[str, Any] = {
-        "method": "get",
+        "method": "post",
         "url": "/auth/logout",
     }
 
@@ -21,7 +21,10 @@ def _get_kwargs() -> dict[str, Any]:
 def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
 ) -> Any | None:
-    if response.status_code == 307:
+    if response.status_code == 303:
+        return None
+
+    if response.status_code == 403:
         return None
 
     if client.raise_on_unexpected_status:
@@ -47,6 +50,8 @@ def sync_detailed(
 ) -> Response[Any]:
     """Logout the current browser session and optionally redirect through the provider logout flow.
 
+     Submit a same-origin browser POST. The browser supplies Sec-Fetch-Site.
+
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
         httpx.TimeoutException: If the request takes longer than Client.timeout.
@@ -69,6 +74,8 @@ async def asyncio_detailed(
     client: AuthenticatedClient | Client,
 ) -> Response[Any]:
     """Logout the current browser session and optionally redirect through the provider logout flow.
+
+     Submit a same-origin browser POST. The browser supplies Sec-Fetch-Site.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

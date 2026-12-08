@@ -16,6 +16,7 @@ import {
 import { safeErrorSummary } from "@/lib/safe-error-summary";
 
 import {
+  finishBrowserLogout,
   isCurrentBrowserSession,
   readBrowserSession,
   revokeBrowserSession,
@@ -107,7 +108,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     localStorage.removeItem("refresh_token");
     stopTokenRefreshMonitor();
     setUser(null);
-    window.location.href = `${import.meta.env.VITE_API_BASE_URL || ""}/auth/logout`;
+    finishBrowserLogout();
   };
 
   const refreshUser = async () => {
