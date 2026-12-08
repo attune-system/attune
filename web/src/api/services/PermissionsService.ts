@@ -91,6 +91,7 @@ export class PermissionsService {
       mediaType: "application/json",
       errors: {
         409: `Identity already exists`,
+        429: `Password processing is busy`,
       },
     });
   }
@@ -210,6 +211,7 @@ export class PermissionsService {
       mediaType: "application/json",
       errors: {
         404: `Identity not found`,
+        429: `Password processing is busy`,
       },
     });
   }

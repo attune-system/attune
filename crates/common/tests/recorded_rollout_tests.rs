@@ -50,6 +50,9 @@ async fn rollout_ledger_function_stays_in_installation_schema_with_public_histor
         sqlx::query("ALTER TABLE _sqlx_migrations SET SCHEMA public")
             .execute(&mut *connection)
             .await?;
+        sqlx::query("CREATE TABLE public.webhook_event_log (marker text)")
+            .execute(&mut *connection)
+            .await?;
         let history = "SELECT version, checksum FROM public._sqlx_migrations ORDER BY version";
         let before: Vec<(i64, Vec<u8>)> = sqlx::query_as(history)
             .fetch_all(&mut *connection)
@@ -64,12 +67,15 @@ async fn rollout_ledger_function_stays_in_installation_schema_with_public_histor
         let after: Vec<(i64, Vec<u8>)> = sqlx::query_as(history)
             .fetch_all(&mut *connection)
             .await?;
-        let (path_preserved, installed_once): (bool, bool) = sqlx::query_as(
+        let (path_preserved, installed_once, quota_in_installation): (bool, bool, bool) = sqlx::query_as(
             "SELECT current_setting('search_path') = format('public, %I', $1::text),
                 to_regprocedure('public.recorded_rollout_admin_ledger()') IS NULL
                 AND EXISTS (SELECT 1 FROM pg_proc
                     WHERE oid=to_regprocedure(format('%I.recorded_rollout_admin_ledger()', $1::text))
-                      AND proconfig=ARRAY[format('search_path=pg_catalog, %I, pg_temp', $1::text)])",
+                      AND proconfig=ARRAY[format('search_path=pg_catalog, %I, pg_temp', $1::text)]),
+                to_regclass('public.webhook_admission') IS NULL
+                AND to_regclass(format('%I.webhook_admission', $1::text)) IS NOT NULL
+                AND to_regclass('public.webhook_event_log') IS NOT NULL",
         )
         .bind(db.schema())
         .fetch_one(&mut *connection)
@@ -77,9 +83,10 @@ async fn rollout_ledger_function_stays_in_installation_schema_with_public_histor
         Ok::<_, sqlx::Error>(
             path_preserved
                 && installed_once
-                && after.len() == before.len() + 1
+                && quota_in_installation
                 && after.starts_with(&before)
-                && after.last().is_some_and(|(version, _)| *version == 20261206000001),
+                && after.get(before.len()).is_some_and(|(version, _)| *version == 20261206000001)
+                && after.iter().any(|(version, _)| *version == 20261207000001),
         )
     }
     .await;

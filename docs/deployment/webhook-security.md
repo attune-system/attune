@@ -28,8 +28,8 @@ must overwrite or append the actual upstream peer to a single X-Forwarded-For
 header. The receiver validates the entire chain and walks right to left through
 trusted hops, stopping at the first untrusted address. The resulting canonical IP
 (including normalization of IPv4-mapped IPv6) drives both whitelist and rate-limit
-checks. New webhook audit rows store only SHA-256 credential fingerprints; old
-raw-key rows are not rewritten. Rate accounting starts a new window at rollout.
+checks. New webhook audit rows store SHA-256 credential fingerprints. Older
+audit rows retain their original values.
 A trusted socket peer must supply a valid chain. Invalid proxy networks,
 malformed security sections, unknown security sections, and enabled security
 features with missing/invalid settings reject requests before event creation.
@@ -61,6 +61,35 @@ keys as exposed and rotate them using the procedure below. Verify logging
 protection along the delivery path before using replacement keys. Include any
 other credentials present in logged query strings in the incident review and
 rotate those through their issuing systems.
+
+## Receiver quota
+
+PostgreSQL shares the rolling quota across API replicas for each trigger,
+credential fingerprint, and canonical source IP. The receiver reserves a slot
+after the payload size and IP checks, before signature verification and JSON
+parsing. A request that holds a slot consumes it until expiry, including when
+signature or body validation fails. Requests over the cap return HTTP 429.
+If a database lock prevents timely admission, the receiver returns a retryable
+HTTP 503. Audit logging and retention operate independently of the quota.
+
+Each reservation expires according to the window in effect at admission.
+Shortening the window takes effect immediately, and lengthening it does not
+extend existing reservations. Quota accounting starts empty when the admission
+table is introduced. The API reclaims expired reservations in bounded batches
+while processing rate-limited requests.
+
+During the upgrade, old receivers count audit rows and upgraded receivers use
+reservations. Pause webhook ingress and drain old receivers before routing
+webhooks to upgraded replicas. To preserve the rolling cap across the cutover,
+keep webhook ingress paused for at least the longest configured quota window
+after the old receivers finish handling their last requests. A shorter pause
+starts the upgraded receivers with a fresh quota allowance. The migration keeps
+the existing audit index available throughout cutover.
+
+For deployments with separate migration and API roles, grant the API role
+`SELECT`, `INSERT`, and `DELETE` on `webhook_admission` plus `UPDATE (id)` for
+the row locks used during expiry cleanup. Apply these grants before routing
+webhooks to upgraded replicas.
 
 ## Controlled rotation
 

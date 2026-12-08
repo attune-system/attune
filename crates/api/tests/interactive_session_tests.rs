@@ -518,6 +518,17 @@ async fn password_change_fences_stale_issuance_and_pending_browser_exchange() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        ctx.post(
+            "/auth/change-password",
+            json!({"current_password":"wrong-password","new_password":"ChangedPassword123!"}),
+            Some(&tokens.access_token),
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
     let response = ctx
         .post(
             "/auth/change-password",

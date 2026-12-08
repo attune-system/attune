@@ -40,6 +40,7 @@ use crate::{
             cookie_authenticated_user, get_cookie_value, has_oidc_session,
             oidc_callback_redirect_response, OidcCallbackQuery, REFRESH_COOKIE_NAME,
         },
+        password::PasswordError,
         verify_password,
     },
     dto::{
@@ -451,7 +452,8 @@ pub async fn auth_settings(State(state): State<SharedState>) -> impl IntoRespons
     responses(
         (status = 200, description = "Successfully logged in", body = inline(ApiResponse<TokenResponse>)),
         (status = 401, description = "Invalid credentials"),
-        (status = 400, description = "Validation error")
+        (status = 400, description = "Validation error"),
+        (status = 429, description = "Password processing is busy")
     )
 )]
 pub async fn login(
@@ -481,6 +483,11 @@ pub async fn login(
         )));
     }
 
+    // Reject overload before lookup so the response does not depend on the account.
+    let password_work = state.password_work.try_acquire().inspect_err(|_| {
+        emit_failure("password_work_saturated");
+    })?;
+
     // Find identity by login
     let identity = match IdentityRepository::find_by_login(&state.db, &payload.login).await? {
         Some(i) => i,
@@ -500,7 +507,7 @@ pub async fn login(
     }
 
     // Check if identity has a password set
-    let password_hash = match identity.password_hash.as_ref() {
+    let password_hash = match identity.password_hash.clone() {
         Some(h) => h,
         None => {
             emit_failure("no_password");
@@ -511,10 +518,20 @@ pub async fn login(
     };
 
     // Verify password
-    let is_valid = verify_password(&payload.password, password_hash).map_err(|_| {
-        emit_failure("password_verify_error");
-        ApiError::Unauthorized("Invalid login or password".to_string())
-    })?;
+    let is_valid = match password_work
+        .run(move || verify_password(&payload.password, &password_hash))
+        .await
+    {
+        Ok(is_valid) => is_valid,
+        Err(err @ PasswordError::Worker(_)) => {
+            emit_failure("password_worker_error");
+            return Err(err.into());
+        }
+        Err(_) => {
+            emit_failure("password_verify_error");
+            return Err(ApiError::Unauthorized("Invalid login or password".into()));
+        }
+    };
 
     if !is_valid {
         emit_failure("invalid_password");
@@ -699,7 +716,8 @@ fn integration_token_response(
     responses(
         (status = 200, description = "Successfully registered", body = inline(ApiResponse<TokenResponse>)),
         (status = 409, description = "User already exists"),
-        (status = 400, description = "Validation error")
+        (status = 400, description = "Validation error"),
+        (status = 429, description = "Password processing is busy")
     )
 )]
 pub async fn register(
@@ -729,7 +747,7 @@ pub async fn register(
     }
 
     // Hash password
-    let password_hash = hash_password(&payload.password)?;
+    let password_hash = state.password_work.hash(payload.password).await?;
 
     // Registration creates an identity only; permission assignments are managed separately.
     let input = CreateIdentityInput {
@@ -1203,7 +1221,8 @@ pub async fn logout(
         (status = 200, description = "Password changed successfully", body = inline(ApiResponse<SuccessResponse>)),
         (status = 401, description = "Invalid current password or unauthorized"),
         (status = 400, description = "Validation error"),
-        (status = 404, description = "Identity not found")
+        (status = 404, description = "Identity not found"),
+        (status = 429, description = "Password processing is busy")
     ),
     security(
         ("bearer_auth" = [])
@@ -1244,21 +1263,27 @@ pub async fn change_password(
     // Get current password hash
     let current_password_hash = identity
         .password_hash
-        .as_ref()
         .ok_or_else(|| ApiError::Unauthorized("No password set".to_string()))?;
 
-    // Verify current password
-    let is_valid = verify_password(&payload.current_password, current_password_hash)
-        .map_err(|_| ApiError::Unauthorized("Invalid current password".to_string()))?;
-
-    if !is_valid {
-        return Err(ApiError::Unauthorized(
-            "Invalid current password".to_string(),
-        ));
-    }
-
-    // Hash new password
-    let new_password_hash = hash_password(&payload.new_password)?;
+    // Verify and replace under one admission.
+    let password_hash = state
+        .password_work
+        .try_acquire()?
+        .run(move || {
+            if verify_password(&payload.current_password, &current_password_hash)? {
+                hash_password(&payload.new_password).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|err| match err {
+            PasswordError::InvalidHash | PasswordError::VerifyError(_) => {
+                ApiError::Unauthorized("Invalid current password".into())
+            }
+            err => err.into(),
+        })?
+        .ok_or_else(|| ApiError::Unauthorized("Invalid current password".into()))?;
 
     // Update identity in database with new password hash
     use attune_common::repositories::identity::UpdateIdentityInput;
@@ -1266,7 +1291,7 @@ pub async fn change_password(
 
     let update_input = UpdateIdentityInput {
         display_name: None,
-        password_hash: Some(new_password_hash),
+        password_hash: Some(password_hash),
         attributes: None,
         frozen: None,
     };

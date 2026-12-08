@@ -434,58 +434,268 @@ async fn test_webhook_rate_limit_enforced() {
     .await
     .expect("Failed to configure rate limit");
 
-    let webhook_payload = json!({
-        "payload": {"message": "test"}
-    });
-
-    // Send 3 requests (should succeed)
-    for i in 0..3 {
-        let app = ctx.app.clone();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .extension(axum::extract::ConnectInfo(
-                        "192.168.1.100:12345"
-                            .parse::<std::net::SocketAddr>()
-                            .unwrap(),
-                    ))
-                    .method("POST")
-                    .uri(format!("/api/v1/webhooks/{}", webhook_info.webhook_key))
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_string(&webhook_payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "Request {} should succeed",
-            i + 1
-        );
-    }
-
-    // 4th request should be rate limited
-    let app = ctx.app.clone();
-    let response = app
-        .oneshot(
-            Request::builder()
+    let send = || {
+        ctx.app.clone().oneshot(
+            Request::post(format!("/api/v1/webhooks/{}", webhook_info.webhook_key))
                 .extension(axum::extract::ConnectInfo(
                     "192.168.1.100:12345"
                         .parse::<std::net::SocketAddr>()
                         .unwrap(),
                 ))
-                .method("POST")
-                .uri(format!("/api/v1/webhooks/{}", webhook_info.webhook_key))
                 .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_string(&webhook_payload).unwrap()))
+                .body(Body::from(r#"{"payload": {"message": "test"}}"#))
                 .unwrap(),
         )
+    };
+
+    let outcome = async {
+        let mut blocker = ctx.pool.begin().await?;
+        sqlx::query("LOCK TABLE webhook_admission IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await?;
+        let busy = tokio::time::timeout(std::time::Duration::from_secs(10), send()).await;
+        blocker.rollback().await?;
+
+        // A lock timeout returns a retryable response without using a slot.
+        let mut statuses = vec![busy??.status()];
+        for _ in 0..4 {
+            statuses.push(send().await?.status());
+        }
+
+        // Move just one reservation outside the rolling window without waiting
+        // for real time to pass. The old audit entries stay in the window.
+        sqlx::query(
+            "UPDATE webhook_admission
+             SET admitted_at = now() - interval '61 seconds', expires_at = now() - interval '1 second'
+             WHERE id = (SELECT MIN(id) FROM webhook_admission WHERE trigger_id = $1)",
+        )
+        .bind(trigger_id)
+        .execute(&ctx.pool)
+        .await?;
+
+        statuses.push(send().await?.status());
+        statuses.push(send().await?.status());
+        let reservations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM webhook_admission WHERE trigger_id = $1")
+                .bind(trigger_id)
+                .fetch_one(&ctx.pool)
+                .await?;
+        Ok::<_, Box<dyn std::error::Error>>((statuses, reservations))
+    }
+    .await;
+
+    let (statuses, reservations) = match (outcome, ctx.cleanup().await) {
+        (Ok(result), Ok(())) => result,
+        (outcome, cleanup) => panic!("Webhook quota outcome {outcome:?}, cleanup {cleanup:?}"),
+    };
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::OK,
+            StatusCode::TOO_MANY_REQUESTS,
+        ]
+    );
+    assert_eq!(
+        reservations, 3,
+        "the expired reservation should be reclaimed"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_webhooks_share_quota_even_when_audit_inserts_fail() {
+    use attune_api::{server::Server, state::AppState};
+    use attune_common::{db::Database, repositories::event::EventRepository};
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+    const CAP: usize = 3;
+    const REQUESTS: usize = 6;
+    let ctx = setup_test_context().await;
+    let pack_id = create_test_pack(&ctx.pool, "concurrent_quota").await;
+    let trigger_id = create_test_trigger(
+        &ctx.pool,
+        pack_id,
+        "concurrent_quota",
+        "concurrent_quota.trigger",
+    )
+    .await;
+    let info = TriggerRepository::enable_webhook(&ctx.pool, trigger_id)
+        .await
+        .unwrap();
+    TriggerRepository::update_webhook_config(
+        &ctx.pool,
+        trigger_id,
+        json!({"rate_limit": {"enabled": true, "requests": CAP, "window_seconds": 60}}),
+    )
+    .await
+    .unwrap();
+
+    let replica_db = Database::new(&ctx.state.config.database).await.unwrap();
+    let replica_state = Arc::new(AppState::new(
+        replica_db.pool().clone(),
+        ctx.state.config.as_ref().clone(),
+    ));
+    let replica = Server::new(replica_state.clone()).router();
+
+    // Let reads proceed but hold every audit insert until all requests have
+    // made their quota decision. Fail the inserts once they are released.
+    sqlx::query("ALTER TABLE webhook_event_log ADD CHECK (status_code < 0)")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let mut audit_blocker = ctx.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE webhook_event_log IN SHARE MODE")
+        .execute(&mut *audit_blocker)
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    // Hold the first reservation inside its transaction. All other requests
+    // for the scope must queue on the lock held by that same transaction.
+    let mut quota_blocker = ctx.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE webhook_admission IN SHARE MODE")
+        .execute(&mut *quota_blocker)
+        .await
+        .unwrap();
+
+    let path = format!("/api/v1/webhooks/{}", info.webhook_key);
+    let requests = futures::future::join_all((0..REQUESTS).map(|index| {
+        let (app, peer) = if index % 2 == 0 {
+            (ctx.app.clone(), "192.0.2.7:1234")
+        } else {
+            (replica.clone(), "[::ffff:192.0.2.7]:1234")
+        };
+        app.oneshot(
+            Request::post(&path)
+                .extension(axum::extract::ConnectInfo(
+                    peer.parse::<SocketAddr>().unwrap(),
+                ))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"payload": {"message": "concurrent"}}"#))
+                .unwrap(),
+        )
+    }));
+
+    async fn wait_for_locks(
+        pool: &PgPool,
+        query: &str,
+        expected: i64,
+    ) -> sqlx::Result<(bool, i64)> {
+        let mut waiters = 0;
+        let reached_barrier = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                waiters = sqlx::query_scalar::<_, i64>(query).fetch_one(pool).await?;
+                if waiters == expected {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        match reached_barrier {
+            Ok(result) => result.map(|()| (true, waiters)),
+            Err(_) => Ok((false, waiters)),
+        }
+    }
+
+    let observe_and_release = async {
+        // Observe through the replica pool so the blockers and the primary
+        // request handlers can occupy all connections in the primary pool.
+        let pool = replica_db.pool();
+        let quota = wait_for_locks(
+            pool,
+            "SELECT count(DISTINCT waiting.pid)
+             FROM pg_locks AS reservation
+             JOIN pg_locks AS holder ON holder.pid = reservation.pid
+               AND holder.locktype = 'advisory' AND holder.granted
+             JOIN pg_locks AS waiting ON waiting.database = holder.database
+               AND waiting.classid = holder.classid AND waiting.objid = holder.objid
+               AND waiting.objsubid = holder.objsubid
+             WHERE reservation.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND reservation.relation = 'webhook_admission'::regclass
+               AND reservation.mode = 'RowExclusiveLock' AND NOT reservation.granted
+               AND waiting.locktype = 'advisory' AND NOT waiting.granted",
+            REQUESTS as i64 - 1,
+        )
+        .await;
+        let quota_release = quota_blocker.rollback().await;
+        let audit = wait_for_locks(
+            pool,
+            "SELECT count(*) FROM pg_locks
+             WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND relation = 'webhook_event_log'::regclass
+               AND mode = 'RowExclusiveLock' AND NOT granted",
+            REQUESTS as i64,
+        )
+        .await;
+        let audit_release = audit_blocker.rollback().await;
+        quota_release?;
+        audit_release?;
+        Ok::<_, sqlx::Error>((quota?, audit?))
+    };
+
+    let (responses, barriers) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(30), requests),
+        observe_and_release
+    );
+    let events = EventRepository::find_by_trigger(&ctx.pool, trigger_id).await;
+    let audits: sqlx::Result<i64> = sqlx::query_scalar("SELECT count(*) FROM webhook_event_log")
+        .fetch_one(&ctx.pool)
+        .await;
+
+    drop(replica);
+    let shutdown = replica_state
+        .reclamation_cancellation
+        .shutdown(tokio::time::Instant::now() + Duration::from_secs(10))
+        .await;
+    drop(replica_state);
+    replica_db.pool().close().await;
+    let cleanup = ctx.cleanup().await;
+
+    let statuses: Vec<_> = responses
+        .unwrap_or_else(|error| panic!(
+            "Webhook requests timed out ({error}), replica shutdown {shutdown:?}, cleanup {cleanup:?}"
+        ))
+        .into_iter()
+        .map(|response| response.unwrap().status())
+        .collect();
+    assert!(
+        shutdown.is_ok() && cleanup.is_ok(),
+        "Webhook responses {statuses:?}, replica shutdown {shutdown:?}, cleanup {cleanup:?}"
+    );
+    let ((quota_observed, quota_waiters), (audit_observed, audit_waiters)) = barriers.unwrap();
+    let events = events.unwrap();
+    let audits = audits.unwrap();
+
+    assert!(
+        quota_observed,
+        "only {quota_waiters}/{} waited on the admission lock. Responses {statuses:?}",
+        REQUESTS - 1
+    );
+    assert!(
+        audit_observed,
+        "only {audit_waiters}/{REQUESTS} reached the audit barrier. Responses {statuses:?}"
+    );
+    assert_eq!(
+        events.len(),
+        CAP,
+        "persisted events with responses {statuses:?}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|&&s| s == StatusCode::OK).count(),
+        CAP
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::TOO_MANY_REQUESTS)
+            .count(),
+        REQUESTS - CAP
+    );
+    assert_eq!(audits, 0);
 }
 
 #[tokio::test]
