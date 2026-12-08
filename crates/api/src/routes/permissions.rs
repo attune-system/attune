@@ -36,7 +36,6 @@ use attune_common::{
 };
 
 use crate::{
-    auth::hash_password,
     auth::middleware::RequireAuth,
     authz::{AuthorizationCheck, AuthorizationService},
     dto::{
@@ -206,7 +205,8 @@ pub async fn get_identity(
     request_body = CreateIdentityRequest,
     responses(
         (status = 201, description = "Identity created", body = inline(ApiResponse<IdentityResponse>)),
-        (status = 409, description = "Identity already exists")
+        (status = 409, description = "Identity already exists"),
+        (status = 429, description = "Password processing is busy")
     ),
     security(("bearer_auth" = []))
 )]
@@ -224,7 +224,7 @@ pub async fn create_identity(
     reject_provider_password(request.password.is_some(), &request.attributes)?;
 
     let password_hash = match request.password {
-        Some(password) => Some(hash_password(&password)?),
+        Some(password) => Some(state.password_work.hash(password).await?),
         None => None,
     };
 
@@ -270,7 +270,8 @@ pub async fn create_identity(
     request_body = UpdateIdentityRequest,
     responses(
         (status = 200, description = "Identity updated", body = inline(ApiResponse<IdentityResponse>)),
-        (status = 404, description = "Identity not found")
+        (status = 404, description = "Identity not found"),
+        (status = 429, description = "Password processing is busy")
     ),
     security(("bearer_auth" = []))
 )]
@@ -315,7 +316,7 @@ pub async fn update_identity(
     }
 
     let password_hash = match request.password {
-        Some(password) => Some(hash_password(&password)?),
+        Some(password) => Some(state.password_work.hash(password).await?),
         None => None,
     };
 

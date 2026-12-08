@@ -265,8 +265,11 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     # Compose resolves every service, even though this probe starts only RabbitMQ.
-    # Use a fixture value instead of the installation's JWT signing key.
-    compose_env = dict(os.environ, JWT_SECRET=uuid.uuid4().hex + uuid.uuid4().hex)
+    # Use disposable credentials instead of any installation secrets.
+    compose_env = dict(os.environ, **{
+        name: uuid.uuid4().hex + uuid.uuid4().hex
+        for name in ("JWT_SECRET", "ATTUNE_POSTGRES_PASSWORD", "ATTUNE_RABBITMQ_PASSWORD")
+    })
     config = json.loads(run(
         ["docker", "compose", "-f", str(args.compose_file), "config", "--format", "json"],
         env=compose_env,

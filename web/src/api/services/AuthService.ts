@@ -76,6 +76,7 @@ export class AuthService {
         400: `Validation error`,
         401: `Invalid current password or unauthorized`,
         404: `Identity not found`,
+        429: `Password processing is busy`,
       },
     });
   }
@@ -237,20 +238,23 @@ export class AuthService {
       errors: {
         400: `Validation error`,
         401: `Invalid credentials`,
+        429: `Password processing is busy`,
       },
     });
   }
   /**
    * Logout the current browser session and optionally redirect through the provider logout flow.
+   * Submit a same-origin browser POST. The browser supplies Sec-Fetch-Site.
    * @returns void
    * @throws ApiError
    */
   public static logout(): CancelablePromise<void> {
     return __request(OpenAPI, {
-      method: "GET",
+      method: "POST",
       url: "/auth/logout",
       errors: {
-        307: `Redirect after clearing the browser session`,
+        303: `Navigate with GET after clearing the browser session`,
+        403: `Same-origin browser request required`,
       },
     });
   }
@@ -577,6 +581,7 @@ export class AuthService {
       errors: {
         400: `Validation error`,
         409: `User already exists`,
+        429: `Password processing is busy`,
       },
     });
   }

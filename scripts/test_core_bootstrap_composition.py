@@ -123,6 +123,43 @@ class CoreCompositionTests(unittest.TestCase):
         self.assertNotIn("jwt_secret", security)
         self.assertIn("${JWT_SECRET:-", environments(ROOT / "docker-compose.yaml")["api"][key])
 
+    def test_distributable_backend_credentials_have_no_fallback(self):
+        bundle = ROOT / "docker/distributable"
+        services = yaml.safe_load((bundle / "docker-compose.yaml").read_text())["services"]
+        base_config = yaml.safe_load((bundle / "config.docker.yaml").read_text())
+        self.assertEqual(base_config["database"]["url"], "")
+        self.assertEqual(base_config["message_queue"]["url"], "")
+        postgres, rabbit = services["postgres"], services["rabbitmq"]
+        self.assertNotIn("ports", postgres)
+        self.assertNotIn("ports", rabbit)
+        pg_password = postgres["environment"]["POSTGRES_PASSWORD"]
+        mq_password = rabbit["environment"]["RABBITMQ_DEFAULT_PASS"]
+        self.assertRegex(pg_password, r"^\$\{ATTUNE_POSTGRES_PASSWORD:\?[^}]+\}$")
+        self.assertRegex(mq_password, r"^\$\{ATTUNE_RABBITMQ_PASSWORD:\?[^}]+\}$")
+        for job in ("migrations", "init-user"):
+            self.assertEqual(services[job]["environment"]["DB_PASSWORD"], pg_password)
+        self.assertFalse(any("init-roles.sql" in mount for mount in services["migrations"]["volumes"]))
+        consumers = (
+            "api", "executor", "supervisor", "notifier", "sensor",
+            "worker-shell", "worker-python", "worker-node", "worker-full",
+        )
+        database_url = f"postgresql://attune:{pg_password}@postgres:5432/attune"
+        mq_url = f"amqp://attune:{mq_password}@rabbitmq:5672"
+        for name in consumers:
+            with self.subTest(service=name):
+                self.assertEqual(services[name]["environment"]["ATTUNE__DATABASE__URL"], database_url)
+                self.assertEqual(services[name]["environment"]["ATTUNE__MESSAGE_QUEUE__URL"], mq_url)
+        self.assertEqual(services["pack-release-upgrade"]["environment"]["ATTUNE__DATABASE__URL"], database_url)
+        self.assertEqual(services["sensor"]["environment"]["ATTUNE_MQ_URL"], mq_url)
+        self.assertEqual(services["supervisor"]["depends_on"]["rabbitmq"]["condition"], "service_healthy")
+
+    def test_source_supervisor_supplies_broker_url_with_distributable_config(self):
+        services = yaml.safe_load((ROOT / "docker-compose.yaml").read_text())["services"]
+        supervisor = services["supervisor"]
+        key = "ATTUNE__MESSAGE_QUEUE__URL"
+        self.assertEqual(supervisor["environment"][key], services["api"]["environment"][key])
+        self.assertEqual(supervisor["depends_on"]["rabbitmq"]["condition"], "service_healthy")
+
     def test_published_agent_and_db_jobs_default_to_nonroot(self):
         docker = ROOT / "docker"
         for image, user in {

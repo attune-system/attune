@@ -5,6 +5,13 @@ persisted interactive refresh sessions. Integration-token access/refresh retains
 its separate credential-record provenance and revocation policy. Sensor, Worker
 and recorded execution authority are unchanged.
 
+Each API instance shares a local password work limit across login, self-service
+registration, password changes, and administrative password writes. An instance
+admits one concurrent job when it has up to two available CPUs and two jobs when
+it has more. Busy requests receive HTTP 429 with `Retry-After: 1`. Login checks
+capacity before looking up the account. An admitted hash or verification holds
+its slot until the work completes, even if the client disconnects.
+
 Refresh rotates once under an identity/session transaction. Reuse of any prior
 refresh credential revokes the entire family, committing before the rejection
 response. Concurrent duplicate refresh calls produce at most one successful
@@ -15,10 +22,14 @@ expiry; rotation never extends it indefinitely.
 
 `POST /auth/session/logout` accepts the session refresh credential and revokes
 its family (also when the supplied credential was rotated). Browser cookie
-logout also revokes the cookie's family. Password-hash changes revoke all
-interactive families and outstanding browser exchanges atomically through the
-identity trigger, including administrative resets. Identity deletion cascades;
-frozen identities cannot refresh, issue sessions or redeem exchanges.
+logout uses a same-origin form POST to `/auth/logout`. The API requires
+`Sec-Fetch-Site: same-origin` before revoking the cookie's family and clearing
+auth cookies. It returns a 303 redirect to sign-in or the OIDC provider's
+logout endpoint. Serve this route through the web UI's origin. Password-hash
+changes revoke all interactive families and outstanding browser exchanges
+atomically through the identity trigger, including administrative resets.
+Identity deletion cascades. Frozen identities cannot refresh, issue sessions
+or redeem exchanges.
 
 Interactive access JWTs are capped at five minutes at issuance. Already-issued
 access tokens are not individually revoked on logout/password change: they may

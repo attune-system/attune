@@ -461,16 +461,26 @@ async fn test_ldap_login_returns_501_when_not_configured() {
 
 #[tokio::test]
 async fn test_logout_clears_browser_auth_cookies() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
     let ctx = TestContext::new()
         .await
         .expect("Failed to create test context");
 
     let response = ctx
-        .get("/auth/logout", None)
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/auth/logout")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .expect("Failed to make request");
 
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response
             .headers()
@@ -492,6 +502,7 @@ async fn test_logout_clears_browser_auth_cookies() {
     assert!(set_cookies
         .iter()
         .any(|value| { value.starts_with("attune_oidc_state=") && value.contains("Max-Age=0") }));
+    ctx.cleanup().await.unwrap();
 }
 
 #[tokio::test]

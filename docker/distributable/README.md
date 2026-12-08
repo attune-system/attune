@@ -51,9 +51,21 @@ docker login ghcr.io
 ## Run
 
 Supply `JWT_SECRET` from the installation's secret manager before using the
-bundle. Generate at least 32 random bytes for a new installation. Compose
-requires a nonempty value and passes the same signing key to the services
-that use it. From this directory:
+bundle. Generate at least 32 random bytes for a new installation. Also set
+`ATTUNE_POSTGRES_PASSWORD` and `ATTUNE_RABBITMQ_PASSWORD` to two independently
+generated passwords. Run `openssl rand -hex 32` separately for each password
+and store the results in the secret manager. The hex format works in both raw
+password fields and connection URLs without escaping. Compose requires all
+three settings. Keep them stable across restarts and upgrades. If supplying
+them via `docker compose --env-file`, keep the file outside the bundle with
+permissions restricted to the operator. Use `docker compose config --quiet` to
+validate without printing the resolved credentials.
+
+PostgreSQL, AMQP, and RabbitMQ management are reachable on the Compose network.
+The bundle publishes only the API, notifier, and web ports. For local backend
+administration use `docker compose exec`.
+
+From this directory:
 
 ```bash
 docker compose up -d
@@ -85,6 +97,57 @@ including its volume, relative paths, and sensor ownership. Use the older
 bundle and image tag to downgrade the sensor manager before replacing the API.
 Once the older API is healthy, recreate the downgraded sensor so that its
 loopback endpoint uses the replacement API's network namespace.
+
+### Transitioning existing database and broker volumes
+
+The PostgreSQL and RabbitMQ bootstrap variables initialize empty data
+directories. Existing volumes retain their stored passwords. Plan a maintenance
+window and use the same Compose project, volume names, and compatible image
+versions for this cutover.
+
+1. Stage the two new passwords. Before replacing the broker container, record
+   the node name and data directory from
+   `docker compose exec rabbitmq su-exec rabbitmq rabbitmq-diagnostics status`.
+   Set `ATTUNE_RABBITMQ_HOSTNAME` to the hostname part of the existing
+   `rabbit@hostname` node name. Confirm it matches the data you intend to
+   retain. A different node name can start a broker with an empty data
+   directory on the same volume. If the old container is unavailable or the
+   node name or data location was customized, identify and preserve the
+   original node settings before starting RabbitMQ.
+2. Quiesce ingress, drain running work, and stop the old stack with
+   `docker compose stop`. Take recoverable backups of PostgreSQL and the stopped
+   RabbitMQ volume. Install the updated bundle and load the staged settings.
+   Start only the backends with `docker compose up -d --wait postgres rabbitmq`.
+   Confirm there are no published backend ports and that RabbitMQ reports the
+   recorded node name and existing queue state.
+3. Use `docker compose exec -u postgres postgres psql -X -U attune -d attune`
+   to open a PostgreSQL session through the container's local socket. Run
+   `\password attune` and enter the new PostgreSQL password at the hidden
+   prompts. The old bundle also created the unused login roles `svc_attune`
+   and `attune_api`. Inspect them with `\du`. For each existing role with no
+   operator-configured clients, run
+   `ALTER ROLE role_name NOLOGIN PASSWORD NULL;` with its actual name. For a
+   role used by external clients, coordinate a separate private password
+   rotation and client update before resuming access.
+4. Run `docker compose exec rabbitmq su-exec rabbitmq rabbitmqctl change_password attune`
+   and enter the new RabbitMQ password at the prompt. This preserves the
+   existing user, vhost permissions, and queues.
+5. Run `docker compose up -d` using the same staged settings. Verify that the
+   migration job completes, API is ready, workers and sensor reconnect, and
+   broker-backed work completes. Before reopening ingress, verify that the
+   legacy backend passwords are rejected. For PostgreSQL, run
+   `docker compose exec postgres psql -X -h postgres -U attune -d attune -W -c 'SELECT 1'`
+   with the new password and again with the legacy password. Expect success only
+   with the new password. The TCP connection uses password authentication on
+   stock volumes, while the local socket can use trust. If startup fails, keep
+   ingress closed and reconcile the persisted and configured credentials.
+   Keep the private passwords and original broker node identity in any
+   rollback bundle and keep backend ports unpublished. Never remove the
+   volumes to roll back this credential change.
+
+See [PostgreSQL image initialization](https://hub.docker.com/_/postgres),
+[RabbitMQ password changes](https://www.rabbitmq.com/docs/man/rabbitmqctl.8#change_password),
+and [RabbitMQ backup and restore](https://www.rabbitmq.com/docs/backup).
 
 ### Upgrading from a bundle with a development signing key
 
@@ -152,7 +215,7 @@ bash scripts/package-docker-dist.sh
 
 - `docker-compose.yaml` - published-image compose stack
 - `config.docker.yaml` - container config mounted into services
-- `docker/` - init scripts and SQL helpers
+- `docker/` - init scripts
 - `migrations/` - schema migrations for the bootstrap job
 
 ## Current Limitation

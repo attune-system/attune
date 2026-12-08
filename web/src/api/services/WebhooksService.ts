@@ -133,6 +133,7 @@ export class WebhooksService {
         404: `Invalid webhook key`,
         429: `Rate limit exceeded`,
         500: `Internal server error`,
+        503: `Database temporarily unavailable or quota admission busy`,
       },
     });
   }
