@@ -265,7 +265,7 @@ New execution and workflow log version ordinals are sparse BIGINT values
 derived from the durable version ID plus the historical INTEGER ceiling. Their
 ordering reflects sequence allocation and can differ from commit and seal order.
 A workflow execution is the durable producer of its activity log. The outbox
-uses a separate per-workflow cursor for dense delivery positions. Once a parent
+uses a per-workflow cursor for dense enqueue positions. Once a parent
 adopts sequence ordering, ordinary uploads to that parent use the same ordinal
 range. Historical numbers and paths stay readable, and version-count retention
 ranks ready versions by ordinal. Sensor logs retain generation-specific
@@ -285,7 +285,7 @@ a lower limit, live leases that occupy slots beyond that limit still count
 until they expire or release.
 
 The forward migrations widen the artifact version column, add the unique
-producer identity, and backfill live lease slots and workflow delivery cursors.
+producer identity, and backfill live lease slots and workflow enqueue cursors.
 Schedule capacity for a table and index rewrite and an exclusive lock on
 `artifact_version`. Upgrade the artifact, stream-admission, and outbox writers
 together with the corresponding schema changes.
