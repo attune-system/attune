@@ -5,6 +5,13 @@ persisted interactive refresh sessions. Integration-token access/refresh retains
 its separate credential-record provenance and revocation policy. Sensor, Worker
 and recorded execution authority are unchanged.
 
+Each API instance shares a local password work limit across login, self-service
+registration, password changes, and administrative password writes. An instance
+admits one concurrent job when it has up to two available CPUs and two jobs when
+it has more. Busy requests receive HTTP 429 with `Retry-After: 1`. Login checks
+capacity before looking up the account. An admitted hash or verification holds
+its slot until the work completes, even if the client disconnects.
+
 Refresh rotates once under an identity/session transaction. Reuse of any prior
 refresh credential revokes the entire family, committing before the rejection
 response. Concurrent duplicate refresh calls produce at most one successful

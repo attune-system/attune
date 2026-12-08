@@ -400,6 +400,12 @@ impl From<crate::auth::jwt::JwtError> for ApiError {
 impl From<crate::auth::password::PasswordError> for ApiError {
     fn from(err: crate::auth::password::PasswordError) -> Self {
         match err {
+            crate::auth::password::PasswordError::Busy => {
+                ApiError::TooManyRequests("Password processing is busy. Try again shortly.".into())
+            }
+            crate::auth::password::PasswordError::Worker(_) => {
+                ApiError::InternalServerError("Password processing failed".into())
+            }
             crate::auth::password::PasswordError::HashError(msg) => {
                 ApiError::InternalServerError(format!("Failed to hash password: {}", msg))
             }
