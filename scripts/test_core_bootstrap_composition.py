@@ -153,6 +153,13 @@ class CoreCompositionTests(unittest.TestCase):
         self.assertEqual(services["sensor"]["environment"]["ATTUNE_MQ_URL"], mq_url)
         self.assertEqual(services["supervisor"]["depends_on"]["rabbitmq"]["condition"], "service_healthy")
 
+    def test_source_supervisor_supplies_broker_url_with_distributable_config(self):
+        services = yaml.safe_load((ROOT / "docker-compose.yaml").read_text())["services"]
+        supervisor = services["supervisor"]
+        key = "ATTUNE__MESSAGE_QUEUE__URL"
+        self.assertEqual(supervisor["environment"][key], services["api"]["environment"][key])
+        self.assertEqual(supervisor["depends_on"]["rabbitmq"]["condition"], "service_healthy")
+
     def test_published_agent_and_db_jobs_default_to_nonroot(self):
         docker = ROOT / "docker"
         for image, user in {

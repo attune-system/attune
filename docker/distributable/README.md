@@ -134,8 +134,12 @@ versions for this cutover.
    existing user, vhost permissions, and queues.
 5. Run `docker compose up -d` using the same staged settings. Verify that the
    migration job completes, API is ready, workers and sensor reconnect, and
-   broker-backed work completes. Verify that the legacy backend passwords no
-   longer authenticate before reopening ingress. If startup fails, keep
+   broker-backed work completes. Before reopening ingress, verify that the
+   legacy backend passwords are rejected. For PostgreSQL, run
+   `docker compose exec postgres psql -X -h postgres -U attune -d attune -W -c 'SELECT 1'`
+   with the new password and again with the legacy password. Expect success only
+   with the new password. The TCP connection uses password authentication on
+   stock volumes, while the local socket can use trust. If startup fails, keep
    ingress closed and reconcile the persisted and configured credentials.
    Keep the private passwords and original broker node identity in any
    rollback bundle and keep backend ports unpublished. Never remove the
