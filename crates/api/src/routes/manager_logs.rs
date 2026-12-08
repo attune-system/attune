@@ -87,7 +87,7 @@ pub(crate) async fn open(
         } else {
             format!("{}.{channel}.log", execution.action_ref)
         };
-        let artifact = ArtifactRepository::create_or_get(
+        let artifact = ArtifactRepository::find_or_create_execution_log_parent(
             &mut tx,
             CreateArtifactInput {
                 r#ref: reference.clone(),

@@ -2255,7 +2255,9 @@ impl ActionExecutor {
                 attempt,
             )
             .await?;
-            let parent = ArtifactRepository::create_or_get(&mut tx, input.clone()).await?;
+            let parent =
+                ArtifactRepository::find_or_create_execution_log_parent(&mut tx, input.clone())
+                    .await?;
             let exclusive = retry_with_update || needs_update(&parent);
             let artifact = if exclusive {
                 // Publication takes the advisory lock before changing the parent.

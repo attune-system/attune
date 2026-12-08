@@ -165,7 +165,7 @@ pub(crate) async fn allocate_log_prepared(
     {
         return Err(Error::PermissionDenied("Log owner identity changed".into()));
     }
-    let parent = ArtifactRepository::create_or_get(
+    let parent = ArtifactRepository::find_or_create_execution_log_parent(
         &mut tx,
         CreateArtifactInput {
             r#ref: reference.clone(),

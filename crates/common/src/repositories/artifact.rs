@@ -428,10 +428,9 @@ impl ArtifactRepository {
             .ok_or_else(|| Error::PermissionDenied("Log artifact unavailable".into()))
     }
 
-    /// Existing refs are a plain read. Serialize a miss among log producers
-    /// and recheck before creating the parent. Ordinary refs can be duplicated
-    /// across owners and have no global unique constraint.
-    pub async fn create_or_get(
+    /// Execution-scoped logs can share an existing parent without taking the
+    /// ref lock. On a miss, use the same serialized creation as other producers.
+    pub async fn find_or_create_execution_log_parent(
         connection: &mut PgConnection,
         input: CreateArtifactInput,
     ) -> Result<Artifact> {
@@ -439,6 +438,16 @@ impl ArtifactRepository {
         if let Some(artifact) = Self::find_by_ref(&mut *connection, &input.r#ref).await? {
             return Ok(artifact);
         }
+        Self::create_or_get(connection, input).await
+    }
+
+    /// Serialize by ref for producers that use ordinary per-artifact ordinals.
+    /// Recheck after acquisition because artifact refs are non-unique.
+    pub async fn create_or_get(
+        connection: &mut PgConnection,
+        input: CreateArtifactInput,
+    ) -> Result<Artifact> {
+        validate_artifact_ref(&input.r#ref)?;
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtext('workflow_log_artifact'), hashtext($1))",
         )

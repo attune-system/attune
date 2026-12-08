@@ -191,7 +191,7 @@ async fn execution_log_allocation_bypasses_parent_advisory_locks() {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            let artifact = ArtifactRepository::create_or_get(&mut tx, input)
+            let artifact = ArtifactRepository::find_or_create_execution_log_parent(&mut tx, input)
                 .await
                 .unwrap();
             let artifact = ArtifactRepository::pin_log_parent(&mut tx, artifact.id)
