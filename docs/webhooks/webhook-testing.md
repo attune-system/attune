@@ -88,8 +88,17 @@ Tests rejection when signature uses wrong secret.
 #### `test_webhook_rate_limit_enforced`
 Verifies rate limiting prevents excessive requests.
 - Configures limit of 3 requests per 60 seconds
+- Holds a conflicting database lock and expects HTTP 503 without using a slot
 - Sends 3 successful requests
 - 4th request returns 429 Too Many Requests
+- Expires one reservation and verifies that exactly one slot reopens
+
+#### `concurrent_webhooks_share_quota_even_when_audit_inserts_fail`
+Sends six concurrent requests through two API states with separate PostgreSQL
+pools. It holds the first request inside admission and observes the other five
+waiting on its quota lock. A second database lock synchronizes their audit
+inserts, which then all fail. The test requires three successful responses,
+three 429 responses, and three persisted events.
 
 #### `test_webhook_rate_limit_disabled`
 Confirms webhooks work without rate limiting.
@@ -223,13 +232,13 @@ ON CONFLICT (username) DO NOTHING;
 |---------|-----------|--------|
 | Basic Webhook Management | 8 | ✅ Complete |
 | HMAC Verification | 5 | ✅ Complete |
-| Rate Limiting | 2 | ✅ Complete |
+| Rate Limiting | 3 | ✅ Complete |
 | IP Whitelisting | 2 | ✅ Complete |
 | Payload Size Limits | 2 | ✅ Complete |
 | Event Logging | 2 | ✅ Complete |
 | Combined Security | 2 | ✅ Complete |
 | Error Scenarios | 2 | ✅ Complete |
-| **Total** | **25** | **✅ Complete** |
+| **Total** | **26** | **✅ Complete** |
 
 ## Security Test Matrix
 
@@ -244,11 +253,9 @@ ON CONFLICT (username) DO NOTHING;
 
 ## Known Test Limitations
 
-1. **Rate Limit Window Tests** - Tests don't verify time-based window expiry (would require time manipulation)
-2. **Concurrent Rate Limiting** - No tests for concurrent request handling
-3. **IPv6 Whitelist** - Limited IPv6 testing coverage
-4. **Webhook Retry** - Not yet implemented (Phase 4 feature)
-5. **Performance Tests** - No load/stress tests included
+1. **IPv6 Whitelist** - Limited IPv6 testing coverage
+2. **Webhook Retry** - Not yet implemented (Phase 4 feature)
+3. **Performance Tests** - No load/stress tests included
 
 ## Future Test Additions
 
@@ -260,7 +267,6 @@ ON CONFLICT (username) DO NOTHING;
 - Analytics and metrics tests
 
 ### Additional Coverage Needed
-- Concurrent webhook processing
 - Database connection failure handling
 - Message queue failure scenarios
 - Performance benchmarks
@@ -291,8 +297,8 @@ psql $DATABASE_URL -c "SELECT 1"
 - Check JWT_SECRET environment variable is set
 
 **Rate limit test fails unexpectedly**
-- Database state may have rate limit entries from previous tests
-- Clear webhook_event_log table between test runs
+- Use a fresh disposable PostgreSQL fixture and a unique `ATTUNE_TEST_RUN_ID`
+- Quota state lives in `webhook_admission` and expires independently of audit rows
 
 ## Manual Testing
 

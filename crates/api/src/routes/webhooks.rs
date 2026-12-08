@@ -15,7 +15,7 @@ use attune_common::{
     mq::{EventCreatedPayload, MessageEnvelope, MessageType},
     repositories::{
         event::{CreateEventInput, EventRepository},
-        trigger::{TriggerRepository, WebhookEventLogInput},
+        trigger::{TriggerRepository, WebhookAdmission, WebhookEventLogInput},
         Create, FindById, FindByRef,
     },
     secret_values::prepare_secret_values,
@@ -485,7 +485,8 @@ pub async fn regenerate_webhook_key(
         (status = 200, description = "Webhook received and event created", body = WebhookReceiverResponse),
         (status = 404, description = "Invalid webhook key"),
         (status = 429, description = "Rate limit exceeded"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Database temporarily unavailable or quota admission busy")
     )
 )]
 pub async fn receive_webhook(
@@ -497,15 +498,14 @@ pub async fn receive_webhook(
 ) -> ApiResult<impl IntoResponse> {
     let start_time = Instant::now();
 
-    let source_ip = Some(
-        webhook_security::canonical_client_ip(
-            peer.map(|axum::Extension(ConnectInfo(peer))| peer.ip()),
-            &headers,
-            &state.config.server.webhook_trusted_proxies,
-        )
-        .map_err(|_| ApiError::Forbidden("Invalid webhook source address".into()))?
-        .to_string(),
-    );
+    let canonical_ip = webhook_security::canonical_client_ip(
+        peer.map(|axum::Extension(ConnectInfo(peer))| peer.ip()),
+        &headers,
+        &state.config.server.webhook_trusted_proxies,
+    )
+    .map_err(|_| ApiError::Forbidden("Invalid webhook source address".into()))?
+    .to_string();
+    let source_ip = Some(canonical_ip.clone());
 
     let user_agent = headers
         .get("user-agent")
@@ -637,10 +637,7 @@ pub async fn receive_webhook(
     let ip_whitelist_enabled = get_webhook_config_bool(&trigger, "ip_whitelist/enabled", false);
     let ip_allowed = if ip_whitelist_enabled {
         let allowed = get_webhook_config_array(&trigger, "ip_whitelist/ips")
-            .and_then(|ips| {
-                webhook_security::check_ip_in_whitelist(source_ip.as_deref().unwrap_or(""), &ips)
-                    .ok()
-            })
+            .and_then(|ips| webhook_security::check_ip_in_whitelist(&canonical_ip, &ips).ok())
             .unwrap_or(false);
         if !allowed {
             let _ = log_webhook_event(
@@ -666,52 +663,55 @@ pub async fn receive_webhook(
         None
     };
 
-    // Phase 3: Check rate limit
-    let rate_limit_enabled = get_webhook_config_bool(&trigger, "rate_limit/enabled", false);
-    if rate_limit_enabled {
-        if let (Some(max_requests), Some(window_seconds)) = (
+    // Reserve quota before HMAC and JSON parsing, so attempts that pass the
+    // address and size checks count even if signature or body validation fails.
+    if get_webhook_config_bool(&trigger, "rate_limit/enabled", false) {
+        let (Some(max_requests), Some(window_seconds)) = (
             get_webhook_config_i64(&trigger, "rate_limit/requests"),
             get_webhook_config_i64(&trigger, "rate_limit/window_seconds"),
-        ) {
-            if max_requests <= 0 || window_seconds <= 0 {
-                tracing::warn!(
-                    trigger_ref = %trigger.r#ref,
-                    max_requests,
-                    window_seconds,
-                    "Ignoring invalid webhook rate limit configuration"
-                );
-            } else {
-                let recent_requests = TriggerRepository::count_recent_webhook_requests(
-                    &state.db,
-                    trigger.id,
-                    &webhook_security::credential_fingerprint(&webhook_key),
-                    source_ip.as_deref(),
-                    window_seconds as i32,
-                )
-                .await?;
+        ) else {
+            return Err(ApiError::Forbidden(
+                "Invalid webhook security configuration".into(),
+            ));
+        };
 
-                if recent_requests >= max_requests {
-                    let _ = log_webhook_event(
-                        &state,
-                        &trigger,
-                        &webhook_key,
-                        None,
-                        source_ip.clone(),
-                        user_agent.clone(),
-                        payload_size_bytes,
-                        429,
-                        Some("Rate limit exceeded".to_string()),
-                        start_time,
-                        None,
-                        true,
-                        ip_allowed,
-                    )
-                    .await;
-                    return Err(ApiError::TooManyRequests(format!(
-                        "Rate limit exceeded. Maximum {} requests per {} seconds",
-                        max_requests, window_seconds
-                    )));
-                }
+        match TriggerRepository::admit_webhook_request(
+            &state.db,
+            &trigger,
+            &webhook_security::credential_fingerprint(&webhook_key),
+            &canonical_ip,
+            max_requests,
+            window_seconds,
+        )
+        .await?
+        {
+            WebhookAdmission::Admitted => {}
+            WebhookAdmission::Inactive => {
+                return Err(ApiError::Unauthorized(
+                    "Webhook is no longer active".to_string(),
+                ));
+            }
+            WebhookAdmission::Limited => {
+                let _ = log_webhook_event(
+                    &state,
+                    &trigger,
+                    &webhook_key,
+                    None,
+                    source_ip.clone(),
+                    user_agent.clone(),
+                    payload_size_bytes,
+                    429,
+                    Some("Rate limit exceeded".to_string()),
+                    start_time,
+                    None,
+                    true,
+                    ip_allowed,
+                )
+                .await;
+                return Err(ApiError::TooManyRequests(format!(
+                    "Rate limit exceeded. Maximum {} requests per {} seconds",
+                    max_requests, window_seconds
+                )));
             }
         }
     }
@@ -797,8 +797,6 @@ pub async fn receive_webhook(
         None
     };
 
-    // Admit the raw body before parsing it. Record malformed admitted requests
-    // so they count toward the same rate limit as well-formed requests.
     let payload: WebhookReceiverRequest = match serde_json::from_slice(&body) {
         Ok(payload) => payload,
         Err(error) => {
