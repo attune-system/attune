@@ -573,7 +573,7 @@ impl NativeFileSetupRepository {
             .mode
             .shared()
             .then(|| format!("native/{}/{}.stage", access.generation, origin.operation));
-        let query=format!("INSERT INTO artifact_version(artifact,version,execution,content_type,body_state,object_key,file_path,meta) SELECT $1,COALESCE(MAX(version),0)+1,$2,'application/octet-stream','pending',$3,$4,$5 FROM artifact_version WHERE artifact=$1 RETURNING {}",crate::models::artifact_version::SELECT_COLUMNS);
+        let query=format!("INSERT INTO artifact_version(artifact,version,execution,content_type,body_state,object_key,file_path,meta) SELECT $1,COALESCE(MAX(version),0)+1,$2,'application/octet-stream','pending',$3,$4,$5 FROM artifact_version WHERE artifact=$1 AND version <= 2147483647 RETURNING {}",crate::models::artifact_version::SELECT_COLUMNS);
         let version: crate::models::ArtifactVersion = sqlx::query_as(&query)
             .bind(artifact.id)
             .bind(producer.id)
@@ -654,10 +654,12 @@ impl NativeFileSetupRepository {
             crate::secret_provenance::SecretOrigin::Entity { entity_id, .. } => entity_id,
             _ => return Err(denied()),
         };
+        let ordinal = i32::try_from(version.version)
+            .map_err(|_| Error::invalid_state("Controlled file version ordinal overflow"))?;
         // Registration is a real prospective protocol, never legacy_unknown.
         sqlx::query("INSERT INTO file_native_operation(operation,generation,version,execution,admission,worker,source_receipt,member,member_digest,artifact,artifact_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
             .bind(origin.operation).bind(access.generation).bind(version.id).bind(producer.id).bind(admission.id).bind(worker.id)
-            .bind(source_receipt).bind(&member_json).bind(digest(&member_json).map_err(|_| denied())?).bind(artifact.id).bind(version.version).execute(&mut *tx).await?;
+            .bind(source_receipt).bind(&member_json).bind(digest(&member_json).map_err(|_| denied())?).bind(artifact.id).bind(ordinal).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO file_evidence_put(attempt,owner,protocol,execution,execution_attempt,worker_instance,native_instance) VALUES($1,$2,'controlled_native_v1',$3,$4,$5,$6)")
             .bind(origin.operation).bind(version.id).bind(producer.id).bind(origin.attempt).bind(origin.worker_instance).bind(origin.native_instance).execute(&mut *tx).await?;
         source.ensure_fresh()?;

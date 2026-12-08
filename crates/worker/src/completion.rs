@@ -7,7 +7,9 @@ use attune_common::{
         OwnerType, RetentionPolicyType,
     },
     repositories::{
-        artifact::{ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput},
+        artifact::{
+            ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput, ExecutionLogKey,
+        },
         execution::ExecutionRepository,
         execution_admission::ExecutionAdmissionRepository,
         log_stream::LogStreamRepository,
@@ -106,6 +108,7 @@ pub async fn allocate_log(
 pub(crate) struct PreparedLogAllocation {
     pub path: String,
     pub version: i64,
+    pub created: bool,
     permit: DeliveryPermit,
 }
 
@@ -162,7 +165,7 @@ pub(crate) async fn allocate_log_prepared(
     {
         return Err(Error::PermissionDenied("Log owner identity changed".into()));
     }
-    let artifact = ArtifactRepository::create_or_get(
+    let parent = ArtifactRepository::create_or_get(
         &mut tx,
         CreateArtifactInput {
             r#ref: reference.clone(),
@@ -180,9 +183,12 @@ pub(crate) async fn allocate_log_prepared(
         },
     )
     .await?;
-    ArtifactRepository::find_by_id_for_update(&mut tx, artifact.id)
-        .await?
-        .ok_or_else(|| Error::PermissionDenied("Worker log artifact unavailable".into()))?;
+    let artifact = ArtifactRepository::pin_log_parent(&mut tx, parent.id).await?;
+    if artifact.r#ref != reference || artifact.r#type != ArtifactType::FileText {
+        return Err(Error::PermissionDenied(
+            "Worker log artifact changed".into(),
+        ));
+    }
     WorkerDeliveryRepository::require_log_owner(
         &mut tx,
         artifact.id,
@@ -190,19 +196,15 @@ pub(crate) async fn allocate_log_prepared(
         snapshot.executable.action.pack,
     )
     .await?;
-    let version = ArtifactVersionRepository::create_log_pending_with_conn(
+    let (version, log, created) = ArtifactVersionRepository::allocate_execution_log(
         &mut tx,
-        artifact.id,
-        &reference,
-        backend,
-        execution.id,
-        serde_json::json!({"stream":stream,"execution_id":execution.id}),
-    )
-    .await?;
-    ArtifactVersionRepository::mark_encrypted_log(&mut *tx, version.id).await?;
-    let log = LogStreamRepository::create_with_backend_with_conn(
-        &mut tx,
-        version.id,
+        &artifact,
+        ExecutionLogKey {
+            execution: execution.id,
+            channel: stream,
+            attempt: context.attempt,
+            assignment: None,
+        },
         backend,
         segment_bytes,
         flush_ms,
@@ -211,22 +213,29 @@ pub(crate) async fn allocate_log_prepared(
     let plaintext_cap =
         u64::try_from(max_bytes).map_err(|_| Error::validation("Log byte cap overflow"))?;
     let wire_cap = attune_common::runtime_read_log::maximum_encoded_bytes(plaintext_cap)?;
-    let permit = WorkerDeliveryRepository::bind_encrypted_log(
-        &mut tx,
-        context,
-        version.id,
-        log.id,
-        i64::try_from(wire_cap).map_err(|_| Error::validation("Log wire cap overflow"))?,
-        i64::try_from(wire_cap).map_err(|_| Error::validation("Log sequence cap overflow"))?,
-        i64::try_from(
-            plaintext_cap
-                .checked_add(128)
-                .ok_or_else(|| Error::validation("Log plaintext cap overflow"))?,
+    let permit = if created {
+        WorkerDeliveryRepository::bind_encrypted_log(
+            &mut tx,
+            context,
+            version.id,
+            log.id,
+            i64::try_from(wire_cap).map_err(|_| Error::validation("Log wire cap overflow"))?,
+            i64::try_from(wire_cap).map_err(|_| Error::validation("Log sequence cap overflow"))?,
+            i64::try_from(
+                plaintext_cap
+                    .checked_add(128)
+                    .ok_or_else(|| Error::validation("Log plaintext cap overflow"))?,
+            )
+            .map_err(|_| Error::validation("Log plaintext cap overflow"))?,
+            &effect,
         )
-        .map_err(|_| Error::validation("Log plaintext cap overflow"))?,
-        &effect,
-    )
-    .await?;
+        .await?
+    } else {
+        WorkerDeliveryRepository::for_version(&mut tx, version.id)
+            .await?
+            .filter(|permit| permit.context == context.id && permit.log_stream == Some(log.id))
+            .ok_or_else(|| Error::PermissionDenied("Worker log permit changed".into()))?
+    };
     effect.ensure_fresh_on(&mut tx).await?;
     tx.commit().await?;
     Ok(PreparedLogAllocation {
@@ -234,6 +243,7 @@ pub(crate) async fn allocate_log_prepared(
             .file_path
             .ok_or_else(|| Error::invalid_state("Missing log path"))?,
         version: version.id,
+        created,
         permit,
     })
 }

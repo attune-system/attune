@@ -886,14 +886,63 @@ impl DelegatedExecutionRepository {
         worker: Id,
         statuses: &[&str],
     ) -> Result<()> {
+        Self::lock_worker_attempt(conn, execution, worker, statuses).await?;
+        Ok(())
+    }
+
+    async fn lock_worker_attempt(
+        conn: &mut PgConnection,
+        execution: Id,
+        worker: Id,
+        statuses: &[&str],
+    ) -> Result<Uuid> {
         Box::pin(Self::validate(conn, execution)).await?;
-        let allowed:Option<Id>=sqlx::query_scalar("SELECT e.id FROM execution e JOIN delegated_execution_attempt a ON a.execution=e.id AND a.worker=e.worker WHERE e.id=$1 AND e.worker=$2 AND a.producer_kind='worker' AND e.status::text=ANY($3) AND NOT a.closed FOR SHARE OF e,a")
-            .bind(execution).bind(worker).bind(statuses).fetch_optional(conn).await?;
-        if allowed.is_none() {
+        sqlx::query_scalar(
+            "SELECT a.attempt FROM execution e JOIN delegated_execution_attempt a
+             ON a.execution=e.id AND a.worker=e.worker
+             WHERE e.id=$1 AND e.worker=$2 AND a.producer_kind='worker'
+             AND e.status::text=ANY($3) AND NOT a.closed FOR SHARE OF e,a",
+        )
+        .bind(execution)
+        .bind(worker)
+        .bind(statuses)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(denied)
+    }
+    /// Capture the attempt for the just-claimed execution before handing it to
+    /// a lazy log writer. An obsolete claim cannot adopt a replacement attempt.
+    pub async fn claimed_log_attempt(
+        conn: &mut PgConnection,
+        execution: &crate::models::Execution,
+        worker: Id,
+    ) -> Result<Uuid> {
+        sqlx::query_scalar(
+            "SELECT a.attempt FROM execution e JOIN delegated_execution_attempt a
+             ON a.execution=e.id AND a.worker=e.worker
+             WHERE e.id=$1 AND e.worker=$2 AND e.updated=$3 AND e.status='running'
+             AND a.producer_kind='worker' AND NOT a.closed",
+        )
+        .bind(execution.id)
+        .bind(worker)
+        .bind(execution.updated)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(denied)
+    }
+
+    pub async fn require_log_attempt(
+        conn: &mut PgConnection,
+        execution: Id,
+        worker: Id,
+        attempt: Uuid,
+    ) -> Result<()> {
+        if Self::lock_worker_attempt(conn, execution, worker, &["running"]).await? != attempt {
             return Err(denied());
         }
         Ok(())
     }
+
     pub async fn current_attempt(conn: &mut PgConnection, execution: Id) -> Result<Uuid> {
         sqlx::query_scalar(
             "SELECT attempt FROM delegated_execution_attempt WHERE execution=$1 AND producer_kind='worker' AND NOT closed",

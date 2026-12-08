@@ -439,7 +439,7 @@ pub struct ArtifactVersionResponse {
     pub artifact: i64,
 
     /// Version number (1-based)
-    pub version: i32,
+    pub version: i64,
 
     /// Execution that produced this version (e.g., the execution that wrote
     /// this log version). Per-version association — the parent artifact may
@@ -495,7 +495,7 @@ pub struct ArtifactVersionSummary {
     pub id: i64,
 
     /// Version number
-    pub version: i32,
+    pub version: i64,
 
     /// Execution that produced this version
     #[serde(skip_serializing_if = "Option::is_none")]

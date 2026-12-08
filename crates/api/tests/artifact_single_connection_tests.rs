@@ -416,7 +416,7 @@ async fn legacy_runtime_and_sensor_downloads_reuse_their_one_retained_connection
     );
     let app = attune_api::server::Server::new(state).router();
     let read =
-        |app: axum::Router, id: i64, version: i32, version_id: i64, expected: &'static [u8]| {
+        |app: axum::Router, id: i64, version: i64, version_id: i64, expected: &'static [u8]| {
             let request = Request::builder()
                 .uri(format!(
                     "/api/v1/artifacts/{id}/versions/{version}/download?version_id={version_id}"

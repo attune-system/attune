@@ -21,7 +21,7 @@ pub struct SupervisorRunStart {
 pub struct ExpiredArtifactVersion {
     pub id: i64,
     pub artifact: i64,
-    pub version: i32,
+    pub version: i64,
     pub file_path: Option<String>,
     pub body_state: Option<crate::models::enums::ArtifactBodyState>,
     pub object_key: Option<String>,

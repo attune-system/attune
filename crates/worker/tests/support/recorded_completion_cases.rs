@@ -81,25 +81,48 @@ async fn recorded_shared_volume_completion_is_bounded_and_revalidates_terminal_s
         context.deadline
             >= registered_after + chrono::Duration::seconds(expected_timeout as i64 + 60)
     );
-    let (path, version) = allocate_log(
-        fixture.db.pool(),
-        &stale,
-        &context,
-        "stdout",
-        LogStreamBackend::SharedFile,
-        RetentionPolicyType::Versions,
-        10,
-        1024,
-        500,
-        4,
-    )
-    .await
-    .unwrap();
+    let allocate = |stream| {
+        allocate_log(
+            fixture.db.pool(),
+            &stale,
+            &context,
+            stream,
+            LogStreamBackend::SharedFile,
+            RetentionPolicyType::Versions,
+            10,
+            1024,
+            500,
+            4,
+        )
+    };
+    let (first, duplicate) =
+        tokio::join!(Box::pin(allocate("stdout")), Box::pin(allocate("stdout")));
+    let (path, version) = first.unwrap();
+    assert_eq!(duplicate.unwrap(), (path.clone(), version));
+    let (stderr_path, stderr_version) = allocate("stderr").await.unwrap();
+    assert_ne!(stderr_path, path);
+    assert_ne!(stderr_version, version);
     let pinned_root = attune_common::worker_delivery::log_reference(&execution, "stdout").unwrap();
     assert!(path.starts_with(&format!(
         "files/versions/{version}/{}/",
         pinned_root.replace('.', "/")
     )));
+    let mut stale_context = context.clone();
+    stale_context.attempt = Uuid::new_v4();
+    assert!(allocate_log(
+        fixture.db.pool(),
+        &execution,
+        &stale_context,
+        "stderr",
+        LogStreamBackend::SharedFile,
+        RetentionPolicyType::Versions,
+        10,
+        1024,
+        500,
+        4
+    )
+    .await
+    .is_err());
     let root = tempfile::tempdir().unwrap();
     let base: Arc<dyn ArtifactFileTransport> =
         Arc::new(VolumeTransport::new(root.path().to_str().unwrap()));
@@ -139,20 +162,7 @@ async fn recorded_shared_volume_completion_is_bounded_and_revalidates_terminal_s
     )
     .await
     .unwrap();
-    assert!(allocate_log(
-        fixture.db.pool(),
-        &execution,
-        &context,
-        "stderr",
-        LogStreamBackend::SharedFile,
-        RetentionPolicyType::Versions,
-        10,
-        1024,
-        500,
-        4
-    )
-    .await
-    .is_err());
+    assert!(allocate("stdout").await.is_err());
     let encoded = attune_common::runtime_read_log::encode(
         "worker-completion-frame-test-key",
         execution.id,

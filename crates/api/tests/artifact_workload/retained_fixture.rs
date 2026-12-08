@@ -24,7 +24,7 @@ const MAX_RETAINED: usize = 604_800;
 pub(super) struct VersionSelector {
     pub artifact: i64,
     pub id: i64,
-    pub version: i32,
+    pub version: i64,
 }
 
 impl VersionSelector {

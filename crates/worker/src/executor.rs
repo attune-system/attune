@@ -32,8 +32,9 @@ use attune_common::models::{
 use attune_common::repositories::action::ActionRepository;
 use attune_common::repositories::artifact::{
     classify_artifact, default_content_type_for_artifact, ArtifactRepository,
-    ArtifactVersionRepository, CreateArtifactInput, UpdateArtifactInput,
+    ArtifactVersionRepository, CreateArtifactInput, ExecutionLogKey, UpdateArtifactInput,
 };
+use attune_common::repositories::delegated_execution::DelegatedExecutionRepository;
 use attune_common::repositories::execution::{
     ExecutionRepository, ExecutionTransition, UpdateExecutionInput, WorkerExecutionAssignment,
 };
@@ -1997,15 +1998,20 @@ impl ActionExecutor {
                     )
                 })?;
         }
-        let mut connection = self.pool.acquire().await?;
-        let protected_delegation =
-            attune_common::repositories::delegated_execution::DelegatedExecutionRepository::find(
-                &mut connection,
-                execution.id,
+        let delegated_attempt = if delivery.is_none() {
+            let mut connection = self.pool.acquire().await?;
+            Some(
+                DelegatedExecutionRepository::claimed_log_attempt(
+                    &mut connection,
+                    execution,
+                    self.worker_id.load(Ordering::Acquire),
+                )
+                .await?,
             )
-            .await?
-            .explicit;
-        drop(connection);
+        } else {
+            None
+        };
+        let protected_delegation = delegated_attempt.is_some();
         let policy = preparation.binding.output_policy;
         let protected_stdout = policy.stdout != attune_common::output_policy::StdoutPolicy::Public;
         let protected_stderr =
@@ -2078,7 +2084,8 @@ impl ActionExecutor {
             };
             BoundedLogFileWriter::lazy(
                 move || async move {
-                    let (file_path, version, transport) = if let Some(context) = &delivery {
+                    let (file_path, version, transport, created) = if let Some(context) = &delivery
+                    {
                         let allocation = crate::completion::allocate_log_prepared(
                             &pool,
                             &execution,
@@ -2094,6 +2101,7 @@ impl ActionExecutor {
                         .await?;
                         let path = allocation.path.clone();
                         let version = allocation.version;
+                        let created = allocation.created;
                         let transport = crate::completion::CompletionTransport::from_prepared(
                             &pool,
                             context.clone(),
@@ -2102,24 +2110,30 @@ impl ActionExecutor {
                             &api_url,
                             &jwt,
                         )?;
-                        (path, version, transport)
+                        (path, version, transport, created)
                     } else {
-                        let (_, file_path, version) = Self::allocate_execution_log_artifact_with(
-                            &pool,
-                            &artifacts_dir,
-                            transport.as_ref(),
-                            &execution,
-                            retention,
-                            stream,
-                            backend,
-                        )
-                        .await?;
-                        (file_path, version, transport)
+                        let (_, file_path, version, created) =
+                            Self::allocate_execution_log_artifact_with(
+                                &pool,
+                                &artifacts_dir,
+                                transport.as_ref(),
+                                &execution,
+                                delegated_attempt.ok_or_else(|| {
+                                    Error::invalid_state("Missing delegated log attempt")
+                                })?,
+                                retention,
+                                stream,
+                                backend,
+                            )
+                            .await?;
+                        (file_path, version, transport, created)
                     };
                     let writer = if backend == LogStreamBackend::SharedFile {
-                        transport
-                            .write_file(&file_path, b"", Some("text/plain"))
-                            .await?;
+                        if created {
+                            transport
+                                .write_file(&file_path, b"", Some("text/plain"))
+                                .await?;
+                        }
                         BoundedLogFileWriter::from_shared_file_writer(
                             attune_common::log_stream::SharedFileLogWriter::new(
                                 transport,
@@ -2184,101 +2198,120 @@ impl ActionExecutor {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn allocate_execution_log_artifact_with(
         pool: &PgPool,
         artifacts_dir: &Path,
         transport: &dyn ArtifactFileTransport,
         execution: &Execution,
+        attempt: uuid::Uuid,
         retention: LogAllocationSettings,
         stream: ExecutionLogArtifactStream,
         backend: LogStreamBackend,
-    ) -> Result<(PathBuf, String, i64)> {
+    ) -> Result<(PathBuf, String, i64, bool)> {
         let artifact_ref = Self::execution_log_artifact_ref(&execution.action_ref, stream);
         let content_type = default_content_type_for_artifact(ArtifactType::FileText);
         let classification = classify_artifact(&artifact_ref, ArtifactType::FileText);
-
-        let mut transaction = pool.begin().await?;
-        let artifact = ArtifactRepository::create_or_get(
-            &mut transaction,
-            CreateArtifactInput {
-                r#ref: artifact_ref.clone(),
-                scope: OwnerType::Action,
-                owner: execution.action_ref.clone(),
-                r#type: ArtifactType::FileText,
-                visibility: ArtifactVisibility::Private,
-                classification,
-                retention_policy: retention.policy,
-                retention_limit: retention.limit,
-                name: Some(format!("{} {}", execution.action_ref, stream.as_str())),
-                description: Some(format!(
-                    "Captured {} for action '{}' (retention: {:?} {})",
-                    stream.as_str(),
-                    execution.action_ref,
-                    retention.policy,
-                    retention.limit
-                )),
-                content_type: Some(content_type.clone()),
-                data: None,
-            },
-        )
-        .await?;
-        // Match version-writer lock order before changing parent metadata.
-        let artifact = ArtifactRepository::find_by_id_for_update(&mut transaction, artifact.id)
-            .await?
-            .ok_or_else(|| Error::Internal("Log artifact disappeared during allocation".into()))?;
-        if artifact.retention_policy != retention.policy
-            || artifact.retention_limit != retention.limit
-            || artifact.classification != classification
-            || artifact.visibility != ArtifactVisibility::Private
-        {
-            ArtifactRepository::update(
-                &mut *transaction,
-                artifact.id,
-                UpdateArtifactInput {
-                    visibility: Some(ArtifactVisibility::Private),
-                    classification: Some(classification),
-                    retention_policy: Some(retention.policy),
-                    retention_limit: Some(retention.limit),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        }
-        let version = ArtifactVersionRepository::create_log_pending_with_conn(
-            &mut transaction,
-            artifact.id,
-            &artifact.r#ref,
-            backend,
-            execution.id,
-            serde_json::json!({
-                "stream": stream.as_str(),
-                "execution_id": execution.id,
-            }),
-        )
-        .await?;
-        attune_common::repositories::log_stream::LogStreamRepository::create_with_backend_with_conn(
-            &mut transaction,
-            version.id,
-            backend,
-            retention.segment_bytes,
-            retention.flush_interval_ms,
-        )
-        .await?;
-        if attune_common::repositories::delegated_execution::DelegatedExecutionRepository::find(
-            &mut transaction,
-            execution.id,
-        )
-        .await?
-        .explicit
-        {
-            ArtifactVersionRepository::protect_delegated_logs(
-                &mut transaction,
+        let worker = execution.worker.ok_or_else(|| {
+            Error::PermissionDenied("Execution log has no assigned worker".into())
+        })?;
+        let input = CreateArtifactInput {
+            r#ref: artifact_ref.clone(),
+            scope: OwnerType::Action,
+            owner: execution.action_ref.clone(),
+            r#type: ArtifactType::FileText,
+            visibility: ArtifactVisibility::Private,
+            classification,
+            retention_policy: retention.policy,
+            retention_limit: retention.limit,
+            name: Some(format!("{} {}", execution.action_ref, stream.as_str())),
+            description: Some(format!(
+                "Captured {} for action '{}' (retention: {:?} {})",
+                stream.as_str(),
+                execution.action_ref,
+                retention.policy,
+                retention.limit
+            )),
+            content_type: Some(content_type),
+            data: None,
+        };
+        let needs_update = |artifact: &attune_common::models::artifact::Artifact| {
+            artifact.retention_policy != retention.policy
+                || artifact.retention_limit != retention.limit
+                || artifact.classification != classification
+                || artifact.visibility != ArtifactVisibility::Private
+        };
+        let mut retry_with_update = false;
+        let (artifact, version, created) = loop {
+            let mut tx = pool.begin().await?;
+            // Retain the shared graph gate before source and parent rows so
+            // artifact deletion can enumerate the complete cleanup set.
+            attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::lock_capture(&mut tx)
+                .await?;
+            DelegatedExecutionRepository::require_log_attempt(
+                &mut tx,
                 execution.id,
-                &[version.id],
+                worker,
+                attempt,
             )
             .await?;
-        }
-        transaction.commit().await?;
+            let parent = ArtifactRepository::create_or_get(&mut tx, input.clone()).await?;
+            let exclusive = retry_with_update || needs_update(&parent);
+            let artifact = if exclusive {
+                // Publication takes the advisory lock before changing the parent.
+                ArtifactRepository::find_by_id_for_update(&mut tx, parent.id)
+                    .await?
+                    .ok_or_else(|| Error::invalid_state("Log artifact disappeared"))?
+            } else {
+                ArtifactRepository::pin_log_parent(&mut tx, parent.id).await?
+            };
+            if artifact.r#ref != artifact_ref
+                || artifact.scope != OwnerType::Action
+                || artifact.owner != execution.action_ref
+                || artifact.r#type != ArtifactType::FileText
+            {
+                return Err(Error::PermissionDenied(
+                    "Worker log artifact owner changed".into(),
+                ));
+            }
+            if needs_update(&artifact) {
+                if !exclusive {
+                    // A writer changed the parent between lookup and pin.
+                    // Release the shared pin before entering publication lock order.
+                    tx.rollback().await?;
+                    retry_with_update = true;
+                    continue;
+                }
+                ArtifactRepository::update(
+                    &mut *tx,
+                    artifact.id,
+                    UpdateArtifactInput {
+                        visibility: Some(ArtifactVisibility::Private),
+                        classification: Some(classification),
+                        retention_policy: Some(retention.policy),
+                        retention_limit: Some(retention.limit),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            }
+            let (version, _, created) = ArtifactVersionRepository::allocate_execution_log(
+                &mut tx,
+                &artifact,
+                ExecutionLogKey {
+                    execution: execution.id,
+                    channel: stream.as_str(),
+                    attempt,
+                    assignment: None,
+                },
+                backend,
+                retention.segment_bytes,
+                retention.flush_interval_ms,
+            )
+            .await?;
+            tx.commit().await?;
+            break (artifact, version, created);
+        };
 
         info!(
             execution_id = execution.id,
@@ -2311,7 +2344,7 @@ impl ActionExecutor {
 
         let relative = ValidatedRelativePath::new(&file_path)?;
         let full_path = artifacts_dir.join(relative.as_path());
-        Ok((full_path, file_path, version.id))
+        Ok((full_path, file_path, version.id, created))
     }
 
     async fn latest_execution_log_path(
@@ -2382,7 +2415,7 @@ impl ActionExecutor {
         );
 
         // Track the latest version per artifact so we can update parent size_bytes
-        let mut latest_size_per_artifact: HashMap<i64, (i32, i64)> = HashMap::new();
+        let mut latest_size_per_artifact: HashMap<i64, (i64, i64)> = HashMap::new();
 
         for ver in &versions {
             let file_path = match &ver.file_path {
@@ -3080,6 +3113,10 @@ impl ActionExecutor {
 }
 
 #[cfg(test)]
+#[path = "../../common/tests/helpers.rs"]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn recipe_inline_source_is_selected_at_the_action_boundary() {
@@ -3179,38 +3216,144 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_first_log_allocations_share_one_artifact_and_distinct_paths() {
-        use attune_common::repositories::execution::CreateExecutionInput;
-        use attune_common::repositories::List;
+        use attune_common::{
+            models::WorkerType,
+            repositories::{
+                component_lifecycle::PackProjectionIds,
+                executable_snapshot::ExecutableSnapshotRepository,
+                execution::CreateExecutionInput,
+                pack_release::{CreatePackReleaseInput, PackReleaseRepository},
+                runtime::CreateWorkerInput,
+                schema_contract::{BindingOwner, SchemaContractRepository},
+                List,
+            },
+        };
         use std::collections::HashSet;
 
-        let config_path = format!("{}/../../config.test.yaml", env!("CARGO_MANIFEST_DIR"));
-        let config = Config::load_from_file(&config_path).unwrap();
-        let database = TestDatabase::create(&config.database)
-            .await
-            .unwrap()
-            .with_cleanup_on_drop();
+        let database = fixtures::create_test_pool().await.unwrap();
+        let pool = database.pool();
         let directory = tempfile::tempdir().unwrap();
         let transport = VolumeTransport::new(directory.path().to_str().unwrap());
-        let action_ref = "test.concurrent_log_first_allocation";
+        let pack = fixtures::PackFixture::new_unique("logallocation")
+            .create(pool)
+            .await
+            .unwrap();
+        let action = fixtures::ActionFixture::new(pack.id, &pack.r#ref, "concurrent")
+            .create(pool)
+            .await
+            .unwrap();
+        let owner = fixtures::IdentityFixture::new_unique("logallocation")
+            .create(pool)
+            .await
+            .unwrap();
+        let worker = WorkerRepository::create(
+            pool,
+            CreateWorkerInput {
+                name: "log-allocation".into(),
+                worker_type: WorkerType::Local,
+                runtime: None,
+                host: None,
+                port: None,
+                status: Some(attune_common::models::WorkerStatus::Active),
+                capabilities: None,
+                meta: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        let release = PackReleaseRepository::create_or_get(
+            &mut tx,
+            CreatePackReleaseInput {
+                pack: pack.id,
+                pack_ref: pack.r#ref.clone(),
+                version: pack.version,
+                digest: "c".repeat(64),
+                object_key: "packs/blobs/logallocation.tar.gz".into(),
+                provider_version: "e:logallocation".into(),
+                content_path: "/packs/.releases/logallocation".into(),
+                archive_size: 1,
+                manifest: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        PackReleaseRepository::activate_projected(
+            &mut tx,
+            pack.id,
+            release.id,
+            &PackProjectionIds {
+                actions: vec![action.id],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let snapshot = ExecutableSnapshotRepository::resolve_for_action(&mut *tx, action.id)
+            .await
+            .unwrap();
+        let binding = SchemaContractRepository::materialize_action(&mut tx, &snapshot)
+            .await
+            .unwrap();
+        let action_ref = &action.r#ref;
         let mut executions = Vec::new();
         for _ in 0..10 {
-            executions.push(
-                ExecutionRepository::create(
-                    database.pool(),
-                    CreateExecutionInput {
-                        action_ref: action_ref.into(),
-                        ..Default::default()
-                    },
-                )
+            let execution = ExecutionRepository::create_pinned(
+                &mut *tx,
+                CreateExecutionInput {
+                    action: Some(action.id),
+                    action_ref: action_ref.clone(),
+                    executor: Some(owner.id),
+                    ..Default::default()
+                },
+                &snapshot,
+            )
+            .await
+            .unwrap();
+            SchemaContractRepository::attach(
+                &mut tx,
+                BindingOwner::Execution,
+                execution.id,
+                &binding,
+            )
+            .await
+            .unwrap();
+            DelegatedExecutionRepository::select(&mut tx, execution.id, None)
                 .await
-                .unwrap(),
-            );
+                .unwrap();
+            ExecutionRepository::update(
+                &mut *tx,
+                execution.id,
+                UpdateExecutionInput {
+                    worker: Some(worker.id),
+                    status: Some(ExecutionStatus::Scheduled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let claimed =
+                ExecutionRepository::claim_worker_execution(&mut tx, execution.id, worker.id, None)
+                    .await
+                    .unwrap();
+            let attempt = DelegatedExecutionRepository::claimed_log_attempt(
+                &mut tx,
+                &claimed.execution,
+                worker.id,
+            )
+            .await
+            .unwrap();
+            executions.push((claimed.execution, attempt));
         }
+        tx.commit().await.unwrap();
+
         let failed = ActionExecutor::allocate_execution_log_artifact_with(
             database.pool(),
             directory.path(),
             &transport,
-            &executions[0],
+            &executions[0].0,
+            executions[0].1,
             LogAllocationSettings {
                 policy: RetentionPolicyType::Versions,
                 limit: 1,
@@ -3230,46 +3373,49 @@ mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .all(|artifact| artifact.owner != action_ref),
+                .all(|artifact| &artifact.owner != action_ref),
             "Stream creation failure must roll back the artifact and version"
         );
         let start = tokio::sync::Barrier::new(executions.len());
-        let allocations = futures::future::join_all(executions.iter().map(|execution| {
-            let (database, directory, transport, start) =
-                (&database, &directory, &transport, &start);
-            async move {
-                start.wait().await;
-                ActionExecutor::allocate_execution_log_artifact_with(
-                    database.pool(),
-                    directory.path(),
-                    transport,
-                    execution,
-                    LogAllocationSettings {
-                        policy: RetentionPolicyType::Versions,
-                        limit: 1,
-                        segment_bytes: 65_536,
-                        flush_interval_ms: 100,
-                    },
-                    ExecutionLogArtifactStream::Stderr,
-                    LogStreamBackend::SharedFile,
-                )
-                .await
-                .unwrap()
-            }
-        }))
-        .await;
+        let allocations =
+            futures::future::join_all(executions.iter().map(|(execution, attempt)| {
+                let (database, directory, transport, start) =
+                    (&database, &directory, &transport, &start);
+                async move {
+                    start.wait().await;
+                    ActionExecutor::allocate_execution_log_artifact_with(
+                        database.pool(),
+                        directory.path(),
+                        transport,
+                        execution,
+                        *attempt,
+                        LogAllocationSettings {
+                            policy: RetentionPolicyType::Versions,
+                            limit: 1,
+                            segment_bytes: 65_536,
+                            flush_interval_ms: 100,
+                        },
+                        ExecutionLogArtifactStream::Stderr,
+                        LogStreamBackend::SharedFile,
+                    )
+                    .await
+                    .unwrap()
+                }
+            }))
+            .await;
         let artifacts = ArtifactRepository::list(database.pool()).await.unwrap();
         assert_eq!(
             artifacts
                 .iter()
-                .filter(|artifact| artifact.owner == action_ref)
+                .filter(|artifact| &artifact.owner == action_ref)
                 .count(),
             1,
             "Concurrent first executions must not create duplicate log artifact rows"
         );
-        let paths: HashSet<_> = allocations.iter().map(|(_, path, _)| path).collect();
+        let paths: HashSet<_> = allocations.iter().map(|(_, path, _, _)| path).collect();
         assert_eq!(paths.len(), executions.len());
-        for (_, path, version) in allocations {
+        for (_, path, version, created) in allocations {
+            assert!(created);
             assert!(
                 attune_common::repositories::log_stream::LogStreamRepository::find_by_artifact_version(
                     database.pool(), version,
@@ -3285,6 +3431,37 @@ mod tests {
                 version
             );
         }
+        let (execution, attempt) = &executions[0];
+        let allocate = |attempt, stream| {
+            ActionExecutor::allocate_execution_log_artifact_with(
+                pool,
+                directory.path(),
+                &transport,
+                execution,
+                attempt,
+                LogAllocationSettings {
+                    policy: RetentionPolicyType::Versions,
+                    limit: 1,
+                    segment_bytes: 65_536,
+                    flush_interval_ms: 100,
+                },
+                stream,
+                LogStreamBackend::SharedFile,
+            )
+        };
+        let (_, _, stderr, created) = allocate(*attempt, ExecutionLogArtifactStream::Stderr)
+            .await
+            .unwrap();
+        assert!(!created);
+        let (_, _, stdout, created) = allocate(*attempt, ExecutionLogArtifactStream::Stdout)
+            .await
+            .unwrap();
+        assert!(created);
+        assert_ne!(stdout, stderr);
+        assert!(matches!(
+            allocate(uuid::Uuid::new_v4(), ExecutionLogArtifactStream::Stderr).await,
+            Err(Error::PermissionDenied(_))
+        ));
         database.cleanup().await.unwrap();
     }
 

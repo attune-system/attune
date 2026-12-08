@@ -2445,8 +2445,8 @@ pub mod artifact_version {
         pub id: Id,
         /// Parent artifact
         pub artifact: Id,
-        /// Version number (1-based, monotonically increasing per artifact)
-        pub version: i32,
+        /// Version ordinal. Execution-scoped logs use a sparse sequence order.
+        pub version: i64,
         /// Optional producing execution. No FK, so the version can outlive execution retention.
         pub execution: Option<Id>,
         /// MIME content type for this version

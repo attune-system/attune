@@ -138,7 +138,7 @@ pub enum ArtifactCommands {
 
         /// Specific version number to download (latest if omitted)
         #[arg(short = 'V', long = "version")]
-        version: Option<i32>,
+        version: Option<i64>,
 
         /// Output file path (defaults to auto-derived filename or stdout)
         #[arg(short, long)]
@@ -163,7 +163,7 @@ pub enum VersionCommands {
         artifact_id: i64,
 
         /// Version number
-        version: i32,
+        version: i64,
     },
     /// Upload a file as a new version
     Upload {
@@ -212,7 +212,7 @@ pub enum VersionCommands {
         artifact_id: i64,
 
         /// Version number
-        version: i32,
+        version: i64,
 
         /// Output file path (defaults to auto-derived filename or stdout)
         #[arg(short, long)]
@@ -225,7 +225,7 @@ pub enum VersionCommands {
         artifact_id: i64,
 
         /// Version number
-        version: i32,
+        version: i64,
 
         /// Skip confirmation prompt
         #[arg(long)]
@@ -287,7 +287,7 @@ struct ArtifactSummary {
 struct VersionResponse {
     id: i64,
     artifact: i64,
-    version: i32,
+    version: i64,
     #[serde(default)]
     content_type: Option<String>,
     #[serde(default)]
@@ -306,7 +306,7 @@ struct VersionResponse {
 #[derive(Debug, Serialize, Deserialize)]
 struct VersionSummary {
     id: i64,
-    version: i32,
+    version: i64,
     #[serde(default)]
     execution: Option<i64>,
     #[serde(default)]
@@ -935,7 +935,7 @@ async fn handle_upload(
 async fn handle_download(
     profile: &Option<String>,
     id: i64,
-    version: Option<i32>,
+    version: Option<i64>,
     output_path: Option<String>,
     api_url: &Option<String>,
     output_format: OutputFormat,
@@ -1105,7 +1105,7 @@ async fn collect_cursor_pages<T: serde::de::DeserializeOwned>(
 async fn handle_version_show(
     profile: &Option<String>,
     artifact_id: i64,
-    version: i32,
+    version: i64,
     api_url: &Option<String>,
     output_format: OutputFormat,
 ) -> Result<()> {
@@ -1229,7 +1229,7 @@ async fn handle_version_create_json(
 async fn handle_version_delete(
     profile: &Option<String>,
     artifact_id: i64,
-    version: i32,
+    version: i64,
     yes: bool,
     api_url: &Option<String>,
     _output_format: OutputFormat,

@@ -7,12 +7,12 @@ impl ArtifactVersionRepository {
     pub async fn find_selection_identity<'e, E>(
         executor: E,
         artifact: i64,
-        number: Option<i32>,
+        number: Option<i64>,
     ) -> Result<Option<i64>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
     {
-        sqlx::query_scalar("SELECT id FROM artifact_version WHERE artifact = $1 AND ($2::INTEGER IS NULL OR version = $2) ORDER BY version DESC LIMIT 1")
+        sqlx::query_scalar("SELECT id FROM artifact_version WHERE artifact = $1 AND ($2::BIGINT IS NULL OR version = $2) ORDER BY version DESC LIMIT 1")
             .bind(artifact).bind(number).fetch_optional(executor).await.map_err(Into::into)
     }
 

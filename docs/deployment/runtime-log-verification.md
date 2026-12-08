@@ -253,6 +253,37 @@ shutdown/deregistration. A forced stop retains synchronized entries for recovery
 Shared-file and recorded-action logs keep their existing settlement order; this
 handoff does not enable recorded credentials or broaden their readiness gate.
 
+## Execution log allocation
+
+Action stdout and stderr retain their existing artifact refs. Each allocation is
+unique for an execution, channel and producer attempt. API-managed action logs
+also include the assignment ID. A retry of the same live attempt reuses its
+version and stream. A replacement uses a new version and path. Version,
+stream and applicable delivery bindings commit together.
+
+New execution-log version ordinals are sparse BIGINT values derived from the
+durable version ID plus the historical INTEGER ceiling. Their ordering reflects
+sequence allocation, which can differ from commit and seal order. Existing
+numbers and file paths remain readable, and ordinary artifacts keep their
+per-artifact numbering. Version-count retention still ranks ready versions by
+ordinal. Workflow activity logs use the workflow producer and normal artifact
+numbering. Sensor logs follow sensor generations and use their own allocation
+contract.
+
+Allocation for an existing action-log parent takes a shared row lock to retain
+its identity, visibility and ownership. On a miss, producers take the ref lock
+and check again before creating the parent. Allocations also retain shared graph
+admission through commit so artifact deletion can enumerate a stable cleanup
+set. Parent metadata changes, shared-file delivery and publication can still
+contend. PostgreSQL also serializes commits
+that publish notifications, so inspect commit waits separately from artifact
+advisory waits when diagnosing latency.
+
+The forward migration widens the artifact version column and builds a unique
+index. Schedule the migration with capacity for a table and index rewrite and
+an exclusive lock on `artifact_version`. Upgrade artifact readers and writers
+together because the PostgreSQL type changes from INTEGER to BIGINT.
+
 ## Empty execution output
 
 Execution stdout and stderr allocate independently on their first nonempty write.

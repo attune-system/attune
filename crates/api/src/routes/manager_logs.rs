@@ -6,7 +6,9 @@ use attune_common::{
         RetentionPolicyType, WorkerRole,
     },
     repositories::{
-        artifact::{ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput},
+        artifact::{
+            ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput, ExecutionLogKey,
+        },
         delegated_execution::DelegatedExecutionRepository,
         execution_runtime_admission::{ExecutionAdmissionRepository, ExistingExecutionAuthority},
         file_evidence_retention::FileEvidenceRetentionRepository,
@@ -121,30 +123,29 @@ pub(crate) async fn open(
             },
         )
         .await?;
-        ArtifactRepository::find_by_id_for_update(&mut tx, artifact.id)
-            .await?
-            .ok_or_else(denied)?;
+        let artifact = ArtifactRepository::pin_log_parent(&mut tx, artifact.id).await?;
+        if artifact.r#ref != reference || artifact.r#type != ArtifactType::FileText {
+            return Err(denied());
+        }
         WorkerDeliveryRepository::require_log_owner(&mut tx, artifact.id, action.id, action.pack)
             .await?;
-        let backend = LogStreamBackend::ObjectSegments;
-        let version = ArtifactVersionRepository::create_log_pending_with_conn(
+        let (version, stream, created) = ArtifactVersionRepository::allocate_execution_log(
             &mut tx,
-            artifact.id,
-            &reference,
-            backend,
-            execution.id,
-            serde_json::json!({"stream": channel, "execution_id": execution.id}),
-        )
-        .await?;
-        ArtifactVersionRepository::mark_encrypted_log(&mut *tx, version.id).await?;
-        let stream = LogStreamRepository::create_with_backend_with_conn(
-            &mut tx,
-            version.id,
-            backend,
+            &artifact,
+            ExecutionLogKey {
+                execution: execution.id,
+                channel,
+                attempt,
+                assignment: Some(assignment),
+            },
+            LogStreamBackend::ObjectSegments,
             segments.max_segment_bytes as u64,
             segments.flush_interval_ms,
         )
         .await?;
+        if !created {
+            return Err(denied());
+        }
         if let Some(context) = &context {
             let (_, effect) =
                 WorkerDeliveryRepository::require_launch_context(&mut tx, context).await?;
@@ -157,9 +158,6 @@ pub(crate) async fn open(
             )
             .await?;
             effect.ensure_fresh_on(&mut tx).await?;
-        } else {
-            ArtifactVersionRepository::protect_delegated_logs(&mut tx, execution.id, &[version.id])
-                .await?;
         }
         ManagerLogRepository::bind(&mut tx, assignment, version.id, worker, &manager, channel)
             .await?;
