@@ -805,6 +805,25 @@ jobs:
             grep -Fq 'window.__ATTUNE_RUNTIME_CONFIG__'
           echo 'NGINX /health returned OK'
 
+          key=wh_0123456789abcdef0123456789abcdef
+          query=synthetic_webhook_query=smoke
+          target="/api/v1/webhooks/$key?$query"
+          check_webhook_rejection() {
+            local header=$1 expected_status=$2 response
+            response=$(printf '%s\r\n' "POST $target HTTP/1.1" 'Host: localhost' 'Connection: close' "$header" '' |
+              docker exec -i "$container" nc -w 5 127.0.0.1 80)
+            [[ "$response" == "HTTP/1.1 $expected_status "* ]]
+          }
+          # Oversized bodies reach the webhook location and normally emit an error
+          # with request context. Duplicate Host fails before location selection.
+          check_webhook_rejection 'Content-Length: 1048577' 413
+          check_webhook_rejection 'Host: duplicate.local' 400
+          logs=$(docker logs "$container" 2>&1)
+          if [[ "$logs" == *"$key"* || "$logs" == *"$query"* ]]; then
+            echo 'NGINX logged a synthetic webhook credential or query' >&2
+            exit 1
+          fi
+
   security-blocking:
     name: Security Blocking Checks
     runs-on: ubuntu-24.04

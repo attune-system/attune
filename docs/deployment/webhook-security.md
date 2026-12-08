@@ -38,6 +38,28 @@ HMAC authenticates the raw request body independently of address checks. Enabled
 HMAC requires a nonempty secret, supported algorithm, and valid signature.
 Neither an allowed address nor a bearer URL bypasses this requirement.
 
+## Proxy logs
+
+The bundled web image's Nginx access log records the client address, time,
+method, protocol, status, response size, and duration. It omits the request
+target (including the query string) and request headers for all routes, even
+when Nginx rejects the request before selecting a route. Nginx discards
+webhook-route error entries because they can include the original request line
+and upstream URL. The proxy still forwards the original target to the API.
+Apply equivalent log protection at any additional ingress, reverse proxy, or
+request tracing layer that handles webhook URLs.
+
+Older bundled proxies could record the full webhook URL in access and error
+logs. Restrict access to affected container logs and copies, including rotated
+logs, log collectors, exports, and backups. Identify affected webhooks without
+copying the URLs into tickets or incident notes. Follow your incident-response
+and retention policies to preserve required evidence and redact or remove
+exposed values from retained copies where permitted. Treat affected bearer
+keys as exposed and rotate them using the procedure below. Verify logging
+protection along the delivery path before using replacement keys. Include any
+other credentials present in logged query strings in the incident review and
+rotate those through their issuing systems.
+
 ## Controlled rotation
 
 This change does not rotate credentials. Treat previously disclosed URL keys as
