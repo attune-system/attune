@@ -50,6 +50,9 @@ async fn rollout_ledger_function_stays_in_installation_schema_with_public_histor
         sqlx::query("ALTER TABLE _sqlx_migrations SET SCHEMA public")
             .execute(&mut *connection)
             .await?;
+        sqlx::query("CREATE TABLE public.webhook_event_log (marker text)")
+            .execute(&mut *connection)
+            .await?;
         let history = "SELECT version, checksum FROM public._sqlx_migrations ORDER BY version";
         let before: Vec<(i64, Vec<u8>)> = sqlx::query_as(history)
             .fetch_all(&mut *connection)
@@ -71,7 +74,8 @@ async fn rollout_ledger_function_stays_in_installation_schema_with_public_histor
                     WHERE oid=to_regprocedure(format('%I.recorded_rollout_admin_ledger()', $1::text))
                       AND proconfig=ARRAY[format('search_path=pg_catalog, %I, pg_temp', $1::text)]),
                 to_regclass('public.webhook_admission') IS NULL
-                AND to_regclass(format('%I.webhook_admission', $1::text)) IS NOT NULL",
+                AND to_regclass(format('%I.webhook_admission', $1::text)) IS NOT NULL
+                AND to_regclass('public.webhook_event_log') IS NOT NULL",
         )
         .bind(db.schema())
         .fetch_one(&mut *connection)

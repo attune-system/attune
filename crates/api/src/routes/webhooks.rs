@@ -485,7 +485,8 @@ pub async fn regenerate_webhook_key(
         (status = 200, description = "Webhook received and event created", body = WebhookReceiverResponse),
         (status = 404, description = "Invalid webhook key"),
         (status = 429, description = "Rate limit exceeded"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Database temporarily unavailable or quota admission busy")
     )
 )]
 pub async fn receive_webhook(

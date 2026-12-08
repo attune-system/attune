@@ -979,6 +979,19 @@ impl TriggerRepository {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
+        // Preserve stricter session settings and release a busy pool slot
+        // before another request reaches its acquisition deadline.
+        let lock_timeout_ms = (pool.options().get_acquire_timeout() / 2)
+            .as_millis()
+            .clamp(1, 5_000) as i32;
+        sqlx::query(
+            "SELECT set_config('lock_timeout',
+                 LEAST($1, COALESCE(NULLIF(setting::int, 0), $1))::text, true)
+             FROM pg_settings WHERE name = 'lock_timeout'",
+        )
+        .bind(lock_timeout_ms)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtextextended(
                 'webhook_admission:' || 'webhook_admission'::regclass::oid::text

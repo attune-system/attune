@@ -45,13 +45,27 @@ credential fingerprint, and canonical source IP. The receiver reserves a slot
 after the payload size and IP checks, before signature verification and JSON
 parsing. A request that holds a slot consumes it until expiry, including when
 signature or body validation fails. Requests over the cap return HTTP 429.
-Audit logging and retention operate independently of the quota.
+If a database lock prevents timely admission, the receiver returns a retryable
+HTTP 503. Audit logging and retention operate independently of the quota.
 
 Each reservation expires according to the window in effect at admission.
 Shortening the window takes effect immediately, and lengthening it does not
 extend existing reservations. Quota accounting starts empty when the admission
 table is introduced. The API reclaims expired reservations in bounded batches
 while processing rate-limited requests.
+
+During the upgrade, old receivers count audit rows and upgraded receivers use
+reservations. Pause webhook ingress and drain old receivers before routing
+webhooks to upgraded replicas. To preserve the rolling cap across the cutover,
+keep webhook ingress paused for at least the longest configured quota window
+after the old receivers finish handling their last requests. A shorter pause
+starts the upgraded receivers with a fresh quota allowance. The migration keeps
+the existing audit index available throughout cutover.
+
+For deployments with separate migration and API roles, grant the API role
+`SELECT`, `INSERT`, and `DELETE` on `webhook_admission` plus `UPDATE (id)` for
+the row locks used during expiry cleanup. Apply these grants before routing
+webhooks to upgraded replicas.
 
 ## Controlled rotation
 
