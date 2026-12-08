@@ -5,6 +5,7 @@ vi.mock("axios", () => ({ default: { create: () => ({ post }) } }));
 import {
   refreshSession,
   refreshSessionForApi,
+  requireSignInForSession,
   revokeBrowserSession,
 } from "./session-refresh";
 beforeEach(() => {
@@ -91,6 +92,26 @@ it("uses the configured API origin for logout and retains credentials on failure
   );
   expect(localStorage.getItem("refresh_token")).toBe("old");
   vi.unstubAllEnvs();
+});
+
+it("sends an expired session to sign-in without initiating logout", () => {
+  const setItem = vi.fn();
+  vi.stubGlobal("window", { location: { pathname: "/executions", href: "" } });
+  vi.stubGlobal("sessionStorage", { setItem });
+  localStorage.setItem("access_token", "expired");
+  localStorage.setItem("refresh_token", "unusable");
+
+  requireSignInForSession({
+    access: "expired",
+    refresh: "unusable",
+    rotation: null,
+  });
+
+  expect(window.location.href).toBe("/login");
+  expect(setItem).toHaveBeenCalledWith("redirect_after_login", "/executions");
+  expect(localStorage.getItem("access_token")).toBeNull();
+  expect(localStorage.getItem("refresh_token")).toBeNull();
+  expect(post).not.toHaveBeenCalled();
 });
 
 it("shares a completed rotation with another tab waiting for the same credential", async () => {

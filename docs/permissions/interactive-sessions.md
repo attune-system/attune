@@ -15,10 +15,14 @@ expiry; rotation never extends it indefinitely.
 
 `POST /auth/session/logout` accepts the session refresh credential and revokes
 its family (also when the supplied credential was rotated). Browser cookie
-logout also revokes the cookie's family. Password-hash changes revoke all
-interactive families and outstanding browser exchanges atomically through the
-identity trigger, including administrative resets. Identity deletion cascades;
-frozen identities cannot refresh, issue sessions or redeem exchanges.
+logout uses a same-origin form POST to `/auth/logout`. The API requires
+`Sec-Fetch-Site: same-origin` before revoking the cookie's family and clearing
+auth cookies. It returns a 303 redirect to sign-in or the OIDC provider's
+logout endpoint. Serve this route through the web UI's origin. Password-hash
+changes revoke all interactive families and outstanding browser exchanges
+atomically through the identity trigger, including administrative resets.
+Identity deletion cascades. Frozen identities cannot refresh, issue sessions
+or redeem exchanges.
 
 Interactive access JWTs are capped at five minutes at issuance. Already-issued
 access tokens are not individually revoked on logout/password change: they may

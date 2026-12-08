@@ -107,7 +107,13 @@ export function AuthProvider({ children }: AuthProviderProps) {
     localStorage.removeItem("refresh_token");
     stopTokenRefreshMonitor();
     setUser(null);
-    window.location.href = `${import.meta.env.VITE_API_BASE_URL || ""}/auth/logout`;
+    // Keep the provider redirect in browser navigation, including any ID token hint.
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = "/auth/logout";
+    document.body.append(form);
+    form.submit();
+    form.remove();
   };
 
   const refreshUser = async () => {

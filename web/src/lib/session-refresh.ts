@@ -153,12 +153,9 @@ export function requireSignInForSession(session: BrowserSession): void {
   localStorage.removeItem("refresh_token");
 
   const currentPath = window.location.pathname;
-  if (currentPath !== "/login" && currentPath !== "/auth/logout") {
+  if (currentPath !== "/login") {
     sessionStorage.setItem("redirect_after_login", currentPath);
-  }
-
-  if (currentPath !== "/auth/logout") {
-    window.location.href = "/auth/logout";
+    window.location.href = "/login";
   }
 }
 

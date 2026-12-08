@@ -4,9 +4,13 @@ use attune_common::repositories::{
     identity::{IdentityRepository, UpdateIdentityInput},
     Update,
 };
-use axum::http::{header, StatusCode};
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+};
 use helpers::TestContext;
 use serde_json::{json, Value};
+use tower::ServiceExt;
 
 async fn login(ctx: &TestContext) -> Value {
     let response = ctx
@@ -124,6 +128,74 @@ async fn logout_and_password_update_revoke_refresh_but_new_login_works() {
 }
 
 #[tokio::test]
+async fn browser_logout_requires_a_same_origin_post_to_revoke_the_session() {
+    use attune_api::auth::oidc::REFRESH_COOKIE_NAME;
+
+    let ctx = TestContext::new().await.unwrap();
+    let tokens = login(&ctx).await;
+    let token = tokens["refresh_token"].as_str().unwrap();
+
+    for (method, fetch_site, expected_status) in [
+        (
+            Method::GET,
+            Some("cross-site"),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::HEAD,
+            Some("cross-site"),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (Method::POST, Some("cross-site"), StatusCode::FORBIDDEN),
+        (Method::POST, Some("same-site"), StatusCode::FORBIDDEN),
+        (Method::POST, None, StatusCode::FORBIDDEN),
+    ] {
+        let mut request = Request::builder()
+            .method(method)
+            .uri("/auth/logout")
+            .header(header::COOKIE, format!("{REFRESH_COOKIE_NAME}={token}"));
+        if let Some(site) = fetch_site {
+            request = request.header("sec-fetch-site", site);
+        }
+        let response = ctx
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert!(!response.headers().contains_key(header::LOCATION));
+    }
+
+    let rotated = refresh(&ctx, token).await;
+    assert_eq!(rotated.status(), StatusCode::OK);
+    let successor: Value = rotated.json().await.unwrap();
+    let successor_token = successor["data"]["refresh_token"].as_str().unwrap();
+
+    // Logout still revokes the whole family when the cookie contains a rotated token.
+    let response = ctx
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/auth/logout")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::COOKIE, format!("{REFRESH_COOKIE_NAME}={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/login");
+    assert_eq!(
+        refresh(&ctx, successor_token).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    ctx.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn oidc_browser_exchange_is_bound_single_use_and_has_no_bearer_fragment() {
     oidc_browser_session("HTTPS://app.example.com/auth/callback").await;
 }
@@ -135,12 +207,12 @@ async fn oidc_browser_session_supports_loopback_http() {
 
 async fn oidc_browser_session(callback: &str) {
     use attune_api::auth::oidc::{
-        ACCESS_COOKIE_NAME, LOGIN_EXCHANGE_COOKIE, OIDC_REDIRECT_COOKIE_NAME, REFRESH_COOKIE_NAME,
+        ACCESS_COOKIE_NAME, LOGIN_EXCHANGE_COOKIE, OIDC_ID_TOKEN_COOKIE_NAME,
+        OIDC_REDIRECT_COOKIE_NAME, REFRESH_COOKIE_NAME,
     };
-    use axum::{body::Body, http::Request, response::Response};
+    use axum::response::Response;
     use axum_extra::extract::cookie::{Cookie, SameSite};
     use std::sync::Arc;
-    use tower::ServiceExt;
     use wiremock::{
         matchers::{method, path},
         Mock, MockServer, ResponseTemplate,
@@ -178,11 +250,12 @@ async fn oidc_browser_session(callback: &str) {
             "authorization_endpoint": format!("{}/authorize", provider.uri()),
             "token_endpoint": format!("{}/token", provider.uri()),
             "jwks_uri": format!("{}/jwks", provider.uri()),
+            "end_session_endpoint": format!("{}/end-session", provider.uri()),
             "response_types_supported": ["code"],
             "subject_types_supported": ["public"],
             "id_token_signing_alg_values_supported": ["RS256"],
         })))
-        .expect(1)
+        .expect(2)
         .mount(&provider)
         .await;
     let mut ctx = TestContext::new().await.unwrap();
@@ -232,7 +305,7 @@ async fn oidc_browser_session(callback: &str) {
         &ctx.state,
         &tokens,
         Some("/executions".into()),
-        "",
+        "test-id-token",
     )
     .await
     .unwrap();
@@ -246,6 +319,11 @@ async fn oidc_browser_session(callback: &str) {
         .find(|cookie| cookie.name() == LOGIN_EXCHANGE_COOKIE)
         .unwrap();
     let binding = format!("{}={}", exchange.name(), exchange.value());
+    let id_token = callback_cookies
+        .iter()
+        .find(|cookie| cookie.name() == OIDC_ID_TOKEN_COOKIE_NAME)
+        .unwrap()
+        .value();
     assert_eq!(
         callback_cookies
             .iter()
@@ -318,17 +396,26 @@ async fn oidc_browser_session(callback: &str) {
         .app
         .clone()
         .oneshot(
-            Request::get("/auth/logout")
+            Request::post("/auth/logout")
+                .header("sec-fetch-site", "same-origin")
                 .header(
                     header::COOKIE,
-                    format!("{REFRESH_COOKIE_NAME}={}", rotated_refresh.value()),
+                    format!(
+                        "{REFRESH_COOKIE_NAME}={}; {OIDC_ID_TOKEN_COOKIE_NAME}={id_token}",
+                        rotated_refresh.value()
+                    ),
                 )
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(logout.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(logout.status(), StatusCode::SEE_OTHER);
+    let location = url::Url::parse(logout.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    assert_eq!(location.path(), "/end-session");
+    assert!(location
+        .query_pairs()
+        .any(|(name, value)| name == "id_token_hint" && value == id_token));
     let removed = checked_cookies(&logout);
     assert!(removed
         .iter()
@@ -336,6 +423,10 @@ async fn oidc_browser_session(callback: &str) {
     assert!(removed
         .iter()
         .all(|cookie| cookie.max_age().is_some_and(|age| age.is_zero())));
+    assert_eq!(
+        refresh(&ctx, rotated_refresh.value()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         ctx.app
             .clone()

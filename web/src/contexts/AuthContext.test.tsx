@@ -1,15 +1,20 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { AuthProvider, useAuth } from "./AuthContext";
 
 const getCurrentUser = vi.hoisted(() => vi.fn());
+const post = vi.hoisted(() => vi.fn());
 vi.mock("@/api", () => ({ AuthService: { getCurrentUser } }));
+vi.mock("axios", () => ({ default: { create: () => ({ post }) } }));
 vi.mock("@/lib/api-wrapper", () => ({
   startTokenRefreshMonitor: vi.fn(),
   stopTokenRefreshMonitor: vi.fn(),
 }));
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 function CurrentUser() {
   const { user, isLoading } = useAuth();
@@ -42,4 +47,43 @@ it("loads the current user when a stale user lookup fails after credentials chan
   expect(await screen.findByText("current-user")).toBeInTheDocument();
   expect(getCurrentUser).toHaveBeenCalledTimes(2);
   expect(removeItem).not.toHaveBeenCalled();
+});
+
+it("revokes the stored credential and submits cookie logout as a same-origin form POST", async () => {
+  const storage = new Map([
+    ["access_token", "access"],
+    ["refresh_token", "refresh"],
+  ]);
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    removeItem: (key: string) => storage.delete(key),
+  });
+  getCurrentUser.mockResolvedValueOnce({ data: { login: "current-user" } });
+  post.mockResolvedValueOnce({});
+  const submit = vi
+    .spyOn(HTMLFormElement.prototype, "submit")
+    .mockImplementation(function (this: HTMLFormElement) {
+      expect(this.method).toBe("post");
+      expect(this.getAttribute("action")).toBe("/auth/logout");
+      expect(storage.size).toBe(0);
+    });
+
+  function SignOut() {
+    const { isAuthenticated, logout } = useAuth();
+    return isAuthenticated ? (
+      <button onClick={() => void logout()}>Sign out</button>
+    ) : null;
+  }
+
+  render(
+    <AuthProvider>
+      <SignOut />
+    </AuthProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+
+  await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+  expect(post).toHaveBeenCalledWith("/auth/session/logout", {
+    refresh_token: "refresh",
+  });
 });
