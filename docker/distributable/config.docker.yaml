@@ -3,7 +3,7 @@
 # This file is mounted into containers at /opt/attune/config/config.yaml.
 # It provides base values for Docker deployments.
 #
-# Sensitive values (jwt_secret, encryption_key) are overridden by environment
+# Connection URLs and sensitive values are provided by environment
 # variables set in docker-compose.yaml using the ATTUNE__ prefix convention:
 #   ATTUNE__SECURITY__JWT_SECRET=...
 #   ATTUNE__SECURITY__ENCRYPTION_KEY=...
@@ -27,7 +27,7 @@ cache_retention:
 
 # Docker database (PostgreSQL container)
 database:
-  url: postgresql://attune:attune@postgres:5432/attune
+  url: "" # Supply ATTUNE__DATABASE__URL.
   max_connections: 20
   min_connections: 5
   connect_timeout: 30
@@ -37,7 +37,7 @@ database:
 
 # Docker message queue (RabbitMQ container)
 message_queue:
-  url: amqp://attune:attune@rabbitmq:5672
+  url: "" # Supply ATTUNE__MESSAGE_QUEUE__URL.
   exchange: attune
   enable_dlq: true
   message_ttl: 3600 # seconds

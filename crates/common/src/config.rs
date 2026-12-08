@@ -3287,7 +3287,11 @@ mod tests {
         ))
         .expect("distributed Docker configuration must parse");
         assert!(config.security.jwt_secret.is_none());
+        assert!(config.database.url.is_empty());
+        assert!(config.message_queue.as_ref().unwrap().url.is_empty());
         config.security.jwt_secret = Some("distributable-config-test-signing-key".into());
+        config.database.url = "postgresql://attune@postgres:5432/attune".into();
+        config.message_queue.as_mut().unwrap().url = "amqp://attune@rabbitmq:5672".into();
         config
             .validate()
             .expect("distributed Docker configuration must start deployed services");
