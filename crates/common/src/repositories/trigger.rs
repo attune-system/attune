@@ -7,7 +7,7 @@ use crate::models::{
 };
 use crate::{Error, Result};
 use serde_json::Value as JsonValue;
-use sqlx::{Executor, PgConnection, Postgres, QueryBuilder};
+use sqlx::{Executor, PgConnection, PgPool, Postgres, QueryBuilder};
 
 use super::{text_search_patterns, Delete, FindById, FindByRef, List, Patch, Repository};
 
@@ -965,40 +965,92 @@ impl TriggerRepository {
         Ok(id)
     }
 
-    /// Count non-rate-limited webhook requests within a recent fixed window.
-    ///
-    /// This is intentionally database-backed so rate limits are enforced
-    /// consistently across multiple API instances.
-    pub async fn count_recent_webhook_requests<'e, E>(
-        executor: E,
-        trigger_id: Id,
-        webhook_key: &str,
-        source_ip: Option<&str>,
-        window_seconds: i32,
-    ) -> Result<i64>
-    where
-        E: Executor<'e, Database = Postgres> + 'e,
-    {
-        let count = sqlx::query_scalar::<_, i64>(
-            r#"
-            SELECT COUNT(*)
-            FROM webhook_event_log
-            WHERE trigger_id = $1
-              AND webhook_key = $2
-              AND source_ip IS NOT DISTINCT FROM $3
-              AND rate_limited = FALSE
-              AND created >= NOW() - make_interval(secs => $4)
-            "#,
+    /// Reserve one request in the rolling window shared by all API replicas.
+    pub async fn admit_webhook_request(
+        pool: &PgPool,
+        trigger: &Trigger,
+        key_fingerprint: &str,
+        source_ip: &str,
+        max_requests: i64,
+        window_seconds: i64,
+    ) -> Result<WebhookAdmission> {
+        let mut tx = pool.begin().await?;
+        // The check needs a fresh snapshot after waiting for a prior admission.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended(
+                'webhook_admission:' || 'webhook_admission'::regclass::oid::text
+                || ':' || $1::bigint::text || ':' || $2 || ':' || $3, 0
+            ))",
         )
-        .bind(trigger_id)
-        .bind(webhook_key)
+        .bind(trigger.id)
+        .bind(key_fingerprint)
         .bind(source_ip)
-        .bind(window_seconds)
-        .fetch_one(executor)
+        .execute(&mut *tx)
         .await?;
 
-        Ok(count)
+        let current = sqlx::query_scalar::<_, Id>(
+            "SELECT id FROM trigger
+             WHERE id = $1 AND effective_enabled AND retired_at IS NULL AND webhook_enabled
+               AND webhook_key = $2 AND webhook_config IS NOT DISTINCT FROM $3
+             FOR SHARE",
+        )
+        .bind(trigger.id)
+        .bind(trigger.webhook_key.as_deref())
+        .bind(&trigger.webhook_config)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.is_none() {
+            tx.rollback().await?;
+            return Ok(WebhookAdmission::Inactive);
+        }
+
+        let admitted = sqlx::query(
+            r#"
+            WITH admission_clock AS MATERIALIZED (
+                SELECT clock_timestamp() AS checked_at, make_interval(secs => $5::bigint) AS duration
+            ), expired AS (
+                DELETE FROM webhook_admission WHERE id IN (
+                    SELECT id FROM webhook_admission
+                    WHERE expires_at <= (SELECT checked_at FROM admission_clock)
+                    ORDER BY expires_at, id LIMIT 32 FOR UPDATE SKIP LOCKED
+                )
+            )
+            INSERT INTO webhook_admission (trigger_id, key_fingerprint, source_ip, admitted_at, expires_at)
+            SELECT $1, $2::text, $3, checked_at, checked_at + duration
+            FROM admission_clock
+            WHERE (
+                SELECT COUNT(*) FROM webhook_admission
+                WHERE trigger_id = $1 AND key_fingerprint = $2 AND source_ip = $3
+                  AND admitted_at > checked_at - duration AND expires_at > checked_at
+            ) < $4
+            "#,
+        )
+        .bind(trigger.id)
+        .bind(key_fingerprint)
+        .bind(source_ip)
+        .bind(max_requests)
+        .bind(window_seconds)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            != 0;
+        tx.commit().await?;
+
+        Ok(if admitted {
+            WebhookAdmission::Admitted
+        } else {
+            WebhookAdmission::Limited
+        })
     }
+}
+
+pub enum WebhookAdmission {
+    Admitted,
+    Limited,
+    Inactive,
 }
 
 /// Webhook information returned when enabling webhooks

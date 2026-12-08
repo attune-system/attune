@@ -28,8 +28,8 @@ must overwrite or append the actual upstream peer to a single X-Forwarded-For
 header. The receiver validates the entire chain and walks right to left through
 trusted hops, stopping at the first untrusted address. The resulting canonical IP
 (including normalization of IPv4-mapped IPv6) drives both whitelist and rate-limit
-checks. New webhook audit rows store only SHA-256 credential fingerprints; old
-raw-key rows are not rewritten. Rate accounting starts a new window at rollout.
+checks. New webhook audit rows store SHA-256 credential fingerprints. Older
+audit rows retain their original values.
 A trusted socket peer must supply a valid chain. Invalid proxy networks,
 malformed security sections, unknown security sections, and enabled security
 features with missing/invalid settings reject requests before event creation.
@@ -37,6 +37,21 @@ features with missing/invalid settings reject requests before event creation.
 HMAC authenticates the raw request body independently of address checks. Enabled
 HMAC requires a nonempty secret, supported algorithm, and valid signature.
 Neither an allowed address nor a bearer URL bypasses this requirement.
+
+## Receiver quota
+
+PostgreSQL shares the rolling quota across API replicas for each trigger,
+credential fingerprint, and canonical source IP. The receiver reserves a slot
+after the payload size and IP checks, before signature verification and JSON
+parsing. A request that holds a slot consumes it until expiry, including when
+signature or body validation fails. Requests over the cap return HTTP 429.
+Audit logging and retention operate independently of the quota.
+
+Each reservation expires according to the window in effect at admission.
+Shortening the window takes effect immediately, and lengthening it does not
+extend existing reservations. Quota accounting starts empty when the admission
+table is introduced. The API reclaims expired reservations in bounded batches
+while processing rate-limited requests.
 
 ## Controlled rotation
 

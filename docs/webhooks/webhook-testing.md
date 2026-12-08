@@ -90,6 +90,13 @@ Verifies rate limiting prevents excessive requests.
 - Configures limit of 3 requests per 60 seconds
 - Sends 3 successful requests
 - 4th request returns 429 Too Many Requests
+- Expires one reservation and verifies that exactly one slot reopens
+
+#### `concurrent_webhooks_share_quota_even_when_audit_inserts_fail`
+Sends six concurrent requests through two API states with separate PostgreSQL
+pools. A database lock synchronizes their audit inserts, which then all fail.
+The test requires three successful responses, three 429 responses, and three
+persisted events.
 
 #### `test_webhook_rate_limit_disabled`
 Confirms webhooks work without rate limiting.
@@ -291,8 +298,8 @@ psql $DATABASE_URL -c "SELECT 1"
 - Check JWT_SECRET environment variable is set
 
 **Rate limit test fails unexpectedly**
-- Database state may have rate limit entries from previous tests
-- Clear webhook_event_log table between test runs
+- Use a fresh disposable PostgreSQL fixture and a unique `ATTUNE_TEST_RUN_ID`
+- Quota state lives in `webhook_admission` and expires independently of audit rows
 
 ## Manual Testing
 
