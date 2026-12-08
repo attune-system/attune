@@ -184,7 +184,7 @@ async fn pre_06005_upgrade_parks_and_restores_original_reservations_without_rewr
             RetentionPolicyType,
         },
         repositories::{
-            artifact::{ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput},
+            artifact::{ArtifactRepository, CreateArtifactInput},
             Create,
         },
     };
@@ -228,20 +228,21 @@ async fn pre_06005_upgrade_parks_and_restores_original_reservations_without_rewr
     )
     .await
     .unwrap();
-    let version = ArtifactVersionRepository::create_object_pending(
-        db.pool(),
-        artifact.id,
-        Some(9201),
-        "text/plain".into(),
-        None,
-        None,
+    // The historical schema still stores INTEGER ordinals. Seed only the
+    // original columns and read the identifiers the upgrade assertions need.
+    let (version_id, object_key): (i64, Option<String>) = sqlx::query_as(
+        "INSERT INTO artifact_version (artifact, version, execution, content_type, body_state, object_key)
+         VALUES ($1::bigint, 1, 9201, 'text/plain', 'pending', format('artifacts/%s/uploads/%s', $1, gen_random_uuid()))
+         RETURNING id, object_key",
     )
+    .bind(artifact.id)
+    .fetch_one(db.pool())
     .await
     .unwrap();
     // Deliberately incomplete historical evidence must preserve physical ownership
     // and produce a located quarantine, not invented admission authority.
     sqlx::query("INSERT INTO artifact_file_origin(artifact_version,origin_read,admission,execution,attempt,sponsor,max_plaintext_bytes,source_digest,receipts) VALUES($1,9202,9203,9201,$2,9204,1024,'missing-proof','[]')")
-        .bind(version.id).bind(uuid::Uuid::new_v4()).execute(db.pool()).await.unwrap();
+        .bind(version_id).bind(uuid::Uuid::new_v4()).execute(db.pool()).await.unwrap();
     for _ in 0..2 {
         sqlx::raw_sql(include_str!(
             "../../../scripts/prepare-file-evidence-upgrade.sql"
@@ -269,15 +270,15 @@ async fn pre_06005_upgrade_parks_and_restores_original_reservations_without_rewr
         .await
         .unwrap();
     assert_eq!(restored, original);
-    assert!(!Evidence::readmit(db.pool(), version.id).await.unwrap());
+    assert!(!Evidence::readmit(db.pool(), version_id).await.unwrap());
     let owner: (String, Option<String>, bool) = sqlx::query_as(
         "SELECT evidence_state,object_key,object_done FROM file_evidence_owner WHERE version=$1",
     )
-    .bind(version.id)
+    .bind(version_id)
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(owner, ("quarantined".into(), version.object_key, false));
+    assert_eq!(owner, ("quarantined".into(), object_key, false));
     let after = db.migration_history().await.unwrap();
     assert_eq!(checksums, after);
     db.cleanup().await.unwrap();
