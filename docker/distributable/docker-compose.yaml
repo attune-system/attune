@@ -14,24 +14,31 @@ x-attune-service-log-labels: &attune-service-log-labels
   com.datadoghq.tags.env: ${ATTUNE_DEPLOYMENT_ENV:-docker}
   com.datadoghq.tags.version: ${ATTUNE_IMAGE_TAG:-local}
 
+# Use independent URL-safe passwords so the same value can be passed to the
+# server, bootstrap jobs, and connection URLs.
+x-attune-postgres-password: &attune-postgres-password ${ATTUNE_POSTGRES_PASSWORD:?Set ATTUNE_POSTGRES_PASSWORD to an installation-specific URL-safe password}
+x-attune-rabbitmq-password: &attune-rabbitmq-password ${ATTUNE_RABBITMQ_PASSWORD:?Set ATTUNE_RABBITMQ_PASSWORD to an installation-specific URL-safe password}
+x-attune-database-url: &attune-database-url postgresql://attune:${ATTUNE_POSTGRES_PASSWORD:?Set ATTUNE_POSTGRES_PASSWORD to an installation-specific URL-safe password}@postgres:5432/attune
+x-attune-mq-url: &attune-mq-url amqp://attune:${ATTUNE_RABBITMQ_PASSWORD:?Set ATTUNE_RABBITMQ_PASSWORD to an installation-specific URL-safe password}@rabbitmq:5672
+
 services:
   postgres:
     image: postgres:18-alpine
     container_name: attune-postgres
     environment:
       POSTGRES_USER: attune
-      POSTGRES_PASSWORD: attune
+      POSTGRES_PASSWORD: *attune-postgres-password
       POSTGRES_DB: attune
       PGDATA: /var/lib/postgresql/18/docker
-    ports:
-      - "5432:5432"
     volumes:
       - postgres_data_plain_pg18:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U attune"]
+      # The entrypoint's temporary bootstrap server only listens on its socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "attune", "-d", "attune"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 60s
     networks:
       - attune-network
     restart: unless-stopped
@@ -44,12 +51,11 @@ services:
       - ./migrations:/migrations:ro
       - ./docker/run-migrations.sh:/run-migrations.sh:ro
       - ./scripts/seed-standard-pack-index.sh:/seed-standard-pack-index.sh:ro
-      - ./docker/init-roles.sql:/docker/init-roles.sql:ro
     environment:
       DB_HOST: postgres
       DB_PORT: 5432
       DB_USER: attune
-      DB_PASSWORD: attune
+      DB_PASSWORD: *attune-postgres-password
       DB_NAME: attune
       MIGRATIONS_DIR: /migrations
       ATTUNE_STANDARD_PACK_INDEX_REF: ${ATTUNE_STANDARD_PACK_INDEX_REF:-4c87ca62a4313f7e9646a50c44ab6b2b530e5f43}
@@ -71,7 +77,7 @@ services:
       DB_HOST: postgres
       DB_PORT: 5432
       DB_USER: attune
-      DB_PASSWORD: attune
+      DB_PASSWORD: *attune-postgres-password
       DB_NAME: attune
       DB_SCHEMA: attune
       TEST_LOGIN: ${ATTUNE_TEST_LOGIN:-test@attune.local}
@@ -98,7 +104,7 @@ services:
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
     volumes:
       - ${ATTUNE_DOCKER_CONFIG_PATH:-./config.docker.yaml}:/opt/attune/config/config.yaml:ro
@@ -157,13 +163,12 @@ services:
   rabbitmq:
     image: rabbitmq:4.3.6-management-alpine
     container_name: attune-rabbitmq
+    # RabbitMQ stores its data under the node name. Keep it across recreations.
+    hostname: ${ATTUNE_RABBITMQ_HOSTNAME:-rabbitmq}
     environment:
       RABBITMQ_DEFAULT_USER: attune
-      RABBITMQ_DEFAULT_PASS: attune
+      RABBITMQ_DEFAULT_PASS: *attune-rabbitmq-password
       RABBITMQ_DEFAULT_VHOST: /
-    ports:
-      - "5672:5672"
-      - "15672:15672"
     volumes:
       - rabbitmq_data_v4:/var/lib/rabbitmq
     healthcheck:
@@ -186,9 +191,9 @@ services:
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
       ATTUNE__AGENT__BOOTSTRAP_TOKEN: ${AGENT_BOOTSTRAP_TOKEN:-docker-dev-agent-token-change-in-production}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
-      ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
+      ATTUNE__MESSAGE_QUEUE__URL: *attune-mq-url
       ATTUNE__WORKER__WORKER_TYPE: container
     ports:
       - "8080:8080"
@@ -234,9 +239,9 @@ services:
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
-      ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
+      ATTUNE__MESSAGE_QUEUE__URL: *attune-mq-url
       ATTUNE__WORKER__WORKER_TYPE: container
       ATTUNE_API_URL: http://attune-api:8080
     volumes:
@@ -279,8 +284,9 @@ services:
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
+      ATTUNE__MESSAGE_QUEUE__URL: *attune-mq-url
     volumes:
       - ${ATTUNE_DOCKER_CONFIG_PATH:-./config.docker.yaml}:/opt/attune/config/config.yaml:ro
       - artifacts_data:/opt/attune/artifacts
@@ -290,6 +296,8 @@ services:
       migrations:
         condition: service_completed_successfully
       postgres:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1 || exit 1"]
@@ -321,9 +329,9 @@ services:
       HOME: /opt/attune/runtime_envs/.home/worker-shell
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
-      ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
+      ATTUNE__MESSAGE_QUEUE__URL: *attune-mq-url
       ATTUNE_API_URL: http://attune-api:8080
     volumes:
       - agent_bin:/opt/attune/agent:ro
@@ -375,9 +383,9 @@ services:
       HOME: /opt/attune/runtime_envs/.home/worker-python
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
-      ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
+      ATTUNE__MESSAGE_QUEUE__URL: *attune-mq-url
       ATTUNE_API_URL: http://attune-api:8080
     volumes:
       - agent_bin:/opt/attune/agent:ro
@@ -429,9 +437,9 @@ services:
       HOME: /opt/attune/runtime_envs/.home/worker-node
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
-      ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
+      ATTUNE__MESSAGE_QUEUE__URL: *attune-mq-url
       ATTUNE_API_URL: http://attune-api:8080
     volumes:
       - agent_bin:/opt/attune/agent:ro
@@ -484,9 +492,9 @@ services:
       HOME: /opt/attune/runtime_envs/.home/worker-full
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
-      ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
+      ATTUNE__MESSAGE_QUEUE__URL: *attune-mq-url
       ATTUNE_API_URL: http://attune-api:8080
     volumes:
       - agent_bin:/opt/attune/agent:ro
@@ -538,16 +546,16 @@ services:
       ATTUNE_SENSOR_RUNTIMES: shell,python,node
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
-      ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
+      ATTUNE__MESSAGE_QUEUE__URL: *attune-mq-url
       ATTUNE__WORKER__WORKER_TYPE: container
       ATTUNE_API_URL: http://127.0.0.1:8080
       ATTUNE_NOTIFIER_WS_URL: ws://notifier:8081/ws # nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- Explicit plaintext endpoint on the internal Docker network.
       ATTUNE__SENSOR__ALLOW_INSECURE_NOTIFIER_WS: "true"
       # Both log backends commit sensor log segments through this private API.
       ATTUNE__SENSOR__INSECURE_ARTIFACT_HTTP_ORIGIN: http://127.0.0.1:8080
-      ATTUNE_MQ_URL: amqp://attune:attune@rabbitmq:5672
+      ATTUNE_MQ_URL: *attune-mq-url
       ATTUNE_PACKS_BASE_DIR: /opt/attune/packs
     volumes:
       - agent_bin:/opt/attune/agent:ro
@@ -592,9 +600,9 @@ services:
       ATTUNE_CONFIG: /opt/attune/config/config.yaml
       ATTUNE__SECURITY__JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to an installation-specific signing secret}
       ATTUNE__SECURITY__ENCRYPTION_KEY: ${ENCRYPTION_KEY:-docker-dev-encryption-key-please-change-in-production-32plus}
-      ATTUNE__DATABASE__URL: postgresql://attune:attune@postgres:5432/attune
+      ATTUNE__DATABASE__URL: *attune-database-url
       ATTUNE__DATABASE__SCHEMA: attune
-      ATTUNE__MESSAGE_QUEUE__URL: amqp://attune:attune@rabbitmq:5672
+      ATTUNE__MESSAGE_QUEUE__URL: *attune-mq-url
       ATTUNE__WORKER__WORKER_TYPE: container
     ports:
       - "8081:8081"
