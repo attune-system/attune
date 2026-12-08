@@ -155,8 +155,24 @@ export function requireSignInForSession(session: BrowserSession): void {
   const currentPath = window.location.pathname;
   if (currentPath !== "/login") {
     sessionStorage.setItem("redirect_after_login", currentPath);
-    window.location.href = "/login";
   }
+  finishBrowserLogout();
+}
+
+export function finishBrowserLogout(): void {
+  // Insecure origins cannot use Secure auth cookies or send Fetch Metadata.
+  if (!window.isSecureContext) {
+    window.location.href = "/login";
+    return;
+  }
+
+  // Navigate through the provider logout redirect without reading it in script.
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = "/auth/logout";
+  document.body.append(form);
+  form.submit();
+  form.remove();
 }
 
 /** Fail without clearing local state when server revocation cannot be confirmed. */

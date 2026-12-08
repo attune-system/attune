@@ -16,6 +16,7 @@ import {
 import { safeErrorSummary } from "@/lib/safe-error-summary";
 
 import {
+  finishBrowserLogout,
   isCurrentBrowserSession,
   readBrowserSession,
   revokeBrowserSession,
@@ -107,13 +108,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     localStorage.removeItem("refresh_token");
     stopTokenRefreshMonitor();
     setUser(null);
-    // Keep the provider redirect in browser navigation, including any ID token hint.
-    const form = document.createElement("form");
-    form.method = "POST";
-    form.action = "/auth/logout";
-    document.body.append(form);
-    form.submit();
-    form.remove();
+    finishBrowserLogout();
   };
 
   const refreshUser = async () => {

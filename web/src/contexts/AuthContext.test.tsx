@@ -49,41 +49,57 @@ it("loads the current user when a stale user lookup fails after credentials chan
   expect(removeItem).not.toHaveBeenCalled();
 });
 
-it("revokes the stored credential and submits cookie logout as a same-origin form POST", async () => {
-  const storage = new Map([
-    ["access_token", "access"],
-    ["refresh_token", "refresh"],
-  ]);
-  vi.stubGlobal("localStorage", {
-    getItem: (key: string) => storage.get(key) ?? null,
-    removeItem: (key: string) => storage.delete(key),
-  });
-  getCurrentUser.mockResolvedValueOnce({ data: { login: "current-user" } });
-  post.mockResolvedValueOnce({});
-  const submit = vi
-    .spyOn(HTMLFormElement.prototype, "submit")
-    .mockImplementation(function (this: HTMLFormElement) {
-      expect(this.method).toBe("post");
-      expect(this.getAttribute("action")).toBe("/auth/logout");
-      expect(storage.size).toBe(0);
+it.each([true, false])(
+  "revokes the stored credential before navigating (secure context: %s)",
+  async (secure) => {
+    const location = { href: "" };
+    vi.stubGlobal("window", { ...window, isSecureContext: secure, location });
+    const storage = new Map([
+      ["access_token", "access"],
+      ["refresh_token", "refresh"],
+    ]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      removeItem: (key: string) => storage.delete(key),
     });
+    getCurrentUser.mockResolvedValueOnce({ data: { login: "current-user" } });
+    post.mockResolvedValueOnce({});
+    const submit = vi
+      .spyOn(HTMLFormElement.prototype, "submit")
+      .mockImplementation(function (this: HTMLFormElement) {
+        expect(this.method).toBe("post");
+        expect(this.getAttribute("action")).toBe("/auth/logout");
+        expect(storage.size).toBe(0);
+      });
 
-  function SignOut() {
-    const { isAuthenticated, logout } = useAuth();
-    return isAuthenticated ? (
-      <button onClick={() => void logout()}>Sign out</button>
-    ) : null;
-  }
+    function SignOut() {
+      const { isAuthenticated, logout } = useAuth();
+      return isAuthenticated ? (
+        <button onClick={() => void logout()}>Sign out</button>
+      ) : null;
+    }
 
-  render(
-    <AuthProvider>
-      <SignOut />
-    </AuthProvider>,
-  );
-  fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    render(
+      <AuthProvider>
+        <SignOut />
+      </AuthProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
 
-  await waitFor(() => expect(submit).toHaveBeenCalledOnce());
-  expect(post).toHaveBeenCalledWith("/auth/session/logout", {
-    refresh_token: "refresh",
-  });
-});
+    if (secure) {
+      await waitFor(() => expect(submit).toHaveBeenCalledOnce(), {
+        container: document.body,
+      });
+      expect(location.href).toBe("");
+    } else {
+      await waitFor(() => expect(location.href).toBe("/login"), {
+        container: document.body,
+      });
+      expect(submit).not.toHaveBeenCalled();
+      expect(storage.size).toBe(0);
+    }
+    expect(post).toHaveBeenCalledWith("/auth/session/logout", {
+      refresh_token: "refresh",
+    });
+  },
+);

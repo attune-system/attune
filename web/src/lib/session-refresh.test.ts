@@ -94,7 +94,7 @@ it("uses the configured API origin for logout and retains credentials on failure
   vi.unstubAllEnvs();
 });
 
-it("sends an expired session to sign-in without initiating logout", () => {
+it("sends an expired session on an insecure origin directly to sign-in", () => {
   const setItem = vi.fn();
   vi.stubGlobal("window", { location: { pathname: "/executions", href: "" } });
   vi.stubGlobal("sessionStorage", { setItem });
@@ -112,6 +112,34 @@ it("sends an expired session to sign-in without initiating logout", () => {
   expect(localStorage.getItem("access_token")).toBeNull();
   expect(localStorage.getItem("refresh_token")).toBeNull();
   expect(post).not.toHaveBeenCalled();
+});
+
+it("submits cookie logout when a refresh times out before the server handles it", async () => {
+  const setItem = vi.fn();
+  const form = { method: "", action: "", submit: vi.fn(), remove: vi.fn() };
+  vi.stubGlobal("window", {
+    isSecureContext: true,
+    location: { pathname: "/executions", href: "" },
+  });
+  vi.stubGlobal("document", {
+    createElement: vi.fn(() => form),
+    body: { append: vi.fn() },
+  });
+  vi.stubGlobal("sessionStorage", { setItem });
+  localStorage.setItem("access_token", "expired-access");
+  localStorage.setItem("refresh_token", "active-refresh");
+  post.mockRejectedValueOnce(new Error("Refresh timed out"));
+
+  await expect(refreshSessionForApi()).rejects.toThrow("Refresh timed out");
+
+  expect(post).toHaveBeenCalledWith("/auth/refresh", {
+    refresh_token: "active-refresh",
+  });
+  expect(form).toMatchObject({ method: "POST", action: "/auth/logout" });
+  expect(form.submit).toHaveBeenCalledOnce();
+  expect(window.location.href).toBe("");
+  expect(setItem).toHaveBeenCalledWith("redirect_after_login", "/executions");
+  expect(localStorage.getItem("refresh_token")).toBeNull();
 });
 
 it("shares a completed rotation with another tab waiting for the same credential", async () => {
