@@ -168,6 +168,12 @@ async fn execution_log_allocation_bypasses_parent_advisory_locks() {
     .unwrap();
     tx.commit().await.unwrap();
 
+    let mut adoption = pool.begin().await.unwrap();
+    ArtifactRepository::find_or_create_execution_log_parent(&mut adoption, input.clone())
+        .await
+        .unwrap();
+    adoption.commit().await.unwrap();
+
     let mut listener = PgListener::connect_with(pool).await.unwrap();
     listener.listen_all(["artifact_updated"]).await.unwrap();
     let mut old_locks = pool.begin().await.unwrap();
@@ -337,6 +343,33 @@ async fn execution_log_allocation_bypasses_parent_advisory_locks() {
             .size_bytes,
         Some(20)
     );
+    let ordinary = ArtifactVersionRepository::create(
+        pool,
+        CreateArtifactVersionInput {
+            artifact: parent.id,
+            content_type: Some("text/plain".into()),
+            execution: Some(2),
+            content: Some(b"ordinary append".to_vec()),
+            content_json: None,
+            file_path: None,
+            meta: None,
+            created_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ordinary.version > manager.version);
+    let newest = ArtifactVersionRepository::find_latest(pool, parent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(newest.id, ordinary.id);
+    let producer = ArtifactVersionRepository::find_execution_log(pool, parent.id, 2, "stdout")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(producer.id, manager.id);
+
     db.cleanup().await.unwrap();
 }
 

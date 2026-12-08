@@ -168,3 +168,55 @@ async fn release_and_renewal_control_lease_lifetime() {
         0
     );
 }
+
+#[tokio::test]
+async fn slot_admission_bypasses_old_lock_and_respects_lowered_limit() {
+    let database = create_test_pool().await.unwrap();
+    let pool = database.pool();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('execution_log_stream_admission', 0))",
+    )
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+
+    let claim = |global, per_identity| async move {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ExecutionLogStreamLeaseRepository::acquire(pool, 1, global, per_identity, 30),
+        )
+        .await
+        .expect("admission waited behind the former advisory lock")
+        .unwrap()
+    };
+    let (first, _) = acquired_lease(claim(3, 3).await);
+    let (second, _) = acquired_lease(claim(3, 3).await);
+    let (third, _) = acquired_lease(claim(3, 3).await);
+    assert!(ExecutionLogStreamLeaseRepository::release(pool, first)
+        .await
+        .unwrap());
+    assert_eq!(claim(2, 2).await, ExecutionLogStreamAdmission::GlobalLimit);
+    assert_eq!(
+        claim(3, 2).await,
+        ExecutionLogStreamAdmission::IdentityLimit
+    );
+    assert!(ExecutionLogStreamLeaseRepository::release(pool, second)
+        .await
+        .unwrap());
+    let (replacement, _) = acquired_lease(claim(2, 2).await);
+    assert_ne!(replacement, first);
+    assert!(!ExecutionLogStreamLeaseRepository::renew(pool, first, 30)
+        .await
+        .unwrap());
+    assert!(ExecutionLogStreamLeaseRepository::release(pool, third)
+        .await
+        .unwrap());
+    assert!(
+        ExecutionLogStreamLeaseRepository::release(pool, replacement)
+            .await
+            .unwrap()
+    );
+    blocker.rollback().await.unwrap();
+    database.cleanup().await.unwrap();
+}

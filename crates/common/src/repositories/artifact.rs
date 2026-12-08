@@ -435,10 +435,27 @@ impl ArtifactRepository {
         input: CreateArtifactInput,
     ) -> Result<Artifact> {
         validate_artifact_ref(&input.r#ref)?;
-        if let Some(artifact) = Self::find_by_ref(&mut *connection, &input.r#ref).await? {
-            return Ok(artifact);
+        let parent = match Self::find_by_ref(&mut *connection, &input.r#ref).await? {
+            Some(parent) => parent,
+            None => Self::create_or_get(connection, input).await?,
+        };
+        let sequence_order: bool =
+            sqlx::query_scalar("SELECT sequence_log_ordinals FROM artifact WHERE id = $1")
+                .bind(parent.id)
+                .fetch_one(&mut *connection)
+                .await?;
+        if !sequence_order {
+            // Establish the mode under publication's lock order. Ordinary
+            // INSERTs pin this row in the ordinal trigger until they commit.
+            Self::find_by_id_for_update(connection, parent.id)
+                .await?
+                .ok_or_else(|| Error::invalid_state("Log artifact disappeared"))?;
+            sqlx::query("UPDATE artifact SET sequence_log_ordinals = TRUE WHERE id = $1 AND NOT sequence_log_ordinals")
+                .bind(parent.id)
+                .execute(connection)
+                .await?;
         }
-        Self::create_or_get(connection, input).await
+        Ok(parent)
     }
 
     /// Serialize by ref for producers that use ordinary per-artifact ordinals.
@@ -2268,6 +2285,34 @@ impl ArtifactVersionRepository {
             .map_err(Into::into)
     }
 
+    /// Locate a producer's log even if an ordinary upload for the same
+    /// execution was subsequently appended to the shared artifact.
+    pub async fn find_execution_log<'e, E>(
+        executor: E,
+        artifact: i64,
+        execution: i64,
+        channel: &str,
+    ) -> Result<Option<ArtifactVersion>>
+    where
+        E: Executor<'e, Database = Postgres> + 'e,
+    {
+        sqlx::query_as(&format!(
+            "SELECT {} FROM artifact_version
+             WHERE artifact = $1 AND execution = $2
+             AND (log_channel = $3 OR (log_attempt IS NULL AND version <= 2147483647
+                  AND CASE WHEN $3 = 'workflow' THEN meta->>'kind' = 'workflow_log'
+                           ELSE COALESCE(meta->>'stream', $3) = $3 END))
+             ORDER BY version DESC LIMIT 1",
+            artifact_version::SELECT_COLUMNS
+        ))
+        .bind(artifact)
+        .bind(execution)
+        .bind(channel)
+        .fetch_optional(executor)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Resolve one transport path. Duplicate legacy paths are rejected rather
     /// than choosing an arbitrary artifact body.
     pub async fn find_unique_by_file_path<'e, E>(
@@ -2406,7 +2451,8 @@ impl ArtifactVersionRepository {
         flush_ms: u64,
     ) -> Result<(ArtifactVersion, crate::models::log_stream::LogStream, bool)> {
         use super::log_stream::LogStreamRepository;
-        if !matches!(key.channel, "stdout" | "stderr") {
+        let workflow = key.channel == "workflow";
+        if !matches!(key.channel, "stdout" | "stderr" | "workflow") {
             return Err(Error::validation("Unknown execution log stream"));
         }
         let existing = format!(
@@ -2414,11 +2460,25 @@ impl ArtifactVersionRepository {
              AND log_attempt = $3 AND log_assignment IS NOT DISTINCT FROM $4",
             artifact_version::SELECT_COLUMNS
         );
-        let meta = serde_json::json!({
-            "stream": key.channel,
-            "execution_id": key.execution,
-            "log_encoding": crate::runtime_read_log::ENCODING,
-        });
+        let (meta, producer) = if workflow {
+            (
+                serde_json::json!({
+                    "kind": "workflow_log",
+                    "execution_id": key.execution,
+                    "log_state": "pending",
+                }),
+                "executor",
+            )
+        } else {
+            (
+                serde_json::json!({
+                    "stream": key.channel,
+                    "execution_id": key.execution,
+                    "log_encoding": crate::runtime_read_log::ENCODING,
+                }),
+                "worker",
+            )
+        };
         loop {
             if let Some(version) = sqlx::query_as::<_, ArtifactVersion>(&existing)
                 .bind(key.execution)
@@ -2467,7 +2527,7 @@ impl ArtifactVersionRepository {
                   body_state,object_key,file_path,meta,created_by) \
                  VALUES ($1,$2,$3,$4,$5,$6,$7,'text/plain','pending', \
                    CASE WHEN $8 THEN format('artifacts/%s/uploads/%s',$2,gen_random_uuid()) END,\
-                   $9,$10,'worker') \
+                   $9,$10,$11) \
                  ON CONFLICT (execution,log_channel,log_attempt,log_assignment) \
                  WHERE log_attempt IS NOT NULL DO NOTHING RETURNING {}",
                 artifact_version::SELECT_COLUMNS
@@ -2483,6 +2543,7 @@ impl ArtifactVersionRepository {
                 .bind(backend == crate::models::LogStreamBackend::ObjectSegments)
                 .bind(path)
                 .bind(&meta)
+                .bind(producer)
                 .fetch_optional(&mut **tx)
                 .await?
             {

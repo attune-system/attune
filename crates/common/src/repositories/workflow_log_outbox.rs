@@ -359,8 +359,11 @@ impl WorkflowLogOutboxRepository {
 
     async fn next_sequence(connection: &mut PgConnection, workflow_execution: i64) -> Result<i64> {
         sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM workflow_log_outbox \
-             WHERE workflow_execution = $1",
+            "INSERT INTO workflow_log_outbox_cursor (workflow_execution, next_sequence)
+             VALUES ($1, 1)
+             ON CONFLICT (workflow_execution) DO UPDATE
+             SET next_sequence = workflow_log_outbox_cursor.next_sequence + 1
+             RETURNING next_sequence - 1",
         )
         .bind(workflow_execution)
         .fetch_one(connection)

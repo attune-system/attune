@@ -83,6 +83,27 @@ impl LockedLogAppend {
 }
 
 impl VolumeTransport {
+    /// Initialize a shared log without replacing bytes from a concurrent writer.
+    pub async fn initialize_log_file(&self, file_path: &str) -> Result<()> {
+        let path = self.ensure_parent(file_path).await?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+        {
+            Ok(_) => {
+                self.normalize_shared_file_permissions(&path).await;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(Error::Io(format!(
+                "Failed to initialize {}: {error}",
+                path.display()
+            ))),
+        }
+    }
+
     pub async fn lock_log_append(&self, file_path: &str) -> Result<LockedLogAppend> {
         let path = self.ensure_parent(file_path).await?;
         tokio::task::spawn_blocking(move || lock_log_append_blocking(path))
@@ -677,6 +698,23 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn shared_log_initialization_preserves_existing_bytes() {
+        let root = TempDir::new().unwrap();
+        let transport = VolumeTransport::new(root.path().to_str().unwrap());
+        let path = "shared/stdout.txt";
+        transport.initialize_log_file(path).await.unwrap();
+        transport
+            .write_file(path, b"retained bytes", None)
+            .await
+            .unwrap();
+        transport.initialize_log_file(path).await.unwrap();
+        assert_eq!(
+            tokio::fs::read(root.path().join(path)).await.unwrap(),
+            b"retained bytes"
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]

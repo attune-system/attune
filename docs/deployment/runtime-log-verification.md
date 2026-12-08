@@ -261,28 +261,34 @@ also include the assignment ID. A retry of the same live attempt reuses its
 version and stream. A replacement uses a new version and path. Version,
 stream and applicable delivery bindings commit together.
 
-New execution-log version ordinals are sparse BIGINT values derived from the
-durable version ID plus the historical INTEGER ceiling. Their ordering reflects
-sequence allocation, which can differ from commit and seal order. Existing
-numbers and file paths remain readable, and ordinary artifacts keep their
-per-artifact numbering. Version-count retention still ranks ready versions by
-ordinal. Workflow activity logs use the workflow producer and normal artifact
-numbering. Sensor logs follow sensor generations and use their own allocation
-contract.
+New execution and workflow log version ordinals are sparse BIGINT values
+derived from the durable version ID plus the historical INTEGER ceiling. Their
+ordering reflects sequence allocation and can differ from commit and seal order.
+A workflow execution is the durable producer of its activity log. The outbox
+uses a separate per-workflow cursor for dense delivery positions. Once a parent
+adopts sequence ordering, ordinary uploads to that parent use the same ordinal
+range. Historical numbers and paths stay readable, and version-count retention
+ranks ready versions by ordinal. Sensor logs retain generation-specific
+allocation.
 
-Allocation for an existing action-log parent takes a shared row lock to retain
-its identity, visibility and ownership. On a miss, producers take the ref lock
-and check again before creating the parent. Allocations also retain shared graph
-admission through commit so artifact deletion can enumerate a stable cleanup
-set. Parent metadata changes, shared-file delivery and publication can still
-contend. PostgreSQL also serializes commits
-that publish notifications, so inspect commit waits separately from artifact
-advisory waits when diagnosing latency.
+Allocation for an established log parent can pin the parent with a shared row
+lock. First creation uses the ref lock and rechecks for a winner. The first
+adoption of sequence ordering uses the artifact publication lock and pins the
+parent against concurrent ordinary inserts. Allocations retain shared graph
+admission through commit so deletion can enumerate a stable cleanup set.
+Parent metadata changes, shared-file delivery, publication, and PostgreSQL
+notification commits can still contend.
 
-The forward migration widens the artifact version column and builds a unique
-index. Schedule the migration with capacity for a table and index rewrite and
-an exclusive lock on `artifact_version`. Upgrade artifact readers and writers
-together because the PostgreSQL type changes from INTEGER to BIGINT.
+Execution log reader leases reserve unique global slots and per-identity slots
+in one transaction. Expired leases release their slots. When a replica applies
+a lower limit, live leases that occupy slots beyond that limit still count
+until they expire or release.
+
+The forward migrations widen the artifact version column, add the unique
+producer identity, and backfill live lease slots and workflow delivery cursors.
+Schedule capacity for a table and index rewrite and an exclusive lock on
+`artifact_version`. Upgrade the artifact, stream-admission, and outbox writers
+together with the corresponding schema changes.
 
 ## Empty execution output
 

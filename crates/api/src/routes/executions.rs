@@ -2760,9 +2760,13 @@ impl ExecutionLogStream {
     }
 
     fn artifact_ref(self, action_ref: &str) -> String {
+        format!("{action_ref}.{}.log", self.as_str())
+    }
+
+    fn as_str(self) -> &'static str {
         match self {
-            Self::Stdout => format!("{}.stdout.log", action_ref),
-            Self::Stderr => format!("{}.stderr.log", action_ref),
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
         }
     }
 }
@@ -2935,37 +2939,33 @@ pub async fn stream_execution_log(
     .await?
     .is_some()
     {
-        let name = match stream_name {
-            ExecutionLogStream::Stdout => "stdout",
-            ExecutionLogStream::Stderr => "stderr",
-        };
         return streams::protected_log(
             state,
             authenticated_user,
             id,
-            name.to_owned(),
+            stream_name.as_str().to_owned(),
             start_offset,
             permit,
         )
         .await;
     }
     if let Some(artifact) = ArtifactRepository::find_by_ref(&state.db, &artifact_ref).await? {
-        if let Some(version) =
-            ArtifactVersionRepository::find_by_artifact_and_execution(&state.db, artifact.id, id)
-                .await?
+        if let Some(version) = ArtifactVersionRepository::find_execution_log(
+            &state.db,
+            artifact.id,
+            id,
+            stream_name.as_str(),
+        )
+        .await?
         {
             if version.meta.as_ref().is_some_and(|meta| {
                 meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
             }) {
-                let name = match stream_name {
-                    ExecutionLogStream::Stdout => "stdout",
-                    ExecutionLogStream::Stderr => "stderr",
-                };
                 return streams::protected_log(
                     state,
                     authenticated_user,
                     id,
-                    name.to_owned(),
+                    stream_name.as_str().to_owned(),
                     start_offset,
                     permit,
                 )
@@ -2975,10 +2975,7 @@ pub async fn stream_execution_log(
     }
     let stream_state = Arc::clone(&state);
 
-    let empty_stream_name = match stream_name {
-        ExecutionLogStream::Stdout => "stdout",
-        ExecutionLogStream::Stderr => "stderr",
-    };
+    let empty_stream_name = stream_name.as_str();
     let initial_state = ExecutionLogTailState::WaitingForStream {
         execution_id: id,
         terminal_since: None,
@@ -3021,8 +3018,13 @@ pub async fn stream_execution_log(
                     terminal_since,
                     mut execution_updates,
                 } => {
-                    match resolve_execution_log_stream(&stream_state, execution_id, &artifact_ref)
-                        .await
+                    match resolve_execution_log_stream(
+                        &stream_state,
+                        execution_id,
+                        &artifact_ref,
+                        stream_name,
+                    )
+                    .await
                     {
                         Ok(Some(stream)) => {
                             // Subscribe before the first authoritative read. A commit racing
@@ -3319,14 +3321,16 @@ async fn resolve_execution_log_stream(
     state: &Arc<AppState>,
     execution_id: i64,
     artifact_ref: &str,
+    channel: ExecutionLogStream,
 ) -> attune_common::Result<Option<attune_common::models::log_stream::LogStream>> {
     state.execution_log_streams.record_tail_database_query();
     if let Some(artifact) = ArtifactRepository::find_by_ref(&state.db, artifact_ref).await? {
         state.execution_log_streams.record_tail_database_query();
-        if let Some(version) = ArtifactVersionRepository::find_by_artifact_and_execution(
+        if let Some(version) = ArtifactVersionRepository::find_execution_log(
             &state.db,
             artifact.id,
             execution_id,
+            channel.as_str(),
         )
         .await?
         {

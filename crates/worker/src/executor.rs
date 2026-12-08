@@ -2130,9 +2130,17 @@ impl ActionExecutor {
                     };
                     let writer = if backend == LogStreamBackend::SharedFile {
                         if created {
-                            transport
-                                .write_file(&file_path, b"", Some("text/plain"))
+                            if delivery.is_some() {
+                                transport
+                                    .write_file(&file_path, b"", Some("text/plain"))
+                                    .await?;
+                            } else {
+                                attune_common::artifact_transport::VolumeTransport::new(
+                                    transport.base_dir(),
+                                )
+                                .initialize_log_file(&file_path)
                                 .await?;
+                            }
                         }
                         BoundedLogFileWriter::from_shared_file_writer(
                             attune_common::log_stream::SharedFileLogWriter::new(
@@ -2376,10 +2384,11 @@ impl ActionExecutor {
         // Find the version that was written by this specific execution (not just
         // the latest version of the artifact, since concurrent executions of the
         // same action would otherwise race for the "latest" slot).
-        let Some(version) = ArtifactVersionRepository::find_by_artifact_and_execution(
+        let Some(version) = ArtifactVersionRepository::find_execution_log(
             &self.pool,
             artifact.id,
             execution_id,
+            stream.as_str(),
         )
         .await?
         else {
