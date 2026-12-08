@@ -196,6 +196,9 @@ mod tests {
                     "/../../config.test.yaml"
                 ))
                 .unwrap();
+                // Open the pool before pausing Tokio's blocking worker. New
+                // PostgreSQL connections can need that worker for DNS.
+                config.database.min_connections = config.database.max_connections;
                 let directory = tempfile::tempdir().unwrap();
                 config.artifacts_dir = directory.path().join("artifacts").display().to_string();
                 config.storage = BlobStorageConfig::Filesystem {
