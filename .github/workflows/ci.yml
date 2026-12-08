@@ -778,19 +778,66 @@ jobs:
       - name: Build the web image
         run: docker build --file docker/Dockerfile.web --tag "$WEB_SMOKE_IMAGE" .
 
-      - name: Check NGINX configuration and health endpoint
+      - name: Check NGINX configuration, forwarding, and logging
         shell: bash
         run: |
           set -euo pipefail
           docker run --rm "$WEB_SMOKE_IMAGE" nginx -t
-          container=$(docker run --detach "$WEB_SMOKE_IMAGE")
+          network=$(docker network create "attune-web-smoke-$(cat /proc/sys/kernel/random/uuid)")
+          container=
+          api=
           cleanup() {
-            if [[ "$1" != 0 ]]; then
-              docker logs "$container" || true
+            local result=$1
+            if [[ -n "$container" ]]; then
+              if [[ "$result" != 0 ]]; then
+                docker logs "$container" || true
+              fi
+              docker rm --force "$container" >/dev/null || result=1
             fi
-            docker rm --force "$container" >/dev/null
+            if [[ -n "$api" ]]; then
+              docker rm --force "$api" >/dev/null || result=1
+            fi
+            docker network rm "$network" >/dev/null || result=1
+            return "$result"
           }
           trap 'cleanup "$?"' EXIT
+
+          api=$(docker run --detach --network "$network" --network-alias api python:3.12-alpine python -c '
+          import json
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          class Echo(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path.startswith("/auth/callback?"):
+                      self.close_connection = True
+                      return
+                  self.send_response(204 if self.path == "/api/smoke-ready" else 404)
+                  self.end_headers()
+
+              def do_POST(self):
+                  body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                  response = json.dumps({
+                      "method": self.command,
+                      "protocol": self.request_version,
+                      "target": self.path,
+                      "body": body,
+                      "host": self.headers["Host"],
+                      "client": self.headers["X-Real-IP"],
+                      "forwarded_for": self.headers["X-Forwarded-For"],
+                      "forwarded_proto": self.headers["X-Forwarded-Proto"],
+                  }).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.end_headers()
+                  self.wfile.write(response)
+
+              def log_message(self, *args):
+                  pass
+
+          HTTPServer(("", 8080), Echo).serve_forever()
+          ')
+          container=$(docker run --detach --network "$network" --publish 127.0.0.1::80 "$WEB_SMOKE_IMAGE")
+          origin="http://$(docker port "$container" 80/tcp)"
 
           test "$(docker exec "$container" id -u):$(docker exec "$container" id -g)" = 101:101
           deadline=$((SECONDS + 30))
@@ -805,24 +852,49 @@ jobs:
             grep -Fq 'window.__ATTUNE_RUNTIME_CONFIG__'
           echo 'NGINX /health returned OK'
 
+          curl --fail --silent --show-error --retry 10 --retry-max-time 15 --max-time 3 \
+            "$origin/api/smoke-ready" >/dev/null
           key=wh_0123456789abcdef0123456789abcdef
-          query=synthetic_webhook_query=smoke
+          query='synthetic_webhook_query=smoke%2Btest&repeat=1&repeat=2'
           target="/api/v1/webhooks/$key?$query"
+          body='{"synthetic":true}'
+          curl --max-time 5 --fail --silent --show-error "$origin$target" \
+            --header 'Host: smoke.invalid' --header 'X-Forwarded-For: 192.0.2.7' \
+            --header 'Content-Type: application/json' --data-binary "$body" |
+            jq -e --arg target "$target" --arg body "$body" '
+              .method == "POST" and .protocol == "HTTP/1.1" and .target == $target and .body == $body
+              and .host == "smoke.invalid" and .forwarded_proto == "http"
+              and (.client | type == "string" and length > 0)
+              and .forwarded_for == ("192.0.2.7, " + .client)
+            ' >/dev/null
+
           check_webhook_rejection() {
             local header=$1 expected_status=$2 response
             response=$(printf '%s\r\n' "POST $target HTTP/1.1" 'Host: localhost' 'Connection: close' "$header" '' |
               docker exec -i "$container" nc -w 5 127.0.0.1 80)
             [[ "$response" == "HTTP/1.1 $expected_status "* ]]
           }
-          # Oversized bodies reach the webhook location and normally emit an error
-          # with request context. Duplicate Host fails before location selection.
+          # The oversized body normally emits an error with request context.
+          # Duplicate Host fails before location selection.
           check_webhook_rejection 'Content-Length: 1048577' 413
           check_webhook_rejection 'Host: duplicate.local' 400
+
+          callback_code=synthetic_oidc_code
+          referrer_key=wh_fedcba9876543210fedcba9876543210
+          referrer_query=synthetic_referrer_query
+          status=$(curl --max-time 5 --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --referer "http://smoke.invalid/api/v1/webhooks/$referrer_key?$referrer_query=smoke" \
+            "$origin/auth/callback?code=$callback_code")
+          [[ "$status" == 502 ]]
+
           logs=$(docker logs "$container" 2>&1)
-          if [[ "$logs" == *"$key"* || "$logs" == *"$query"* ]]; then
-            echo 'NGINX logged a synthetic webhook credential or query' >&2
-            exit 1
-          fi
+          for marker in "$key" synthetic_webhook_query "$callback_code" "$referrer_key" "$referrer_query"; do
+            if [[ "$logs" == *"$marker"* ]]; then
+              echo 'NGINX logged a synthetic credential or query' >&2
+              exit 1
+            fi
+          done
+          grep -Eq '"POST HTTP/1\.1" 200 [0-9]+ [0-9]+\.[0-9]+$' <<< "$logs"
 
   security-blocking:
     name: Security Blocking Checks

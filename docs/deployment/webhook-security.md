@@ -43,15 +43,17 @@ Neither an allowed address nor a bearer URL bypasses this requirement.
 The bundled web image's Nginx access log records the client address, time,
 method, protocol, status, response size, and duration. It omits the request
 target (including the query string) and request headers for all routes, even
-when Nginx rejects the request before selecting a route. Nginx discards
-webhook-route error entries because they can include the original request line
-and upstream URL. The proxy still forwards the original target to the API.
+when Nginx rejects the request before selecting a route. The bundled proxy
+discards HTTP error entries across all routes because they can include the
+original request line, upstream URL, or referrer. Process-level diagnostics
+remain available, and the proxy forwards the original target to the API.
 Apply equivalent log protection at any additional ingress, reverse proxy, or
 request tracing layer that handles webhook URLs.
 
 Older bundled proxies could record the full webhook URL in access and error
-logs. Restrict access to affected container logs and copies, including rotated
-logs, log collectors, exports, and backups. Identify affected webhooks without
+logs. Error logs could also contain OIDC callback query strings or sensitive
+referrer URLs. Restrict access to affected container logs and copies, including
+rotated logs, log collectors, exports, and backups. Identify affected webhooks without
 copying the URLs into tickets or incident notes. Follow your incident-response
 and retention policies to preserve required evidence and redact or remove
 exposed values from retained copies where permitted. Treat affected bearer
