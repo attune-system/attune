@@ -76,6 +76,7 @@ export class AuthService {
         400: `Validation error`,
         401: `Invalid current password or unauthorized`,
         404: `Identity not found`,
+        429: `Password processing is busy`,
       },
     });
   }
@@ -237,6 +238,7 @@ export class AuthService {
       errors: {
         400: `Validation error`,
         401: `Invalid credentials`,
+        429: `Password processing is busy`,
       },
     });
   }
@@ -577,6 +579,7 @@ export class AuthService {
       errors: {
         400: `Validation error`,
         409: `User already exists`,
+        429: `Password processing is busy`,
       },
     });
   }

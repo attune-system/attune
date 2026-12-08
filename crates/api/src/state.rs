@@ -34,6 +34,7 @@ pub struct AppState {
     pub cors_origins: Vec<String>,
     /// Application configuration
     pub config: Arc<Config>,
+    pub(crate) password_work: crate::auth::password::PasswordWork,
     /// Provisioned identity for this API replica's recorded-authority effects.
     pub(crate) recorded_consumer_identity: Option<
         Arc<attune_common::repositories::recorded_consumer_observations::RecordedConsumerIdentity>,
@@ -176,6 +177,7 @@ impl AppState {
             jwt_config: Arc::new(jwt_config),
             cors_origins,
             config: Arc::new(config),
+            password_work: Default::default(),
             recorded_consumer_identity: None,
             publisher: Arc::new(RwLock::new(None)),
             broadcast_tx,
