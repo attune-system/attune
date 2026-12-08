@@ -362,14 +362,16 @@ impl CompletionTransport {
             .and_then(|n| i64::try_from(n).ok())
             .ok_or_else(|| Error::validation("Worker log size overflow"))?;
         let operation = if bytes.is_empty() {
-            if current_size != 0 {
+            // The original allocator may initialize after a same-attempt
+            // replay has already appended. Only accept the committed frontier.
+            if end != stream.total_bytes {
                 return Err(Error::PermissionDenied(
-                    "Cannot truncate an existing worker log".into(),
+                    "Worker log file does not match its committed frontier".into(),
                 ));
             }
             DeliveryOperation::Seal {
-                sequences: 0,
-                bytes: 0,
+                sequences: stream.next_sequence,
+                bytes: end,
             }
         } else {
             DeliveryOperation::Append {

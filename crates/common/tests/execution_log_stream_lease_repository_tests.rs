@@ -220,3 +220,151 @@ async fn slot_admission_bypasses_old_lock_and_respects_lowered_limit() {
     blocker.rollback().await.unwrap();
     database.cleanup().await.unwrap();
 }
+
+#[tokio::test]
+async fn lowered_global_limit_cannot_admit_from_a_stale_snapshot() {
+    lower_limit_race(2, 3, ExecutionLogStreamAdmission::GlobalLimit).await;
+}
+
+#[tokio::test]
+async fn lowered_identity_limit_cannot_admit_from_a_stale_snapshot() {
+    lower_limit_race(3, 2, ExecutionLogStreamAdmission::IdentityLimit).await;
+}
+
+async fn lower_limit_race(
+    global: usize,
+    per_identity: usize,
+    expected: ExecutionLogStreamAdmission,
+) {
+    use sqlx::postgres::PgPoolOptions;
+    use std::time::Duration;
+
+    let database = create_test_pool().await.unwrap();
+    let pool = database.pool();
+    let search_path: String = sqlx::query_scalar("SHOW search_path")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let lower_replica = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path', $1, false)")
+                    .bind(search_path)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .application_name("lower_limit"),
+        )
+        .await
+        .unwrap();
+
+    let (released, _) = acquired_lease(
+        ExecutionLogStreamLeaseRepository::acquire(pool, 1, 3, 3, 300)
+            .await
+            .unwrap(),
+    );
+    acquired_lease(
+        ExecutionLogStreamLeaseRepository::acquire(pool, 1, 3, 3, 300)
+            .await
+            .unwrap(),
+    );
+
+    // Pause both claims after selection. Only the lower replica waits when
+    // selecting slot zero, so a higher-replica retry can still use that slot.
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_test_log_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.global_slot = 2 OR current_setting('application_name') = 'lower_limit' THEN
+                 PERFORM pg_advisory_xact_lock(90721, NEW.global_slot::int);
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_test_log_lease BEFORE INSERT ON execution_log_stream_lease
+         FOR EACH ROW EXECUTE FUNCTION pause_test_log_lease()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let mut hold_higher = pool.begin().await.unwrap();
+    let mut hold_lower = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(90721, 2)")
+        .execute(&mut *hold_higher)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(90721, 0)")
+        .execute(&mut *hold_lower)
+        .await
+        .unwrap();
+
+    let wait_for_insert = |slot: i64| async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks
+                     WHERE locktype = 'advisory' AND database =
+                         (SELECT oid FROM pg_database WHERE datname = current_database())
+                       AND classid = 90721 AND objid::bigint = $1 AND NOT granted)",
+                )
+                .bind(slot)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the replica did not reach its gated insert");
+    };
+    let higher_pool = pool.clone();
+    let higher = tokio::spawn(async move {
+        ExecutionLogStreamLeaseRepository::acquire(&higher_pool, 1, 3, 3, 300).await
+    });
+    wait_for_insert(2).await;
+    assert!(ExecutionLogStreamLeaseRepository::release(pool, released)
+        .await
+        .unwrap());
+    let lower_pool = lower_replica.clone();
+    let mut lower = tokio::spawn(async move {
+        ExecutionLogStreamLeaseRepository::acquire(&lower_pool, 1, global, per_identity, 300).await
+    });
+    tokio::select! {
+        () = wait_for_insert(0) => {}
+        result = &mut lower => panic!("lower-limit admission completed before its gated insert: {result:?}"),
+    }
+
+    hold_higher.commit().await.unwrap();
+    acquired_lease(
+        tokio::time::timeout(Duration::from_secs(10), higher)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    );
+    hold_lower.commit().await.unwrap();
+    let lower = tokio::time::timeout(Duration::from_secs(10), lower)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(lower, expected);
+    assert_eq!(
+        ExecutionLogStreamLeaseRepository::active_count(pool)
+            .await
+            .unwrap(),
+        2
+    );
+    lower_replica.close().await;
+    database.cleanup().await.unwrap();
+}

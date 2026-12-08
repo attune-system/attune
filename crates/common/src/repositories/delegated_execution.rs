@@ -910,34 +910,17 @@ impl DelegatedExecutionRepository {
         .await?
         .ok_or_else(denied)
     }
-    /// Capture the attempt for the just-claimed execution before handing it to
-    /// a lazy log writer. An obsolete claim cannot adopt a replacement attempt.
-    pub async fn claimed_log_attempt(
-        conn: &mut PgConnection,
-        execution: &crate::models::Execution,
-        worker: Id,
-    ) -> Result<Uuid> {
-        sqlx::query_scalar(
-            "SELECT a.attempt FROM execution e JOIN delegated_execution_attempt a
-             ON a.execution=e.id AND a.worker=e.worker
-             WHERE e.id=$1 AND e.worker=$2 AND e.updated=$3 AND e.status='running'
-             AND a.producer_kind='worker' AND NOT a.closed",
-        )
-        .bind(execution.id)
-        .bind(worker)
-        .bind(execution.updated)
-        .fetch_optional(conn)
-        .await?
-        .ok_or_else(denied)
-    }
-
     pub async fn require_log_attempt(
         conn: &mut PgConnection,
         execution: Id,
         worker: Id,
         attempt: Uuid,
     ) -> Result<()> {
-        if Self::lock_worker_attempt(conn, execution, worker, &["running"]).await? != attempt {
+        // A worker can receive its first log bytes before observing cancellation.
+        // The assigned attempt still owns them until it closes.
+        if Self::lock_worker_attempt(conn, execution, worker, &["running", "canceling"]).await?
+            != attempt
+        {
             return Err(denied());
         }
         Ok(())

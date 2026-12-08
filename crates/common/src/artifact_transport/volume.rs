@@ -86,22 +86,9 @@ impl VolumeTransport {
     /// Initialize a shared log without replacing bytes from a concurrent writer.
     pub async fn initialize_log_file(&self, file_path: &str) -> Result<()> {
         let path = self.ensure_parent(file_path).await?;
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        tokio::task::spawn_blocking(move || initialize_log_file_blocking(&path))
             .await
-        {
-            Ok(_) => {
-                self.normalize_shared_file_permissions(&path).await;
-                Ok(())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(Error::Io(format!(
-                "Failed to initialize {}: {error}",
-                path.display()
-            ))),
-        }
+            .map_err(|error| Error::Io(format!("Log initialization task failed: {error}")))?
     }
 
     pub async fn lock_log_append(&self, file_path: &str) -> Result<LockedLogAppend> {
@@ -531,6 +518,66 @@ fn lock_exclusive(_: &std::fs::File, _: &Path) -> Result<()> {
     ))
 }
 
+fn initialize_log_file_blocking(path: &Path) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o664);
+    match options.open(path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            normalize_log_permissions(&file, path)?;
+            drop(file);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            #[cfg(unix)]
+            {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+                    .map_err(|error| {
+                        Error::Io(format!("Failed to open {}: {error}", path.display()))
+                    })?;
+                normalize_log_permissions(&file, path)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(Error::Io(format!(
+            "Failed to initialize {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+#[cfg(unix)]
+fn normalize_log_permissions(file: &std::fs::File, path: &Path) -> Result<()> {
+    // A retry may have created or sealed the inode first. Recheck it under
+    // the same lock as append and seal, and keep sealed files read-only.
+    lock_exclusive(file, path)?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| Error::Io(format!("Failed to inspect {}: {error}", path.display())))?;
+    if !metadata.is_file() {
+        return Err(Error::invalid_state(
+            "shared log path is not a regular file",
+        ));
+    }
+    reject_hard_linked_regular_file(path, &metadata)?;
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != 0o664 && mode & 0o222 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o664))
+            .map_err(|error| {
+                Error::Io(format!(
+                    "Failed to set permissions on {}: {error}",
+                    path.display()
+                ))
+            })?;
+    }
+    Ok(())
+}
+
 fn append_log_file_blocking(path: PathBuf, content: &[u8]) -> Result<()> {
     lock_log_append_blocking(path)?.append(content)
 }
@@ -714,6 +761,56 @@ mod tests {
             tokio::fs::read(root.path().join(path)).await.unwrap(),
             b"retained bytes"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_log_retry_repairs_permissions_without_replacing_bytes() {
+        let root = TempDir::new().unwrap();
+        let transport = VolumeTransport::new(root.path().to_str().unwrap());
+        let relative = "stderr.txt";
+        let path = root.path().join(relative);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"first writer").unwrap();
+        drop(file);
+
+        transport.initialize_log_file(relative).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o664
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"first writer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delayed_log_initialization_does_not_make_a_sealed_file_writable() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("stderr.txt");
+        let initializer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o664)
+            .open(&path)
+            .unwrap();
+        append_log_file_blocking(path.clone(), b"sealed bytes").unwrap();
+        let (sealed, _, _) = seal_log_file_blocking(path.clone(), None, true).unwrap();
+        drop(sealed);
+
+        normalize_log_permissions(&initializer, &path).unwrap();
+        drop(initializer);
+
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert!(append_log_file_blocking(path.clone(), b"extra").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"sealed bytes");
     }
 
     #[cfg(unix)]

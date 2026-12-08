@@ -37,6 +37,7 @@ use attune_common::repositories::artifact::{
 use attune_common::repositories::delegated_execution::DelegatedExecutionRepository;
 use attune_common::repositories::execution::{
     ExecutionRepository, ExecutionTransition, UpdateExecutionInput, WorkerExecutionAssignment,
+    WorkerExecutionClaim,
 };
 use attune_common::repositories::execution_secret_value::ExecutionSecretValueRepository;
 use attune_common::repositories::runtime::WorkerRepository;
@@ -295,6 +296,7 @@ impl ExecutionLogArtifactStream {
 struct ExecutionPreparation {
     binding: ActionSchemaBinding,
     parameter_secret_paths: Option<Vec<String>>,
+    delegated_attempt: Option<uuid::Uuid>,
     recorded_delivery: OnceLock<attune_common::repositories::worker_delivery::DeliveryContext>,
     stdout_path: Arc<OnceLock<PathBuf>>,
     stderr_path: Arc<OnceLock<PathBuf>>,
@@ -597,16 +599,15 @@ impl ActionExecutor {
         execution_id: i64,
         cancel_token: CancellationToken,
     ) -> Result<ExecutionOutcome> {
-        let transition = self.start_execution(execution_id, None).await?;
-        self.execute_started_outcome(transition.execution, cancel_token)
-            .await
+        let claim = self.start_execution(execution_id, None).await?;
+        self.execute_started_outcome(claim, cancel_token).await
     }
 
     pub(crate) async fn start_execution(
         &self,
         execution_id: i64,
         assignment: Option<&WorkerExecutionAssignment>,
-    ) -> Result<ExecutionTransition> {
+    ) -> Result<WorkerExecutionClaim> {
         let worker = self.worker_id.load(Ordering::Acquire);
         if let Some(assignment) = assignment.filter(|assignment| assignment.recorded) {
             if assignment.instance != self.installed_recorded_boot()? {
@@ -616,19 +617,24 @@ impl ActionExecutor {
             }
         }
         let mut tx = self.pool.begin().await?;
-        let transition =
-            ExecutionRepository::claim_worker_execution(&mut tx, execution_id, worker, assignment)
-                .await?;
+        let claim = ExecutionRepository::claim_worker_execution_with_attempt(
+            &mut tx,
+            execution_id,
+            worker,
+            assignment,
+        )
+        .await?;
         tx.commit().await?;
-        Ok(transition)
+        Ok(claim)
     }
 
-    #[tracing::instrument(skip_all, fields(execution_id = execution.id))]
+    #[tracing::instrument(skip_all, fields(execution_id = claim.transition.execution.id))]
     pub(crate) async fn execute_started_outcome(
         &self,
-        execution: Execution,
+        claim: WorkerExecutionClaim,
         cancel_token: CancellationToken,
     ) -> Result<ExecutionOutcome> {
+        let execution = claim.transition.execution;
         let execution_id = execution.id;
         info!("Starting execution: {}", execution_id);
 
@@ -664,6 +670,7 @@ impl ActionExecutor {
                 }
             },
             parameter_secret_paths: None,
+            delegated_attempt: claim.delegated_attempt,
             recorded_delivery: OnceLock::new(),
             stdout_path: Arc::new(OnceLock::new()),
             stderr_path: Arc::new(OnceLock::new()),
@@ -1998,19 +2005,12 @@ impl ActionExecutor {
                     )
                 })?;
         }
-        let delegated_attempt = if delivery.is_none() {
-            let mut connection = self.pool.acquire().await?;
-            Some(
-                DelegatedExecutionRepository::claimed_log_attempt(
-                    &mut connection,
-                    execution,
-                    self.worker_id.load(Ordering::Acquire),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
+        let delegated_attempt = preparation.delegated_attempt;
+        if delivery.is_some() == delegated_attempt.is_some() {
+            return Err(Error::PermissionDenied(
+                "Worker log producer no longer matches its claim".into(),
+            ));
+        }
         let protected_delegation = delegated_attempt.is_some();
         let policy = preparation.binding.output_policy;
         let protected_stdout = policy.stdout != attune_common::output_policy::StdoutPolicy::Public;
@@ -2129,18 +2129,18 @@ impl ActionExecutor {
                         (file_path, version, transport, created)
                     };
                     let writer = if backend == LogStreamBackend::SharedFile {
-                        if created {
-                            if delivery.is_some() {
-                                transport
-                                    .write_file(&file_path, b"", Some("text/plain"))
-                                    .await?;
-                            } else {
-                                attune_common::artifact_transport::VolumeTransport::new(
-                                    transport.base_dir(),
-                                )
-                                .initialize_log_file(&file_path)
+                        if delivery.is_none() {
+                            // A retry can reach the volume before the allocator
+                            // that inserted the version row.
+                            attune_common::artifact_transport::VolumeTransport::new(
+                                transport.base_dir(),
+                            )
+                            .initialize_log_file(&file_path)
+                            .await?;
+                        } else if created {
+                            transport
+                                .write_file(&file_path, b"", Some("text/plain"))
                                 .await?;
-                            }
                         }
                         BoundedLogFileWriter::from_shared_file_writer(
                             attune_common::log_stream::SharedFileLogWriter::new(
@@ -3344,18 +3344,18 @@ mod tests {
             )
             .await
             .unwrap();
-            let claimed =
-                ExecutionRepository::claim_worker_execution(&mut tx, execution.id, worker.id, None)
-                    .await
-                    .unwrap();
-            let attempt = DelegatedExecutionRepository::claimed_log_attempt(
+            let claimed = ExecutionRepository::claim_worker_execution_with_attempt(
                 &mut tx,
-                &claimed.execution,
+                execution.id,
                 worker.id,
+                None,
             )
             .await
             .unwrap();
-            executions.push((claimed.execution, attempt));
+            executions.push((
+                claimed.transition.execution,
+                claimed.delegated_attempt.unwrap(),
+            ));
         }
         tx.commit().await.unwrap();
 
@@ -3464,36 +3464,78 @@ mod tests {
             .await
             .unwrap();
         assert!(!created);
+        // Cancellation can begin after launch and before the first bytes on
+        // this channel reach the lazy writer.
+        ExecutionRepository::update(
+            pool,
+            execution.id,
+            UpdateExecutionInput {
+                status: Some(ExecutionStatus::Canceling),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let executor = log_test_executor(
+            pool,
+            directory.path(),
+            Some("worker-log-encryption-key-for-test-only"),
+        );
+        executor.set_worker_id(worker.id);
+        let preparation = ExecutionPreparation {
+            binding,
+            parameter_secret_paths: Some(Vec::new()),
+            delegated_attempt: Some(*attempt),
+            recorded_delivery: OnceLock::new(),
+            stdout_path: Arc::new(OnceLock::new()),
+            stderr_path: Arc::new(OnceLock::new()),
+        };
+        let mut logs = executor
+            .allocate_execution_log_artifacts(execution, &action, &preparation)
+            .await
+            .unwrap();
+        logs.stdout_writer
+            .write_all(b"first bytes during cancellation")
+            .await
+            .unwrap();
+        assert!(preparation.stdout_path.get().is_some());
         let (_, _, stdout, created) = allocate(*attempt, ExecutionLogArtifactStream::Stdout)
             .await
             .unwrap();
-        assert!(created);
+        assert!(!created);
         assert_ne!(stdout, stderr);
         assert!(matches!(
             allocate(uuid::Uuid::new_v4(), ExecutionLogArtifactStream::Stderr).await,
             Err(Error::PermissionDenied(_))
         ));
+        let result = ExecutionResult::failure(143, String::new(), "Execution cancelled".into(), 1);
+        let transition = executor
+            .handle_execution_cancelled(execution.id, &action, &result, &preparation)
+            .await
+            .unwrap();
+        assert_eq!(transition.execution.status, ExecutionStatus::Cancelled);
+        assert!(matches!(
+            allocate(*attempt, ExecutionLogArtifactStream::Stdout).await,
+            Err(Error::PermissionDenied(_))
+        ));
         database.cleanup().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn finalization_preserves_zero_byte_file_version() {
-        let config_path = format!("{}/../../config.test.yaml", env!("CARGO_MANIFEST_DIR"));
-        let config = Config::load_from_file(&config_path).expect("test config");
-        let database = TestDatabase::create(&config.database)
-            .await
-            .expect("test database")
-            .with_cleanup_on_drop();
-        let directory = tempfile::tempdir().expect("temporary artifacts directory");
-        let artifacts_dir = directory.path().join("artifacts");
+    fn log_test_executor(
+        pool: &PgPool,
+        root: &Path,
+        encryption_key: Option<&str>,
+    ) -> ActionExecutor {
+        let artifacts_dir = root.join("artifacts");
         let transport = Arc::new(VolumeTransport::new(
             artifacts_dir.to_str().expect("UTF-8 artifact path"),
         ));
-        let executor = ActionExecutor::new(
-            database.pool().clone(),
+        ActionExecutor::new(
+            pool.clone(),
             RuntimeRegistry::new(),
             ArtifactManager::new(artifacts_dir.clone()),
-            SecretManager::new(database.pool().clone(), None).expect("secret manager"),
+            SecretManager::new(pool.clone(), encryption_key.map(str::to_owned))
+                .expect("secret manager"),
             1024,
             1024,
             false,
@@ -3512,17 +3554,29 @@ mod tests {
             },
             None,
             None,
-            directory.path().join("packs"),
+            root.join("packs"),
             artifacts_dir,
-            directory.path().join("runtimes"),
+            root.join("runtimes"),
             "http://localhost:8080".to_string(),
             JwtConfig {
                 secret: "worker-finalization-test-secret".to_string(),
                 access_token_expiration: 300,
                 refresh_token_expiration: 3600,
             },
-            transport.clone(),
-        );
+            transport,
+        )
+    }
+
+    #[tokio::test]
+    async fn finalization_preserves_zero_byte_file_version() {
+        let config_path = format!("{}/../../config.test.yaml", env!("CARGO_MANIFEST_DIR"));
+        let config = Config::load_from_file(&config_path).expect("test config");
+        let database = TestDatabase::create(&config.database)
+            .await
+            .expect("test database")
+            .with_cleanup_on_drop();
+        let directory = tempfile::tempdir().expect("temporary artifacts directory");
+        let executor = log_test_executor(database.pool(), directory.path(), None);
         let artifact = ArtifactRepository::create(
             database.pool(),
             CreateArtifactInput {
@@ -3555,7 +3609,8 @@ mod tests {
         .await
         .expect("file version");
         let file_path = version.file_path.as_deref().expect("file path");
-        transport
+        executor
+            .transport
             .write_file(file_path, b"", Some("application/octet-stream"))
             .await
             .expect("empty file");
@@ -3599,7 +3654,11 @@ mod tests {
             .expect("version lookup")
             .expect("zero-byte version survives finalization");
         assert_eq!(finalized.size_bytes, Some(0));
-        assert!(transport.file_exists(file_path).await.expect("file exists"));
+        assert!(executor
+            .transport
+            .file_exists(file_path)
+            .await
+            .expect("file exists"));
     }
 
     #[test]

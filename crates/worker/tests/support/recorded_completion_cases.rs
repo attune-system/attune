@@ -148,10 +148,6 @@ async fn recorded_shared_volume_completion_is_bounded_and_revalidates_terminal_s
     )
     .await
     .unwrap();
-    transport
-        .write_file(&path, b"", Some("text/plain"))
-        .await
-        .unwrap();
     ExecutionRepository::update(
         &fixture.db,
         execution.id,
@@ -173,6 +169,32 @@ async fn recorded_shared_volume_completion_is_bounded_and_revalidates_terminal_s
     .unwrap();
     assert!(encoded.len() > 4);
     transport.append_log_file(&path, &encoded).await.unwrap();
+    let stream_before =
+        attune_common::repositories::log_stream::LogStreamRepository::find_by_artifact_version(
+            fixture.db.pool(),
+            version,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // The replay reached the shared file first. The original allocator's
+    // delayed initialization must leave both the bytes and frontier intact.
+    transport
+        .write_file(&path, b"", Some("text/plain"))
+        .await
+        .unwrap();
+    let stream_after =
+        attune_common::repositories::log_stream::LogStreamRepository::find_by_artifact_version(
+            fixture.db.pool(),
+            version,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stream_after.next_sequence, stream_after.total_bytes),
+        (stream_before.next_sequence, stream_before.total_bytes),
+    );
     let oversized =
         vec![b'x'; attune_common::runtime_read_log::maximum_encoded_bytes(4).unwrap() as usize];
     assert!(transport.append_log_file(&path, &oversized).await.is_err());

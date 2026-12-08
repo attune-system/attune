@@ -173,6 +173,12 @@ pub struct ExecutionTransition {
     pub previous_status: ExecutionStatus,
 }
 
+/// A worker claim and the delegated attempt established in that transaction.
+pub struct WorkerExecutionClaim {
+    pub transition: ExecutionTransition,
+    pub delegated_attempt: Option<uuid::Uuid>,
+}
+
 pub struct ExecutionRepository;
 
 /// The fields required by execution visibility and runtime-log authorization.
@@ -231,6 +237,19 @@ impl ExecutionRepository {
         worker: Id,
         assignment: Option<&WorkerExecutionAssignment>,
     ) -> Result<ExecutionTransition> {
+        Ok(
+            Self::claim_worker_execution_with_attempt(tx, id, worker, assignment)
+                .await?
+                .transition,
+        )
+    }
+
+    pub async fn claim_worker_execution_with_attempt(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        id: Id,
+        worker: Id,
+        assignment: Option<&WorkerExecutionAssignment>,
+    ) -> Result<WorkerExecutionClaim> {
         use super::execution_runtime_admission::{
             ExecutionAdmissionRepository, ExistingExecutionAuthority,
         };
@@ -271,17 +290,26 @@ impl ExecutionRepository {
                 return Err(stale());
             }
         }
-        if !recorded {
-            super::delegated_execution::DelegatedExecutionRepository::start(tx, id, worker).await?;
-        }
-        Self::transition_worker(
+        let delegated_attempt = if recorded {
+            None
+        } else {
+            Some(
+                super::delegated_execution::DelegatedExecutionRepository::start(tx, id, worker)
+                    .await?,
+            )
+        };
+        let transition = Self::transition_worker(
             &mut **tx,
             id,
             Some(worker).filter(|id| *id > 0),
             ExecutionStatus::Running,
             None,
         )
-        .await
+        .await?;
+        Ok(WorkerExecutionClaim {
+            transition,
+            delegated_attempt,
+        })
     }
 
     /// Return the locked predecessor and updated row in one round trip. Stale

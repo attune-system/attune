@@ -280,8 +280,9 @@ Parent metadata changes, shared-file delivery, publication, and PostgreSQL
 notification commits can still contend.
 
 Execution log reader leases reserve unique global slots and per-identity slots
-in one transaction. Expired leases release their slots. When a replica applies
-a lower limit, live leases that occupy slots beyond that limit still count
+in one serializable transaction. Renewals and releases use the same isolation,
+and conflicting transactions retry from a fresh snapshot. When a replica
+applies a lower limit, live leases that occupy slots beyond that limit count
 until they expire or release.
 
 The forward migrations widen the artifact version column, add the unique
