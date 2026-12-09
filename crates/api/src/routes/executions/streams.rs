@@ -290,10 +290,11 @@ pub(super) async fn protected_log(
     // pin and run its complete source/target/frontier authorization now.
     let initial_body =
         if let Some(artifact) = ArtifactRepository::find_by_ref(&state.db, &reference).await? {
-            if let Some(version) = ArtifactVersionRepository::find_by_artifact_and_execution(
+            if let Some(version) = ArtifactVersionRepository::find_execution_log(
                 &state.db,
                 artifact.id,
                 execution_id,
+                &name,
             )
             .await?
             {
@@ -353,13 +354,13 @@ pub(super) async fn protected_log(
                         if let Some(artifact) =
                             ArtifactRepository::find_by_ref(&state.db, &reference).await?
                         {
-                            if let Some(version) =
-                                ArtifactVersionRepository::find_by_artifact_and_execution(
-                                    &state.db,
-                                    artifact.id,
-                                    execution_id,
-                                )
-                                .await?
+                            if let Some(version) = ArtifactVersionRepository::find_execution_log(
+                                &state.db,
+                                artifact.id,
+                                execution_id,
+                                &name,
+                            )
+                            .await?
                             {
                                 let pin = crate::live_logs::LogPin::select(&state, &user, version)
                                     .await?;

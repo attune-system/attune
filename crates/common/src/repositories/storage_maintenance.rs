@@ -18,7 +18,7 @@ pub struct LegacyPackFile {
 pub struct LegacyArtifactFile {
     pub id: i64,
     pub artifact: i64,
-    pub version: i32,
+    pub version: i64,
     pub file_path: String,
     pub size_bytes: Option<i64>,
 }

@@ -12,7 +12,7 @@ use attune_common::models::enums::{
 };
 use attune_common::repositories::artifact::{
     ArtifactRepository, ArtifactSearchFilters, ArtifactVersionRepository, CreateArtifactInput,
-    CreateArtifactVersionInput, LogFailureStage, UpdateArtifactInput,
+    CreateArtifactVersionInput, ExecutionLogKey, LogFailureStage, UpdateArtifactInput,
 };
 use attune_common::repositories::log_stream::LogStreamRepository;
 use attune_common::repositories::maintenance::MaintenanceRepository;
@@ -132,6 +132,277 @@ async fn sensor_download_retains_artifact_ownership() {
         Err(Error::Database(sqlx::Error::Database(error))) if error.code().as_deref() == Some("55P03")
     ));
     assert_eq!(Some(updated.owner), change.owner);
+}
+
+#[tokio::test]
+async fn execution_log_allocation_bypasses_parent_advisory_locks() {
+    let db = setup_db().await;
+    let pool = db.pool();
+    let fixture = ArtifactFixture::new("execution_log_allocation");
+    let mut input = fixture.create_input("scoped_log");
+    input.classification = ArtifactClassification::RuntimeLog;
+    input.visibility = ArtifactVisibility::Private;
+    input.retention_limit = 1;
+    let parent = ArtifactRepository::create(pool, input.clone())
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let historical = ArtifactVersionRepository::create_log_pending_with_conn(
+        &mut tx,
+        parent.id,
+        &parent.r#ref,
+        LogStreamBackend::SharedFile,
+        1,
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    attune_common::repositories::log_stream::LogStreamRepository::create_with_backend_with_conn(
+        &mut tx,
+        historical.id,
+        LogStreamBackend::SharedFile,
+        1024,
+        500,
+    )
+    .await
+    .unwrap();
+    ArtifactVersionRepository::mark_log_body_ready_in_transaction(
+        &mut tx,
+        historical.id,
+        1,
+        &"a".repeat(64),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let ordinary_legacy = ArtifactVersionRepository::create(
+        pool,
+        CreateArtifactVersionInput {
+            artifact: parent.id,
+            content_type: Some("text/plain".into()),
+            execution: Some(1),
+            content: Some(b"ordinary legacy upload".to_vec()),
+            content_json: None,
+            file_path: None,
+            meta: None,
+            created_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ordinary_legacy.version > historical.version);
+    let legacy_producer =
+        ArtifactVersionRepository::find_execution_log(pool, parent.id, 1, "stdout")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(legacy_producer.id, historical.id);
+
+    let mut adoption = pool.begin().await.unwrap();
+    ArtifactRepository::find_or_create_execution_log_parent(&mut adoption, input.clone())
+        .await
+        .unwrap();
+    adoption.commit().await.unwrap();
+
+    let mut listener = PgListener::connect_with(pool).await.unwrap();
+    listener.listen_all(["artifact_updated"]).await.unwrap();
+    let mut old_locks = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('workflow_log_artifact'),hashtext($1))")
+        .bind(&parent.r#ref)
+        .execute(&mut *old_locks)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('artifact_version'),hashtext($1))")
+        .bind(parent.id.to_string())
+        .execute(&mut *old_locks)
+        .await
+        .unwrap();
+
+    let attempt = uuid::Uuid::new_v4();
+    let allocate = |execution, attempt, assignment| {
+        let input = input.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL lock_timeout='2s'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let artifact = ArtifactRepository::find_or_create_execution_log_parent(&mut tx, input)
+                .await
+                .unwrap();
+            let artifact = ArtifactRepository::pin_log_parent(&mut tx, artifact.id)
+                .await
+                .unwrap();
+            let allocation = ArtifactVersionRepository::allocate_execution_log(
+                &mut tx,
+                &artifact,
+                ExecutionLogKey {
+                    execution,
+                    channel: "stdout",
+                    attempt,
+                    assignment,
+                },
+                LogStreamBackend::SharedFile,
+                1024,
+                500,
+            )
+            .await
+            .unwrap();
+            (tx, allocation)
+        }
+    };
+    let (first_tx, (first, first_stream, created)) = allocate(2, attempt, None).await;
+    assert!(created);
+    let (second_tx, (second, _, created)) = allocate(3, attempt, None).await;
+    assert!(created);
+    assert!(second.version > first.version);
+    // The second execution can commit while the first holds its parent pin
+    // and neither of the old advisory locks has been released.
+    second_tx.commit().await.unwrap();
+    first_tx.commit().await.unwrap();
+
+    let (replay_tx, (replay, replay_stream, created)) = allocate(2, attempt, None).await;
+    assert!(!created);
+    assert_eq!((replay.id, replay_stream.id), (first.id, first_stream.id));
+    replay_tx.commit().await.unwrap();
+    let (replacement_tx, (replacement, _, created)) = allocate(2, uuid::Uuid::new_v4(), None).await;
+    assert!(created);
+    assert_ne!(replacement.file_path, first.file_path);
+    replacement_tx.commit().await.unwrap();
+    let (manager_tx, (manager, _, created)) = allocate(2, attempt, Some(10)).await;
+    assert!(created);
+    assert_ne!(manager.id, first.id);
+    manager_tx.commit().await.unwrap();
+    old_locks.rollback().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notice = listener.recv().await.unwrap();
+            let payload: Value = serde_json::from_str(notice.payload()).unwrap();
+            if payload["artifact_version_id"] == first.id {
+                assert_eq!(payload["execution"], 2);
+                assert_eq!(payload["version"], first.version);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(listener);
+
+    let old = ArtifactVersionRepository::find_execution_log(pool, parent.id, 1, "stdout")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (old.version, old.file_path),
+        (historical.version, historical.file_path)
+    );
+    let latest = ArtifactVersionRepository::find_by_artifact_and_execution(pool, parent.id, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.id, manager.id);
+    assert_eq!(
+        ArtifactVersionRepository::find_by_version(pool, parent.id, first.version)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
+
+    // Reverse publication order must preserve metadata and ready-version
+    // retention order, despite other higher ordinals still being pending.
+    for (id, size) in [(second.id, 20), (first.id, 10)] {
+        let mut tx = pool.begin().await.unwrap();
+        ArtifactVersionRepository::mark_log_body_ready_in_transaction(
+            &mut tx,
+            id,
+            size,
+            &"a".repeat(64),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    assert_eq!(
+        ArtifactRepository::get_by_id(pool, parent.id)
+            .await
+            .unwrap()
+            .size_bytes,
+        Some(20)
+    );
+    let expired = MaintenanceRepository::find_expired_artifact_versions(pool, 10)
+        .await
+        .unwrap();
+    assert!(expired.iter().any(|version| version.id == first.id));
+    assert!(expired.iter().any(|version| version.id == historical.id));
+    assert!(!expired.iter().any(|version| version.id == second.id));
+
+    let mut cleanup = pool.begin().await.unwrap();
+    attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::lock_reclamation(&mut cleanup)
+        .await
+        .unwrap();
+    ArtifactRepository::find_by_id_for_update(&mut cleanup, parent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        MaintenanceRepository::delete_artifact_version_and_refresh_with_conn(
+            &mut cleanup,
+            first.id,
+            parent.id,
+        )
+        .await
+        .unwrap(),
+        (true, false)
+    );
+    cleanup.commit().await.unwrap();
+    assert!(
+        LogStreamRepository::find_by_artifact_version(pool, first.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        ArtifactRepository::get_by_id(pool, parent.id)
+            .await
+            .unwrap()
+            .size_bytes,
+        Some(20)
+    );
+    let ordinary = ArtifactVersionRepository::create(
+        pool,
+        CreateArtifactVersionInput {
+            artifact: parent.id,
+            content_type: Some("text/plain".into()),
+            execution: Some(2),
+            content: Some(b"ordinary append".to_vec()),
+            content_json: None,
+            file_path: None,
+            meta: None,
+            created_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ordinary.version > manager.version);
+    let newest = ArtifactVersionRepository::find_latest(pool, parent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(newest.id, ordinary.id);
+    let producer = ArtifactVersionRepository::find_execution_log(pool, parent.id, 2, "stdout")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(producer.id, manager.id);
+
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]

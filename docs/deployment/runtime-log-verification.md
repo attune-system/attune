@@ -253,6 +253,66 @@ shutdown/deregistration. A forced stop retains synchronized entries for recovery
 Shared-file and recorded-action logs keep their existing settlement order; this
 handoff does not enable recorded credentials or broaden their readiness gate.
 
+## Execution log allocation
+
+Action stdout and stderr retain their existing artifact refs. Each allocation is
+unique for an execution, channel and producer attempt. API-managed action logs
+also include the assignment ID. A retry of the same live attempt reuses its
+version and stream. A replacement uses a new version and path. Version,
+stream and applicable delivery bindings commit together.
+
+New execution and workflow log version ordinals are sparse BIGINT values
+derived from the durable version ID plus the historical INTEGER ceiling. Their
+ordering reflects sequence allocation and can differ from commit and seal order.
+A workflow execution is the durable producer of its activity log. The outbox
+uses a per-workflow cursor for dense enqueue positions. Once a parent
+adopts sequence ordering, ordinary uploads to that parent use the same ordinal
+range. Historical numbers and paths stay readable, and version-count retention
+ranks ready versions by ordinal. Sensor logs retain generation-specific
+allocation.
+
+Allocation for an established log parent can pin the parent with a shared row
+lock. First creation uses the ref lock and rechecks for a winner. The first
+adoption of sequence ordering uses the artifact publication lock and pins the
+parent against concurrent ordinary inserts. Allocations retain shared graph
+admission through commit so deletion can enumerate a stable cleanup set.
+Parent metadata changes, shared-file delivery, publication, and PostgreSQL
+notification commits can still contend.
+
+Execution log reader leases reserve unique global slots and per-identity slots
+in one serializable transaction. Renewals and releases use the same isolation,
+and conflicting transactions retry from a fresh snapshot. When a replica
+applies a lower limit, live leases that occupy slots beyond that limit count
+until they expire or release.
+
+The forward migrations widen the artifact version column, add the unique
+producer identity, and backfill live lease slots and workflow enqueue cursors.
+Schedule capacity for a table and index rewrite and an exclusive lock on
+`artifact_version`.
+
+1. Pause ingress and drain old artifact, stream-admission, and workflow outbox
+   writers. Stop their processes before taking the recovery checkpoint or
+   applying any migration. Keep enqueueing stopped throughout the cursor
+   backfill.
+2. Take and verify a consistent pre-cutover database and storage recovery
+   checkpoint. Keep the matching binaries and configuration available. Apply the
+   migrations with the existing migration runner and ledger.
+3. Start only upgraded writers, verify log allocation and outbox delivery, then
+   reopen ingress.
+
+Recover from failures after migration by fixing forward with upgraded writers.
+If the installation must return to the old binaries, keep writers stopped and
+restore the matching pre-cutover database and storage checkpoint together. This
+discards changes since the checkpoint and requires operator approval. A
+binary-only rollback cannot read the widened ordinal contract or maintain the
+lease slots and outbox cursor. Rehearse recovery on disposable infrastructure
+before cutover.
+
+If recorded shared-file delivery finds a length different from the committed
+byte count, it refuses further appends to that file. The undelivered suffix
+requires the normal incomplete-log settlement path. The worker preserves the
+committed frontier and leaves the file for reconciliation or retention.
+
 ## Empty execution output
 
 Execution stdout and stderr allocate independently on their first nonempty write.

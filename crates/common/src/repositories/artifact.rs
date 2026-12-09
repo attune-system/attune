@@ -13,7 +13,7 @@ use crate::models::{
     Id,
 };
 use crate::rbac::{Action, ExecutionScopeConstraint, Grant, OwnerConstraint, Resource};
-use crate::Result;
+use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use sqlx::{Executor, PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 use std::collections::HashMap;
@@ -137,7 +137,7 @@ pub struct ExecutionArtifactSummaryRow {
     #[sqlx(flatten)]
     pub artifact: ArtifactSummaryRow,
     pub selected_id: i64,
-    pub selected_version: i32,
+    pub selected_version: i64,
     pub selected_execution: Option<i64>,
     pub selected_content_type: Option<String>,
     pub selected_size_bytes: Option<i64>,
@@ -416,7 +416,50 @@ impl ArtifactRepository {
             .await
             .map_err(Into::into)
     }
-    /// Create an artifact or return the row that already owns the reference.
+    /// Pin the parent against deletion, owner changes and publication
+    /// projection. Pending scoped allocation can share this lock and never
+    /// acquires the version publication advisory lock after pinning the row.
+    pub async fn pin_log_parent(connection: &mut PgConnection, id: i64) -> Result<Artifact> {
+        let query = format!("SELECT {SELECT_COLUMNS} FROM artifact WHERE id = $1 FOR SHARE");
+        sqlx::query_as(&query)
+            .bind(id)
+            .fetch_optional(connection)
+            .await?
+            .ok_or_else(|| Error::PermissionDenied("Log artifact unavailable".into()))
+    }
+
+    /// Execution-scoped logs can share an existing parent without taking the
+    /// ref lock. On a miss, use the same serialized creation as other producers.
+    pub async fn find_or_create_execution_log_parent(
+        connection: &mut PgConnection,
+        input: CreateArtifactInput,
+    ) -> Result<Artifact> {
+        validate_artifact_ref(&input.r#ref)?;
+        let parent = match Self::find_by_ref(&mut *connection, &input.r#ref).await? {
+            Some(parent) => parent,
+            None => Self::create_or_get(connection, input).await?,
+        };
+        let sequence_order: bool =
+            sqlx::query_scalar("SELECT sequence_log_ordinals FROM artifact WHERE id = $1")
+                .bind(parent.id)
+                .fetch_one(&mut *connection)
+                .await?;
+        if !sequence_order {
+            // Establish the mode under publication's lock order. Ordinary
+            // INSERTs pin this row in the ordinal trigger until they commit.
+            Self::find_by_id_for_update(connection, parent.id)
+                .await?
+                .ok_or_else(|| Error::invalid_state("Log artifact disappeared"))?;
+            sqlx::query("UPDATE artifact SET sequence_log_ordinals = TRUE WHERE id = $1 AND NOT sequence_log_ordinals")
+                .bind(parent.id)
+                .execute(connection)
+                .await?;
+        }
+        Ok(parent)
+    }
+
+    /// Serialize by ref for producers that use ordinary per-artifact ordinals.
+    /// Recheck after acquisition because artifact refs are non-unique.
     pub async fn create_or_get(
         connection: &mut PgConnection,
         input: CreateArtifactInput,
@@ -1597,7 +1640,7 @@ pub struct ArtifactVersionRepository;
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ArtifactVersionSummaryRow {
     pub id: i64,
-    pub version: i32,
+    pub version: i64,
     pub execution: Option<i64>,
     pub content_type: Option<String>,
     pub size_bytes: Option<i64>,
@@ -1610,26 +1653,18 @@ pub struct ArtifactVersionSummaryRow {
     pub created: DateTime<Utc>,
 }
 
+/// The caller holds the live producer fence until allocation commits.
+pub struct ExecutionLogKey<'a> {
+    pub execution: i64,
+    pub channel: &'a str,
+    pub attempt: uuid::Uuid,
+    pub assignment: Option<i64>,
+}
+
 pub const VERSION_SUMMARY_SELECT_COLUMNS: &str =
     "id, version, execution, content_type, size_bytes, file_path, body_state, object_key, provider_version, sha256, created_by, created";
 
 impl ArtifactVersionRepository {
-    /// Mark process logs before any encrypted bytes can be emitted.
-    pub async fn protect_delegated_logs(
-        connection: &mut sqlx::PgConnection,
-        execution: i64,
-        versions: &[i64],
-    ) -> Result<()> {
-        let changed=sqlx::query("UPDATE artifact_version SET meta=COALESCE(meta,'{}'::jsonb) || jsonb_build_object('log_encoding',$3::text) WHERE id=ANY($1) AND execution=$2 AND EXISTS(SELECT 1 FROM execution_authority_selection WHERE execution=$2 AND mode='delegated' AND explicit)")
-            .bind(versions).bind(execution).bind(crate::runtime_read_log::ENCODING).execute(connection).await?;
-        if changed.rows_affected() != versions.len() as u64 {
-            return Err(crate::Error::PermissionDenied(
-                "Delegated log binding mismatch".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Keep the recorded history consumer's existing whole-artifact bound
     /// without materializing bodies or calculating an exact historical count.
     pub async fn exceeds_recorded_history_bound<'e, E>(executor: E, artifact: i64) -> Result<bool>
@@ -1646,7 +1681,7 @@ impl ArtifactVersionRepository {
         artifact_id: i64,
         read_ctx: Option<&ArtifactReadContext>,
         limit: u32,
-        after: Option<(i32, i64)>,
+        after: Option<(i64, i64)>,
     ) -> Result<Vec<ArtifactVersionSummaryRow>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -1776,7 +1811,7 @@ pub fn ref_to_dir_path(artifact_ref: &str) -> Result<String> {
 ///
 /// Pattern: `{ref_slug}/v{version}.{ext}`
 /// e.g., `mypack/build_log/v1.txt`
-pub fn compute_file_path(artifact_ref: &str, version: i32, content_type: &str) -> Result<String> {
+pub fn compute_file_path(artifact_ref: &str, version: i64, content_type: &str) -> Result<String> {
     let ref_path = ref_to_dir_path(artifact_ref)?;
     let ext = extension_from_content_type(content_type);
     let file_path = format!("{}/v{}.{}", ref_path, version, ext);
@@ -1845,7 +1880,7 @@ impl ArtifactVersionRepository {
                  SELECT pg_advisory_xact_lock(hashtext('artifact_version'), hashtext($1::text)) \
              ), next_version AS ( \
                  SELECT COALESCE(MAX(version), 0) + 1 AS version \
-                 FROM artifact_version, artifact_lock WHERE artifact = $1 \
+                 FROM artifact_version, artifact_lock WHERE artifact = $1 AND version <= 2147483647 \
              ) \
              INSERT INTO artifact_version \
                  (artifact, version, execution, content_type, file_path, body_state, object_key, meta, created_by) \
@@ -2092,7 +2127,7 @@ impl ArtifactVersionRepository {
     pub async fn find_by_version<'e, E>(
         executor: E,
         artifact_id: i64,
-        version: i32,
+        version: i64,
     ) -> Result<Option<ArtifactVersion>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -2113,7 +2148,7 @@ impl ArtifactVersionRepository {
     pub async fn find_readable_by_version<'e, E>(
         executor: E,
         artifact_id: i64,
-        version: i32,
+        version: i64,
         read_ctx: &ArtifactReadContext,
     ) -> Result<Option<ArtifactVersion>>
     where
@@ -2141,7 +2176,7 @@ impl ArtifactVersionRepository {
     pub async fn find_by_version_with_content<'e, E>(
         executor: E,
         artifact_id: i64,
-        version: i32,
+        version: i64,
     ) -> Result<Option<ArtifactVersion>>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -2184,7 +2219,7 @@ impl ArtifactVersionRepository {
              ), next_version AS ( \
                  SELECT COALESCE(MAX(version), 0) + 1 AS version \
                  FROM artifact_version, artifact_lock \
-                 WHERE artifact = $1 \
+                 WHERE artifact = $1 AND version <= 2147483647 \
              ) \
              INSERT INTO artifact_version \
                  (artifact, version, execution, content_type, size_bytes, content, content_json, file_path, meta, created_by) \
@@ -2250,6 +2285,38 @@ impl ArtifactVersionRepository {
             .map_err(Into::into)
     }
 
+    /// Locate a producer's log even if an ordinary upload for the same
+    /// execution was subsequently appended to the shared artifact.
+    pub async fn find_execution_log<'e, E>(
+        executor: E,
+        artifact: i64,
+        execution: i64,
+        channel: &str,
+    ) -> Result<Option<ArtifactVersion>>
+    where
+        E: Executor<'e, Database = Postgres> + 'e,
+    {
+        sqlx::query_as(&format!(
+            "SELECT {} FROM artifact_version AS producer_version
+             WHERE artifact = $1 AND execution = $2
+             AND (log_channel = $3 OR (log_attempt IS NULL AND version <= 2147483647
+                  AND CASE WHEN $3 = 'workflow' THEN meta->>'kind' = 'workflow_log'
+                           ELSE meta->>'stream' = $3 OR (
+                               meta->>'stream' IS NULL AND EXISTS (
+                                   SELECT 1 FROM log_stream WHERE artifact_version = producer_version.id
+                               )
+                           ) END))
+             ORDER BY version DESC LIMIT 1",
+            artifact_version::SELECT_COLUMNS
+        ))
+        .bind(artifact)
+        .bind(execution)
+        .bind(channel)
+        .fetch_optional(executor)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Resolve one transport path. Duplicate legacy paths are rejected rather
     /// than choosing an arbitrary artifact body.
     pub async fn find_unique_by_file_path<'e, E>(
@@ -2296,7 +2363,7 @@ impl ArtifactVersionRepository {
                       SELECT pg_advisory_xact_lock(hashtext('artifact_version'), hashtext($1::text)) \
                  ), next_version AS ( \
                      SELECT COALESCE(MAX(version), 0) + 1 AS version \
-                     FROM artifact_version, artifact_lock WHERE artifact = $1 \
+                     FROM artifact_version, artifact_lock WHERE artifact = $1 AND version <= 2147483647 \
                  ) \
                  INSERT INTO artifact_version \
                      (artifact, version, execution, content_type, file_path, body_state, object_key, meta, created_by) \
@@ -2362,7 +2429,7 @@ impl ArtifactVersionRepository {
             "INSERT INTO artifact_version (artifact, version, execution, content_type, file_path, body_state, object_key, meta, created_by) \
              SELECT $1, COALESCE(MAX(version), 0) + 1, $2, $3, NULL, 'pending', \
                     format('artifacts/%s/uploads/%s', $1, gen_random_uuid()), $4, $5 \
-             FROM artifact_version WHERE artifact = $1 RETURNING {}", artifact_version::SELECT_COLUMNS))
+             FROM artifact_version WHERE artifact = $1 AND version <= 2147483647 RETURNING {}", artifact_version::SELECT_COLUMNS))
             .bind(artifact_id).bind(execution).bind(&content_type).bind(meta).bind(created_by)
             .fetch_one(&mut *connection).await?;
         // Display version numbers and refs can be reused; physical staging cannot.
@@ -2377,6 +2444,127 @@ impl ArtifactVersionRepository {
     }
 
     /// Allocate a runtime-log version without claiming that the body is an object.
+    /// Allocate under a validated producer fence and a shared parent pin.
+    /// The stream and any caller-owned delivery bindings commit with the version.
+    pub async fn allocate_execution_log(
+        tx: &mut Transaction<'_, Postgres>,
+        parent: &Artifact,
+        key: ExecutionLogKey<'_>,
+        backend: crate::models::LogStreamBackend,
+        segment_bytes: u64,
+        flush_ms: u64,
+    ) -> Result<(ArtifactVersion, crate::models::log_stream::LogStream, bool)> {
+        use super::log_stream::LogStreamRepository;
+        let workflow = key.channel == "workflow";
+        if !matches!(key.channel, "stdout" | "stderr" | "workflow") {
+            return Err(Error::validation("Unknown execution log stream"));
+        }
+        let existing = format!(
+            "SELECT {} FROM artifact_version WHERE execution = $1 AND log_channel = $2 \
+             AND log_attempt = $3 AND log_assignment IS NOT DISTINCT FROM $4",
+            artifact_version::SELECT_COLUMNS
+        );
+        let (meta, producer) = if workflow {
+            (
+                serde_json::json!({
+                    "kind": "workflow_log",
+                    "execution_id": key.execution,
+                    "log_state": "pending",
+                }),
+                "executor",
+            )
+        } else {
+            (
+                serde_json::json!({
+                    "stream": key.channel,
+                    "execution_id": key.execution,
+                    "log_encoding": crate::runtime_read_log::ENCODING,
+                }),
+                "worker",
+            )
+        };
+        loop {
+            if let Some(version) = sqlx::query_as::<_, ArtifactVersion>(&existing)
+                .bind(key.execution)
+                .bind(key.channel)
+                .bind(key.attempt)
+                .bind(key.assignment)
+                .fetch_optional(&mut **tx)
+                .await?
+            {
+                if version.artifact != parent.id
+                    || version
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("log_encoding"))
+                        != meta.get("log_encoding")
+                {
+                    return Err(Error::PermissionDenied(
+                        "Execution log binding changed".into(),
+                    ));
+                }
+                let stream =
+                    LogStreamRepository::find_by_artifact_version_with_conn(tx, version.id)
+                        .await?
+                        .filter(|stream| stream.backend == backend)
+                        .ok_or_else(|| {
+                            Error::invalid_state("Execution log stream binding changed")
+                        })?;
+                return Ok((version, stream, false));
+            }
+
+            let id: i64 = sqlx::query_scalar(
+                "SELECT nextval(pg_get_serial_sequence('artifact_version', 'id'))",
+            )
+            .fetch_one(&mut **tx)
+            .await?;
+            let ordinal = id
+                .checked_add(i64::from(i32::MAX))
+                .ok_or_else(|| Error::invalid_state("Execution log ordinal overflow"))?;
+            let path = format!(
+                "files/versions/{id}/{}",
+                compute_file_path(&parent.r#ref, ordinal, "text/plain")?
+            );
+            let insert = format!(
+                "INSERT INTO artifact_version \
+                 (id,artifact,version,execution,log_channel,log_attempt,log_assignment,content_type,\
+                  body_state,object_key,file_path,meta,created_by) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,'text/plain','pending', \
+                   CASE WHEN $8 THEN format('artifacts/%s/uploads/%s',$2,gen_random_uuid()) END,\
+                   $9,$10,$11) \
+                 ON CONFLICT (execution,log_channel,log_attempt,log_assignment) \
+                 WHERE log_attempt IS NOT NULL DO NOTHING RETURNING {}",
+                artifact_version::SELECT_COLUMNS
+            );
+            if let Some(version) = sqlx::query_as::<_, ArtifactVersion>(&insert)
+                .bind(id)
+                .bind(parent.id)
+                .bind(ordinal)
+                .bind(key.execution)
+                .bind(key.channel)
+                .bind(key.attempt)
+                .bind(key.assignment)
+                .bind(backend == crate::models::LogStreamBackend::ObjectSegments)
+                .bind(path)
+                .bind(&meta)
+                .bind(producer)
+                .fetch_optional(&mut **tx)
+                .await?
+            {
+                let stream = LogStreamRepository::create_with_backend_with_conn(
+                    tx,
+                    version.id,
+                    backend,
+                    segment_bytes,
+                    flush_ms,
+                )
+                .await?;
+                return Ok((version, stream, true));
+            }
+        }
+    }
+
+    /// Allocate an unscoped log version using the historical per-artifact ordinal.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_log_pending_with_conn(
         connection: &mut sqlx::PgConnection,
@@ -2397,7 +2585,7 @@ impl ArtifactVersionRepository {
             "INSERT INTO artifact_version (artifact,version,execution,content_type,body_state,object_key,meta,created_by) \
              SELECT $1,COALESCE(MAX(version),0)+1,$2,'text/plain','pending', \
              CASE WHEN $3 THEN format('artifacts/%s/uploads/%s',$1,gen_random_uuid()) END,$4,'worker' \
-             FROM artifact_version WHERE artifact=$1 RETURNING {}", artifact_version::SELECT_COLUMNS))
+             FROM artifact_version WHERE artifact=$1 AND version <= 2147483647 RETURNING {}", artifact_version::SELECT_COLUMNS))
             .bind(artifact).bind(execution).bind(backend == crate::models::LogStreamBackend::ObjectSegments)
             .bind(meta).fetch_one(&mut *connection).await?;
         let path = format!(
@@ -2433,7 +2621,7 @@ impl ArtifactVersionRepository {
                       SELECT pg_advisory_xact_lock(hashtext('artifact_version'), hashtext($1::text)) \
                  ), next_version AS ( \
                      SELECT COALESCE(MAX(version), 0) + 1 AS version \
-                     FROM artifact_version, artifact_lock WHERE artifact = $1 \
+                     FROM artifact_version, artifact_lock WHERE artifact = $1 AND version <= 2147483647 \
                  ) \
                  INSERT INTO artifact_version \
                      (artifact, version, execution, content_type, body_state, object_key, meta, created_by) \
@@ -2491,7 +2679,7 @@ impl ArtifactVersionRepository {
             "INSERT INTO artifact_version (artifact,version,execution,content_type,body_state,object_key,meta,created_by) \
              SELECT $1,COALESCE(MAX(version),0)+1,$2,$3,'pending', \
              format('artifacts/%s/uploads/%s',$1,gen_random_uuid()),$4,$5 \
-             FROM artifact_version WHERE artifact=$1 RETURNING {}", artifact_version::SELECT_COLUMNS))
+             FROM artifact_version WHERE artifact=$1 AND version <= 2147483647 RETURNING {}", artifact_version::SELECT_COLUMNS))
             .bind(artifact).bind(execution).bind(content_type).bind(meta).bind(created_by)
             .fetch_one(connection).await.map_err(Into::into)
     }
@@ -2514,7 +2702,7 @@ impl ArtifactVersionRepository {
                       SELECT pg_advisory_xact_lock(hashtext('artifact_version'), hashtext($1::text)) \
                  ), next_version AS ( \
                      SELECT COALESCE(MAX(version), 0) + 1 AS version \
-                     FROM artifact_version, artifact_lock WHERE artifact = $1 \
+                     FROM artifact_version, artifact_lock WHERE artifact = $1 AND version <= 2147483647 \
                  ) \
                  INSERT INTO artifact_version \
                      (artifact, version, execution, content_type, body_state, object_key, meta, created_by) \

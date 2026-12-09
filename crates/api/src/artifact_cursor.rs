@@ -20,7 +20,7 @@ use crate::{
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Position {
     Artifact { created: DateTime<Utc>, id: i64 },
-    Version { version: i32, id: i64 },
+    Version { version: i64, id: i64 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,7 +121,7 @@ impl Cursor {
         }
     }
 
-    pub(crate) fn version_after(&self) -> Option<(i32, i64)> {
+    pub(crate) fn version_after(&self) -> Option<(i64, i64)> {
         match self.position.as_ref()? {
             Position::Version { version, id } => Some((*version, *id)),
             _ => None,
@@ -226,13 +226,14 @@ mod tests {
 
     #[test]
     fn denied_candidate_pages_can_resume_without_items_or_totals() {
+        let ordinal = i64::from(i32::MAX) + 7;
         let cursor = Cursor::versions(None, 42, SECRET).unwrap();
         let page = cursor
             .scanned_page(
                 Vec::<()>::new(),
                 true,
                 Some(Position::Version {
-                    version: 4,
+                    version: ordinal,
                     id: 9000,
                 }),
             )
@@ -240,7 +241,7 @@ mod tests {
         assert!(page.items.is_empty());
         assert!(page.has_more);
         let next = Cursor::versions(page.next_cursor.as_deref(), 42, SECRET).unwrap();
-        assert_eq!(next.version_after(), Some((4, 9000)));
+        assert_eq!(next.version_after(), Some((ordinal, 9000)));
         let bytes = URL_SAFE_NO_PAD
             .decode(page.next_cursor.as_deref().unwrap())
             .unwrap();

@@ -80,10 +80,28 @@ async fn rollout_ledger_function_stays_in_installation_schema_with_public_histor
         .bind(db.schema())
         .fetch_one(&mut *connection)
         .await?;
+        let runtime_log_objects_in_installation: bool = sqlx::query_scalar(
+            "SELECT to_regclass('public.workflow_log_outbox_cursor') IS NULL
+                 AND to_regclass(format('%I.workflow_log_outbox_cursor', $1::text)) IS NOT NULL
+                 AND to_regprocedure('public.next_artifact_version(bigint)') IS NULL
+                 AND to_regprocedure('public.assign_log_parent_ordinal()') IS NULL
+                 AND to_regprocedure(format('%I.assign_log_parent_ordinal()', $1::text)) IS NOT NULL
+                 AND to_regprocedure('public.capture_artifact_runtime_owner_binding()') IS NULL
+                 AND EXISTS (
+                     SELECT 1 FROM pg_trigger trigger_binding
+                     WHERE trigger_binding.tgrelid = to_regclass(format('%I.artifact', $1::text))
+                       AND trigger_binding.tgfoid = to_regprocedure(
+                           format('%I.capture_artifact_runtime_owner_binding()', $1::text))
+                 )",
+        )
+        .bind(db.schema())
+        .fetch_one(&mut *connection)
+        .await?;
         Ok::<_, sqlx::Error>(
             path_preserved
                 && installed_once
                 && quota_in_installation
+                && runtime_log_objects_in_installation
                 && after.starts_with(&before)
                 && after.get(before.len()).is_some_and(|(version, _)| *version == 20261206000001)
                 && after.iter().any(|(version, _)| *version == 20261207000001),

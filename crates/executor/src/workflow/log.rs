@@ -10,7 +10,7 @@ use attune_common::models::{
     RetentionPolicyType,
 };
 use attune_common::repositories::artifact::{
-    ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput,
+    ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput, ExecutionLogKey,
 };
 use attune_common::repositories::log_stream::LogStreamRepository;
 use attune_common::repositories::workflow::WorkflowExecutionRepository;
@@ -578,10 +578,16 @@ async fn ensure_log_artifact(
 ) -> Result<ResolvedLogStream> {
     let reference = workflow_log_ref(action_ref);
     let mut transaction = pool.begin().await?;
-    WorkflowExecutionRepository::find_by_id_for_update(&mut *transaction, workflow_execution_id)
-        .await?
-        .ok_or_else(|| anyhow!("workflow execution {workflow_execution_id} disappeared"))?;
-    let artifact = ArtifactRepository::create_or_get(
+    attune_common::repositories::file_evidence_retention::FileEvidenceRetentionRepository::lock_capture(&mut transaction)
+        .await?;
+    let workflow = WorkflowExecutionRepository::find_by_id_for_update(
+        &mut *transaction,
+        workflow_execution_id,
+    )
+    .await?
+    .filter(|workflow| workflow.execution == parent_execution_id)
+    .ok_or_else(|| anyhow!("workflow execution {workflow_execution_id} is unavailable"))?;
+    let artifact = ArtifactRepository::find_or_create_execution_log_parent(
         &mut transaction,
         CreateArtifactInput {
             r#ref: reference.clone(),
@@ -601,45 +607,65 @@ async fn ensure_log_artifact(
         },
     )
     .await?;
-    let version = match ArtifactVersionRepository::find_by_artifact_and_execution(
+    let artifact = ArtifactRepository::pin_log_parent(&mut transaction, artifact.id).await?;
+    if artifact.r#ref != reference
+        || artifact.owner != action_ref
+        || artifact.scope != OwnerType::Action
+        || artifact.r#type != ArtifactType::FileText
+        || artifact.classification != ArtifactClassification::General
+    {
+        return Err(anyhow!("Workflow log artifact {} changed", artifact.id));
+    }
+    let segment_bytes = u64::try_from(segment_max_bytes)?;
+    // Retain historical versions and their stream IDs across the cutover.
+    if let Some(version) = ArtifactVersionRepository::find_execution_log(
         &mut *transaction,
         artifact.id,
-        parent_execution_id,
+        workflow.execution,
+        "workflow",
     )
     .await?
     {
-        Some(version) => version,
-        None => {
-            ArtifactVersionRepository::create_workflow_log_pending(
-                &mut transaction,
+        if version.file_path.is_none() {
+            return Err(anyhow!(
+                "workflow log artifact {} version {} has no file_path",
                 artifact.id,
-                &artifact.r#ref,
-                LOG_CONTENT_TYPE.into(),
-                parent_execution_id,
-                serde_json::json!({
-                    "kind": "workflow_log",
-                    "execution_id": parent_execution_id,
-                    "log_state": "pending",
-                }),
-            )
-            .await?
+                version.id
+            ));
         }
-    };
-    if version.file_path.is_none() {
-        return Err(anyhow!(
-            "workflow log artifact {} version {} has no file_path",
-            artifact.id,
-            version.id
-        ));
+        let existing =
+            LogStreamRepository::find_by_artifact_version_with_conn(&mut transaction, version.id)
+                .await?;
+        transaction.commit().await?;
+        let stream = match existing {
+            Some(stream) => stream,
+            None => {
+                LogStreamRepository::create(pool, version.id, segment_bytes, flush_interval_ms)
+                    .await?
+            }
+        };
+        return Ok(ResolvedLogStream {
+            version_id: version.id,
+            next_sequence: stream.next_sequence,
+        });
     }
-    transaction.commit().await?;
-    let stream = LogStreamRepository::create(
-        pool,
-        version.id,
-        u64::try_from(segment_max_bytes)?,
+
+    let (version, stream, _) = ArtifactVersionRepository::allocate_execution_log(
+        &mut transaction,
+        &artifact,
+        ExecutionLogKey {
+            execution: workflow.execution,
+            channel: "workflow",
+            // A workflow execution itself is its durable producer identity.
+            attempt: uuid::Uuid::nil(),
+            assignment: None,
+        },
+        LogStreamBackend::ObjectSegments,
+        segment_bytes,
         flush_interval_ms,
     )
     .await?;
+    transaction.commit().await?;
     Ok(ResolvedLogStream {
         version_id: version.id,
         next_sequence: stream.next_sequence,
@@ -656,6 +682,7 @@ mod tests {
     }
     use super::*;
     use async_trait::async_trait;
+    use attune_common::repositories::FindByRef;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -900,6 +927,75 @@ mod tests {
         .await
         .unwrap();
         (database, workflow_execution)
+    }
+
+    #[tokio::test]
+    async fn existing_workflow_log_parent_allocates_independent_runs() {
+        let (database, first_id) = test_workflow().await;
+        let pool = database.pool();
+        let (first_execution, definition, action_ref): (i64, i64, String) = sqlx::query_as(
+            "SELECT e.id, w.workflow_def, e.action_ref FROM workflow_execution w
+             JOIN execution e ON e.id = w.execution WHERE w.id = $1",
+        )
+        .bind(first_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let first = ensure_log_artifact(pool, first_id, &action_ref, first_execution, 1024, 500)
+            .await
+            .unwrap();
+        let parent = ArtifactRepository::find_by_ref(pool, &workflow_log_ref(&action_ref))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let execution: i64 = sqlx::query_scalar(
+                "INSERT INTO execution(action_ref, status) VALUES ($1, 'running') RETURNING id",
+            )
+            .bind(&action_ref)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            let workflow: i64 = sqlx::query_scalar(
+                "INSERT INTO workflow_execution(execution, workflow_def, task_graph, status)
+                 VALUES ($1, $2, '{}'::jsonb, 'running') RETURNING id",
+            )
+            .bind(execution)
+            .bind(definition)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            runs.push((workflow, execution));
+        }
+        let mut locks = pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('workflow_log_artifact'), hashtext($1)),
+                    pg_advisory_xact_lock(hashtext('artifact_version'), hashtext($2))",
+        )
+        .bind(&parent.r#ref)
+        .bind(parent.id.to_string())
+        .execute(&mut *locks)
+        .await
+        .unwrap();
+
+        let allocate = |(workflow, execution)| {
+            ensure_log_artifact(pool, workflow, &action_ref, execution, 1024, 500)
+        };
+        let (second, third) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(allocate(runs[0]), allocate(runs[1]))
+        })
+        .await
+        .expect("workflow allocation waited on the former parent advisory keys")
+        .unwrap();
+        assert_ne!(second.version_id, first.version_id);
+        assert_ne!(third.version_id, second.version_id);
+        locks.rollback().await.unwrap();
+        assert_eq!(
+            allocate(runs[0]).await.unwrap().version_id,
+            second.version_id
+        );
+        database.cleanup().await.unwrap();
     }
 
     async fn enqueue(pool: &PgPool, workflow_execution: i64, payload: &'static [u8]) -> bool {

@@ -1072,7 +1072,7 @@ pub async fn list_versions(
     params(
         ArtifactContentSelector,
         ("id" = i64, Path, description = "Artifact ID"),
-        ("version" = i32, Path, description = "Version number"),
+        ("version" = i64, Path, description = "Version number"),
     ),
     responses(
         (status = 200, description = "Version details", body = inline(ApiResponse<ArtifactVersionResponse>)),
@@ -1083,7 +1083,7 @@ pub async fn list_versions(
 pub async fn get_version(
     RequireAuth(user): RequireAuth,
     State(state): State<Arc<AppState>>,
-    Path((id, version)): Path<(i64, i32)>,
+    Path((id, version)): Path<(i64, i64)>,
     Query(selector): Query<ArtifactContentSelector>,
 ) -> ApiResult<impl IntoResponse> {
     if crate::recorded_consumers::is_recorded(&user)? {
@@ -1554,7 +1554,7 @@ pub async fn upload_version(
     params(
         ArtifactContentSelector,
         ("id" = i64, Path, description = "Artifact ID"),
-        ("version" = i32, Path, description = "Version number"),
+        ("version" = i64, Path, description = "Version number"),
     ),
     responses(
         (status = 409, description = "Ordinary file is unpublished, or an authorized log is finalizing (LOG_FINALIZING) or incomplete (LOG_INCOMPLETE)", body = crate::middleware::error::ErrorResponse),
@@ -1568,7 +1568,7 @@ pub async fn upload_version(
 pub async fn download_version(
     RequireAuth(user): RequireAuth,
     State(state): State<Arc<AppState>>,
-    Path((id, version)): Path<(i64, i32)>,
+    Path((id, version)): Path<(i64, i64)>,
     Query(selector): Query<ArtifactContentSelector>,
     request_headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
@@ -2537,7 +2537,7 @@ fn download_recorded_version(
     state: Arc<AppState>,
     user: AuthenticatedUser,
     id: i64,
-    number: Option<i32>,
+    number: Option<i64>,
     selector: ArtifactContentSelector,
     headers: HeaderMap,
 ) -> futures::future::BoxFuture<'static, ApiResult<axum::response::Response>> {
@@ -3087,7 +3087,7 @@ pub(crate) fn guard_selected_artifact_download<'a>(
     tag = "artifacts",
     params(
         ("id" = i64, Path, description = "Artifact ID"),
-        ("version" = i32, Path, description = "Version number"),
+        ("version" = i64, Path, description = "Version number"),
     ),
     responses(
         (status = 200, description = "Version deleted", body = SuccessResponse),
@@ -3098,7 +3098,7 @@ pub(crate) fn guard_selected_artifact_download<'a>(
 pub async fn delete_version(
     RequireAuth(user): RequireAuth,
     State(state): State<Arc<AppState>>,
-    Path((id, version)): Path<(i64, i32)>,
+    Path((id, version)): Path<(i64, i64)>,
 ) -> ApiResult<impl IntoResponse> {
     let mut recorded_tx =
         crate::recorded_consumers::artifact_mutation(&state.db, &user, id, Action::Delete).await?;
@@ -4555,7 +4555,7 @@ async fn serve_file_from_disk(
     artifacts_dir: &str,
     file_path: &str,
     artifact_ref: &str,
-    version: i32,
+    version: i64,
     content_type: Option<&str>,
     request_headers: &HeaderMap,
 ) -> ApiResult<axum::response::Response> {
@@ -4842,7 +4842,7 @@ async fn delete_version_body(
 /// Serve a DB-stored artifact version (BYTEA or JSON content).
 fn serve_db_content(
     artifact_ref: &str,
-    version: i32,
+    version: i64,
     ver: &attune_common::models::artifact_version::ArtifactVersion,
     request_headers: &HeaderMap,
 ) -> ApiResult<axum::response::Response> {

@@ -58,7 +58,7 @@ pub enum InspectionOperation {
 pub struct ObservedLegacyIdentity {
     version_id: i64,
     artifact: i64,
-    version: i32,
+    version: i64,
     root_read: i64,
     mac: String,
 }
@@ -108,7 +108,7 @@ impl Pins {
 struct FileRecord {
     id: i64,
     artifact: i64,
-    version: i32,
+    version: i64,
     execution: i64,
     file_path: Option<String>,
     object_key: Option<String>,
@@ -164,7 +164,7 @@ struct Released {
 #[derive(Serialize, FromRow)]
 struct Legacy {
     artifact: i64,
-    version: i32,
+    version: i64,
     evidence_state: String,
     root_read: i64,
 }

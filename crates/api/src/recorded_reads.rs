@@ -281,7 +281,7 @@ pub(crate) async fn version_with_id(
     pool: &PgPool,
     user: &AuthenticatedUser,
     artifact: i64,
-    number: Option<i32>,
+    number: Option<i64>,
     expected_version_id: Option<i64>,
     encryption_key: Option<&str>,
 ) -> ApiResult<(

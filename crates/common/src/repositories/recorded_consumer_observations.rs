@@ -326,6 +326,7 @@ impl RecordedConsumerObservations {
                       ('worker_delivery_context', ARRAY['SELECT'], TRUE),
                       ('workflow_execution', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('workflow_log_outbox', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
+                      ('workflow_log_outbox_cursor', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('workflow_task_wait', ARRAY['SELECT','INSERT','UPDATE'], TRUE),
                       ('work_queue', ARRAY['SELECT'], TRUE),
                       ('work_queue_item', ARRAY['SELECT','UPDATE'], TRUE),

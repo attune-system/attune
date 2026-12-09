@@ -1890,7 +1890,9 @@ impl WorkerService {
         let started = executor
             .start_execution(execution_id, assignment.as_ref())
             .await?;
-        if let Err(error) = Self::publish_persisted_status_update(&publisher, &started).await {
+        if let Err(error) =
+            Self::publish_persisted_status_update(&publisher, &started.transition).await
+        {
             error!("Failed to publish running status: {}", error);
         }
 
@@ -1898,7 +1900,7 @@ impl WorkerService {
         // RETURNING. An error without a committed transition cannot announce a
         // terminal state.
         let transition = match executor
-            .execute_started_outcome(started.execution, cancel_token)
+            .execute_started_outcome(started, cancel_token)
             .await
         {
             Ok(outcome) => {
