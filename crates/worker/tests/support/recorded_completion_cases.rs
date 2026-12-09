@@ -168,6 +168,15 @@ async fn recorded_shared_volume_completion_is_bounded_and_revalidates_terminal_s
     )
     .unwrap();
     assert!(encoded.len() > 4);
+    // Simulate bytes reaching storage while their DB transaction rolls back.
+    let on_disk = root.path().join(&path);
+    tokio::fs::create_dir_all(on_disk.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&on_disk, b"x").await.unwrap();
+    assert!(transport.append_log_file(&path, &encoded).await.is_err());
+    assert_eq!(tokio::fs::read(&on_disk).await.unwrap(), b"x");
+    tokio::fs::write(&on_disk, b"").await.unwrap();
     transport.append_log_file(&path, &encoded).await.unwrap();
     let stream_before =
         attune_common::repositories::log_stream::LogStreamRepository::find_by_artifact_version(

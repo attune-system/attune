@@ -2297,11 +2297,15 @@ impl ArtifactVersionRepository {
         E: Executor<'e, Database = Postgres> + 'e,
     {
         sqlx::query_as(&format!(
-            "SELECT {} FROM artifact_version
+            "SELECT {} FROM artifact_version AS producer_version
              WHERE artifact = $1 AND execution = $2
              AND (log_channel = $3 OR (log_attempt IS NULL AND version <= 2147483647
                   AND CASE WHEN $3 = 'workflow' THEN meta->>'kind' = 'workflow_log'
-                           ELSE COALESCE(meta->>'stream', $3) = $3 END))
+                           ELSE meta->>'stream' = $3 OR (
+                               meta->>'stream' IS NULL AND EXISTS (
+                                   SELECT 1 FROM log_stream WHERE artifact_version = producer_version.id
+                               )
+                           ) END))
              ORDER BY version DESC LIMIT 1",
             artifact_version::SELECT_COLUMNS
         ))

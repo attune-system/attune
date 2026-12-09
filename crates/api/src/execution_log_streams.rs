@@ -105,6 +105,12 @@ impl ExecutionLogStreams {
         let local_permit = self
             .try_acquire_local(identity_id)
             .map_err(AdmissionError::Limit)?;
+        let safe_duration = std::time::Duration::from_secs(
+            self.inner
+                .lease_seconds
+                .saturating_sub(self.inner.heartbeat_seconds),
+        );
+        let valid_until = tokio::time::Instant::now() + safe_duration;
         let admission = ExecutionLogStreamLeaseRepository::acquire(
             db,
             identity_id,
@@ -123,6 +129,15 @@ impl ExecutionLogStreams {
             }
         };
 
+        if tokio::time::Instant::now() >= valid_until {
+            ExecutionLogStreamLeaseRepository::release(db, lease_id).await?;
+            return Err(AdmissionError::Repository(
+                attune_common::Error::invalid_state(
+                    "Execution log stream lease expired during admission",
+                ),
+            ));
+        }
+
         let heartbeat_stop = CancellationToken::new();
         let lease_lost = CancellationToken::new();
         spawn_lease_heartbeat(
@@ -130,6 +145,7 @@ impl ExecutionLogStreams {
             lease_id,
             self.inner.lease_seconds,
             self.inner.heartbeat_seconds,
+            valid_until,
             heartbeat_stop.clone(),
             lease_lost.clone(),
         );
@@ -273,6 +289,7 @@ fn spawn_lease_heartbeat(
     lease_id: Uuid,
     lease_seconds: u64,
     heartbeat_seconds: u64,
+    mut valid_until: tokio::time::Instant,
     stop: CancellationToken,
     lost: CancellationToken,
 ) {
@@ -285,7 +302,6 @@ fn spawn_lease_heartbeat(
                 .checked_sub(heartbeat_seconds)
                 .expect("lease duration validated before server startup"),
         );
-        let mut valid_until = tokio::time::Instant::now() + renewal_deadline;
         loop {
             let next_heartbeat = (tokio::time::Instant::now() + heartbeat).min(valid_until);
             tokio::select! {
@@ -297,13 +313,14 @@ fn spawn_lease_heartbeat(
                 lost.cancel();
                 return;
             }
+            let renewal_started = tokio::time::Instant::now();
             match tokio::time::timeout_at(
                 valid_until,
                 ExecutionLogStreamLeaseRepository::renew(&db, lease_id, lease_seconds),
             )
             .await
             {
-                Ok(Ok(true)) => valid_until = tokio::time::Instant::now() + renewal_deadline,
+                Ok(Ok(true)) => valid_until = renewal_started + renewal_deadline,
                 Ok(Ok(false)) => {
                     lost.cancel();
                     return;

@@ -533,14 +533,42 @@ fn initialize_log_file_blocking(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             #[cfg(unix)]
             {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(path)
-                    .map_err(|error| {
-                        Error::Io(format!("Failed to open {}: {error}", path.display()))
-                    })?;
-                normalize_log_permissions(&file, path)?;
+                let open = |writable| {
+                    OpenOptions::new()
+                        .read(true)
+                        .write(writable)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(path)
+                };
+                match open(true) {
+                    Ok(file) => normalize_log_permissions(&file, path)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        // NFS requires a writable descriptor for LOCK_EX. A
+                        // sealed inode needs no permission change or lock.
+                        let metadata =
+                            open(false)
+                                .and_then(|file| file.metadata())
+                                .map_err(|error| {
+                                    Error::Io(format!(
+                                        "Failed to inspect {}: {error}",
+                                        path.display()
+                                    ))
+                                })?;
+                        if !metadata.is_file() || metadata.permissions().mode() & 0o222 != 0 {
+                            return Err(Error::Io(format!(
+                                "Failed to open {} for writing: {error}",
+                                path.display()
+                            )));
+                        }
+                        reject_hard_linked_regular_file(path, &metadata)?;
+                    }
+                    Err(error) => {
+                        return Err(Error::Io(format!(
+                            "Failed to open {}: {error}",
+                            path.display()
+                        )))
+                    }
+                }
             }
             Ok(())
         }
@@ -804,6 +832,7 @@ mod tests {
 
         normalize_log_permissions(&initializer, &path).unwrap();
         drop(initializer);
+        initialize_log_file_blocking(&path).unwrap();
 
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,

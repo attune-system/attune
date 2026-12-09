@@ -288,8 +288,30 @@ until they expire or release.
 The forward migrations widen the artifact version column, add the unique
 producer identity, and backfill live lease slots and workflow enqueue cursors.
 Schedule capacity for a table and index rewrite and an exclusive lock on
-`artifact_version`. Upgrade the artifact, stream-admission, and outbox writers
-together with the corresponding schema changes.
+`artifact_version`.
+
+1. Pause ingress and drain old artifact, stream-admission, and workflow outbox
+   writers. Stop their processes before taking the recovery checkpoint or
+   applying any migration. Keep enqueueing stopped throughout the cursor
+   backfill.
+2. Take and verify a consistent pre-cutover database and storage recovery
+   checkpoint. Keep the matching binaries and configuration available. Apply the
+   migrations with the existing migration runner and ledger.
+3. Start only upgraded writers, verify log allocation and outbox delivery, then
+   reopen ingress.
+
+Recover from failures after migration by fixing forward with upgraded writers.
+If the installation must return to the old binaries, keep writers stopped and
+restore the matching pre-cutover database and storage checkpoint together. This
+discards changes since the checkpoint and requires operator approval. A
+binary-only rollback cannot read the widened ordinal contract or maintain the
+lease slots and outbox cursor. Rehearse recovery on disposable infrastructure
+before cutover.
+
+If recorded shared-file delivery finds a length different from the committed
+byte count, it refuses further appends to that file. The undelivered suffix
+requires the normal incomplete-log settlement path. The worker preserves the
+committed frontier and leaves the file for reconciliation or retention.
 
 ## Empty execution output
 

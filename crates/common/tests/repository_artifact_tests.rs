@@ -157,6 +157,15 @@ async fn execution_log_allocation_bypasses_parent_advisory_locks() {
     )
     .await
     .unwrap();
+    attune_common::repositories::log_stream::LogStreamRepository::create_with_backend_with_conn(
+        &mut tx,
+        historical.id,
+        LogStreamBackend::SharedFile,
+        1024,
+        500,
+    )
+    .await
+    .unwrap();
     ArtifactVersionRepository::mark_log_body_ready_in_transaction(
         &mut tx,
         historical.id,
@@ -167,6 +176,29 @@ async fn execution_log_allocation_bypasses_parent_advisory_locks() {
     .unwrap()
     .unwrap();
     tx.commit().await.unwrap();
+
+    let ordinary_legacy = ArtifactVersionRepository::create(
+        pool,
+        CreateArtifactVersionInput {
+            artifact: parent.id,
+            content_type: Some("text/plain".into()),
+            execution: Some(1),
+            content: Some(b"ordinary legacy upload".to_vec()),
+            content_json: None,
+            file_path: None,
+            meta: None,
+            created_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ordinary_legacy.version > historical.version);
+    let legacy_producer =
+        ArtifactVersionRepository::find_execution_log(pool, parent.id, 1, "stdout")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(legacy_producer.id, historical.id);
 
     let mut adoption = pool.begin().await.unwrap();
     ArtifactRepository::find_or_create_execution_log_parent(&mut adoption, input.clone())
@@ -260,7 +292,7 @@ async fn execution_log_allocation_bypasses_parent_advisory_locks() {
     .unwrap();
     drop(listener);
 
-    let old = ArtifactVersionRepository::find_by_artifact_and_execution(pool, parent.id, 1)
+    let old = ArtifactVersionRepository::find_execution_log(pool, parent.id, 1, "stdout")
         .await
         .unwrap()
         .unwrap();

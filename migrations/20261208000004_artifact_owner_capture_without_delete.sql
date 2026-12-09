@@ -1,3 +1,18 @@
+-- SQLx can place the migration ledger schema first. Install runtime log
+-- objects alongside the existing artifact table, then restore the ledger path.
+DO $install$
+DECLARE
+    previous_path TEXT := pg_catalog.current_setting('search_path');
+    install_schema NAME;
+BEGIN
+    SELECT n.nspname INTO STRICT install_schema
+    FROM pg_catalog.pg_namespace n
+    JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
+    WHERE c.oid = 'artifact'::regclass;
+    PERFORM pg_catalog.set_config('search_path',
+        pg_catalog.format('%I, pg_temp', install_schema), true);
+
+    EXECUTE $ddl$
 CREATE OR REPLACE FUNCTION capture_artifact_runtime_owner_binding() RETURNS TRIGGER AS $$
 DECLARE
     structural_owner BIGINT;
@@ -43,4 +58,8 @@ BEGIN
         owner_id = EXCLUDED.owner_id, managing_pack = EXCLUDED.managing_pack;
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql
+$ddl$;
+
+    PERFORM pg_catalog.set_config('search_path', previous_path, true);
+END $install$;

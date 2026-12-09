@@ -357,18 +357,18 @@ impl CompletionTransport {
                 .lock_log_append(path)
                 .await?;
         let current_size = file.size_bytes();
+        // A write can reach the volume before its transaction commits. Refuse
+        // to publish those uncommitted bytes as part of a later append.
+        if i64::try_from(current_size).ok() != Some(stream.total_bytes) {
+            return Err(Error::PermissionDenied(
+                "Worker log file does not match its committed frontier".into(),
+            ));
+        }
         let end = current_size
             .checked_add(bytes.len() as u64)
             .and_then(|n| i64::try_from(n).ok())
             .ok_or_else(|| Error::validation("Worker log size overflow"))?;
         let operation = if bytes.is_empty() {
-            // The original allocator may initialize after a same-attempt
-            // replay has already appended. Only accept the committed frontier.
-            if end != stream.total_bytes {
-                return Err(Error::PermissionDenied(
-                    "Worker log file does not match its committed frontier".into(),
-                ));
-            }
             DeliveryOperation::Seal {
                 sequences: stream.next_sequence,
                 bytes: end,
