@@ -105,12 +105,7 @@ impl ExecutionLogStreams {
         let local_permit = self
             .try_acquire_local(identity_id)
             .map_err(AdmissionError::Limit)?;
-        let safe_duration = std::time::Duration::from_secs(
-            self.inner
-                .lease_seconds
-                .saturating_sub(self.inner.heartbeat_seconds),
-        );
-        let valid_until = tokio::time::Instant::now() + safe_duration;
+        let admission_started = tokio::time::Instant::now();
         let admission = ExecutionLogStreamLeaseRepository::acquire(
             db,
             identity_id,
@@ -129,6 +124,12 @@ impl ExecutionLogStreams {
             }
         };
 
+        let safe_duration = std::time::Duration::from_secs(
+            self.inner
+                .lease_seconds
+                .saturating_sub(self.inner.heartbeat_seconds),
+        );
+        let valid_until = admission_started + safe_duration;
         if tokio::time::Instant::now() >= valid_until {
             ExecutionLogStreamLeaseRepository::release(db, lease_id).await?;
             return Err(AdmissionError::Repository(
