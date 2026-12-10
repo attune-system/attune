@@ -1,5 +1,9 @@
-import { useCallback } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useRef } from "react";
+import {
+  type QueryClient,
+  type QueryKey,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   useEntityNotifications,
   type Notification,
@@ -187,6 +191,33 @@ function executionMatchesParams(
   return true;
 }
 
+// Several mounted execution views share the same cache and receive the same frame.
+const handledFrames = new WeakMap<Notification, WeakSet<QueryClient>>();
+const pendingLists = new WeakMap<QueryClient, Set<QueryKey>>();
+
+// Reconcile uncertain page membership once per affected list per batch.
+// Leave time for a fetch to finish before starting the next batch.
+function reconcileList(client: QueryClient, key: QueryKey) {
+  const pending = pendingLists.get(client);
+  if (pending) {
+    pending.add(key);
+    return;
+  }
+
+  const keys = new Set([key]);
+  pendingLists.set(client, keys);
+  const flush = async () => {
+    const batch = new Set(keys);
+    keys.clear();
+    await client.invalidateQueries({
+      predicate: (query) => batch.has(query.queryKey),
+    });
+    if (keys.size) setTimeout(flush, 2000);
+    else pendingLists.delete(client);
+  };
+  setTimeout(flush, 2000);
+}
+
 /**
  * Hook to subscribe to real-time execution updates via WebSocket.
  *
@@ -223,6 +254,17 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
       if (executionId && executionNotification.entity_id !== executionId) {
         return;
       }
+
+      // Workflow subscribers also receive a dedicated frame for this transition.
+      if (
+        notification.notification_type === "workflow_execution_status_changed"
+      )
+        return;
+      const clients =
+        handledFrames.get(notification) ?? new WeakSet<QueryClient>();
+      if (clients.has(queryClient)) return;
+      clients.add(queryClient);
+      handledFrames.set(notification, clients);
 
       // Extract execution data from notification payload (flat structure).
       // Keep raw payload for old_status inspection, but use cleaned data for cache.
@@ -336,6 +378,43 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
           // (e.g., running count query with pageSize=1) or was pushed out by
           // the 50-item cap after many new executions were prepended.
 
+          const partialPage =
+            !!old.pagination?.has_next ||
+            (old.pagination?.page ?? 1) > 1 ||
+            (old.pagination?.total_items ?? 0) > old.items.length;
+
+          // A delayed creation can already be counted outside the loaded page.
+          // Only prepend directly when its timestamp puts it ahead of page one.
+          if (!oldStatus && matchesQuery && partialPage) {
+            const newerThanPage =
+              Date.parse(executionData.created ?? "") >
+              Date.parse(old.items[0]?.created ?? "");
+            if ((old.pagination?.page ?? 1) > 1 || !newerThanPage) {
+              reconcileList(queryClient, queryKey);
+              return;
+            }
+          }
+
+          // The delivery carries the executor at read time. For an absent row on
+          // a partial page, neither its old executor nor its membership is known.
+          if (oldStatus && queryParams?.executor !== undefined && partialPage) {
+            const status = queryParams.status;
+            const stableFilters = {
+              ...queryParams,
+              executor: undefined,
+              status: undefined,
+            };
+            if (
+              (!status ||
+                status === oldStatus ||
+                status === executionData.status) &&
+              executionMatchesParams(mergedExecution, stableFilters)
+            ) {
+              reconcileList(queryClient, queryKey);
+            }
+            return;
+          }
+
           if (oldStatus) {
             // This is a status-change notification (has old_status from the
             // PostgreSQL trigger). Use old_status to detect whether the
@@ -345,10 +424,9 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
               ...mergedExecution,
               status: oldStatus as ExecutionStatus,
             };
-            const oldMatchedQuery = executionMatchesParams(
-              virtualOldExecution,
-              queryParams,
-            );
+            const oldMatchedQuery =
+              queryParams?.executor === undefined &&
+              executionMatchesParams(virtualOldExecution, queryParams);
 
             if (oldMatchedQuery && !matchesQuery) {
               // Execution LEFT this query's result set (e.g., was running,
@@ -430,6 +508,24 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
     handleNotification,
     enabled && !paused,
   );
+
+  const connectionState = useRef<"initial" | "live" | "interrupted">("initial");
+  const subscribed = enabled && !paused && connected;
+  useEffect(() => {
+    if (!subscribed) {
+      if (connectionState.current === "live")
+        connectionState.current = "interrupted";
+      return;
+    }
+    if (connectionState.current === "interrupted") {
+      for (const [key, data] of queryClient.getQueriesData<ExecutionListCache>({
+        queryKey: ["executions"],
+      })) {
+        if (Array.isArray(data?.items)) reconcileList(queryClient, key);
+      }
+    }
+    connectionState.current = "live";
+  }, [subscribed, queryClient]);
 
   return {
     isConnected: connected,

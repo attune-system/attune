@@ -12,6 +12,7 @@ import type {
 } from "@/contexts/WebSocketContext";
 import { useExecutionStream } from "./useExecutionStream";
 
+let connected = true;
 let notificationHandler: NotificationHandler | undefined;
 
 vi.mock("@/contexts/WebSocketContext", () => ({
@@ -20,11 +21,12 @@ vi.mock("@/contexts/WebSocketContext", () => ({
     handler: NotificationHandler,
   ) => {
     notificationHandler = handler;
-    return { connected: true };
+    return { connected };
   },
 }));
 
 beforeEach(() => {
+  connected = true;
   notificationHandler = undefined;
 });
 
@@ -133,6 +135,124 @@ describe("useExecutionStream", () => {
       hook.unmount();
       subscriptions.forEach((unsubscribe) => unsubscribe());
       queryClient.clear();
+    }
+  });
+  it("counts a workflow status change once across both notification channels", () => {
+    const client = new QueryClient();
+    const key = ["executions", { ruleRef: "core.r", status: "running" }];
+    client.setQueryData(key, {
+      items: [{ id: 1 }],
+      pagination: { total_items: 52, page_size: 50 },
+    });
+    const hook = renderHook(() => useExecutionStream(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    const frame = {
+      entity_type: "execution",
+      entity_id: 42,
+      timestamp: "2026-09-16T17:30:37Z",
+      payload: {
+        id: 42,
+        rule_ref: "core.r",
+        status: "completed",
+        old_status: "running",
+      },
+      notification_type: "execution_status_changed",
+    };
+    act(() => {
+      notificationHandler?.({
+        ...frame,
+        notification_type: "workflow_execution_status_changed",
+      });
+      notificationHandler?.(frame);
+    });
+    expect(client.getQueryData(key)).toMatchObject({
+      pagination: { total_items: 51, has_next: true },
+    });
+    hook.unmount();
+    client.clear();
+  });
+
+  it("coalesces executor resets and already-counted off-page creations and refreshes after reconnect", async () => {
+    vi.useFakeTimers();
+    const client = new QueryClient();
+    const key = ["executions", { executor: 17 }];
+    const created = "2026-09-16T17:30:37Z";
+    const snapshot = {
+      items: [{ id: 100, created }],
+      pagination: { total_items: 2, page_size: 1, has_next: true },
+    };
+    const refreshed = {
+      ...snapshot,
+      pagination: { ...snapshot.pagination, total_items: 1, has_next: false },
+    };
+    const fetchPage = vi
+      .fn(async () => refreshed)
+      .mockResolvedValueOnce(snapshot);
+    const unsubscribe = new QueryObserver(client, {
+      queryKey: key,
+      initialData: snapshot,
+      staleTime: Infinity,
+      queryFn: fetchPage,
+    }).subscribe(() => {});
+    const hook = renderHook(() => useExecutionStream(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    try {
+      const frame = {
+        entity_type: "execution",
+        entity_id: 42,
+        timestamp: created,
+      };
+      act(() => {
+        notificationHandler?.({
+          ...frame,
+          notification_type: "execution_created",
+          payload: {
+            id: 42,
+            executor: 17,
+            created: "2026-09-16T17:29:00Z",
+            status: "scheduled",
+          },
+        });
+      });
+      expect(client.getQueryData(key)).toEqual(snapshot);
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(fetchPage).toHaveBeenCalledTimes(1);
+      act(() => {
+        for (const id of [42, 43]) {
+          notificationHandler?.({
+            ...frame,
+            entity_id: id,
+            notification_type: "execution_status_changed",
+            payload: {
+              id,
+              executor: null,
+              status: "requested",
+              old_status: "scheduled",
+            },
+          });
+        }
+      });
+      expect(client.getQueryData(key)).toEqual(snapshot);
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(fetchPage).toHaveBeenCalledTimes(2);
+      expect(client.getQueryData(key)).toEqual(refreshed);
+      connected = false;
+      hook.rerender();
+      connected = true;
+      hook.rerender();
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(fetchPage).toHaveBeenCalledTimes(3);
+    } finally {
+      hook.unmount();
+      unsubscribe();
+      client.clear();
+      vi.useRealTimers();
     }
   });
 });
