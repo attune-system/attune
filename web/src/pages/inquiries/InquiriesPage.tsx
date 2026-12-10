@@ -1,5 +1,7 @@
-import { FormEvent, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useFilterDraft } from "@/hooks/useFilterDraft";
+import { useListSearchParams } from "@/hooks/useListSearchParams";
+import { FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { Inbox, Loader2 } from "lucide-react";
 import { InquiryStatus } from "@/api";
 import Pagination from "@/components/executions/Pagination";
@@ -39,7 +41,7 @@ function identityLabel({
 
 export default function InquiriesPage() {
   const { user } = useAuth();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const { searchParams, updateSearchParams } = useListSearchParams();
   const selectedStatus = searchParams.get("status");
   const status =
     selectedStatus === "all"
@@ -63,8 +65,8 @@ export default function InquiriesPage() {
       : 0;
   const page = Math.floor(offset / PAGE_SIZE) + 1;
 
-  const [filters, setFilters] = useState({
-    status: selectedStatus ?? InquiryStatus.PENDING,
+  const [filters, setFilters] = useFilterDraft({
+    status: status ?? "all",
     createdByExecution: searchParams.get("created_by_execution") ?? "",
     assignedTo: searchParams.get("assigned_to") ?? "",
     workflowActionRef: searchParams.get("workflow_action_ref") ?? "",
@@ -87,32 +89,21 @@ export default function InquiriesPage() {
 
   const applyFilters = (event: FormEvent) => {
     event.preventDefault();
-    const next = new URLSearchParams();
-    next.set("status", filters.status);
-    if (positiveInteger(filters.createdByExecution)) {
-      next.set("created_by_execution", filters.createdByExecution);
-    }
-    if (filters.assignedToMe) {
-      next.set("assigned_to_me", "true");
-    } else if (positiveInteger(filters.assignedTo)) {
-      next.set("assigned_to", filters.assignedTo);
-    }
-    if (filters.workflowActionRef.trim()) {
-      next.set("workflow_action_ref", filters.workflowActionRef.trim());
-    }
-    if (filters.workflowPackRef.trim()) {
-      next.set("workflow_pack_ref", filters.workflowPackRef.trim());
-    }
-    setSearchParams(next);
+    updateSearchParams({
+      status: filters.status,
+      created_by_execution: positiveInteger(filters.createdByExecution),
+      assigned_to_me: filters.assignedToMe ? "true" : undefined,
+      assigned_to: filters.assignedToMe
+        ? undefined
+        : positiveInteger(filters.assignedTo),
+      workflow_action_ref: filters.workflowActionRef.trim(),
+      workflow_pack_ref: filters.workflowPackRef.trim(),
+      offset: undefined,
+    });
   };
 
-  const setPage = (nextPage: number) => {
-    const next = new URLSearchParams(searchParams);
-    const nextOffset = (nextPage - 1) * PAGE_SIZE;
-    if (nextOffset === 0) next.delete("offset");
-    else next.set("offset", String(nextOffset));
-    setSearchParams(next);
-  };
+  const setPage = (nextPage: number) =>
+    updateSearchParams({ offset: (nextPage - 1) * PAGE_SIZE || undefined });
 
   return (
     <div className="p-6">
@@ -133,10 +124,10 @@ export default function InquiriesPage() {
             aria-label="Status"
             value={filters.status}
             onChange={(event) =>
-              setFilters((current) => ({
-                ...current,
+              setFilters({
+                ...filters,
                 status: event.target.value,
-              }))
+              })
             }
             className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2"
           >
@@ -153,10 +144,10 @@ export default function InquiriesPage() {
             aria-label="Workflow action"
             value={filters.workflowActionRef}
             onChange={(event) =>
-              setFilters((current) => ({
-                ...current,
+              setFilters({
+                ...filters,
                 workflowActionRef: event.target.value,
-              }))
+              })
             }
             className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2"
             placeholder="pack.workflow"
@@ -168,10 +159,10 @@ export default function InquiriesPage() {
             aria-label="Workflow pack"
             value={filters.workflowPackRef}
             onChange={(event) =>
-              setFilters((current) => ({
-                ...current,
+              setFilters({
+                ...filters,
                 workflowPackRef: event.target.value,
-              }))
+              })
             }
             className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2"
             placeholder="Any pack"
@@ -185,10 +176,10 @@ export default function InquiriesPage() {
             min="1"
             value={filters.createdByExecution}
             onChange={(event) =>
-              setFilters((current) => ({
-                ...current,
+              setFilters({
+                ...filters,
                 createdByExecution: event.target.value,
-              }))
+              })
             }
             className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2"
             placeholder="Any execution"
@@ -203,10 +194,10 @@ export default function InquiriesPage() {
             value={filters.assignedTo}
             disabled={filters.assignedToMe}
             onChange={(event) =>
-              setFilters((current) => ({
-                ...current,
+              setFilters({
+                ...filters,
                 assignedTo: event.target.value,
-              }))
+              })
             }
             className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 disabled:bg-gray-100"
             placeholder="Any identity"
@@ -217,10 +208,10 @@ export default function InquiriesPage() {
             type="checkbox"
             checked={filters.assignedToMe}
             onChange={(event) =>
-              setFilters((current) => ({
-                ...current,
+              setFilters({
+                ...filters,
                 assignedToMe: event.target.checked,
-              }))
+              })
             }
             className="h-4 w-4 rounded border-gray-300 text-blue-600"
           />

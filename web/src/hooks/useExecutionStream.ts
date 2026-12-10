@@ -95,10 +95,12 @@ interface ExecutionQueryParams {
   parent?: number;
   status?: string;
   actionRef?: string;
+  packName?: string;
+  enforcement?: number;
+  traceTag?: string;
   executor?: number;
   ruleRef?: string;
   triggerRef?: string;
-  traceTag?: string;
 }
 
 /** Shape of the paginated API response stored in React Query cache */
@@ -174,6 +176,18 @@ function executionMatchesParams(
     return false;
   }
 
+  if (
+    params.packName &&
+    execution.action_ref?.split(".")[0] !== params.packName
+  ) {
+    return false;
+  }
+  if (
+    params.enforcement !== undefined &&
+    execution.enforcement !== params.enforcement
+  ) {
+    return false;
+  }
   if (params.traceTag && execution.trace_tag !== params.traceTag) {
     return false;
   }

@@ -72,16 +72,25 @@ describe("useExecutionStream", () => {
     const unfilteredKey = ["executions", { page: 1 }];
     const matchingKey = [
       "executions",
-      { traceTag: "event.core.timer.42", executor: 17 },
+      {
+        traceTag: "event.core.timer.42",
+        executor: 17,
+        packName: "core",
+        enforcement: 7,
+      },
     ];
     const differentTagKey = ["executions", { traceTag: "different.tag" }];
     const differentExecutorKey = ["executions", { executor: 18 }];
+    const differentPackKey = ["executions", { packName: "other" }];
+    const differentEnforcementKey = ["executions", { enforcement: 8 }];
     const fetchList = vi.fn(async () => ({ items: [] }));
     const subscriptions = [
       unfilteredKey,
       matchingKey,
       differentTagKey,
       differentExecutorKey,
+      differentPackKey,
+      differentEnforcementKey,
     ].map((queryKey) =>
       new QueryObserver(queryClient, {
         queryKey,
@@ -105,6 +114,7 @@ describe("useExecutionStream", () => {
       trigger_ref: "core.timer",
       trace_tag: "event.core.timer.42",
       executor: 17,
+      enforcement: 7,
       status: "requested",
       created,
       updated: created,
@@ -128,6 +138,10 @@ describe("useExecutionStream", () => {
       });
       expect(queryClient.getQueryData(differentTagKey)).toEqual({ items: [] });
       expect(queryClient.getQueryData(differentExecutorKey)).toEqual({
+        items: [],
+      });
+      expect(queryClient.getQueryData(differentPackKey)).toEqual({ items: [] });
+      expect(queryClient.getQueryData(differentEnforcementKey)).toEqual({
         items: [],
       });
       expect(fetchList).not.toHaveBeenCalled();

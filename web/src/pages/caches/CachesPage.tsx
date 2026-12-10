@@ -1,5 +1,6 @@
+import { useListSearchParams } from "@/hooks/useListSearchParams";
 import { useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { Database, Plus, Search } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { hasPermission } from "@/lib/permissions";
@@ -83,12 +84,8 @@ function freshnessFilter(
 
 export default function CachesPage() {
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const { searchParams, updateSearchParams } = useListSearchParams();
   const { user } = useAuth();
-  const [cursor, setCursor] = useState<string | undefined>();
-  const [cursorHistory, setCursorHistory] = useState<Array<string | undefined>>(
-    [],
-  );
   const [showCreateModal, setShowCreateModal] = useState(false);
 
   const canCreate = hasPermission(user, "caches", "create");
@@ -111,11 +108,27 @@ export default function CachesPage() {
           }
         : { kind: "incomplete" };
 
+  const filterKey = JSON.stringify([
+    owner?.ownerType,
+    owner?.ownerRef,
+    namespaceSearch,
+    status,
+  ]);
+  const [browse, setBrowse] = useState<{
+    filterKey: string;
+    cursors: Array<string | undefined>;
+  }>({
+    filterKey,
+    cursors: [undefined],
+  });
+  const cursors = browse.filterKey === filterKey ? browse.cursors : [undefined];
+  if (browse.filterKey !== filterKey) setBrowse({ filterKey, cursors });
+
   const { data, isLoading, error } = useCacheNamespaces(browseScope, {
     namespace: namespaceSearch.trim() || undefined,
     freshness: freshnessFilter(status),
     limit: NAMESPACE_PAGE_SIZE,
-    cursor,
+    cursor: cursors.at(-1),
   });
 
   const namespaces = data?.data.namespaces ?? [];
@@ -123,22 +136,13 @@ export default function CachesPage() {
 
   const hasActiveFilters = Boolean(owner || namespaceSearch.trim() || status);
 
-  const resetPagination = () => {
-    setCursor(undefined);
-    setCursorHistory([]);
-  };
-
-  const clearFilters = () => {
-    setSearchParams({}, { replace: true });
-    resetPagination();
-  };
-
-  const updateSearchParams = (update: (next: URLSearchParams) => void) => {
-    const next = new URLSearchParams(searchParams);
-    update(next);
-    setSearchParams(next, { replace: true });
-    resetPagination();
-  };
+  const clearFilters = () =>
+    updateSearchParams({
+      scope: undefined,
+      owner: undefined,
+      namespace: undefined,
+      status: undefined,
+    });
 
   return (
     <div className="p-4 pb-28 sm:p-6 sm:pb-28">
@@ -168,21 +172,12 @@ export default function CachesPage() {
         <OwnerScopeSelector
           includeAny
           value={owner}
-          onChange={(value) => {
-            updateSearchParams((next) => {
-              if (value === null) {
-                next.delete("scope");
-                next.delete("owner");
-                return;
-              }
-              next.set("scope", value.ownerType);
-              if (value.ownerRef.trim()) {
-                next.set("owner", value.ownerRef.trim());
-              } else {
-                next.delete("owner");
-              }
-            });
-          }}
+          onChange={(value) =>
+            updateSearchParams({
+              scope: value?.ownerType,
+              owner: value?.ownerRef.trim(),
+            })
+          }
           ownerTypeLabelText="Owner scope"
         />
 
@@ -197,15 +192,12 @@ export default function CachesPage() {
             <input
               type="text"
               value={namespaceSearch}
-              onChange={(event) => {
-                updateSearchParams((next) => {
-                  if (event.target.value) {
-                    next.set("namespace", event.target.value);
-                  } else {
-                    next.delete("namespace");
-                  }
-                });
-              }}
+              onChange={(event) =>
+                updateSearchParams(
+                  { namespace: event.target.value },
+                  { replace: true },
+                )
+              }
               placeholder="Filter on the server…"
               className="w-full rounded-lg border border-gray-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-teal-500"
             />
@@ -217,15 +209,9 @@ export default function CachesPage() {
             </label>
             <select
               value={status}
-              onChange={(event) => {
-                updateSearchParams((next) => {
-                  if (event.target.value) {
-                    next.set("status", event.target.value);
-                  } else {
-                    next.delete("status");
-                  }
-                });
-              }}
+              onChange={(event) =>
+                updateSearchParams({ status: event.target.value })
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-teal-500"
             >
               <option value="">All statuses</option>
@@ -388,14 +374,10 @@ export default function CachesPage() {
             <div className="flex items-center justify-between border-t border-gray-200 px-6 py-3">
               <button
                 type="button"
-                disabled={cursorHistory.length === 0 || isLoading}
-                onClick={() => {
-                  setCursorHistory((history) => {
-                    const previous = history[history.length - 1];
-                    setCursor(previous);
-                    return history.slice(0, -1);
-                  });
-                }}
+                disabled={cursors.length <= 1 || isLoading}
+                onClick={() =>
+                  setBrowse({ filterKey, cursors: cursors.slice(0, -1) })
+                }
                 className="rounded-md px-3 py-1.5 text-sm font-medium text-gray-600 hover:bg-gray-100 disabled:cursor-not-allowed disabled:text-gray-300"
               >
                 Previous
@@ -408,8 +390,7 @@ export default function CachesPage() {
                 disabled={!nextCursor || isLoading}
                 onClick={() => {
                   if (!nextCursor) return;
-                  setCursorHistory((history) => [...history, cursor]);
-                  setCursor(nextCursor);
+                  setBrowse({ filterKey, cursors: [...cursors, nextCursor] });
                 }}
                 className="rounded-md px-3 py-1.5 text-sm font-medium text-teal-700 hover:bg-teal-50 disabled:cursor-not-allowed disabled:text-gray-300"
               >

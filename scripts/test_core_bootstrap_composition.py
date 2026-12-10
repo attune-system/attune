@@ -81,6 +81,12 @@ class CoreCompositionTests(unittest.TestCase):
         self.assertFalse((CORE / "actions/workflows").exists())
         self.assertFalse(list((CORE / "queues").glob("*.yaml")))
 
+    def test_sleep_and_noop_only_declare_their_control_parameters(self):
+        for name, parameter in (("sleep", "seconds"), ("noop", "exit_code")):
+            with self.subTest(action=name):
+                metadata = yaml.safe_load((CORE / "actions" / f"{name}.yaml").read_text())
+                self.assertEqual(set(metadata["parameters"]), {parameter})
+
     def test_real_action_entrypoints_and_runtime_grant_refs_resolve_in_shipped_tree(self):
         policies = {yaml.safe_load(path.read_text())["ref"] for path in (CORE / "permission_sets").glob("*.yaml")}
         for path in (CORE / "actions").glob("*.yaml"):

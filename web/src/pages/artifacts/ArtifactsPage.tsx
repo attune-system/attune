@@ -1,18 +1,18 @@
+import {
+  useListSearchParams,
+  positiveIntegerParam,
+  searchParamChoice,
+} from "@/hooks/useListSearchParams";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { artifactContentErrorMessage } from "@/lib/artifact-preview";
-import { useState, useCallback, useMemo, useEffect, memo } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useState, useCallback, useMemo, memo } from "react";
+import { Link } from "react-router-dom";
 import { Search, X, Eye, EyeOff, Download, Package } from "lucide-react";
 import LiveStreamControl, {
   DEFAULT_LIVE_LIST_MAX_ITEMS,
 } from "@/components/common/LiveStreamControl";
 import ArtifactCursorControls from "@/components/common/ArtifactCursorControls";
-import {
-  useArtifactsList,
-  type ArtifactSummary,
-  type ArtifactType,
-  type ArtifactVisibility,
-  type OwnerType,
-} from "@/hooks/useArtifacts";
+import { useArtifactsList, type ArtifactSummary } from "@/hooks/useArtifacts";
 import { useArtifactStream } from "@/hooks/useArtifactStream";
 import { useArtifactCursorPage } from "@/hooks/useArtifactCursorPage";
 import {
@@ -260,62 +260,46 @@ ArtifactsResultsTable.displayName = "ArtifactsResultsTable";
 // ============================================================================
 
 export default function ArtifactsPage() {
-  const [searchParams] = useSearchParams();
-
+  const { searchParams, updateSearchParams } = useListSearchParams();
   const [livePaused, setLivePaused] = useState(false);
   const pageSize = 20;
 
-  const [nameFilter, setNameFilter] = useState(searchParams.get("name") || "");
-  const [typeFilter, setTypeFilter] = useState<ArtifactType | "">(
-    (searchParams.get("type") as ArtifactType) || "",
-  );
-  const [visibilityFilter, setVisibilityFilter] = useState<
-    ArtifactVisibility | ""
-  >((searchParams.get("visibility") as ArtifactVisibility) || "");
-  const [scopeFilter, setScopeFilter] = useState<OwnerType | "">(
-    (searchParams.get("scope") as OwnerType) || "",
-  );
-  const [ownerFilter, setOwnerFilter] = useState(
-    searchParams.get("owner") || "",
-  );
-  const [executionFilter, setExecutionFilter] = useState(
-    searchParams.get("execution") || "",
-  );
+  const nameFilter = searchParams.get("name") ?? "";
+  const typeFilter =
+    searchParamChoice(
+      searchParams.get("type"),
+      TYPE_OPTIONS.map((option) => option.value),
+    ) ?? "";
+  const visibilityFilter =
+    searchParamChoice(
+      searchParams.get("visibility"),
+      VISIBILITY_OPTIONS.map((option) => option.value),
+    ) ?? "";
+  const scopeFilter =
+    searchParamChoice(
+      searchParams.get("scope"),
+      SCOPE_OPTIONS.map((option) => option.value),
+    ) ?? "";
+  const ownerFilter = searchParams.get("owner") ?? "";
+  const executionFilter = searchParams.get("execution") ?? "";
 
-  // Debounce text inputs
-  const [debouncedName, setDebouncedName] = useState(nameFilter);
-  const [debouncedOwner, setDebouncedOwner] = useState(ownerFilter);
-  const [debouncedExecution, setDebouncedExecution] = useState(executionFilter);
-
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedName(nameFilter), 400);
-    return () => clearTimeout(t);
-  }, [nameFilter]);
-
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedOwner(ownerFilter), 400);
-    return () => clearTimeout(t);
-  }, [ownerFilter]);
-
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedExecution(executionFilter), 400);
-    return () => clearTimeout(t);
-  }, [executionFilter]);
+  const debouncedName = useDebouncedValue(nameFilter, 400);
+  const debouncedOwner = useDebouncedValue(ownerFilter, 400);
+  const debouncedExecution = useDebouncedValue(executionFilter, 400);
 
   const browse = useArtifactCursorPage(
     "list",
     livePaused,
     undefined,
     JSON.stringify([
-      debouncedName,
+      nameFilter,
       typeFilter,
       visibilityFilter,
       scopeFilter,
-      debouncedOwner,
-      debouncedExecution,
+      ownerFilter,
+      executionFilter,
     ]),
   );
-  const resetBrowse = browse.reset;
 
   // Build query params
   const queryParams = useMemo(() => {
@@ -328,10 +312,8 @@ export default function ArtifactsPage() {
     if (visibilityFilter) params.visibility = visibilityFilter;
     if (scopeFilter) params.scope = scopeFilter;
     if (debouncedOwner) params.owner = debouncedOwner;
-    if (debouncedExecution) {
-      const n = Number(debouncedExecution);
-      if (!isNaN(n)) params.execution = n;
-    }
+    const execution = positiveIntegerParam(debouncedExecution);
+    if (execution !== undefined) params.execution = execution;
     return params;
   }, [
     browse.cursor,
@@ -366,14 +348,15 @@ export default function ArtifactsPage() {
     !!executionFilter;
 
   const clearFilters = useCallback(() => {
-    setNameFilter("");
-    setTypeFilter("");
-    setVisibilityFilter("");
-    setScopeFilter("");
-    setOwnerFilter("");
-    setExecutionFilter("");
-    resetBrowse();
-  }, [resetBrowse]);
+    updateSearchParams({
+      name: undefined,
+      type: undefined,
+      visibility: undefined,
+      scope: undefined,
+      owner: undefined,
+      execution: undefined,
+    });
+  }, [updateSearchParams]);
 
   return (
     <div className="p-6 pb-28">
@@ -428,10 +411,9 @@ export default function ArtifactsPage() {
             <input
               type="text"
               value={nameFilter}
-              onChange={(e) => {
-                setNameFilter(e.target.value);
-                browse.reset();
-              }}
+              onChange={(e) =>
+                updateSearchParams({ name: e.target.value }, { replace: true })
+              }
               placeholder="Search by name..."
               className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
             />
@@ -444,10 +426,7 @@ export default function ArtifactsPage() {
             </label>
             <select
               value={typeFilter}
-              onChange={(e) => {
-                setTypeFilter(e.target.value as ArtifactType | "");
-                browse.reset();
-              }}
+              onChange={(e) => updateSearchParams({ type: e.target.value })}
               className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
             >
               <option value="">All Types</option>
@@ -466,10 +445,9 @@ export default function ArtifactsPage() {
             </label>
             <select
               value={visibilityFilter}
-              onChange={(e) => {
-                setVisibilityFilter(e.target.value as ArtifactVisibility | "");
-                browse.reset();
-              }}
+              onChange={(e) =>
+                updateSearchParams({ visibility: e.target.value })
+              }
               className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
             >
               <option value="">All</option>
@@ -488,10 +466,7 @@ export default function ArtifactsPage() {
             </label>
             <select
               value={scopeFilter}
-              onChange={(e) => {
-                setScopeFilter(e.target.value as OwnerType | "");
-                browse.reset();
-              }}
+              onChange={(e) => updateSearchParams({ scope: e.target.value })}
               className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
             >
               <option value="">All Scopes</option>
@@ -511,10 +486,9 @@ export default function ArtifactsPage() {
             <input
               type="text"
               value={ownerFilter}
-              onChange={(e) => {
-                setOwnerFilter(e.target.value);
-                browse.reset();
-              }}
+              onChange={(e) =>
+                updateSearchParams({ owner: e.target.value }, { replace: true })
+              }
               placeholder="e.g. mypack.deploy"
               className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
             />
@@ -528,10 +502,12 @@ export default function ArtifactsPage() {
             <input
               type="text"
               value={executionFilter}
-              onChange={(e) => {
-                setExecutionFilter(e.target.value);
-                browse.reset();
-              }}
+              onChange={(e) =>
+                updateSearchParams(
+                  { execution: e.target.value },
+                  { replace: true },
+                )
+              }
               placeholder="Execution ID"
               className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
             />
@@ -563,7 +539,12 @@ export default function ArtifactsPage() {
         onNext={() => {
           if (data?.next_cursor) browse.next(data.next_cursor);
         }}
-        disabled={isLoading}
+        disabled={
+          isLoading ||
+          nameFilter !== debouncedName ||
+          ownerFilter !== debouncedOwner ||
+          executionFilter !== debouncedExecution
+        }
       />
     </div>
   );

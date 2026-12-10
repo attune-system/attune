@@ -1,5 +1,9 @@
+import {
+  useListSearchParams,
+  searchParamChoice,
+} from "@/hooks/useListSearchParams";
 import { useMemo, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { Plus, Search, Workflow } from "lucide-react";
 import OnOffSwitch from "@/components/common/OnOffSwitch";
 import Pagination from "@/components/executions/Pagination";
@@ -55,25 +59,22 @@ function QueueFlagToggle({
 }
 
 export default function QueuesPage() {
-  const [searchParams] = useSearchParams();
+  const { searchParams, updateSearchParams, getPage, setPage } =
+    useListSearchParams();
   const requestedPack = searchParams.get("pack")?.trim() || "";
-
-  return <QueueList key={requestedPack} requestedPack={requestedPack} />;
-}
-
-function QueueList({ requestedPack }: { requestedPack: string }) {
-  const navigate = useNavigate();
-  const [page, setPage] = useState(1);
-  const [search, setSearch] = useState("");
-  const [enabledFilter, setEnabledFilter] = useState<
-    "all" | "enabled" | "disabled"
-  >("all");
-  const [managementFilter, setManagementFilter] = useState<
-    "all" | "api" | "pack"
-  >("all");
+  const search = searchParams.get("search") ?? "";
+  const enabled = searchParamChoice(searchParams.get("enabled"), [
+    "true",
+    "false",
+  ]);
+  const management = searchParamChoice(searchParams.get("is_adhoc"), [
+    "true",
+    "false",
+  ]);
   const [preferredQueueRef, setPreferredQueueRef] = useState("");
   const [statusError, setStatusError] = useState<string | null>(null);
   const pageSize = 20;
+  const page = getPage(pageSize);
   const { user } = useAuth();
 
   const queryParams = useMemo(
@@ -82,12 +83,10 @@ function QueueList({ requestedPack }: { requestedPack: string }) {
       page,
       pageSize,
       search: search.trim() || undefined,
-      enabled:
-        enabledFilter === "all" ? undefined : enabledFilter === "enabled",
-      isAdhoc:
-        managementFilter === "all" ? undefined : managementFilter === "api",
+      enabled: enabled === undefined ? undefined : enabled === "true",
+      isAdhoc: management === undefined ? undefined : management === "true",
     }),
-    [enabledFilter, managementFilter, page, requestedPack, search],
+    [enabled, management, page, requestedPack, search],
   );
 
   const { data, isLoading, error, isFetching } = useQueues(queryParams);
@@ -121,23 +120,22 @@ function QueueList({ requestedPack }: { requestedPack: string }) {
   const hasActiveFilters =
     requestedPack.length > 0 ||
     search.trim().length > 0 ||
-    enabledFilter !== "all" ||
-    managementFilter !== "all";
+    enabled !== undefined ||
+    management !== undefined;
 
   const selectedQueue = selectedQueueData?.data;
   const canCreateQueues = hasPermission(user, "queues", "create");
   const canUpdateQueues = hasPermission(user, "queues", "update");
   const canUpdateQueuesResolved = true;
 
-  const clearFilters = () => {
-    setSearch("");
-    setEnabledFilter("all");
-    setManagementFilter("all");
-    setPage(1);
-    if (requestedPack) {
-      navigate("/queues");
-    }
-  };
+  const clearFilters = () =>
+    updateSearchParams({
+      pack: undefined,
+      search: undefined,
+      enabled: undefined,
+      is_adhoc: undefined,
+      page: undefined,
+    });
 
   const updateOperationalFlag = async (
     queue: WorkQueueSummary,
@@ -198,32 +196,40 @@ function QueueList({ requestedPack }: { requestedPack: string }) {
             </label>
             <input
               value={search}
-              onChange={(event) => {
-                setSearch(event.target.value);
-                setPage(1);
-              }}
+              onChange={(event) =>
+                updateSearchParams(
+                  { search: event.target.value, page: undefined },
+                  { replace: true },
+                )
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
               placeholder="Search by ref, label, or description"
             />
           </div>
 
-          <PackFilter label="Pack" />
+          <PackFilter
+            label="Pack"
+            value={requestedPack}
+            onChange={(pack) => updateSearchParams({ pack, page: undefined })}
+          />
 
           <div>
             <label className="mb-1 block text-sm font-medium text-gray-700">
               Processing state
             </label>
             <select
-              value={enabledFilter}
-              onChange={(event) => {
-                setEnabledFilter(event.target.value as typeof enabledFilter);
-                setPage(1);
-              }}
+              value={enabled ?? ""}
+              onChange={(event) =>
+                updateSearchParams({
+                  enabled: event.target.value,
+                  page: undefined,
+                })
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
             >
-              <option value="all">All queues</option>
-              <option value="enabled">Processing enabled</option>
-              <option value="disabled">Processing paused</option>
+              <option value="">All queues</option>
+              <option value="true">Processing enabled</option>
+              <option value="false">Processing paused</option>
             </select>
           </div>
 
@@ -232,18 +238,18 @@ function QueueList({ requestedPack }: { requestedPack: string }) {
               Management source
             </label>
             <select
-              value={managementFilter}
-              onChange={(event) => {
-                setManagementFilter(
-                  event.target.value as typeof managementFilter,
-                );
-                setPage(1);
-              }}
+              value={management ?? ""}
+              onChange={(event) =>
+                updateSearchParams({
+                  is_adhoc: event.target.value,
+                  page: undefined,
+                })
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
             >
-              <option value="all">All queues</option>
-              <option value="api">API-managed</option>
-              <option value="pack">Pack-managed</option>
+              <option value="">All queues</option>
+              <option value="true">API-managed</option>
+              <option value="false">Pack-managed</option>
             </select>
           </div>
         </div>

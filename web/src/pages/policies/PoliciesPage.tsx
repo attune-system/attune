@@ -1,4 +1,8 @@
-import { useMemo, useState } from "react";
+import {
+  useListSearchParams,
+  searchParamChoice,
+} from "@/hooks/useListSearchParams";
+import { useMemo } from "react";
 import { Link } from "react-router-dom";
 import { Gauge, Plus, Search } from "lucide-react";
 import Pagination from "@/components/executions/Pagination";
@@ -60,23 +64,31 @@ function scopeLabel(policy: PolicySummary): string {
 
 export default function PoliciesPage() {
   const { user } = useAuth();
-  const [page, setPage] = useState(1);
-  const [search, setSearch] = useState("");
-  const [scope, setScope] = useState<"all" | PolicyScopeType>("all");
-  const [enabledFilter, setEnabledFilter] = useState<
-    "all" | "enabled" | "disabled"
-  >("all");
-  const [method, setMethod] = useState<"all" | PolicyMethod>("all");
+  const { searchParams, updateSearchParams, getPage, setPage } =
+    useListSearchParams();
+  const search = searchParams.get("search") ?? "";
+  const scope = searchParamChoice(
+    searchParams.get("scope"),
+    Object.values(PolicyScopeType),
+  );
+  const enabled = searchParamChoice(searchParams.get("enabled"), [
+    "true",
+    "false",
+  ]);
+  const method = searchParamChoice(
+    searchParams.get("method"),
+    Object.values(PolicyMethod),
+  );
   const pageSize = 20;
+  const page = getPage(pageSize);
   const queryParams = useMemo(
     () => ({
       page,
       pageSize,
-      scope: scope === "all" ? undefined : scope,
-      enabled:
-        enabledFilter === "all" ? undefined : enabledFilter === "enabled",
+      scope,
+      enabled: enabled === undefined ? undefined : enabled === "true",
     }),
-    [enabledFilter, page, scope],
+    [enabled, page, scope],
   );
   const { data, isLoading, error, isFetching } = usePolicies(queryParams);
   const normalizedSearch = search.trim().toLowerCase();
@@ -88,7 +100,7 @@ export default function PoliciesPage() {
       (policy.description ?? "").toLowerCase().includes(normalizedSearch) ||
       policy.tags.some((tag) => tag.toLowerCase().includes(normalizedSearch));
     const matchesMethod =
-      method === "all" ||
+      method === undefined ||
       policy.concurrency?.method === method ||
       policy.resource_concurrency?.method === method;
     return matchesSearch && matchesMethod;
@@ -98,9 +110,9 @@ export default function PoliciesPage() {
   const canCreatePolicies = hasPermission(user, "policies", "create");
   const hasActiveFilters =
     search.trim().length > 0 ||
-    scope !== "all" ||
-    enabledFilter !== "all" ||
-    method !== "all";
+    scope !== undefined ||
+    enabled !== undefined ||
+    method !== undefined;
 
   return (
     <div className="p-6">
@@ -134,10 +146,12 @@ export default function PoliciesPage() {
             </label>
             <input
               value={search}
-              onChange={(event) => {
-                setSearch(event.target.value);
-                setPage(1);
-              }}
+              onChange={(event) =>
+                updateSearchParams(
+                  { search: event.target.value, page: undefined },
+                  { replace: true },
+                )
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
               placeholder="Search by ref, name, tag"
             />
@@ -147,14 +161,16 @@ export default function PoliciesPage() {
               Scope
             </label>
             <select
-              value={scope}
-              onChange={(event) => {
-                setScope(event.target.value as typeof scope);
-                setPage(1);
-              }}
+              value={scope ?? ""}
+              onChange={(event) =>
+                updateSearchParams({
+                  scope: event.target.value,
+                  page: undefined,
+                })
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
             >
-              <option value="all">All scopes</option>
+              <option value="">All scopes</option>
               <option value={PolicyScopeType.GLOBAL}>Global</option>
               <option value={PolicyScopeType.PACK}>Pack</option>
               <option value={PolicyScopeType.ACTION}>Action</option>
@@ -165,16 +181,18 @@ export default function PoliciesPage() {
               State
             </label>
             <select
-              value={enabledFilter}
-              onChange={(event) => {
-                setEnabledFilter(event.target.value as typeof enabledFilter);
-                setPage(1);
-              }}
+              value={enabled ?? ""}
+              onChange={(event) =>
+                updateSearchParams({
+                  enabled: event.target.value,
+                  page: undefined,
+                })
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
             >
-              <option value="all">All states</option>
-              <option value="enabled">Enabled</option>
-              <option value="disabled">Disabled</option>
+              <option value="">All states</option>
+              <option value="true">Enabled</option>
+              <option value="false">Disabled</option>
             </select>
           </div>
           <div>
@@ -182,14 +200,16 @@ export default function PoliciesPage() {
               Concurrency behavior
             </label>
             <select
-              value={method}
-              onChange={(event) => {
-                setMethod(event.target.value as typeof method);
-                setPage(1);
-              }}
+              value={method ?? ""}
+              onChange={(event) =>
+                updateSearchParams({
+                  method: event.target.value,
+                  page: undefined,
+                })
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
             >
-              <option value="all">All behaviors</option>
+              <option value="">All behaviors</option>
               <option value={PolicyMethod.ENQUEUE}>Enqueue</option>
               <option value={PolicyMethod.CANCEL}>Cancel</option>
             </select>
@@ -205,13 +225,15 @@ export default function PoliciesPage() {
           {hasActiveFilters && (
             <button
               type="button"
-              onClick={() => {
-                setSearch("");
-                setScope("all");
-                setEnabledFilter("all");
-                setMethod("all");
-                setPage(1);
-              }}
+              onClick={() =>
+                updateSearchParams({
+                  search: undefined,
+                  scope: undefined,
+                  enabled: undefined,
+                  method: undefined,
+                  page: undefined,
+                })
+              }
               className="text-sm text-gray-600 hover:text-gray-900"
             >
               Clear filters

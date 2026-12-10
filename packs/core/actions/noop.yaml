@@ -16,23 +16,14 @@ entry_point: bin/noop
 parameter_delivery: stdin
 parameter_format: json
 
-# Output format: text (no structured data parsing)
-output_format: text
-
 # Action parameters schema (StackStorm-style inline format)
 parameters:
-  message:
-    type: string
-    description: "Optional message to log (for debugging)"
   exit_code:
     type: integer
     description: "Exit code to return (default: 0 for success)"
     default: 0
     minimum: 0
     maximum: 255
-
-# Output schema: not applicable for text output format
-# The action outputs plain text to stdout
 
 # Tags for categorization
 tags:

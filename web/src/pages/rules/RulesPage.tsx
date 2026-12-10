@@ -1,4 +1,5 @@
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import { useListSearchParams } from "@/hooks/useListSearchParams";
+import { Link, useParams } from "react-router-dom";
 import {
   useInfiniteRules,
   useRule,
@@ -24,11 +25,17 @@ import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { safeErrorSummary } from "@/lib/safe-error-summary";
 
 export default function RulesPage() {
+  const { searchParams, updateSearchParams } = useListSearchParams();
   const { ref } = useParams<{ ref?: string }>();
-  const [searchParams] = useSearchParams();
   const { user } = useAuth();
   const requestedPack = searchParams.get("pack")?.trim() || "";
-  const [searchQuery, setSearchQuery] = useState("");
+  const actionRef =
+    searchParams.get("action_ref") || searchParams.get("action") || undefined;
+  const triggerRef =
+    searchParams.get("trigger_ref") || searchParams.get("trigger") || undefined;
+  const searchQuery = searchParams.get("q") ?? "";
+  const setSearchQuery = (q: string, replace = true) =>
+    updateSearchParams({ q }, { replace });
   const debouncedSearchQuery = useDebouncedValue(searchQuery.trim());
   const {
     data,
@@ -39,6 +46,8 @@ export default function RulesPage() {
     isFetchingNextPage,
   } = useInfiniteRules({
     packRef: requestedPack || undefined,
+    actionRef,
+    triggerRef,
     query: debouncedSearchQuery || undefined,
   });
   const rules = useMemo(
@@ -136,15 +145,45 @@ export default function RulesPage() {
               />
               {searchQuery && (
                 <button
-                  onClick={() => setSearchQuery("")}
+                  onClick={() => setSearchQuery("", false)}
                   className="absolute inset-y-0 right-0 pr-3 flex items-center"
                 >
                   <X className="h-4 w-4 text-gray-400 hover:text-gray-600" />
                 </button>
               )}
             </div>
-            <PackFilter className="w-32 shrink-0" />
+            <PackFilter
+              className="w-32 shrink-0"
+              value={requestedPack}
+              onChange={(pack) => updateSearchParams({ pack })}
+            />
           </div>
+          {(actionRef || triggerRef) && (
+            <div className="mt-2 flex items-center justify-between gap-2 text-sm text-gray-600">
+              <p>
+                {[
+                  actionRef && `Action: ${actionRef}`,
+                  triggerRef && `Trigger: ${triggerRef}`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+              <button
+                type="button"
+                onClick={() =>
+                  updateSearchParams({
+                    action_ref: undefined,
+                    action: undefined,
+                    trigger_ref: undefined,
+                    trigger: undefined,
+                  })
+                }
+                className="shrink-0 text-blue-600 hover:text-blue-800"
+              >
+                Clear
+              </button>
+            </div>
+          )}
         </div>
         <div className="p-2">
           {rules.length === 0 ? (
@@ -156,7 +195,7 @@ export default function RulesPage() {
               </p>
               {debouncedSearchQuery ? (
                 <button
-                  onClick={() => setSearchQuery("")}
+                  onClick={() => setSearchQuery("", false)}
                   className="mt-2 text-sm text-blue-600 hover:text-blue-800"
                 >
                   Clear search
@@ -206,7 +245,10 @@ export default function RulesPage() {
                         {packRules.map((rule: RuleSummary) => (
                           <Link
                             key={rule.id}
-                            to={`/rules/${rule.ref}`}
+                            to={{
+                              pathname: `/rules/${rule.ref}`,
+                              search: searchParams.toString(),
+                            }}
                             className={`block p-3 rounded transition-colors ${
                               ref === rule.ref
                                 ? "bg-blue-50 border-2 border-blue-500"
