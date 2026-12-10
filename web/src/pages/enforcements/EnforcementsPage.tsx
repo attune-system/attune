@@ -1,9 +1,14 @@
-import { Link, useSearchParams } from "react-router-dom";
+import {
+  useListSearchParams,
+  positiveIntegerParam,
+} from "@/hooks/useListSearchParams";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { Link } from "react-router-dom";
 import { useEnforcements } from "@/hooks/useEvents";
 import { useEnforcementStream } from "@/hooks/useEnforcementStream";
 import { EnforcementStatus } from "@/api";
 import type { EnforcementSummary } from "@/api";
-import { useState, useMemo, memo, useCallback, useEffect } from "react";
+import { useState, useMemo, memo, useCallback } from "react";
 import { Search, X } from "lucide-react";
 import MultiSelect from "@/components/common/MultiSelect";
 import AutocompleteInput from "@/components/common/AutocompleteInput";
@@ -282,39 +287,30 @@ const EnforcementsResultsTable = memo(
 EnforcementsResultsTable.displayName = "EnforcementsResultsTable";
 
 export default function EnforcementsPage() {
-  const [searchParams] = useSearchParams();
-
-  // --- Filter input state (updates immediately on keystroke) ---
-  const [page, setPage] = useState(1);
-  const pageSize = 50;
-  const [searchFilters, setSearchFilters] = useState({
-    rule: searchParams.get("rule_ref") || "",
-    trigger: searchParams.get("trigger_ref") || "",
-    event: searchParams.get("event") || "",
-  });
-  const [selectedStatuses, setSelectedStatuses] = useState<string[]>(() => {
-    const status = searchParams.get("status");
-    return status ? [status] : [];
-  });
+  const { searchParams, updateSearchParams, getPage, setPage } =
+    useListSearchParams();
   const [livePaused, setLivePaused] = useState(false);
-
-  // --- Debounced filter state (drives API calls, updates after delay) ---
-  const [debouncedFilters, setDebouncedFilters] = useState(searchFilters);
-  const [debouncedStatuses, setDebouncedStatuses] = useState(selectedStatuses);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedFilters(searchFilters);
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [searchFilters]);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedStatuses(selectedStatuses);
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [selectedStatuses]);
+  const pageSize = 50;
+  const page = getPage(pageSize);
+  const ruleFilter = searchParams.get("rule_ref") || "";
+  const triggerFilter = searchParams.get("trigger_ref") || "";
+  const ruleId = positiveIntegerParam(searchParams.get("rule"));
+  const eventFilter = searchParams.get("event") || "";
+  const searchFilters = useMemo(
+    () => ({ rule: ruleFilter, trigger: triggerFilter, event: eventFilter }),
+    [ruleFilter, triggerFilter, eventFilter],
+  );
+  const debouncedFilters = useDebouncedValue(searchFilters, 500);
+  const selectedStatuses = useMemo(
+    () =>
+      [...new Set(searchParams.getAll("status"))].filter((status) =>
+        Object.values(EnforcementStatus).some((value) => value === status),
+      ),
+    [searchParams],
+  );
+  const debouncedStatuses = useDebouncedValue(selectedStatuses, 300);
+  const setSelectedStatuses = (statuses: string[]) =>
+    updateSearchParams({ status: statuses, page: undefined });
 
   // --- Autocomplete suggestions ---
   const baseSuggestions = useFilterSuggestions();
@@ -325,21 +321,24 @@ export default function EnforcementsPage() {
       page: number;
       pageSize: number;
       triggerRef?: string;
+      rule?: number;
       event?: number;
       status?: EnforcementStatus;
-    } = { page, pageSize };
+    } = { page, pageSize, rule: ruleId };
     if (debouncedFilters.trigger) params.triggerRef = debouncedFilters.trigger;
-    if (debouncedFilters.event) {
-      const eventId = parseInt(debouncedFilters.event, 10);
-      if (!isNaN(eventId)) {
-        params.event = eventId;
-      }
-    }
+    params.event = positiveIntegerParam(debouncedFilters.event);
     if (debouncedStatuses.length === 1) {
       params.status = debouncedStatuses[0] as EnforcementStatus;
     }
     return params;
-  }, [page, pageSize, debouncedFilters, debouncedStatuses]);
+  }, [
+    page,
+    pageSize,
+    ruleId,
+    debouncedFilters.trigger,
+    debouncedFilters.event,
+    debouncedStatuses,
+  ]);
 
   const { data, isLoading, isFetching, error } = useEnforcements(queryParams);
   const { isConnected } = useEnforcementStream({
@@ -402,20 +401,21 @@ export default function EnforcementsPage() {
     return filtered;
   }, [enforcements, debouncedFilters.rule, debouncedStatuses]);
 
-  const handleFilterChange = useCallback((field: string, value: string) => {
-    setSearchFilters((prev) => ({ ...prev, [field]: value }));
-    setPage(1);
-  }, []);
-
   const clearFilters = useCallback(() => {
-    setSearchFilters({ rule: "", trigger: "", event: "" });
-    setSelectedStatuses([]);
-    setPage(1);
-  }, []);
+    updateSearchParams({
+      rule_ref: undefined,
+      rule: undefined,
+      trigger_ref: undefined,
+      event: undefined,
+      status: undefined,
+      page: undefined,
+    });
+  }, [updateSearchParams]);
 
   const hasActiveFilters =
     Object.values(searchFilters).some((v) => v !== "") ||
-    selectedStatuses.length > 0;
+    selectedStatuses.length > 0 ||
+    ruleId !== undefined;
 
   return (
     <div className="p-6 pb-28">
@@ -455,25 +455,43 @@ export default function EnforcementsPage() {
             </button>
           )}
         </div>
+        {ruleId !== undefined && (
+          <p className="mb-4 text-sm text-gray-600">Rule ID: {ruleId}</p>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <AutocompleteInput
             label="Rule"
             value={searchFilters.rule}
-            onChange={(value) => handleFilterChange("rule", value)}
+            onChange={(value) =>
+              updateSearchParams(
+                { rule_ref: value, page: undefined },
+                { replace: true },
+              )
+            }
             suggestions={ruleSuggestions}
             placeholder="e.g., core.on_timer"
           />
           <AutocompleteInput
             label="Trigger"
             value={searchFilters.trigger}
-            onChange={(value) => handleFilterChange("trigger", value)}
+            onChange={(value) =>
+              updateSearchParams(
+                { trigger_ref: value, page: undefined },
+                { replace: true },
+              )
+            }
             suggestions={triggerSuggestions}
             placeholder="e.g., core.webhook"
           />
           <FilterInput
             label="Event ID"
             value={searchFilters.event}
-            onChange={(value) => handleFilterChange("event", value)}
+            onChange={(value) =>
+              updateSearchParams(
+                { event: value, page: undefined },
+                { replace: true },
+              )
+            }
             placeholder="e.g., 123"
           />
           <div>

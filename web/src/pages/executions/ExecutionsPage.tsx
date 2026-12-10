@@ -1,4 +1,9 @@
-import { Link, useSearchParams } from "react-router-dom";
+import {
+  useListSearchParams,
+  positiveIntegerParam,
+} from "@/hooks/useListSearchParams";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { Link } from "react-router-dom";
 import { useExecutions } from "@/hooks/useExecutions";
 import { useExecutionStream } from "@/hooks/useExecutionStream";
 import { ExecutionStatus } from "@/api";
@@ -23,17 +28,6 @@ import { packRefFromComponentRef } from "@/utils/packIcons";
 type ViewMode = "all" | "workflow";
 
 const VIEW_MODE_STORAGE_KEY = "attune:executions:viewMode";
-
-const getFirstSearchParamValue = (
-  searchParams: URLSearchParams,
-  keys: string[],
-): string => {
-  for (const key of keys) {
-    const value = searchParams.get(key);
-    if (value) return value;
-  }
-  return "";
-};
 
 // Memoized filter input component for non-ref fields (e.g. Executor ID)
 const FilterInput = memo(
@@ -300,64 +294,51 @@ const ExecutionsResultsTable = memo(
 ExecutionsResultsTable.displayName = "ExecutionsResultsTable";
 
 export default function ExecutionsPage() {
-  const [searchParams] = useSearchParams();
-  const urlSearchFilters = useMemo(
+  const { searchParams, updateSearchParams, getPage, setPage } =
+    useListSearchParams();
+  const [livePaused, setLivePaused] = useState(false);
+  const [defaultViewMode] = useState<ViewMode>(() =>
+    localStorage.getItem(VIEW_MODE_STORAGE_KEY) === "workflow"
+      ? "workflow"
+      : "all",
+  );
+  const urlView = searchParams.get("view");
+  const viewMode =
+    urlView === "all" || urlView === "workflow" ? urlView : defaultViewMode;
+  const pageSize = 50;
+  const page = getPage(pageSize);
+  const ruleFilter =
+    searchParams.get("rule_ref") || searchParams.get("rule") || "";
+  const actionFilter =
+    searchParams.get("action_ref") || searchParams.get("action") || "";
+  const triggerFilter =
+    searchParams.get("trigger_ref") || searchParams.get("trigger") || "";
+  const traceTagFilter =
+    searchParams.get("trace_tag") || searchParams.get("traceTag") || "";
+  const executorFilter = searchParams.get("executor") || "";
+  const packName = searchParams.get("pack_name") || undefined;
+  const enforcement = positiveIntegerParam(searchParams.get("enforcement"));
+  const searchFilters = useMemo(
     () => ({
-      rule: getFirstSearchParamValue(searchParams, ["rule_ref", "rule"]),
-      action: getFirstSearchParamValue(searchParams, ["action_ref", "action"]),
-      trigger: getFirstSearchParamValue(searchParams, [
-        "trigger_ref",
-        "trigger",
-      ]),
-      traceTag: getFirstSearchParamValue(searchParams, [
-        "trace_tag",
-        "traceTag",
-      ]),
-      executor: searchParams.get("executor") || "",
+      rule: ruleFilter,
+      action: actionFilter,
+      trigger: triggerFilter,
+      traceTag: traceTagFilter,
+      executor: executorFilter,
     }),
+    [ruleFilter, actionFilter, triggerFilter, traceTagFilter, executorFilter],
+  );
+  const debouncedFilters = useDebouncedValue(searchFilters, 500);
+  const selectedStatuses = useMemo(
+    () =>
+      [...new Set(searchParams.getAll("status"))].filter((status) =>
+        Object.values(ExecutionStatus).some((value) => value === status),
+      ),
     [searchParams],
   );
-  const urlStatusFilter = searchParams.get("status");
-  const urlPage = useMemo(() => {
-    const parsed = parseInt(searchParams.get("page") || "", 10);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-  }, [searchParams]);
-
-  // --- View mode toggle ---
-  const [viewMode, setViewMode] = useState<ViewMode>(() => {
-    const param = searchParams.get("view");
-    if (param === "all" || param === "workflow") return param;
-    const stored = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
-    if (stored === "all" || stored === "workflow") return stored;
-    return "all";
-  });
-  const [livePaused, setLivePaused] = useState(false);
-
-  // --- Filter input state (updates immediately on keystroke) ---
-  const [page, setPage] = useState(urlPage);
-  const pageSize = 50;
-  const [searchFilters, setSearchFilters] = useState(urlSearchFilters);
-  const [selectedStatuses, setSelectedStatuses] = useState<string[]>(() => {
-    return urlStatusFilter ? [urlStatusFilter] : [];
-  });
-
-  // --- Debounced filter state (drives API calls, updates after delay) ---
-  const [debouncedFilters, setDebouncedFilters] = useState(searchFilters);
-  const [debouncedStatuses, setDebouncedStatuses] = useState(selectedStatuses);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedFilters(searchFilters);
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [searchFilters]);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedStatuses(selectedStatuses);
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [selectedStatuses]);
+  const debouncedStatuses = useDebouncedValue(selectedStatuses, 300);
+  const setSelectedStatuses = (statuses: string[]) =>
+    updateSearchParams({ status: statuses, page: undefined });
 
   // --- Autocomplete suggestions ---
   const baseSuggestions = useFilterSuggestions();
@@ -369,19 +350,20 @@ export default function ExecutionsPage() {
       pageSize: number;
       includeTotal?: boolean;
       ruleRef?: string;
+      packName?: string;
+      enforcement?: number;
       actionRef?: string;
       triggerRef?: string;
       traceTag?: string;
       executor?: number;
       status?: ExecutionStatus;
       topLevelOnly?: boolean;
-    } = { page, pageSize, includeTotal: true };
+    } = { page, pageSize, includeTotal: true, packName, enforcement };
     if (debouncedFilters.rule) params.ruleRef = debouncedFilters.rule;
     if (debouncedFilters.action) params.actionRef = debouncedFilters.action;
     if (debouncedFilters.trigger) params.triggerRef = debouncedFilters.trigger;
     if (debouncedFilters.traceTag) params.traceTag = debouncedFilters.traceTag;
-    if (debouncedFilters.executor)
-      params.executor = parseInt(debouncedFilters.executor, 10);
+    params.executor = positiveIntegerParam(debouncedFilters.executor);
     if (debouncedStatuses.length === 1) {
       params.status = debouncedStatuses[0] as ExecutionStatus;
     }
@@ -389,7 +371,15 @@ export default function ExecutionsPage() {
       params.topLevelOnly = true;
     }
     return params;
-  }, [page, pageSize, debouncedFilters, debouncedStatuses, viewMode]);
+  }, [
+    page,
+    pageSize,
+    packName,
+    enforcement,
+    debouncedFilters,
+    debouncedStatuses,
+    viewMode,
+  ]);
 
   const { data, isLoading, isFetching, error } = useExecutions(queryParams);
   const { isConnected } = useExecutionStream({
@@ -461,26 +451,29 @@ export default function ExecutionsPage() {
     );
   }, [executions, debouncedStatuses]);
 
-  const handleFilterChange = useCallback((field: string, value: string) => {
-    setSearchFilters((prev) => ({ ...prev, [field]: value }));
-    setPage(1);
-  }, []);
-
   const clearFilters = useCallback(() => {
-    setSearchFilters({
-      rule: "",
-      action: "",
-      trigger: "",
-      traceTag: "",
-      executor: "",
+    updateSearchParams({
+      rule_ref: undefined,
+      action_ref: undefined,
+      trigger_ref: undefined,
+      trace_tag: undefined,
+      executor: undefined,
+      rule: undefined,
+      action: undefined,
+      trigger: undefined,
+      traceTag: undefined,
+      status: undefined,
+      pack_name: undefined,
+      enforcement: undefined,
+      page: undefined,
     });
-    setSelectedStatuses([]);
-    setPage(1);
-  }, []);
+  }, [updateSearchParams]);
 
   const hasActiveFilters =
     Object.values(searchFilters).some((v) => v !== "") ||
-    selectedStatuses.length > 0;
+    selectedStatuses.length > 0 ||
+    Boolean(packName) ||
+    enforcement !== undefined;
 
   const [selectedExecutionId, setSelectedExecutionId] = useState<number | null>(
     null,
@@ -494,11 +487,13 @@ export default function ExecutionsPage() {
     setSelectedExecutionId(null);
   }, []);
 
-  const handleViewModeChange = useCallback((mode: ViewMode) => {
-    setViewMode(mode);
-    localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
-    setPage(1);
-  }, []);
+  const handleViewModeChange = useCallback(
+    (mode: ViewMode) => {
+      localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+      updateSearchParams({ view: mode, page: undefined });
+    },
+    [updateSearchParams],
+  );
 
   // --- Keyboard arrow-key navigation for execution list ---
   useEffect(() => {
@@ -631,32 +626,62 @@ export default function ExecutionsPage() {
               </button>
             )}
           </div>
+          {(packName || enforcement !== undefined) && (
+            <p className="mb-4 text-sm text-gray-600">
+              {[
+                packName && `Pack: ${packName}`,
+                enforcement && `Enforcement: ${enforcement}`,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-6 gap-4">
             <AutocompleteInput
               label="Action"
               value={searchFilters.action}
-              onChange={(value) => handleFilterChange("action", value)}
+              onChange={(value) =>
+                updateSearchParams(
+                  { action_ref: value, action: undefined, page: undefined },
+                  { replace: true },
+                )
+              }
               suggestions={actionSuggestions}
               placeholder="e.g., core.echo or core.*"
             />
             <AutocompleteInput
               label="Rule"
               value={searchFilters.rule}
-              onChange={(value) => handleFilterChange("rule", value)}
+              onChange={(value) =>
+                updateSearchParams(
+                  { rule_ref: value, rule: undefined, page: undefined },
+                  { replace: true },
+                )
+              }
               suggestions={ruleSuggestions}
               placeholder="e.g., core.on_timer or core.*"
             />
             <AutocompleteInput
               label="Trigger"
               value={searchFilters.trigger}
-              onChange={(value) => handleFilterChange("trigger", value)}
+              onChange={(value) =>
+                updateSearchParams(
+                  { trigger_ref: value, trigger: undefined, page: undefined },
+                  { replace: true },
+                )
+              }
               suggestions={triggerSuggestions}
               placeholder="e.g., core.timer or core.*"
             />
             <FilterInput
               label="Trace Tag"
               value={searchFilters.traceTag}
-              onChange={(value) => handleFilterChange("traceTag", value)}
+              onChange={(value) =>
+                updateSearchParams(
+                  { trace_tag: value, traceTag: undefined, page: undefined },
+                  { replace: true },
+                )
+              }
               placeholder="e.g., core.timer.1234"
             />
             <div>
@@ -671,7 +696,12 @@ export default function ExecutionsPage() {
             <FilterInput
               label="Executor ID"
               value={searchFilters.executor}
-              onChange={(value) => handleFilterChange("executor", value)}
+              onChange={(value) =>
+                updateSearchParams(
+                  { executor: value, page: undefined },
+                  { replace: true },
+                )
+              }
               placeholder="e.g., 1"
             />
           </div>

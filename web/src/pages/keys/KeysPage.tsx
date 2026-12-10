@@ -1,3 +1,7 @@
+import {
+  useListSearchParams,
+  searchParamChoice,
+} from "@/hooks/useListSearchParams";
 import { useState } from "react";
 import { useKeys, useDeleteKey } from "@/hooks/useKeys";
 import { OwnerType } from "@/api";
@@ -19,13 +23,19 @@ import KeyOwnerDisplay from "./KeyOwnerDisplay";
 import { safeErrorSummary } from "@/lib/safe-error-summary";
 
 export default function KeysPage() {
-  const [page, setPage] = useState(1);
-  const [searchTerm, setSearchTerm] = useState("");
-  const [ownerTypeFilter, setOwnerTypeFilter] = useState<OwnerType | "">("");
+  const { searchParams, updateSearchParams, getPage, setPage } =
+    useListSearchParams();
+  const searchTerm = searchParams.get("q") ?? "";
+  const ownerTypeFilter =
+    searchParamChoice(
+      searchParams.get("owner_type"),
+      Object.values(OwnerType),
+    ) ?? "";
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [copiedReference, setCopiedReference] = useState<string | null>(null);
   const pageSize = 20;
+  const page = getPage(pageSize);
 
   const { data, isLoading, error } = useKeys({
     page,
@@ -49,11 +59,12 @@ export default function KeysPage() {
 
   const hasActiveFilters = searchTerm || ownerTypeFilter;
 
-  const clearFilters = () => {
-    setSearchTerm("");
-    setOwnerTypeFilter("");
-    setPage(1);
-  };
+  const clearFilters = () =>
+    updateSearchParams({
+      q: undefined,
+      owner_type: undefined,
+      page: undefined,
+    });
 
   const handleDelete = async (ref: string) => {
     if (window.confirm(`Are you sure you want to delete key "${ref}"?`)) {
@@ -116,10 +127,12 @@ export default function KeysPage() {
               id="search"
               type="text"
               value={searchTerm}
-              onChange={(e) => {
-                setSearchTerm(e.target.value);
-                setPage(1);
-              }}
+              onChange={(e) =>
+                updateSearchParams(
+                  { q: e.target.value, page: undefined },
+                  { replace: true },
+                )
+              }
               placeholder="Search by reference or name..."
               className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
@@ -135,10 +148,12 @@ export default function KeysPage() {
             <select
               id="owner-type-filter"
               value={ownerTypeFilter}
-              onChange={(e) => {
-                setOwnerTypeFilter(e.target.value as OwnerType | "");
-                setPage(1);
-              }}
+              onChange={(e) =>
+                updateSearchParams({
+                  owner_type: e.target.value,
+                  page: undefined,
+                })
+              }
               className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
               <option value="">All Scopes</option>
