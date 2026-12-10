@@ -1,5 +1,9 @@
 import { act, renderHook } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -57,5 +61,78 @@ describe("useExecutionStream", () => {
       queryKey: ["artifacts", "execution", 42],
       exact: true,
     });
+  });
+
+  it("uses the streamed list fields without refetching active execution lists", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const unfilteredKey = ["executions", { page: 1 }];
+    const matchingKey = [
+      "executions",
+      { traceTag: "event.core.timer.42", executor: 17 },
+    ];
+    const differentTagKey = ["executions", { traceTag: "different.tag" }];
+    const differentExecutorKey = ["executions", { executor: 18 }];
+    const fetchList = vi.fn(async () => ({ items: [] }));
+    const subscriptions = [
+      unfilteredKey,
+      matchingKey,
+      differentTagKey,
+      differentExecutorKey,
+    ].map((queryKey) =>
+      new QueryObserver(queryClient, {
+        queryKey,
+        initialData: { items: [] },
+        queryFn: fetchList,
+      }).subscribe(() => {}),
+    );
+    const hook = renderHook(() => useExecutionStream(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>
+          {children}
+        </QueryClientProvider>
+      ),
+    });
+
+    const created = "2026-09-16T17:30:37Z";
+    const row = {
+      id: 42,
+      action_ref: "core.echo",
+      rule_ref: "core.echo_on_timer",
+      trigger_ref: "core.timer",
+      trace_tag: "event.core.timer.42",
+      executor: 17,
+      status: "requested",
+      created,
+      updated: created,
+    };
+    try {
+      act(() =>
+        notificationHandler?.({
+          notification_type: "execution_created",
+          entity_type: "execution",
+          entity_id: row.id,
+          payload: { ...row, auth_mode: "full" },
+          timestamp: created,
+        }),
+      );
+
+      expect(queryClient.getQueryData(unfilteredKey)).toMatchObject({
+        items: [row],
+      });
+      expect(queryClient.getQueryData(matchingKey)).toMatchObject({
+        items: [row],
+      });
+      expect(queryClient.getQueryData(differentTagKey)).toEqual({ items: [] });
+      expect(queryClient.getQueryData(differentExecutorKey)).toEqual({
+        items: [],
+      });
+      expect(fetchList).not.toHaveBeenCalled();
+    } finally {
+      hook.unmount();
+      subscriptions.forEach((unsubscribe) => unsubscribe());
+      queryClient.clear();
+    }
   });
 });

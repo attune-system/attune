@@ -153,6 +153,28 @@ pub struct ExecutionWithRefs {
     pub trigger_ref: Option<String>,
 }
 
+/// Execution fields used for visibility checks and authorized live list delivery.
+#[derive(Debug, sqlx::FromRow, serde::Serialize)]
+pub struct ExecutionNotificationRow {
+    pub id: Id,
+    #[serde(rename = "action_id")]
+    pub action: Option<Id>,
+    pub action_ref: String,
+    pub status: ExecutionStatus,
+    pub trace_tag: Option<String>,
+    pub parent: Option<Id>,
+    pub enforcement: Option<Id>,
+    pub executor: Option<Id>,
+    pub rule_ref: Option<String>,
+    pub trigger_ref: Option<String>,
+    pub workflow_def: Option<Id>,
+    #[sqlx(json(nullable))]
+    pub workflow_task: Option<WorkflowTaskMetadata>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub created: DateTime<Utc>,
+    pub updated: DateTime<Utc>,
+}
+
 /// Column list for SELECT queries on the execution table.
 ///
 /// Defined once to avoid drift between queries and the `Execution` model.
@@ -229,6 +251,24 @@ impl From<&Execution> for ExecutionAuthorizationRow {
 }
 
 impl ExecutionRepository {
+    pub async fn find_notification_row(
+        connection: &mut PgConnection,
+        id: Id,
+    ) -> Result<Option<ExecutionNotificationRow>> {
+        sqlx::query_as::<_, ExecutionNotificationRow>(
+            "SELECT e.id, e.action, e.action_ref, e.status, e.trace_tag, e.parent,
+                    e.enforcement, e.executor, enf.rule_ref, enf.trigger_ref,
+                    e.workflow_def, e.workflow_task, e.started_at, e.created, e.updated
+             FROM execution e
+             LEFT JOIN enforcement enf ON enf.id = e.enforcement
+             WHERE e.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(connection)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Claim an executor-scheduled execution under the same transaction as its
     /// attempt authority. Callers authenticate the worker instance separately.
     pub async fn claim_worker_execution(

@@ -137,7 +137,7 @@ Delivery checks vary by entity family:
 
 Unknown entity and notification types are denied at subscription time. Known queue/item/inquiry streams accept scoped read grants and check each concrete target before delivery. Inquiry stream admission also allows Access-token participants; each delivered target must still satisfy the persisted participant or read-grant check. These streams do not gain the Access-token baseline reads used by existing operational streams.
 
-The notifier captures roles and grants when the connection opens for dispatch filtering. Access-token frames recheck current identity and permission assignments after socket readiness, so revocation prevents queued delivery. Recorded credentials retain their separate current source and target fences and receive deferred deliveries. Sensor subscriptions remain restricted to admitted trigger refs. Fetch trace tags through authorized API reads of the underlying records.
+The notifier captures roles and grants when the connection opens for dispatch filtering. Access-token frames recheck current identity and permission assignments after socket readiness, so revocation prevents queued delivery. The execution row read for this check supplies the execution list fields, including the trace tag, to the authorized socket. Recorded credentials retain their separate current source and target fences and receive deferred deliveries. Sensor subscriptions remain restricted to admitted trigger refs.
 
 Sources: [`SubscriptionFilter::matches()`](../../crates/notifier/src/subscriber_manager.rs#L17-L61), [filter authorization](../../crates/notifier/src/websocket_server.rs#L405-L467), [delivery authorization](../../crates/notifier/src/websocket_server.rs#L701-L730), [filter parser](../../crates/notifier/src/websocket_server.rs#L1454-L1486).
 
@@ -180,7 +180,9 @@ interface ExecutionCreatedPayload {
   action_id: number | null;
   action_ref: string;
   status: string;
+  trace_tag: string | null;
   enforcement: number | null;
+  executor: number | null;
   rule_ref: string | null;
   trigger_ref: string | null;
   parent: number | null;
@@ -194,7 +196,7 @@ interface ExecutionCreatedPayload {
 
 `execution_status_changed` adds `old_status: string` to the full payload.
 
-If a full payload exceeds 7,000 bytes, the trigger emits this compact form:
+The shared PostgreSQL channel omits trace tags. If the trigger payload exceeds 7,000 bytes, it emits this compact form:
 
 ```typescript
 interface CompactExecutionPayload {
@@ -207,7 +209,7 @@ interface CompactExecutionPayload {
 }
 ```
 
-`old_status` is present only for `execution_status_changed`. When `auth_mode` is `deferred`, fetch the execution through the API before using fields omitted from the compact payload.
+`old_status` is present on status-change notifications. An authorized Access socket receives the execution list fields even when the trigger sent a compact wakeup hint. Consumers of deferred WebSocket deliveries resolve omitted fields through the API.
 
 If the execution has an enforcement, the trigger looks up `rule_ref` and `trigger_ref` from that enforcement. Either field can still be null if the referenced enforcement does not exist.
 

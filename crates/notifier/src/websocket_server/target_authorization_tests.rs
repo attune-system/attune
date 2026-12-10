@@ -879,6 +879,9 @@ async fn check_non_queue_visibility(
         CreateExecutionInput {
             action_ref: "targets.child".into(),
             parent: Some(root.id),
+            enforcement: Some(enforcement.id),
+            trace_tag: Some("stored.trace".into()),
+            config: Some(json!({"private": "configuration"})),
             ..Default::default()
         },
     )
@@ -931,6 +934,32 @@ async fn check_non_queue_visibility(
             "{kind} must authorize with one working connection"
         );
     }
+    let mut hint = notification("execution", child.id);
+    hint.notification_type = "execution_status_changed".into();
+    hint.payload = json!({
+        "auth_mode": "deferred",
+        "status": "running",
+        "old_status": "scheduled",
+        "trace_tag": "untrusted.publisher.trace",
+        "result": "private payload",
+    });
+    let row =
+        human_delivery::authorize_frame(pool, &auth, &ClientMessage::Notification(hint.clone()))
+            .await?
+            .context("readable execution summary")?;
+    assert_eq!(row.status, ExecutionStatus::Requested);
+    let payload = execution_summary_delivery(&hint, row)?.payload;
+    assert_eq!(payload["id"], child.id);
+    assert_eq!(payload["action_ref"], child.action_ref);
+    assert_eq!(payload["rule_ref"], rule.r#ref);
+    assert_eq!(payload["trigger_ref"], trigger.r#ref);
+    assert_eq!(payload["trace_tag"], "stored.trace");
+    assert_eq!(payload["created"], json!(child.created));
+    assert_eq!(payload["status"], "running");
+    assert_eq!(payload["old_status"], "scheduled");
+    assert_eq!(payload["auth_mode"], "full");
+    assert!(payload.get("config").is_none());
+    assert!(payload.get("result").is_none());
     assert!(
         !human_delivery::allowed(
             pool,

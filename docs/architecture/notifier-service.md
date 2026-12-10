@@ -51,7 +51,10 @@ Source: [service orchestration](../../crates/notifier/src/service.rs#L48-L165).
 For human access tokens, subscription admission and fanout use the roles, grants,
 and identity attributes captured at connection time. Delivery reloads current
 IAM after the socket is ready, so a revoked grant cannot authorize a queued
-frame. Reconnect to refresh the subscription and fanout snapshot after receiving
+frame. The execution row already read for the visibility check supplies the
+list fields and trace tag to the authorized socket. PostgreSQL's shared
+notification channels carry the wakeup hint. Reconnect to refresh the
+subscription and fanout snapshot after receiving
 new permissions. The notifier checks token expiry every 30 seconds.
 
 Recorded execution credentials do not load human IAM. Upgrade validates the persisted execution, admission, attempt, sponsor, selected refs and external approvals. Fanout checks the resolved structural target, and the socket writer checks again after dequeueing each notification. Execution, admission, attempt, selection and expiry participate in the authorization fingerprint, so two executions with the same sponsor cannot share a permit. Terminal, revoked or unavailable authority closes the connection at delivery or the next 30-second liveness check. Database failures deny delivery. Reconnect cannot restore a revoked credential.

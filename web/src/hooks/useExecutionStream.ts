@@ -44,6 +44,8 @@ const NOTIFICATION_META_FIELDS = [
   "entity_id",
   "old_status",
   "action_id",
+  "auth_mode",
+  "workflow_def",
 ] as const;
 
 /**
@@ -70,11 +72,15 @@ interface ExecutionNotification {
 }
 
 /** The raw payload from the PostgreSQL trigger, which includes extra meta fields */
-interface ExecutionNotificationPayload extends Partial<ExecutionSummary> {
+type LiveExecution = ExecutionSummary & { executor?: number | null };
+
+interface ExecutionNotificationPayload extends Partial<LiveExecution> {
   entity_type?: string;
   entity_id?: number;
   old_status?: string;
   action_id?: number;
+  auth_mode?: "full" | "deferred";
+  workflow_def?: number | null;
 }
 
 /** Query params shape used in execution list query keys */
@@ -86,11 +92,12 @@ interface ExecutionQueryParams {
   executor?: number;
   ruleRef?: string;
   triggerRef?: string;
+  traceTag?: string;
 }
 
 /** Shape of the paginated API response stored in React Query cache */
 interface ExecutionListCache {
-  items: ExecutionSummary[];
+  items: LiveExecution[];
   pagination?: {
     total_items?: number;
     total_pages?: number;
@@ -112,7 +119,7 @@ interface ExecutionDetailCache {
  */
 function stripNotificationMeta(
   payload: ExecutionNotificationPayload,
-): Partial<ExecutionSummary> {
+): Partial<LiveExecution> {
   if (!payload || typeof payload !== "object") return payload;
   const cleaned = { ...payload };
   for (const key of NOTIFICATION_META_FIELDS) {
@@ -126,7 +133,7 @@ function stripNotificationMeta(
  * Only checks fields that are reliably present in WebSocket payloads.
  */
 function executionMatchesParams(
-  execution: Partial<ExecutionSummary> & { parent?: number | null },
+  execution: Partial<LiveExecution>,
   params: ExecutionQueryParams | undefined,
 ): boolean {
   if (!params) return true;
@@ -157,8 +164,13 @@ function executionMatchesParams(
     return false;
   }
 
-  // Note: executor is not part of ExecutionSummary so we cannot filter on it
-  // from WebSocket payloads. Executor-filtered queries rely on API refetch.
+  if (params.executor !== undefined && execution.executor !== params.executor) {
+    return false;
+  }
+
+  if (params.traceTag && execution.trace_tag !== params.traceTag) {
+    return false;
+  }
 
   // Check rule filter. Execution notifications include rule_ref from the
   // execution/enforcement trigger payload, so rule-filtered lists can be
@@ -173,16 +185,6 @@ function executionMatchesParams(
   }
 
   return true;
-}
-
-/**
- * Check if query params include filters not present in WebSocket payloads.
- */
-function hasUnsupportedFilters(
-  params: ExecutionQueryParams | undefined,
-): boolean {
-  if (!params) return false;
-  return !!params.executor;
 }
 
 /**
@@ -295,13 +297,21 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
         const mergedExecution =
           existingIndex >= 0
             ? { ...old.items[existingIndex], ...executionData }
-            : (executionData as ExecutionSummary);
+            : (executionData as LiveExecution);
+        if (
+          existingIndex >= 0 &&
+          mergedExecution.executor === undefined &&
+          queryParams?.executor !== undefined
+        ) {
+          // A row loaded from an executor-filtered list already matched it.
+          mergedExecution.executor = queryParams.executor;
+        }
         const matchesQuery = executionMatchesParams(
           mergedExecution,
           queryParams,
         );
 
-        let updatedData: ExecutionSummary[];
+        let updatedData: LiveExecution[];
         let totalItemsDelta = 0;
 
         if (existingIndex >= 0) {
@@ -319,6 +329,8 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
             totalItemsDelta = -1;
           }
         } else {
+          if (rawPayload?.auth_mode === "deferred") return;
+
           // ── Execution is NOT in the local data array ──
           // This happens when the execution is beyond the fetched page boundary
           // (e.g., running count query with pageSize=1) or was pushed out by
@@ -346,15 +358,9 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
               totalItemsDelta = -1;
             } else if (!oldMatchedQuery && matchesQuery) {
               // Execution ENTERED this query's result set.
-              if (hasUnsupportedFilters(queryParams)) {
-                return;
-              }
               updatedData = isChildQuery
-                ? [...old.items, executionData as ExecutionSummary]
-                : [executionData as ExecutionSummary, ...old.items].slice(
-                    0,
-                    maxListItems,
-                  );
+                ? [...old.items, mergedExecution]
+                : [mergedExecution, ...old.items].slice(0, maxListItems);
               totalItemsDelta = 1;
             } else {
               // No boundary crossing: either both match (execution was
@@ -365,19 +371,12 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
           } else {
             // No old_status: this is likely an execution_created notification
             // (INSERT trigger). Use the standard add-if-matches logic.
-            if (hasUnsupportedFilters(queryParams)) {
-              return;
-            }
-
             if (matchesQuery) {
               // Add to the list. Child queries keep all items (no cap);
               // other lists cap at 50 to prevent unbounded growth.
               updatedData = isChildQuery
-                ? [...old.items, executionData as ExecutionSummary]
-                : [executionData as ExecutionSummary, ...old.items].slice(
-                    0,
-                    maxListItems,
-                  );
+                ? [...old.items, mergedExecution]
+                : [mergedExecution, ...old.items].slice(0, maxListItems);
               totalItemsDelta = 1;
             } else {
               return;

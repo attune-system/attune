@@ -67,9 +67,10 @@ hints and verify the underlying record through its authorized operation.
 
 Rule parameters, trace tags, artifact names and progress messages, event source
 references, and queue item keys are available through the corresponding
-authorized APIs. The PostgreSQL payloads retain status, identifiers, and
-numeric progress. Use API-only operation for pools that require cross-pool
-activity privacy.
+authorized APIs. The notifier also delivers execution trace tags to authorized
+Access sockets after checking execution visibility. The PostgreSQL payloads
+retain status, identifiers, and numeric progress. Use API-only operation for
+pools that require cross-pool activity privacy.
 
 ### Upgrading across the trace-tag migrations
 
