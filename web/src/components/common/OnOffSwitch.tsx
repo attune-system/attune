@@ -1,4 +1,5 @@
 interface OnOffSwitchProps {
+  id?: string;
   checked: boolean;
   disabled?: boolean;
   onChange?: (checked: boolean) => void;
@@ -7,6 +8,7 @@ interface OnOffSwitchProps {
 }
 
 export default function OnOffSwitch({
+  id,
   checked,
   disabled = false,
   onChange,
@@ -15,6 +17,7 @@ export default function OnOffSwitch({
 }: OnOffSwitchProps) {
   return (
     <button
+      id={id}
       type="button"
       role="switch"
       aria-checked={checked}

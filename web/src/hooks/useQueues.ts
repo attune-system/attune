@@ -115,11 +115,19 @@ export function useStepQueue() {
   });
 }
 
-export function useQueueItems(ref: string, params?: ListQueueItemsParams) {
+export function useQueueItems(
+  ref: string,
+  params?: ListQueueItemsParams,
+  {
+    enabled = true,
+    refetchInterval = false,
+  }: { enabled?: boolean; refetchInterval?: number | false } = {},
+) {
   return useQuery({
     queryKey: queueKeys.itemList(ref, params),
     queryFn: () => WorkQueuesService.listQueueItems({ ref, ...params }),
-    enabled: !!ref,
+    enabled: !!ref && enabled,
+    refetchInterval,
     staleTime: 15000,
   });
 }

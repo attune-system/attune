@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { type ReactNode, useId, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   AlertTriangle,
@@ -6,6 +6,7 @@ import {
   Eye,
   ExternalLink,
   Filter,
+  Loader2,
   Pencil,
   Plus,
   StepForward,
@@ -191,6 +192,8 @@ function buildSelectorVariables(
 interface QueueFlagToggleProps {
   label: string;
   description: string;
+  status?: string;
+  children?: ReactNode;
   checked: boolean;
   disabled?: boolean;
   onChange: (checked: boolean) => Promise<void>;
@@ -199,17 +202,34 @@ interface QueueFlagToggleProps {
 function QueueFlagToggle({
   label,
   description,
+  status,
+  children,
   checked,
   disabled = false,
   onChange,
 }: QueueFlagToggleProps) {
+  const switchId = useId();
+
   return (
-    <label className="flex items-center justify-between gap-4 rounded-lg border border-gray-200 bg-white px-4 py-3 shadow-sm">
-      <div>
-        <div className="text-sm font-medium text-gray-900">{label}</div>
-        <div className="mt-1 text-xs text-gray-500">{description}</div>
-      </div>
+    <div className="flex items-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-3 shadow-sm">
+      <label htmlFor={switchId} className="min-w-0 flex-1">
+        <span className="block text-sm font-medium text-gray-900">{label}</span>
+        <span className="mt-1 grid text-xs text-gray-500">
+          <span
+            className={`col-start-1 row-start-1 ${status ? "invisible" : ""}`}
+          >
+            {description}
+          </span>
+          {status && (
+            <span role="status" className="col-start-1 row-start-1">
+              {status}
+            </span>
+          )}
+        </span>
+      </label>
+      {children}
       <OnOffSwitch
+        id={switchId}
         checked={checked}
         disabled={disabled}
         ariaLabel={label}
@@ -217,7 +237,7 @@ function QueueFlagToggle({
           void onChange(nextChecked);
         }}
       />
-    </label>
+    </div>
   );
 }
 
@@ -305,6 +325,20 @@ export function QueueDetailPage() {
   const canUpdateQueues = hasPermission(user, "queues", "update");
   const canEditQueue = queue?.is_adhoc === true && canUpdateQueues;
   const canReadQueueItems = hasPermission(user, "queue_items", "read");
+  const trackLeasedItems =
+    queue?.enabled === false && canUpdateQueues && canReadQueueItems;
+  const leasedItems = useQueueItems(
+    queueRef,
+    { statuses: [WorkQueueItemStatus.LEASED], pageSize: 1 },
+    {
+      enabled: trackLeasedItems,
+      refetchInterval:
+        !isQueueStreamConnected || livePaused || queue?.manual_dispatch_pending
+          ? 2000
+          : false,
+    },
+  );
+  const hasLeasedItems = trackLeasedItems && !!leasedItems.data?.items.length;
   const canUpdateQueueItems = hasPermission(user, "queue_items", "update");
   const canDeleteQueueItems = hasPermission(user, "queue_items", "delete");
   const canUpdateQueuesResolved = true;
@@ -498,9 +532,26 @@ export function QueueDetailPage() {
     );
   }
 
+  const stepLabel =
+    queue.batch_mode === WorkQueueBatchMode.BATCH
+      ? "Dispatch next batch"
+      : "Dispatch next item";
+  const stepBusy =
+    stepQueue.isPending || queue.manual_dispatch_pending || hasLeasedItems;
+  const stepStatus =
+    !queue.enabled && canUpdateQueues && queue.manual_dispatch_pending
+      ? queue.manual_dispatch_waiting_for_rollout
+        ? "Waiting for runtime services to be ready"
+        : queue.manual_dispatch_waiting_for_executor
+          ? "Waiting for a compatible executor"
+          : "Waiting to dispatch"
+      : hasLeasedItems
+        ? "Processing queue items"
+        : undefined;
+
   return (
     <div className="p-6 pb-20">
-      <div className="mb-6 flex items-start justify-between gap-4">
+      <div className="mb-6 flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <div>
           <Link
             to="/queues"
@@ -589,6 +640,7 @@ export function QueueDetailPage() {
             <QueueFlagToggle
               label="Processing enabled"
               description="Automatically dispatch ready items for processing."
+              status={stepStatus}
               checked={queue.enabled}
               disabled={queueFlagControlsDisabled}
               onChange={async (checked) => {
@@ -603,7 +655,43 @@ export function QueueDetailPage() {
                   );
                 }
               }}
-            />
+            >
+              {canUpdateQueues && (
+                <button
+                  type="button"
+                  aria-label={stepLabel}
+                  title={stepStatus ?? stepLabel}
+                  aria-busy={stepBusy}
+                  aria-hidden={queue.enabled}
+                  disabled={
+                    queue.enabled ||
+                    updateQueue.isPending ||
+                    (trackLeasedItems && leasedItems.isLoading) ||
+                    stepBusy
+                  }
+                  onClick={async () => {
+                    setActionError(null);
+                    try {
+                      await stepQueue.mutateAsync(queue.ref);
+                    } catch (error) {
+                      setActionError(
+                        getErrorMessage(
+                          error,
+                          "Failed to request a queue step",
+                        ),
+                      );
+                    }
+                  }}
+                  className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-gray-300 bg-white text-gray-700 transition-[transform,opacity,visibility] duration-200 ease-out hover:bg-gray-50 disabled:cursor-not-allowed motion-reduce:transition-none ${queue.enabled ? "pointer-events-none invisible translate-x-12 opacity-0" : "translate-x-0 disabled:opacity-50"}`}
+                >
+                  {stepBusy ? (
+                    <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
+                  ) : (
+                    <StepForward className="h-4 w-4" />
+                  )}
+                </button>
+              )}
+            </QueueFlagToggle>
             <QueueFlagToggle
               label="Accepting items"
               description="Allow new queue items to be inserted through the API and UI."
@@ -623,43 +711,6 @@ export function QueueDetailPage() {
               }}
             />
           </div>
-          {!queue.enabled && canUpdateQueues && (
-            <div className="mt-3 flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                disabled={
-                  updateQueue.isPending ||
-                  stepQueue.isPending ||
-                  queue.manual_dispatch_pending
-                }
-                onClick={async () => {
-                  setActionError(null);
-                  try {
-                    await stepQueue.mutateAsync(queue.ref);
-                  } catch (error) {
-                    setActionError(
-                      getErrorMessage(error, "Failed to request a queue step"),
-                    );
-                  }
-                }}
-                className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <StepForward className="h-4 w-4" />
-                {queue.batch_mode === WorkQueueBatchMode.BATCH
-                  ? "Dispatch next batch"
-                  : "Dispatch next item"}
-              </button>
-              {queue.manual_dispatch_pending && (
-                <span role="status" className="text-sm text-gray-600">
-                  {queue.manual_dispatch_waiting_for_rollout
-                    ? "Waiting for runtime services to be ready"
-                    : queue.manual_dispatch_waiting_for_executor
-                      ? "Waiting for a compatible executor"
-                      : "Waiting to dispatch"}
-                </span>
-              )}
-            </div>
-          )}
           {canUpdateQueuesResolved && !canUpdateQueues && (
             <p className="mt-3 text-sm text-gray-500">
               Queue status controls require the{" "}
@@ -668,7 +719,7 @@ export function QueueDetailPage() {
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 lg:flex-nowrap">
           {canEditQueue && (
             <Link
               to={`/queues/${encodeURIComponent(queue.ref)}/edit`}

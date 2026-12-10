@@ -3,7 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  type ListQueueItemsParams,
   ReferenceVisibility,
+  WorkQueueItemStatus,
   WorkQueueBatchMode,
   WorkQueueUpdateStrategy,
 } from "@/api/queues";
@@ -16,6 +18,7 @@ let queueIsAdhoc = true;
 let queueEnabled = true;
 let queueBatchMode = WorkQueueBatchMode.SINGLE;
 let manualDispatchPending = false;
+let queueHasLeasedItem = false;
 let manualDispatchWaitingForRollout = false;
 let manualDispatchWaitingForExecutor = false;
 let actionResult: { data?: { data: Record<string, unknown> }; error?: Error };
@@ -72,9 +75,18 @@ vi.mock("@/hooks/useQueues", () => ({
     isLoading: false,
     error: null,
   }),
-  useQueueItems: () => ({
+  useQueueItems: (
+    _ref: string,
+    params: ListQueueItemsParams,
+    options?: { enabled?: boolean },
+  ) => ({
     data: {
-      items: [],
+      items:
+        queueHasLeasedItem &&
+        options?.enabled &&
+        params.statuses?.includes(WorkQueueItemStatus.LEASED)
+          ? [{ id: 42, status: WorkQueueItemStatus.LEASED }]
+          : [],
       pagination: {
         page: 1,
         page_size: 20,
@@ -103,13 +115,15 @@ vi.mock("@/hooks/useQueues", () => ({
 }));
 
 function renderPage() {
-  render(
-    <MemoryRouter initialEntries={["/queues/ops.inbox"]}>
-      <Routes>
-        <Route path="/queues/:ref" element={<QueueDetailPage />} />
-      </Routes>
-    </MemoryRouter>,
-  );
+  return render(<QueueDetailPage />, {
+    wrapper: ({ children }) => (
+      <MemoryRouter initialEntries={["/queues/ops.inbox"]}>
+        <Routes>
+          <Route path="/queues/:ref" element={children} />
+        </Routes>
+      </MemoryRouter>
+    ),
+  });
 }
 
 describe("QueueDetailPage", () => {
@@ -117,6 +131,8 @@ describe("QueueDetailPage", () => {
     currentUser = { effective_permissions: [] };
     queueIsAdhoc = true;
     queueEnabled = true;
+    queueHasLeasedItem = false;
+    stepQueue.isPending = false;
     queueBatchMode = WorkQueueBatchMode.SINGLE;
     manualDispatchPending = false;
     manualDispatchWaitingForRollout = false;
@@ -217,6 +233,40 @@ describe("QueueDetailPage", () => {
     );
     expect(stepQueue.mutateAsync).toHaveBeenCalledExactlyOnceWith("ops.inbox");
     expect(updateQueue.mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("keeps Step busy from the request through the last leased item", () => {
+    currentUser.effective_permissions = [
+      { resource: "queues", actions: ["update"] },
+      { resource: "queue_items", actions: ["read"] },
+    ];
+    queueEnabled = false;
+    stepQueue.isPending = true;
+    const page = renderPage();
+    const step = screen.getByRole("button", { name: "Dispatch next item" });
+    expect(step).toBeDisabled();
+    expect(step.querySelector(".animate-spin")).toBeInTheDocument();
+
+    stepQueue.isPending = false;
+    manualDispatchPending = true;
+    page.rerender(<QueueDetailPage />);
+    expect(step).toBeDisabled();
+    expect(step).toHaveAttribute("aria-busy", "true");
+
+    manualDispatchPending = false;
+    queueHasLeasedItem = true;
+    page.rerender(<QueueDetailPage />);
+    expect(step).toBeDisabled();
+    expect(step.querySelector(".animate-spin")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Processing queue items",
+    );
+
+    queueHasLeasedItem = false;
+    page.rerender(<QueueDetailPage />);
+    expect(step).toBeEnabled();
+    expect(step.querySelector(".animate-spin")).toBeNull();
+    expect(step).toHaveAttribute("title", "Dispatch next item");
   });
 
   it("shows a waiting state while a batch step is pending", () => {
