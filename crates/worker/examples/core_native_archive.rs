@@ -114,15 +114,10 @@ async fn main() {
     std::fs::remove_dir_all(owned.path().join("publisher")).unwrap();
     let message = "雪 '\" \\ newline\nexit_code=9\nseconds=3600\n\n";
     let runtime = NativeRuntime::new();
-    let sleep_stdout = format!("{message}\nSlept for 0 seconds\n");
     for (action, params, expected_stdout) in [
         ("echo", serde_json::json!({"message":message}), message),
         ("noop", serde_json::json!({}), ""),
-        (
-            "sleep",
-            serde_json::json!({"message":message,"seconds":0}),
-            sleep_stdout.as_str(),
-        ),
+        ("sleep", serde_json::json!({"seconds":0}), ""),
     ] {
         let mut context = context(format!("core.{action}"), None);
         context.code_path = Some(materialized.join("core/actions/bin").join(action));

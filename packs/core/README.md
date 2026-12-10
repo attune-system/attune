@@ -6,7 +6,7 @@ interpreter/tool is required to execute them. Parameters remain a flat JSON
 object on stdin.
 
 - `echo`: writes `message` verbatim, including trailing newlines; default empty.
-- `sleep`: waits `seconds` (integer 0–3600; default 1), optionally prints `message`.
+- `sleep`: waits silently for `seconds` (integer 0–3600; default 1).
 - `noop`: exits silently with `exit_code` (integer 0–255; default 0).
 - `http_request`: sends HTTP(S) requests and emits the prior structured response
   fields (`status_code`, `headers`, `body`, `json`, `elapsed_ms`, `url`, `success`).
