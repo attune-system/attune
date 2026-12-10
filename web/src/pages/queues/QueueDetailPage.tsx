@@ -47,6 +47,7 @@ import {
   usePreviewQueueItemsBySelector,
   useQueue,
   useQueueItems,
+  useQueueLeasedItems,
   useStepQueue,
   useUpdateQueue,
 } from "@/hooks/useQueues";
@@ -332,17 +333,12 @@ export function QueueDetailPage() {
   const canReadQueueItems = hasPermission(user, "queue_items", "read");
   const trackLeasedItems =
     queue?.enabled === false && canUpdateQueues && canReadQueueItems;
-  const leasedItems = useQueueItems(
-    queueRef,
-    { statuses: [WorkQueueItemStatus.LEASED], pageSize: 1 },
-    {
-      enabled: trackLeasedItems,
-      refetchInterval:
-        !isQueueStreamConnected || livePaused || queue?.manual_dispatch_pending
-          ? 2000
-          : false,
-    },
-  );
+  const dispatchPending =
+    stepQueue.isPending || queue?.manual_dispatch_pending === true;
+  const leasedItems = useQueueLeasedItems(queueRef, {
+    enabled: trackLeasedItems && !dispatchPending,
+    poll: !isQueueStreamConnected || livePaused,
+  });
   const hasLeasedItems = trackLeasedItems && !!leasedItems.data?.items.length;
   const canUpdateQueueItems = hasPermission(user, "queue_items", "update");
   const canDeleteQueueItems = hasPermission(user, "queue_items", "delete");
@@ -543,7 +539,9 @@ export function QueueDetailPage() {
       ? "Dispatch next batch"
       : "Dispatch next item";
   const stepBusy =
-    stepQueue.isPending || queue.manual_dispatch_pending || hasLeasedItems;
+    dispatchPending ||
+    (trackLeasedItems && leasedItems.isPending) ||
+    hasLeasedItems;
   const stepStatus =
     !queue.enabled && canUpdateQueues && queue.manual_dispatch_pending
       ? queue.manual_dispatch_waiting_for_rollout
@@ -669,12 +667,7 @@ export function QueueDetailPage() {
                   title={stepStatus ?? stepLabel}
                   aria-busy={stepBusy}
                   aria-hidden={queue.enabled}
-                  disabled={
-                    queue.enabled ||
-                    updateQueue.isPending ||
-                    (trackLeasedItems && leasedItems.isLoading) ||
-                    stepBusy
-                  }
+                  disabled={queue.enabled || updateQueue.isPending || stepBusy}
                   onClick={async () => {
                     setActionError(null);
                     try {

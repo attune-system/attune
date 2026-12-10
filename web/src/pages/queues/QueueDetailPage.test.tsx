@@ -1,14 +1,18 @@
-import { render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  type ListQueueItemsParams,
+  type PaginatedApiResponse,
+  type WorkQueueItemResponse,
   ReferenceVisibility,
   WorkQueueItemStatus,
   WorkQueueBatchMode,
   WorkQueueUpdateStrategy,
+  WorkQueuesService,
 } from "@/api/queues";
+import { CancelablePromise } from "@/api/core/CancelablePromise";
 import { QueueDetailPage } from "./QueueDetailPage";
 
 let currentUser: {
@@ -18,7 +22,7 @@ let queueIsAdhoc = true;
 let queueEnabled = true;
 let queueBatchMode = WorkQueueBatchMode.SINGLE;
 let manualDispatchPending = false;
-let queueHasLeasedItem = false;
+let queueStreamConnected = true;
 let manualDispatchWaitingForRollout = false;
 let manualDispatchWaitingForExecutor = false;
 let actionResult: { data?: { data: Record<string, unknown> }; error?: Error };
@@ -29,6 +33,29 @@ const updateQueue = {
   mutateAsync: vi.fn(),
 };
 const stepQueue = { isPending: false, mutateAsync: vi.fn() };
+const listQueueItems = vi.spyOn(WorkQueuesService, "listQueueItems");
+const emptyItems: PaginatedApiResponse<WorkQueueItemResponse> = {
+  items: [],
+  pagination: { page: 1, page_size: 1 },
+};
+const leasedItems: typeof emptyItems = {
+  ...emptyItems,
+  items: [
+    {
+      id: 42,
+      queue: 1,
+      queue_ref: "ops.inbox",
+      priority: 0,
+      status: WorkQueueItemStatus.LEASED,
+      payload: {},
+      metadata: {},
+      enqueue_source: "api",
+      attempt_count: 1,
+      created: "2026-09-01T00:00:00Z",
+      updated: "2026-09-01T00:00:00Z",
+    },
+  ],
+};
 
 vi.mock("@/contexts/AuthContext", () => ({
   useAuth: () => ({ user: currentUser }),
@@ -39,10 +66,13 @@ vi.mock("@/hooks/useActions", () => ({
 }));
 
 vi.mock("@/hooks/useQueueStream", () => ({
-  useQueueStream: () => ({ isConnected: false }),
+  useQueueStream: () => ({ isConnected: queueStreamConnected }),
 }));
 
-vi.mock("@/hooks/useQueues", () => ({
+vi.mock("@/hooks/useQueues", async (importOriginal) => ({
+  useQueueLeasedItems: (
+    await importOriginal<typeof import("@/hooks/useQueues")>()
+  ).useQueueLeasedItems,
   useQueue: () => ({
     data: {
       data: {
@@ -75,18 +105,9 @@ vi.mock("@/hooks/useQueues", () => ({
     isLoading: false,
     error: null,
   }),
-  useQueueItems: (
-    _ref: string,
-    params: ListQueueItemsParams,
-    options?: { enabled?: boolean },
-  ) => ({
+  useQueueItems: () => ({
     data: {
-      items:
-        queueHasLeasedItem &&
-        options?.enabled &&
-        params.statuses?.includes(WorkQueueItemStatus.LEASED)
-          ? [{ id: 42, status: WorkQueueItemStatus.LEASED }]
-          : [],
+      items: [],
       pagination: {
         page: 1,
         page_size: 20,
@@ -115,13 +136,18 @@ vi.mock("@/hooks/useQueues", () => ({
 }));
 
 function renderPage() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+  });
   return render(<QueueDetailPage />, {
     wrapper: ({ children }) => (
-      <MemoryRouter initialEntries={["/queues/ops.inbox"]}>
-        <Routes>
-          <Route path="/queues/:ref" element={children} />
-        </Routes>
-      </MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/queues/ops.inbox"]}>
+          <Routes>
+            <Route path="/queues/:ref" element={children} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>
     ),
   });
 }
@@ -131,7 +157,7 @@ describe("QueueDetailPage", () => {
     currentUser = { effective_permissions: [] };
     queueIsAdhoc = true;
     queueEnabled = true;
-    queueHasLeasedItem = false;
+    queueStreamConnected = true;
     stepQueue.isPending = false;
     queueBatchMode = WorkQueueBatchMode.SINGLE;
     manualDispatchPending = false;
@@ -140,6 +166,7 @@ describe("QueueDetailPage", () => {
     actionResult = {};
     updateQueue.mutateAsync.mockReset();
     stepQueue.mutateAsync.mockReset();
+    listQueueItems.mockReset().mockResolvedValue(emptyItems);
   });
 
   it("shows the dispatch action ref, metadata, and detail link when readable", () => {
@@ -235,39 +262,83 @@ describe("QueueDetailPage", () => {
     expect(updateQueue.mutateAsync).not.toHaveBeenCalled();
   });
 
-  it("keeps Step busy from the request through the last leased item", () => {
-    currentUser.effective_permissions = [
-      { resource: "queues", actions: ["update"] },
-      { resource: "queue_items", actions: ["read"] },
-    ];
-    queueEnabled = false;
-    stepQueue.isPending = true;
-    const page = renderPage();
-    const step = screen.getByRole("button", { name: "Dispatch next item" });
-    expect(step).toBeDisabled();
-    expect(step.querySelector(".animate-spin")).toBeInTheDocument();
+  it.each([
+    ["a leased item", leasedItems],
+    ["no leased items", emptyItems],
+  ] as const)(
+    "waits for a fresh lease read after dispatch returns %s",
+    async (_, result) => {
+      currentUser.effective_permissions = [
+        { resource: "queues", actions: ["update"] },
+        { resource: "queue_items", actions: ["read"] },
+      ];
+      queueEnabled = false;
+      const page = renderPage();
+      const step = screen.getByRole("button", { name: "Dispatch next item" });
+      await waitFor(() => expect(step).toBeEnabled());
 
-    stepQueue.isPending = false;
-    manualDispatchPending = true;
-    page.rerender(<QueueDetailPage />);
-    expect(step).toBeDisabled();
-    expect(step).toHaveAttribute("aria-busy", "true");
+      stepQueue.isPending = true;
+      page.rerender(<QueueDetailPage />);
+      expect(step).toBeDisabled();
+      expect(step.querySelector(".animate-spin")).toBeInTheDocument();
 
-    manualDispatchPending = false;
-    queueHasLeasedItem = true;
-    page.rerender(<QueueDetailPage />);
-    expect(step).toBeDisabled();
-    expect(step.querySelector(".animate-spin")).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Processing queue items",
-    );
+      stepQueue.isPending = false;
+      manualDispatchPending = true;
+      page.rerender(<QueueDetailPage />);
+      expect(step).toBeDisabled();
+      expect(step).toHaveAttribute("aria-busy", "true");
 
-    queueHasLeasedItem = false;
-    page.rerender(<QueueDetailPage />);
-    expect(step).toBeEnabled();
-    expect(step.querySelector(".animate-spin")).toBeNull();
-    expect(step).toHaveAttribute("title", "Dispatch next item");
-  });
+      let finishLeaseRead!: (items: typeof emptyItems) => void;
+      listQueueItems.mockImplementationOnce(
+        () =>
+          new CancelablePromise((resolve) => {
+            finishLeaseRead = resolve;
+          }),
+      );
+      manualDispatchPending = false;
+      page.rerender(<QueueDetailPage />);
+      await waitFor(() => expect(listQueueItems).toHaveBeenCalledTimes(2));
+      expect(step).toHaveAttribute("aria-busy", "true");
+      expect(step.querySelector(".animate-spin")).toBeInTheDocument();
+      expect(step).toBeDisabled();
+
+      finishLeaseRead(result);
+      if (result.items.length) {
+        expect(await screen.findByText("Processing queue items")).toBeVisible();
+        expect(step).toBeDisabled();
+      } else {
+        await waitFor(() => expect(step).toBeEnabled());
+        expect(step.querySelector(".animate-spin")).toBeNull();
+        expect(step).toHaveAttribute("title", "Dispatch next item");
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "reconciles a missed lease completion (initially connected: %s)",
+    async (connected) => {
+      currentUser.effective_permissions = [
+        { resource: "queues", actions: ["update"] },
+        { resource: "queue_items", actions: ["read"] },
+      ];
+      queueEnabled = false;
+      queueStreamConnected = connected;
+      listQueueItems.mockResolvedValueOnce(leasedItems);
+      const page = renderPage();
+      expect(await screen.findByText("Processing queue items")).toBeVisible();
+      const step = screen.getByRole("button", { name: "Dispatch next item" });
+      expect(step).toBeDisabled();
+
+      queueStreamConnected = true;
+      page.rerender(<QueueDetailPage />);
+      await waitFor(() => expect(step).toBeEnabled(), { timeout: 4000 });
+      expect(listQueueItems).toHaveBeenLastCalledWith({
+        ref: "ops.inbox",
+        statuses: [WorkQueueItemStatus.LEASED],
+        pageSize: 1,
+      });
+    },
+  );
 
   it("shows a waiting state while a batch step is pending", () => {
     currentUser.effective_permissions = [
