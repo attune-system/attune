@@ -39,6 +39,7 @@ import {
   type WorkQueueItemResponse,
 } from "@/api/queues";
 import { useAuth } from "@/contexts/AuthContext";
+import { useListSearchParams } from "@/hooks/useListSearchParams";
 import {
   useDeleteQueue,
   useDeleteQueueItem,
@@ -258,10 +259,13 @@ export function QueueDetailPage() {
   const navigate = useNavigate();
   const { user } = useAuth();
 
-  const [page, setPage] = useState(1);
-  const [itemKeyFilter, setItemKeyFilter] = useState("");
-  const [enqueueSourceFilter, setEnqueueSourceFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState("pending");
+  const { searchParams, updateSearchParams, getPage, setPage } =
+    useListSearchParams();
+  const itemKeyFilter = searchParams.get("item_key") ?? "";
+  const enqueueSourceFilter = searchParams.get("enqueue_source") ?? "";
+  const statusFilter =
+    STATUS_FILTERS.find(({ value }) => value === searchParams.get("status"))
+      ?.value ?? "pending";
   const [showCreateItemModal, setShowCreateItemModal] = useState(false);
   const [editingItem, setEditingItem] = useState<WorkQueueItemResponse | null>(
     null,
@@ -284,6 +288,7 @@ export function QueueDetailPage() {
   const [bulkResult, setBulkResult] =
     useState<ApplyWorkQueueItemsResponse | null>(null);
   const pageSize = 20;
+  const page = getPage(pageSize);
 
   const { data, isLoading, error } = useQueue(queueRef);
   const updateQueue = useUpdateQueue();
@@ -351,12 +356,13 @@ export function QueueDetailPage() {
       ? canDeleteQueueItems
       : canUpdateQueueItems;
 
-  const clearItemFilters = () => {
-    setItemKeyFilter("");
-    setEnqueueSourceFilter("");
-    setStatusFilter("pending");
-    setPage(1);
-  };
+  const clearItemFilters = () =>
+    updateSearchParams({
+      item_key: undefined,
+      enqueue_source: undefined,
+      status: undefined,
+      page: undefined,
+    });
 
   const buildSelectorRequest = () => {
     const input = selectorPath.trim();
@@ -813,10 +819,12 @@ export function QueueDetailPage() {
             </label>
             <input
               value={itemKeyFilter}
-              onChange={(e) => {
-                setItemKeyFilter(e.target.value);
-                setPage(1);
-              }}
+              onChange={(e) =>
+                updateSearchParams(
+                  { item_key: e.target.value, page: undefined },
+                  { replace: true },
+                )
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
               placeholder="order-123"
             />
@@ -827,10 +835,12 @@ export function QueueDetailPage() {
             </label>
             <input
               value={enqueueSourceFilter}
-              onChange={(e) => {
-                setEnqueueSourceFilter(e.target.value);
-                setPage(1);
-              }}
+              onChange={(e) =>
+                updateSearchParams(
+                  { enqueue_source: e.target.value, page: undefined },
+                  { replace: true },
+                )
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
               placeholder="api"
             />
@@ -841,10 +851,13 @@ export function QueueDetailPage() {
             </label>
             <select
               value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value);
-                setPage(1);
-              }}
+              onChange={(e) =>
+                updateSearchParams({
+                  status:
+                    e.target.value === "pending" ? undefined : e.target.value,
+                  page: undefined,
+                })
+              }
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
             >
               {STATUS_FILTERS.map((filter) => (

@@ -1,5 +1,6 @@
+import { useListSearchParams } from "@/hooks/useListSearchParams";
 import { useState } from "react";
-import { useSearchParams, Link } from "react-router-dom";
+import { Link } from "react-router-dom";
 import {
   Shield,
   User,
@@ -217,10 +218,12 @@ function RoleBadges({ roles }: { roles: string[] }) {
 }
 
 function IdentitiesTab() {
-  const [page, setPage] = useState(1);
-  const [searchTerm, setSearchTerm] = useState("");
+  const { searchParams, updateSearchParams, getPage, setPage } =
+    useListSearchParams();
+  const searchTerm = searchParams.get("q") ?? "";
   const [showCreateModal, setShowCreateModal] = useState(false);
   const pageSize = 20;
+  const page = getPage(pageSize);
 
   const { data, isLoading, error } = useIdentities({ page, pageSize });
   const freezeIdentity = useFreezeIdentity();
@@ -304,10 +307,12 @@ function IdentitiesTab() {
             id="identity-search"
             type="text"
             value={searchTerm}
-            onChange={(e) => {
-              setSearchTerm(e.target.value);
-              setPage(1);
-            }}
+            onChange={(e) =>
+              updateSearchParams(
+                { q: e.target.value, page: undefined },
+                { replace: true },
+              )
+            }
             placeholder="Search by login, display name, or role..."
             className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
@@ -466,7 +471,8 @@ function IdentitiesTab() {
 }
 
 function PermissionSetsTab() {
-  const [searchTerm, setSearchTerm] = useState("");
+  const { searchParams, updateSearchParams } = useListSearchParams();
+  const searchTerm = searchParams.get("q") ?? "";
   const { user } = useAuth();
   const canManagePermissions = hasPermission(user, "permissions", "manage");
 
@@ -529,7 +535,9 @@ function PermissionSetsTab() {
             id="permset-search"
             type="text"
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) =>
+              updateSearchParams({ q: e.target.value }, { replace: true })
+            }
             placeholder="Search by ref, label, or pack..."
             className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
@@ -655,11 +663,12 @@ function PermissionSetsTab() {
 }
 
 export default function AccessControlPage() {
-  const [searchParams, setSearchParams] = useSearchParams();
+  const { searchParams, updateSearchParams } = useListSearchParams();
   const activeTab = searchParams.get("tab") || "identities";
 
   const setTab = (tab: string) => {
-    setSearchParams({ tab });
+    if (tab !== activeTab)
+      updateSearchParams({ tab, q: undefined, page: undefined });
   };
 
   return (

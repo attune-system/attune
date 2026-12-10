@@ -5,13 +5,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { RulesService } from "@/api";
-import { OpenAPI } from "@/api/core/OpenAPI";
-import { request as apiRequest } from "@/api/core/request";
-import type {
-  CreateRuleRequest,
-  PaginatedResponse_RuleSummary,
-  UpdateRuleRequest,
-} from "@/api";
+import type { CreateRuleRequest, UpdateRuleRequest } from "@/api";
 
 interface RulesQueryParams {
   page?: number;
@@ -72,30 +66,16 @@ export function useInfiniteRules(params?: InfiniteRulesQueryParams) {
   return useInfiniteQuery({
     queryKey: ["rules", "infinite", params],
     initialPageParam: 1,
-    queryFn: ({ pageParam }) => {
-      return apiRequest<PaginatedResponse_RuleSummary>(OpenAPI, {
-        method: "GET",
-        url: params?.packRef
-          ? "/api/v1/packs/{pack_ref}/rules"
-          : params?.actionRef
-            ? "/api/v1/actions/{action_ref}/rules"
-            : params?.triggerRef
-              ? "/api/v1/triggers/{trigger_ref}/rules"
-              : "/api/v1/rules",
-        path: params?.packRef
-          ? { pack_ref: params.packRef }
-          : params?.actionRef
-            ? { action_ref: params.actionRef }
-            : params?.triggerRef
-              ? { trigger_ref: params.triggerRef }
-              : undefined,
-        query: {
-          page: pageParam,
-          page_size: 50,
-          q: params?.query || undefined,
-        },
-      });
-    },
+    queryFn: ({ pageParam }) =>
+      RulesService.listRules({
+        page: pageParam,
+        pageSize: 50,
+        packRef: params?.packRef,
+        actionRef: params?.actionRef,
+        triggerRef: params?.triggerRef,
+        enabled: params?.enabled,
+        q: params?.query,
+      }),
     getNextPageParam: (lastPage) =>
       lastPage.pagination.has_next ? lastPage.pagination.page + 1 : undefined,
     staleTime: 30000, // 30 seconds

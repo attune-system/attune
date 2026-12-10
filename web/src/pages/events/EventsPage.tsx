@@ -1,5 +1,7 @@
-import { useState, useCallback, useMemo, memo, useEffect } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useListSearchParams } from "@/hooks/useListSearchParams";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { useState, useCallback, useMemo, memo } from "react";
+import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEvents } from "@/hooks/useEvents";
 import {
@@ -234,26 +236,18 @@ const EventsResultsTable = memo(
 EventsResultsTable.displayName = "EventsResultsTable";
 
 export default function EventsPage() {
-  const [searchParams] = useSearchParams();
+  const { searchParams, updateSearchParams, getPage, setPage } =
+    useListSearchParams();
   const queryClient = useQueryClient();
-
-  // --- Filter input state (updates immediately on keystroke) ---
-  const [page, setPage] = useState(1);
   const pageSize = 50;
-  const [searchFilters, setSearchFilters] = useState({
-    trigger: searchParams.get("trigger_ref") || "",
-    rule: searchParams.get("rule_ref") || "",
-  });
-
-  // --- Debounced filter state (drives API calls, updates after delay) ---
-  const [debouncedFilters, setDebouncedFilters] = useState(searchFilters);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedFilters(searchFilters);
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [searchFilters]);
+  const page = getPage(pageSize);
+  const triggerFilter = searchParams.get("trigger_ref") || "";
+  const ruleFilter = searchParams.get("rule_ref") || "";
+  const searchFilters = useMemo(
+    () => ({ trigger: triggerFilter, rule: ruleFilter }),
+    [triggerFilter, ruleFilter],
+  );
+  const debouncedFilters = useDebouncedValue(searchFilters, 500);
 
   // --- Autocomplete suggestions ---
   const baseSuggestions = useFilterSuggestions();
@@ -415,7 +409,15 @@ export default function EventsPage() {
         );
       }
     },
-    [queryClient, queryParams, page, pageSize, debouncedFilters, livePaused],
+    [
+      queryClient,
+      queryParams,
+      page,
+      pageSize,
+      debouncedFilters.trigger,
+      debouncedFilters.rule,
+      livePaused,
+    ],
   );
 
   const { connected: wsConnected } = useEntityNotifications(
@@ -491,15 +493,13 @@ export default function EventsPage() {
     wsRefs.rules,
   );
 
-  const handleFilterChange = useCallback((field: string, value: string) => {
-    setSearchFilters((prev) => ({ ...prev, [field]: value }));
-    setPage(1);
-  }, []);
-
   const clearFilters = useCallback(() => {
-    setSearchFilters({ trigger: "", rule: "" });
-    setPage(1);
-  }, []);
+    updateSearchParams({
+      trigger_ref: undefined,
+      rule_ref: undefined,
+      page: undefined,
+    });
+  }, [updateSearchParams]);
 
   const hasActiveFilters = Object.values(searchFilters).some((v) => v !== "");
 
@@ -548,14 +548,24 @@ export default function EventsPage() {
           <AutocompleteInput
             label="Trigger"
             value={searchFilters.trigger}
-            onChange={(value) => handleFilterChange("trigger", value)}
+            onChange={(value) =>
+              updateSearchParams(
+                { trigger_ref: value, page: undefined },
+                { replace: true },
+              )
+            }
             suggestions={triggerSuggestions}
             placeholder="e.g., core.webhook, core.*, or core.queue_*"
           />
           <AutocompleteInput
             label="Rule"
             value={searchFilters.rule}
-            onChange={(value) => handleFilterChange("rule", value)}
+            onChange={(value) =>
+              updateSearchParams(
+                { rule_ref: value, page: undefined },
+                { replace: true },
+              )
+            }
             suggestions={ruleSuggestions}
             placeholder="e.g., core.on_webhook, core.*, or core.queue_*"
           />

@@ -1,3 +1,7 @@
+import {
+  useListSearchParams,
+  searchParamChoice,
+} from "@/hooks/useListSearchParams";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
@@ -168,7 +172,7 @@ export default function RuntimesPage() {
   const activeTab: TabId =
     tabParam === "runtimes" || tabParam === "workers"
       ? tabParam
-      : ref
+      : ref || (!canReadWorkers && canReadRuntimes)
         ? "runtimes"
         : "workers";
   const visibleTab: TabId =
@@ -193,17 +197,16 @@ export default function RuntimesPage() {
   }, [activeTab, canReadRuntimes, canReadWorkers, navigate]);
 
   const setTab = (tab: TabId) => {
-    if (tab === "workers") {
-      navigate("/runtimes?tab=workers");
-      return;
-    }
-
-    if (ref) {
-      navigate(`/runtimes/${encodeURIComponent(ref)}?tab=runtimes`);
-      return;
-    }
-
-    navigate("/runtimes?tab=runtimes");
+    if (tab === visibleTab) return;
+    const next = new URLSearchParams(searchParams);
+    next.set("tab", tab);
+    for (const key of ["q", "runtime", "role", "include_inactive"])
+      next.delete(key);
+    const pathname =
+      tab === "runtimes" && ref
+        ? `/runtimes/${encodeURIComponent(ref)}`
+        : "/runtimes";
+    navigate({ pathname, search: next.toString() });
   };
 
   return (
@@ -275,7 +278,10 @@ export default function RuntimesPage() {
 }
 
 function WorkersTab({ canReadRuntimes }: { canReadRuntimes: boolean }) {
-  const [searchQuery, setSearchQuery] = useState("");
+  const { searchParams, updateSearchParams } = useListSearchParams();
+  const searchQuery = searchParams.get("q") ?? "";
+  const setSearchQuery = (q: string, replace = true) =>
+    updateSearchParams({ q }, { replace });
   const debouncedSearchQuery = useDebouncedValue(searchQuery.trim());
   const {
     data,
@@ -291,9 +297,13 @@ function WorkersTab({ canReadRuntimes }: { canReadRuntimes: boolean }) {
   const { data: runtimeData } = useInfiniteRuntimes({
     enabled: canReadRuntimes,
   });
-  const [runtimeFilter, setRuntimeFilter] = useState("all");
-  const [roleFilter, setRoleFilter] = useState("all");
-  const [showNonActiveWorkers, setShowNonActiveWorkers] = useState(false);
+  const requestedRuntime = searchParams.get("runtime")?.trim();
+  const runtimeFilter = requestedRuntime
+    ? normalizeRuntimeName(requestedRuntime)
+    : "all";
+  const roleFilter =
+    searchParamChoice(searchParams.get("role"), ["action", "sensor"]) ?? "all";
+  const showNonActiveWorkers = searchParams.get("include_inactive") === "true";
   const workerListRef = useRef<HTMLDivElement | null>(null);
 
   const workers = useMemo(
@@ -322,10 +332,12 @@ function WorkersTab({ canReadRuntimes }: { canReadRuntimes: boolean }) {
       }
     }
 
+    if (runtimeFilter !== "all") seen.add(runtimeFilter);
+
     return Array.from(seen).sort((a, b) =>
       runtimeLabel(a).localeCompare(runtimeLabel(b)),
     );
-  }, [runtimes, workers]);
+  }, [runtimes, workers, runtimeFilter]);
 
   const filteredWorkers = useMemo(() => {
     return workers.filter((worker) => {
@@ -422,7 +434,7 @@ function WorkersTab({ canReadRuntimes }: { canReadRuntimes: boolean }) {
                 />
                 {searchQuery && (
                   <button
-                    onClick={() => setSearchQuery("")}
+                    onClick={() => setSearchQuery("", false)}
                     className="absolute inset-y-0 right-0 pr-3 flex items-center"
                   >
                     <X className="h-4 w-4 text-gray-400 hover:text-gray-600" />
@@ -433,14 +445,22 @@ function WorkersTab({ canReadRuntimes }: { canReadRuntimes: boolean }) {
                 <input
                   type="checkbox"
                   checked={showNonActiveWorkers}
-                  onChange={(e) => setShowNonActiveWorkers(e.target.checked)}
+                  onChange={(e) =>
+                    updateSearchParams({
+                      include_inactive: e.target.checked ? "true" : undefined,
+                    })
+                  }
                   className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
                 />
                 Show inactive / error workers
               </label>
               <select
                 value={roleFilter}
-                onChange={(e) => setRoleFilter(e.target.value)}
+                onChange={(e) =>
+                  updateSearchParams({
+                    role: e.target.value === "all" ? undefined : e.target.value,
+                  })
+                }
                 className="px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
               >
                 <option value="all">All roles</option>
@@ -449,7 +469,12 @@ function WorkersTab({ canReadRuntimes }: { canReadRuntimes: boolean }) {
               </select>
               <select
                 value={runtimeFilter}
-                onChange={(e) => setRuntimeFilter(e.target.value)}
+                onChange={(e) =>
+                  updateSearchParams({
+                    runtime:
+                      e.target.value === "all" ? undefined : e.target.value,
+                  })
+                }
                 className="px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
               >
                 <option value="all">All runtimes</option>
@@ -733,7 +758,10 @@ function RuntimesTab({
   canDeleteRuntime: boolean;
 }) {
   const navigate = useNavigate();
-  const [searchQuery, setSearchQuery] = useState("");
+  const { searchParams, updateSearchParams } = useListSearchParams();
+  const searchQuery = searchParams.get("q") ?? "";
+  const setSearchQuery = (q: string, replace = true) =>
+    updateSearchParams({ q }, { replace });
   const debouncedSearchQuery = useDebouncedValue(searchQuery.trim());
   const {
     data,
@@ -805,7 +833,7 @@ function RuntimesTab({
             />
             {searchQuery && (
               <button
-                onClick={() => setSearchQuery("")}
+                onClick={() => setSearchQuery("", false)}
                 className="absolute inset-y-0 right-0 pr-3 flex items-center"
               >
                 <X className="h-4 w-4 text-gray-400 hover:text-gray-600" />
@@ -827,7 +855,10 @@ function RuntimesTab({
             runtimes.map((runtime: RuntimeSummary) => (
               <Link
                 key={runtime.id}
-                to={`/runtimes/${encodeURIComponent(runtime.ref)}?tab=runtimes`}
+                to={{
+                  pathname: `/runtimes/${encodeURIComponent(runtime.ref)}`,
+                  search: searchParams.toString(),
+                }}
                 className={`block p-3 rounded-lg transition-colors ${
                   runtimeRef === runtime.ref
                     ? "bg-blue-50 border-2 border-blue-500"

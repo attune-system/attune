@@ -1,5 +1,11 @@
-import { Fragment, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useFilterDraft } from "@/hooks/useFilterDraft";
+import { format } from "date-fns";
+import { Fragment, useState } from "react";
+import {
+  positiveIntegerParam,
+  searchParamChoice,
+  useListSearchParams,
+} from "@/hooks/useListSearchParams";
 import { Search, X, ScrollText, ChevronDown, ChevronRight } from "lucide-react";
 import { useAuditEvents } from "@/hooks/useAuditEvents";
 import { AuditCategory } from "@/api/models/AuditCategory";
@@ -24,6 +30,7 @@ const OUTCOMES: AuditOutcome[] = [
 ];
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+const PAGE_SIZES = [25, 50, 100, 200];
 
 function outcomeClass(outcome: string): string {
   switch (outcome) {
@@ -66,126 +73,99 @@ function formatDate(s: string): string {
 const FILTER_INPUT =
   "w-full text-sm rounded border border-gray-300 px-2 py-1.5 bg-white focus:outline-none focus:ring-2 focus:ring-slate-500 focus:border-slate-500";
 
-export default function AuditLogPage() {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const initial = (k: string) => searchParams.get(k) ?? "";
+function timestampParam(value: string): string | undefined {
+  if (!value) return undefined;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
 
-  const [category, setCategory] = useState<string>(initial("category"));
-  const [eventType, setEventType] = useState<string>(initial("event_type"));
-  const [outcome, setOutcome] = useState<string>(initial("outcome"));
-  const [actorLogin, setActorLogin] = useState<string>(initial("actor_login"));
-  const [resourceType, setResourceType] = useState<string>(
-    initial("resource_type"),
+function dateTimeInputValue(value: string): string {
+  const timestamp = timestampParam(value);
+  return timestamp ? format(new Date(timestamp), "yyyy-MM-dd'T'HH:mm") : "";
+}
+
+type AuditFilters = Record<
+  | "event_type"
+  | "actor_login"
+  | "resource_type"
+  | "resource_ref"
+  | "http_method"
+  | "http_status"
+  | "http_path"
+  | "request_id"
+  | "created_after"
+  | "created_before",
+  string
+> & {
+  category: AuditCategory | "";
+  outcome: AuditOutcome | "";
+};
+
+function readAuditFilters(searchParams: URLSearchParams): AuditFilters {
+  return {
+    category: searchParamChoice(searchParams.get("category"), CATEGORIES) ?? "",
+    event_type: searchParams.get("event_type") ?? "",
+    outcome: searchParamChoice(searchParams.get("outcome"), OUTCOMES) ?? "",
+    actor_login: searchParams.get("actor_login") ?? "",
+    resource_type: searchParams.get("resource_type") ?? "",
+    resource_ref: searchParams.get("resource_ref") ?? "",
+    http_method: searchParams.get("http_method") ?? "",
+    http_status: searchParams.get("http_status") ?? "",
+    http_path: searchParams.get("http_path") ?? "",
+    request_id: searchParams.get("request_id") ?? "",
+    created_after: searchParams.get("created_after") ?? "",
+    created_before: searchParams.get("created_before") ?? "",
+  };
+}
+
+export default function AuditLogPage() {
+  const { searchParams, updateSearchParams, getPage, setPage } =
+    useListSearchParams();
+  const filters = readAuditFilters(searchParams);
+  const [draft, setDraft] = useFilterDraft(filters);
+  const pageSize = Math.min(
+    positiveIntegerParam(searchParams.get("per_page")) ?? 50,
+    500,
   );
-  const [resourceRef, setResourceRef] = useState<string>(
-    initial("resource_ref"),
-  );
-  const [httpMethod, setHttpMethod] = useState<string>(initial("http_method"));
-  const [httpStatus, setHttpStatus] = useState<string>(initial("http_status"));
-  const [httpPath, setHttpPath] = useState<string>(initial("http_path"));
-  const [requestId, setRequestId] = useState<string>(initial("request_id"));
-  const [createdAfter, setCreatedAfter] = useState<string>(
-    initial("created_after"),
-  );
-  const [createdBefore, setCreatedBefore] = useState<string>(
-    initial("created_before"),
-  );
-  const [page, setPage] = useState<number>(Number(initial("page")) || 1);
-  const [pageSize, setPageSize] = useState<number>(
-    Number(initial("per_page")) || 50,
-  );
-  const [includeTotal, setIncludeTotal] = useState<boolean>(false);
+  const pageSizes = PAGE_SIZES.includes(pageSize)
+    ? PAGE_SIZES
+    : [...PAGE_SIZES, pageSize].sort((a, b) => a - b);
+  const page = getPage(pageSize);
+  const includeTotal = searchParams.get("include_total") === "true";
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
 
-  const queryParams = useMemo(
-    () => ({
-      category: (category || undefined) as AuditCategory | undefined,
-      eventType: eventType || undefined,
-      outcome: (outcome || undefined) as AuditOutcome | undefined,
-      actorLogin: actorLogin || undefined,
-      resourceType: resourceType || undefined,
-      resourceRef: resourceRef || undefined,
-      httpMethod: httpMethod || undefined,
-      httpStatus: httpStatus ? Number(httpStatus) : undefined,
-      httpPath: httpPath || undefined,
-      requestId: requestId || undefined,
-      createdAfter: createdAfter || undefined,
-      createdBefore: createdBefore || undefined,
-      includeTotal,
-      page,
-      perPage: pageSize,
-    }),
-    [
-      category,
-      eventType,
-      outcome,
-      actorLogin,
-      resourceType,
-      resourceRef,
-      httpMethod,
-      httpStatus,
-      httpPath,
-      requestId,
-      createdAfter,
-      createdBefore,
-      includeTotal,
-      page,
-      pageSize,
-    ],
-  );
-
-  const { data, isLoading, isFetching, error } = useAuditEvents(queryParams);
+  const { data, isLoading, isFetching, error } = useAuditEvents({
+    category: filters.category || undefined,
+    eventType: filters.event_type || undefined,
+    outcome: filters.outcome || undefined,
+    actorLogin: filters.actor_login || undefined,
+    resourceType: filters.resource_type || undefined,
+    resourceRef: filters.resource_ref || undefined,
+    httpMethod: filters.http_method || undefined,
+    httpStatus: positiveIntegerParam(filters.http_status),
+    httpPath: filters.http_path || undefined,
+    requestId: filters.request_id || undefined,
+    createdAfter: timestampParam(filters.created_after),
+    createdBefore: timestampParam(filters.created_before),
+    includeTotal,
+    page,
+    perPage: pageSize,
+  });
 
   const events: AuditEventSummary[] = data?.items ?? [];
   const pagination = data?.pagination;
-
-  const hasActiveFilters =
-    !!category ||
-    !!eventType ||
-    !!outcome ||
-    !!actorLogin ||
-    !!resourceType ||
-    !!resourceRef ||
-    !!httpMethod ||
-    !!httpStatus ||
-    !!httpPath ||
-    !!requestId ||
-    !!createdAfter ||
-    !!createdBefore;
-
-  const applyFilters = () => {
-    setPage(1);
-    const next = new URLSearchParams();
-    if (category) next.set("category", category);
-    if (eventType) next.set("event_type", eventType);
-    if (outcome) next.set("outcome", outcome);
-    if (actorLogin) next.set("actor_login", actorLogin);
-    if (resourceType) next.set("resource_type", resourceType);
-    if (resourceRef) next.set("resource_ref", resourceRef);
-    if (httpMethod) next.set("http_method", httpMethod);
-    if (httpStatus) next.set("http_status", httpStatus);
-    if (httpPath) next.set("http_path", httpPath);
-    if (requestId) next.set("request_id", requestId);
-    if (createdAfter) next.set("created_after", createdAfter);
-    if (createdBefore) next.set("created_before", createdBefore);
-    setSearchParams(next);
-  };
-
+  const hasActiveFilters = Object.values(filters).some(Boolean);
+  const applyFilters = (next: AuditFilters) =>
+    updateSearchParams({
+      ...next,
+      created_after: timestampParam(next.created_after),
+      created_before: timestampParam(next.created_before),
+      page: undefined,
+    });
   const clearFilters = () => {
-    setCategory("");
-    setEventType("");
-    setOutcome("");
-    setActorLogin("");
-    setResourceType("");
-    setResourceRef("");
-    setHttpMethod("");
-    setHttpStatus("");
-    setHttpPath("");
-    setRequestId("");
-    setCreatedAfter("");
-    setCreatedBefore("");
-    setPage(1);
-    setSearchParams(new URLSearchParams());
+    const empty = readAuditFilters(new URLSearchParams());
+    setDraft(empty);
+    applyFilters(empty);
   };
 
   const toggleExpanded = (id: number) => {
@@ -213,7 +193,11 @@ export default function AuditLogPage() {
           <input
             type="checkbox"
             checked={includeTotal}
-            onChange={(e) => setIncludeTotal(e.target.checked)}
+            onChange={(e) =>
+              updateSearchParams({
+                include_total: e.target.checked ? "true" : undefined,
+              })
+            }
           />
           Show exact totals (slower)
         </label>
@@ -223,7 +207,7 @@ export default function AuditLogPage() {
         <aside className="bg-white shadow rounded-lg p-4 space-y-3 self-start lg:sticky lg:top-4">
           <div className="flex items-center justify-between">
             <h2 className="font-semibold text-gray-900">Filters</h2>
-            {hasActiveFilters && (
+            {Object.values(draft).some(Boolean) && (
               <button
                 onClick={clearFilters}
                 className="text-xs text-gray-600 hover:text-gray-900 flex items-center gap-1"
@@ -235,8 +219,13 @@ export default function AuditLogPage() {
 
           <Field label="Category">
             <select
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
+              value={draft.category}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  category: searchParamChoice(e.target.value, CATEGORIES) ?? "",
+                })
+              }
               className={FILTER_INPUT}
             >
               <option value="">all</option>
@@ -250,8 +239,13 @@ export default function AuditLogPage() {
 
           <Field label="Outcome">
             <select
-              value={outcome}
-              onChange={(e) => setOutcome(e.target.value)}
+              value={draft.outcome}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  outcome: searchParamChoice(e.target.value, OUTCOMES) ?? "",
+                })
+              }
               className={FILTER_INPUT}
             >
               <option value="">all</option>
@@ -265,8 +259,10 @@ export default function AuditLogPage() {
 
           <Field label="Event type">
             <input
-              value={eventType}
-              onChange={(e) => setEventType(e.target.value)}
+              value={draft.event_type}
+              onChange={(e) =>
+                setDraft({ ...draft, event_type: e.target.value })
+              }
               placeholder="auth.login.success"
               className={FILTER_INPUT}
             />
@@ -274,8 +270,10 @@ export default function AuditLogPage() {
 
           <Field label="Actor login">
             <input
-              value={actorLogin}
-              onChange={(e) => setActorLogin(e.target.value)}
+              value={draft.actor_login}
+              onChange={(e) =>
+                setDraft({ ...draft, actor_login: e.target.value })
+              }
               placeholder="alice"
               className={FILTER_INPUT}
             />
@@ -283,8 +281,10 @@ export default function AuditLogPage() {
 
           <Field label="Resource type">
             <input
-              value={resourceType}
-              onChange={(e) => setResourceType(e.target.value)}
+              value={draft.resource_type}
+              onChange={(e) =>
+                setDraft({ ...draft, resource_type: e.target.value })
+              }
               placeholder="key, execution, pack..."
               className={FILTER_INPUT}
             />
@@ -292,8 +292,10 @@ export default function AuditLogPage() {
 
           <Field label="Resource ref">
             <input
-              value={resourceRef}
-              onChange={(e) => setResourceRef(e.target.value)}
+              value={draft.resource_ref}
+              onChange={(e) =>
+                setDraft({ ...draft, resource_ref: e.target.value })
+              }
               placeholder="my_pack.my_action"
               className={FILTER_INPUT}
             />
@@ -301,11 +303,17 @@ export default function AuditLogPage() {
 
           <Field label="HTTP method">
             <select
-              value={httpMethod}
-              onChange={(e) => setHttpMethod(e.target.value)}
+              value={draft.http_method}
+              onChange={(e) =>
+                setDraft({ ...draft, http_method: e.target.value })
+              }
               className={FILTER_INPUT}
             >
               <option value="">any</option>
+              {draft.http_method &&
+                !HTTP_METHODS.includes(draft.http_method) && (
+                  <option value={draft.http_method}>{draft.http_method}</option>
+                )}
               {HTTP_METHODS.map((m) => (
                 <option key={m} value={m}>
                   {m}
@@ -317,8 +325,10 @@ export default function AuditLogPage() {
           <Field label="HTTP status">
             <input
               type="number"
-              value={httpStatus}
-              onChange={(e) => setHttpStatus(e.target.value)}
+              value={draft.http_status}
+              onChange={(e) =>
+                setDraft({ ...draft, http_status: e.target.value })
+              }
               placeholder="401"
               className={FILTER_INPUT}
             />
@@ -326,8 +336,10 @@ export default function AuditLogPage() {
 
           <Field label="HTTP path contains">
             <input
-              value={httpPath}
-              onChange={(e) => setHttpPath(e.target.value)}
+              value={draft.http_path}
+              onChange={(e) =>
+                setDraft({ ...draft, http_path: e.target.value })
+              }
               placeholder="/api/v1/keys"
               className={FILTER_INPUT}
             />
@@ -335,8 +347,10 @@ export default function AuditLogPage() {
 
           <Field label="Request id">
             <input
-              value={requestId}
-              onChange={(e) => setRequestId(e.target.value)}
+              value={draft.request_id}
+              onChange={(e) =>
+                setDraft({ ...draft, request_id: e.target.value })
+              }
               placeholder="UUID"
               className={FILTER_INPUT}
             />
@@ -345,8 +359,10 @@ export default function AuditLogPage() {
           <Field label="Created after">
             <input
               type="datetime-local"
-              value={createdAfter}
-              onChange={(e) => setCreatedAfter(e.target.value)}
+              value={dateTimeInputValue(draft.created_after)}
+              onChange={(e) =>
+                setDraft({ ...draft, created_after: e.target.value })
+              }
               className={FILTER_INPUT}
             />
           </Field>
@@ -354,14 +370,16 @@ export default function AuditLogPage() {
           <Field label="Created before">
             <input
               type="datetime-local"
-              value={createdBefore}
-              onChange={(e) => setCreatedBefore(e.target.value)}
+              value={dateTimeInputValue(draft.created_before)}
+              onChange={(e) =>
+                setDraft({ ...draft, created_before: e.target.value })
+              }
               className={FILTER_INPUT}
             />
           </Field>
 
           <button
-            onClick={applyFilters}
+            onClick={() => applyFilters(draft)}
             className="w-full mt-2 inline-flex items-center justify-center gap-2 px-3 py-2 bg-slate-800 text-white rounded text-sm hover:bg-slate-900"
           >
             <Search className="w-4 h-4" /> Apply filters
@@ -507,11 +525,16 @@ export default function AuditLogPage() {
                       className="text-xs border border-gray-300 rounded px-1 py-0.5"
                       value={pageSize}
                       onChange={(e) => {
-                        setPageSize(Number(e.target.value));
-                        setPage(1);
+                        updateSearchParams({
+                          per_page:
+                            e.target.value === "50"
+                              ? undefined
+                              : e.target.value,
+                          page: undefined,
+                        });
                       }}
                     >
-                      {[25, 50, 100, 200].map((n) => (
+                      {pageSizes.map((n) => (
                         <option key={n} value={n}>
                           {n}
                         </option>

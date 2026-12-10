@@ -83,6 +83,9 @@ interface ExecutionQueryParams {
   parent?: number;
   status?: string;
   actionRef?: string;
+  packName?: string;
+  enforcement?: number;
+  traceTag?: string;
   executor?: number;
   ruleRef?: string;
   triggerRef?: string;
@@ -154,6 +157,22 @@ function executionMatchesParams(
 
   // Check action filter. Supports exact refs and glob-style `*` wildcards.
   if (!matchesRefFilter(execution.action_ref, params.actionRef)) {
+    return false;
+  }
+
+  if (
+    params.packName &&
+    execution.action_ref?.split(".")[0] !== params.packName
+  ) {
+    return false;
+  }
+  if (
+    params.enforcement !== undefined &&
+    execution.enforcement !== params.enforcement
+  ) {
+    return false;
+  }
+  if (params.traceTag && execution.trace_tag !== params.traceTag) {
     return false;
   }
 
