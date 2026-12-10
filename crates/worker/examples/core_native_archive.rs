@@ -114,10 +114,10 @@ async fn main() {
     std::fs::remove_dir_all(owned.path().join("publisher")).unwrap();
     let message = "雪 '\" \\ newline\nexit_code=9\nseconds=3600\n\n";
     let runtime = NativeRuntime::new();
-    for (action, params) in [
-        ("echo", serde_json::json!({"message":message})),
-        ("noop", serde_json::json!({"message":message,"exit_code":0})),
-        ("sleep", serde_json::json!({"message":message,"seconds":0})),
+    for (action, params, expected_stdout) in [
+        ("echo", serde_json::json!({"message":message}), message),
+        ("noop", serde_json::json!({}), ""),
+        ("sleep", serde_json::json!({"seconds":0}), ""),
     ] {
         let mut context = context(format!("core.{action}"), None);
         context.code_path = Some(materialized.join("core/actions/bin").join(action));
@@ -130,10 +130,13 @@ async fn main() {
         context.parameter_format = attune_common::models::ParameterFormat::Json;
         let result = runtime.execute(context).await.unwrap();
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
-        assert!(result.stdout.contains(message));
-        if action == "echo" {
-            assert_eq!(result.stdout, message);
-        }
+        assert_eq!(result.stdout, expected_stdout, "core.{action}");
+        assert!(result.stderr.is_empty(), "core.{action}: {}", result.stderr);
+        assert!(
+            result.result.is_none(),
+            "core.{action}: {:?}",
+            result.result
+        );
     }
     // Exercise the production HTTP artifact from the actual materialized archive.
     // Core 1.0.8 denies loopback. A bound nonblocking listener detects even a

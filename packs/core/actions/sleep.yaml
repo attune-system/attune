@@ -16,9 +16,6 @@ entry_point: bin/sleep
 parameter_delivery: stdin
 parameter_format: json
 
-# Output format: text (no structured data parsing)
-output_format: text
-
 # Action parameters (StackStorm-style with inline required/secret)
 parameters:
   seconds:
@@ -28,12 +25,6 @@ parameters:
     default: 1
     minimum: 0
     maximum: 3600
-  message:
-    type: string
-    description: "Optional message to display before sleeping"
-
-# Output schema: not applicable for text output format
-# The action outputs plain text to stdout
 
 # Tags for categorization
 tags:

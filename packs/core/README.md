@@ -3,11 +3,11 @@
 The core 1.0.12 source candidate ships four actions: `core.echo`, `core.sleep`, `core.noop`, and `core.http_request`.
 They are standalone static native binaries. No Python, shell, curl, or other
 interpreter/tool is required to execute them. Parameters remain a flat JSON
-object on stdin; the text actions keep text output and HTTP emits structured JSON.
+object on stdin.
 
 - `echo`: writes `message` verbatim, including trailing newlines; default empty.
-- `sleep`: waits `seconds` (integer 0–3600; default 1), optionally prints `message`.
-- `noop`: optionally prints `message`, returns `exit_code` (integer 0–255; default 0).
+- `sleep`: waits silently for `seconds` (integer 0–3600; default 1).
+- `noop`: exits silently with `exit_code` (integer 0–255; default 0).
 - `http_request`: sends HTTP(S) requests and emits the prior structured response
   fields (`status_code`, `headers`, `body`, `json`, `elapsed_ms`, `url`, `success`).
   Methods, headers, raw/JSON body, query parameters, basic/bearer auth, request

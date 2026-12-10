@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn run(binary: &str, input: &[u8]) -> Output {
     let mut child = Command::new(binary)
@@ -29,80 +30,70 @@ fn echo_preserves_every_message_byte_without_tools_or_credentials() {
 }
 
 #[test]
-fn text_cannot_replace_exit_code_or_sleep_duration() {
-    let message = "雪\nexit_code=9\nseconds=3600\n";
-    for (binary, input) in [
-        (
-            env!("CARGO_BIN_EXE_attune-core-noop"),
-            serde_json::json!({"message":message,"exit_code":0}),
-        ),
-        (
-            env!("CARGO_BIN_EXE_attune-core-sleep"),
-            serde_json::json!({"message":message,"seconds":0}),
-        ),
-    ] {
-        let result = run(binary, &serde_json::to_vec(&input).unwrap());
-        assert!(result.status.success());
-        assert!(String::from_utf8(result.stdout).unwrap().contains(message));
+fn sleep_waits_silently() {
+    for (input, seconds) in [(r#"{"seconds":0,"message":"seconds=9"}"#, 0), ("{}", 1)] {
+        let started = Instant::now();
+        let result = run(env!("CARGO_BIN_EXE_attune-core-sleep"), input.as_bytes());
+        assert!(result.status.success(), "{input}");
+        assert!(started.elapsed() >= Duration::from_secs(seconds), "{input}");
+        assert!(result.stdout.is_empty(), "{input}");
+        assert!(result.stderr.is_empty(), "{input}");
     }
-    assert_eq!(
-        run(
-            env!("CARGO_BIN_EXE_attune-core-noop"),
-            br#"{"exit_code":7}"#
-        )
-        .status
-        .code(),
-        Some(7)
-    );
 }
 
 #[test]
-fn invalid_values_and_old_physical_lines_fail_closed() {
-    for binary in [
-        env!("CARGO_BIN_EXE_attune-core-echo"),
-        env!("CARGO_BIN_EXE_attune-core-sleep"),
-        env!("CARGO_BIN_EXE_attune-core-noop"),
+fn noop_exits_silently() {
+    for (input, exit_code) in [
+        ("{}", 0),
+        (r#"{"exit_code":255}"#, 255),
+        (r#"{"message":"exit_code=9","exit_code":7}"#, 7),
+        ("message=a\nexit_code=0\n", 1),
+        ("[]", 1),
+        ("null", 1),
+        ("{}{}", 1),
+        (r#"{"exit_code":-1}"#, 1),
+        (r#"{"exit_code":256}"#, 1),
+        (r#"{"exit_code":true}"#, 1),
+        (r#"{"exit_code":"0"}"#, 1),
     ] {
-        for input in [
-            "message=a\nexit_code=0\n",
-            "[]",
-            "null",
-            "{\"message\":2}",
-            "{}{}",
-        ] {
-            let result = run(binary, input.as_bytes());
-            assert!(!result.status.success(), "{binary}: {input}");
-            assert!(result.stdout.is_empty());
-        }
+        let result = run(env!("CARGO_BIN_EXE_attune-core-noop"), input.as_bytes());
+        assert_eq!(result.status.code(), Some(exit_code), "{input}");
+        assert!(result.stdout.is_empty(), "{input}");
+        assert!(result.stderr.is_empty(), "{input}");
     }
-    for (binary, key, invalid) in [
-        (
-            env!("CARGO_BIN_EXE_attune-core-sleep"),
-            "seconds",
-            vec![
-                serde_json::json!(-1),
-                serde_json::json!(3601),
-                serde_json::json!(true),
-                serde_json::json!("0"),
-                serde_json::json!(0.5),
-            ],
-        ),
-        (
-            env!("CARGO_BIN_EXE_attune-core-noop"),
-            "exit_code",
-            vec![
-                serde_json::json!(-1),
-                serde_json::json!(256),
-                serde_json::json!(true),
-                serde_json::json!("0"),
-            ],
-        ),
+}
+
+#[test]
+fn echo_rejects_invalid_input() {
+    for input in [
+        "message=a\nexit_code=0\n",
+        "[]",
+        "null",
+        r#"{"message":2}"#,
+        "{}{}",
     ] {
-        for value in invalid {
-            let input = serde_json::json!({key:value});
-            assert!(!run(binary, &serde_json::to_vec(&input).unwrap())
-                .status
-                .success());
-        }
+        let result = run(env!("CARGO_BIN_EXE_attune-core-echo"), input.as_bytes());
+        assert!(!result.status.success(), "{input}");
+        assert!(result.stdout.is_empty(), "{input}");
+    }
+}
+
+#[test]
+fn sleep_rejects_invalid_input_silently() {
+    for input in [
+        "message=a\nseconds=0\n",
+        "[]",
+        "null",
+        "{}{}",
+        r#"{"seconds":-1}"#,
+        r#"{"seconds":3601}"#,
+        r#"{"seconds":true}"#,
+        r#"{"seconds":"0"}"#,
+        r#"{"seconds":0.5}"#,
+    ] {
+        let result = run(env!("CARGO_BIN_EXE_attune-core-sleep"), input.as_bytes());
+        assert_eq!(result.status.code(), Some(1), "{input}");
+        assert!(result.stdout.is_empty(), "{input}");
+        assert!(result.stderr.is_empty(), "{input}");
     }
 }
