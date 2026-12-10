@@ -194,7 +194,7 @@ interface ExecutionCreatedPayload {
 }
 ```
 
-`execution_status_changed` adds `old_status: string` to the full payload.
+`execution_status_changed` adds `old_status` and `old_executor`. The nullable executor IDs identify the assignment immediately before and after the status change, including when delivery is delayed.
 
 The shared PostgreSQL channel omits trace tags. If the trigger payload exceeds 7,000 bytes, it emits this compact form:
 
@@ -205,6 +205,9 @@ interface CompactExecutionPayload {
   id: number;
   status: string;
   old_status?: string;
+  old_executor?: number | null;
+  executor?: number | null;
+  updated?: string;
   auth_mode: "deferred";
 }
 ```
@@ -335,6 +338,8 @@ interface WorkflowExecutionStatusChangedPayload {
   action_ref: string;
   status: string;
   old_status: string;
+  old_executor: number | null;
+  executor: number | null;
   workflow_def: number;
   parent: number | null;
   created: string;
@@ -346,12 +351,12 @@ Despite the channel name, `entity_type` is `execution`, and all three ID fields 
 
 One workflow status transition emits both `execution_status_changed` and
 `workflow_execution_status_changed`. A client subscribed with
-`entity_type:execution` receives both and may deduplicate refreshes. If the
+`entity_type:execution` can handle either frame and deduplicate the pair by execution ID, update timestamp, and status transition. If the
 workflow status payload exceeds the size budget, the deferred form keeps
-`entity_type`, `entity_id`, `id`, `created`, `status`, and `old_status`.
+`entity_type`, `entity_id`, `id`, `created`, `updated`, both statuses, and both executor IDs.
 Use `entity_id` to refresh the execution through the API.
 
-Sources: [workflow execution payload](../../migrations/20261129000002_bound_shared_notification_metadata.sql), [trigger attachment](../../migrations/20250101000006_workflow_system.sql#L229-L233).
+Sources: [execution transition payloads](../../migrations/20261210000001_execution_transition_notifications.sql), [trigger attachment](../../migrations/20250101000006_workflow_system.sql#L229-L233).
 
 ## Artifact streams
 

@@ -1814,6 +1814,18 @@ fn execution_summary_delivery(
             payload[key] = serde_json::json!(status);
         }
     }
+    if let (Some(previous), Some(current)) = (
+        notification.payload.get("old_executor"),
+        notification.payload.get("executor"),
+    ) {
+        if [previous, current]
+            .iter()
+            .all(|id| id.is_null() || id.is_i64())
+        {
+            payload["old_executor"] = previous.clone();
+            payload["executor"] = current.clone();
+        }
+    }
     if let Some(updated) = notification
         .payload
         .get("updated")

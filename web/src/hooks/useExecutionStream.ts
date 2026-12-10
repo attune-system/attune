@@ -47,6 +47,7 @@ const NOTIFICATION_META_FIELDS = [
   "entity_type",
   "entity_id",
   "old_status",
+  "old_executor",
   "action_id",
   "auth_mode",
   "workflow_def",
@@ -82,6 +83,7 @@ interface ExecutionNotificationPayload extends Partial<LiveExecution> {
   entity_type?: string;
   entity_id?: number;
   old_status?: string;
+  old_executor?: number | null;
   action_id?: number;
   auth_mode?: "full" | "deferred";
   workflow_def?: number | null;
@@ -195,6 +197,41 @@ function executionMatchesParams(
 const handledFrames = new WeakMap<Notification, WeakSet<QueryClient>>();
 const pendingLists = new WeakMap<QueryClient, Set<QueryKey>>();
 
+// Keep unmatched workflow frames bounded when a subscriber misses one channel.
+const workflowTransitions = new WeakMap<QueryClient, Map<string, string>>();
+function pairedWorkflowFrame(
+  client: QueryClient,
+  frame: ExecutionNotification,
+): boolean {
+  const { payload, notification_type: channel } = frame;
+  if (
+    !payload.old_status ||
+    !payload.updated ||
+    (payload.workflow_def == null &&
+      channel !== "workflow_execution_status_changed")
+  )
+    return false;
+  const key = JSON.stringify([
+    frame.entity_id,
+    payload.updated,
+    payload.old_status,
+    payload.status,
+  ]);
+  const pending = workflowTransitions.get(client) ?? new Map<string, string>();
+  const previous = pending.get(key);
+  if (previous && previous !== channel) {
+    pending.delete(key);
+    return true;
+  }
+  pending.set(key, channel);
+  if (pending.size > 1024) {
+    const oldest = pending.keys().next();
+    if (!oldest.done) pending.delete(oldest.value);
+  }
+  workflowTransitions.set(client, pending);
+  return false;
+}
+
 // Reconcile uncertain page membership once per affected list per batch.
 // Leave time for a fetch to finish before starting the next batch.
 function reconcileList(client: QueryClient, key: QueryKey) {
@@ -255,16 +292,12 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
         return;
       }
 
-      // Workflow subscribers also receive a dedicated frame for this transition.
-      if (
-        notification.notification_type === "workflow_execution_status_changed"
-      )
-        return;
       const clients =
         handledFrames.get(notification) ?? new WeakSet<QueryClient>();
       if (clients.has(queryClient)) return;
       clients.add(queryClient);
       handledFrames.set(notification, clients);
+      if (pairedWorkflowFrame(queryClient, executionNotification)) return;
 
       // Extract execution data from notification payload (flat structure).
       // Keep raw payload for old_status inspection, but use cleaned data for cache.
@@ -395,23 +428,26 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
             }
           }
 
-          // The delivery carries the executor at read time. For an absent row on
-          // a partial page, neither its old executor nor its membership is known.
+          // Off-page transitions can already be counted in a REST snapshot.
+          // Refresh only filters whose membership could have changed.
           if (oldStatus && queryParams?.executor !== undefined && partialPage) {
-            const status = queryParams.status;
-            const stableFilters = {
-              ...queryParams,
-              executor: undefined,
-              status: undefined,
-            };
-            if (
-              (!status ||
-                status === oldStatus ||
-                status === executionData.status) &&
-              executionMatchesParams(mergedExecution, stableFilters)
-            ) {
-              reconcileList(queryClient, queryKey);
-            }
+            const previousExecutor = rawPayload.old_executor;
+            const previouslyMatched = executionMatchesParams(
+              {
+                ...mergedExecution,
+                status: oldStatus as ExecutionStatus,
+                executor:
+                  previousExecutor === undefined
+                    ? queryParams.executor
+                    : previousExecutor,
+              },
+              queryParams,
+            );
+            const membershipMayHaveChanged =
+              previousExecutor === undefined
+                ? previouslyMatched || matchesQuery
+                : previouslyMatched !== matchesQuery;
+            if (membershipMayHaveChanged) reconcileList(queryClient, queryKey);
             return;
           }
 
@@ -493,6 +529,10 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
           }
         }
 
+        if (queryClient.getQueryState(queryKey)?.fetchStatus === "fetching") {
+          // An older in-flight snapshot can overwrite this write on completion.
+          reconcileList(queryClient, queryKey);
+        }
         queryClient.setQueryData(queryKey, {
           ...old,
           items: updatedData,
@@ -509,22 +549,28 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
     enabled && !paused,
   );
 
-  const connectionState = useRef<"initial" | "live" | "interrupted">("initial");
+  const missedUpdates = useRef(false);
   const subscribed = enabled && !paused && connected;
   useEffect(() => {
-    if (!subscribed) {
-      if (connectionState.current === "live")
-        connectionState.current = "interrupted";
-      return;
-    }
-    if (connectionState.current === "interrupted") {
-      for (const [key, data] of queryClient.getQueriesData<ExecutionListCache>({
+    if (subscribed && missedUpdates.current) {
+      const lists = queryClient.getQueryCache().findAll({
         queryKey: ["executions"],
-      })) {
-        if (Array.isArray(data?.items)) reconcileList(queryClient, key);
+        predicate: ({ queryKey }) =>
+          queryKey.length === 2 && typeof queryKey[1] !== "number",
+      });
+      for (const list of lists) {
+        if (list.state.data !== undefined) {
+          reconcileList(queryClient, list.queryKey);
+        } else if (list.promise) {
+          // The first GET may already have taken its snapshot before subscription.
+          void list.promise.then(
+            () => reconcileList(queryClient, list.queryKey),
+            () => {},
+          );
+        }
       }
     }
-    connectionState.current = "live";
+    missedUpdates.current = !subscribed;
   }, [subscribed, queryClient]);
 
   return {

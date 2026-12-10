@@ -940,6 +940,8 @@ async fn check_non_queue_visibility(
         "auth_mode": "deferred",
         "status": "running",
         "old_status": "scheduled",
+        "old_executor": 42,
+        "executor": null,
         "trace_tag": "untrusted.publisher.trace",
         "result": "private payload",
     });
@@ -957,6 +959,8 @@ async fn check_non_queue_visibility(
     assert_eq!(payload["created"], json!(child.created));
     assert_eq!(payload["status"], "running");
     assert_eq!(payload["old_status"], "scheduled");
+    assert_eq!(payload["old_executor"], 42);
+    assert_eq!(payload.get("executor"), Some(&serde_json::Value::Null));
     assert_eq!(payload["auth_mode"], "full");
     assert!(payload.get("config").is_none());
     assert!(payload.get("result").is_none());

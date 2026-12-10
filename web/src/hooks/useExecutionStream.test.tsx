@@ -156,6 +156,8 @@ describe("useExecutionStream", () => {
       payload: {
         id: 42,
         rule_ref: "core.r",
+        workflow_def: 7,
+        updated: "2026-09-16T17:30:37.123456Z",
         status: "completed",
         old_status: "running",
       },
@@ -166,8 +168,12 @@ describe("useExecutionStream", () => {
         ...frame,
         notification_type: "workflow_execution_status_changed",
       });
-      notificationHandler?.(frame);
     });
+    // The dedicated frame must suffice if the general frame is lost.
+    expect(client.getQueryData(key)).toMatchObject({
+      pagination: { total_items: 51 },
+    });
+    act(() => notificationHandler?.(frame));
     expect(client.getQueryData(key)).toMatchObject({
       pagination: { total_items: 51, has_next: true },
     });
@@ -223,6 +229,21 @@ describe("useExecutionStream", () => {
       expect(client.getQueryData(key)).toEqual(snapshot);
       await act(() => vi.advanceTimersByTimeAsync(2000));
       expect(fetchPage).toHaveBeenCalledTimes(1);
+      act(() =>
+        notificationHandler?.({
+          ...frame,
+          notification_type: "execution_status_changed",
+          payload: {
+            id: 42,
+            status: "completed",
+            old_status: "running",
+            old_executor: 18,
+            executor: 18,
+          },
+        }),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(fetchPage).toHaveBeenCalledTimes(1);
       act(() => {
         for (const id of [42, 43]) {
           notificationHandler?.({
@@ -232,6 +253,7 @@ describe("useExecutionStream", () => {
             payload: {
               id,
               executor: null,
+              old_executor: 17,
               status: "requested",
               old_status: "scheduled",
             },
@@ -248,6 +270,67 @@ describe("useExecutionStream", () => {
       hook.rerender();
       await act(() => vi.advanceTimersByTimeAsync(2000));
       expect(fetchPage).toHaveBeenCalledTimes(3);
+    } finally {
+      hook.unmount();
+      unsubscribe();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+  it("recovers the initial connection gap and repairs a stale response that arrives after a live row", async () => {
+    vi.useFakeTimers();
+    connected = false;
+    const client = new QueryClient();
+    const key = ["executions", { page: 1 }];
+    const initial = { items: [{ id: 10 }], pagination: { total_items: 1 } };
+    const afterGap = {
+      items: [{ id: 11 }, { id: 10 }],
+      pagination: { total_items: 2 },
+    };
+    const latest = {
+      items: [{ id: 12 }, ...afterGap.items],
+      pagination: { total_items: 3 },
+    };
+    let finishSnapshot!: (value: typeof initial) => void;
+    const snapshot = new Promise<typeof initial>((resolve) => {
+      finishSnapshot = resolve;
+    });
+    const fetchPage = vi.fn(async () => latest).mockReturnValueOnce(snapshot);
+    const unsubscribe = new QueryObserver(client, {
+      queryKey: key,
+      initialData: initial,
+      staleTime: Infinity,
+      queryFn: fetchPage,
+    }).subscribe(() => {});
+    const hook = renderHook(() => useExecutionStream(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    try {
+      connected = true;
+      hook.rerender();
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(fetchPage).toHaveBeenCalledTimes(1);
+      act(() =>
+        notificationHandler?.({
+          entity_id: 12,
+          entity_type: "execution",
+          notification_type: "execution_created",
+          timestamp: "2026-09-16T17:30:37Z",
+          payload: { id: 12 },
+        }),
+      );
+      expect(client.getQueryData(key)).toMatchObject({
+        items: [{ id: 12 }, { id: 10 }],
+      });
+      await act(async () => {
+        finishSnapshot(afterGap);
+        await snapshot;
+      });
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(fetchPage).toHaveBeenCalledTimes(2);
+      expect(client.getQueryData(key)).toEqual(latest);
     } finally {
       hook.unmount();
       unsubscribe();

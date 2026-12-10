@@ -119,12 +119,18 @@ async fn related_entity_notifications_keep_routing_while_omitting_trace_tags_and
     .fetch_one(&pool)
     .await
     .expect("create workflow definition");
+    let executor_id: i64 =
+        sqlx::query_scalar("INSERT INTO identity (login) VALUES ($1) RETURNING id")
+            .bind(format!("execution-notify-{suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("create executor identity");
     let execution_trace_tag = format!("trace.execution.{suffix}");
     let action_ref = format!("test.action-{suffix}");
     let execution_id: i64 = sqlx::query_scalar(
         r#"
-        INSERT INTO execution (action_ref, enforcement, trace_tag, workflow_def)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO execution (action_ref, enforcement, trace_tag, workflow_def, executor)
+        VALUES ($1, $2, $3, $4, $5)
         RETURNING id
         "#,
     )
@@ -132,6 +138,7 @@ async fn related_entity_notifications_keep_routing_while_omitting_trace_tags_and
     .bind(enforcement_id)
     .bind(&execution_trace_tag)
     .bind(workflow_def)
+    .bind(executor_id)
     .fetch_one(&pool)
     .await
     .expect("create linked execution");
@@ -143,7 +150,7 @@ async fn related_entity_notifications_keep_routing_while_omitting_trace_tags_and
     )
     .await;
     assert!(created.get("trace_tag").is_none());
-    sqlx::query("UPDATE execution SET status = 'running' WHERE id = $1")
+    sqlx::query("UPDATE execution SET status = 'running', executor = NULL WHERE id = $1")
         .bind(execution_id)
         .execute(&pool)
         .await
@@ -159,6 +166,9 @@ async fn related_entity_notifications_keep_routing_while_omitting_trace_tags_and
                 let payload: Value = serde_json::from_str(notification.payload()).unwrap();
                 if payload["entity_id"] == execution_id {
                     assert!(payload.get("trace_tag").is_none());
+                    assert_eq!(payload["old_executor"], executor_id);
+                    assert_eq!(payload.get("executor"), Some(&Value::Null));
+                    assert!(payload["updated"].is_string());
                     channels.insert(notification.channel().to_owned());
                 }
             }
