@@ -1,7 +1,9 @@
+import { useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { QueuesService } from "@/api";
 import {
   WorkQueuesService,
+  WorkQueueItemStatus,
   type ApplyWorkQueueItemsRequest,
   type CreateWorkQueueRequest,
   type EnqueueWorkQueueItemRequest,
@@ -121,6 +123,38 @@ export function useQueueItems(ref: string, params?: ListQueueItemsParams) {
     queryFn: () => WorkQueuesService.listQueueItems({ ref, ...params }),
     enabled: !!ref,
     staleTime: 15000,
+  });
+}
+
+export function useQueueLeasedItems(
+  ref: string,
+  { enabled, poll }: { enabled: boolean; poll: boolean },
+) {
+  const observerId = useId();
+  const [leaseRead, setLeaseRead] = useState({ ref, enabled, revision: 0 });
+  if (leaseRead.ref !== ref || leaseRead.enabled !== enabled) {
+    setLeaseRead({ ref, enabled, revision: leaseRead.revision + 1 });
+  }
+
+  return useQuery({
+    // Start a fresh lease read when the control becomes available, including
+    // when a dispatch clears while an older read is still in flight.
+    queryKey: [
+      ...queueKeys.items(ref),
+      "leased",
+      observerId,
+      leaseRead.revision,
+    ],
+    queryFn: () =>
+      WorkQueuesService.listQueueItems({
+        ref,
+        statuses: [WorkQueueItemStatus.LEASED],
+        pageSize: 1,
+      }),
+    enabled: !!ref && enabled,
+    staleTime: 15000,
+    refetchInterval: (query) =>
+      poll || query.state.data?.items.length ? 2000 : false,
   });
 }
 
