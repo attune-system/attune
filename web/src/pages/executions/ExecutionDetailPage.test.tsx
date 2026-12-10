@@ -295,6 +295,45 @@ describe("execution secret disclosure", () => {
   });
 });
 
+describe("runtime log capture", () => {
+  it("shows stream states alongside the exit status without an additional fields section", () => {
+    state.execution = {
+      ...execution,
+      status: ExecutionStatus.FAILED,
+      result: {
+        exit_code: 9,
+        stdout: "Filter preview example",
+        runtime_log_capture: { stdout: "captured", stderr: "empty" },
+      },
+    };
+    render(<Page />);
+    const summary = screen.getByText("Failed (exit 9)").parentElement;
+    expect(summary).toContainElement(
+      screen.getByText("Stdout capture: captured"),
+    );
+    expect(summary).toContainElement(screen.getByText("Stderr capture: empty"));
+    expect(screen.getByText("Filter preview example")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Additional Result Fields" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows a single reported stream and preserves other result fields", () => {
+    state.execution = {
+      ...execution,
+      result: {
+        runtime_log_capture: { stderr: "incomplete" },
+        diagnostic: "process interrupted",
+      },
+    };
+    render(<Page />);
+    expect(screen.getByText("Stderr capture: incomplete")).toBeInTheDocument();
+    expect(screen.queryByText(/Stdout capture:/)).not.toBeInTheDocument();
+    expect(screen.getByText(/process interrupted/)).toBeInTheDocument();
+    expect(screen.queryByText(/runtime_log_capture/)).not.toBeInTheDocument();
+  });
+});
+
 describe("completed executions with delayed logs", () => {
   it("keeps the action result visible while log availability settles", () => {
     const delivery = {

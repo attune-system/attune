@@ -1066,16 +1066,23 @@ function ExecutionResultCard({
         : undefined;
   const durationMs =
     typeof result.duration_ms === "number" ? result.duration_ms : undefined;
+  const capture = result.runtime_log_capture;
+  const hasLogCapture =
+    !isWorkflow &&
+    isJsonObject(capture) &&
+    (typeof capture.stdout === "string" || typeof capture.stderr === "string");
   const hasProcessEnvelope =
     !isWorkflow &&
     ("succeeded" in result ||
       "exit_code" in result ||
       "stdout" in result ||
       "stderr_log" in result ||
-      "duration_ms" in result);
+      "duration_ms" in result ||
+      hasLogCapture);
   const data = "data" in result ? result.data : undefined;
   const remainingEntries = Object.entries(result).filter(
     ([key]) =>
+      !(key === "runtime_log_capture" && hasLogCapture) &&
       ![
         "succeeded",
         "exit_code",
@@ -1118,6 +1125,16 @@ function ExecutionResultCard({
             {durationMs !== undefined && (
               <span className="text-sm text-gray-600">
                 Duration: {formatDuration(durationMs)}
+              </span>
+            )}
+            {hasLogCapture && typeof capture.stdout === "string" && (
+              <span className="text-sm text-gray-600">
+                Stdout capture: {capture.stdout}
+              </span>
+            )}
+            {hasLogCapture && typeof capture.stderr === "string" && (
+              <span className="text-sm text-gray-600">
+                Stderr capture: {capture.stderr}
               </span>
             )}
           </div>
