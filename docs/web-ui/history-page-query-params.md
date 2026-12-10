@@ -4,7 +4,7 @@ This document describes the URL query parameters supported by the history pages 
 
 ## Overview
 
-All history pages support deep linking via URL query parameters. When navigating to a history page with query parameters, the page will automatically initialize its filters with the provided values.
+History pages read their filters and page number from the URL. Changes to the filters update the URL and return to the first page. Bookmarks and browser Back and Forward restore the filters and page recorded in that URL.
 
 ## Executions Page
 
@@ -18,8 +18,12 @@ All history pages support deep linking via URL query parameters. When navigating
 | `rule_ref` | Filter by rule reference | `?rule_ref=core.on_timer` |
 | `trigger_ref` | Filter by trigger reference | `?trigger_ref=core.webhook` |
 | `pack_name` | Filter by pack name | `?pack_name=core` |
+| `enforcement` | Filter by enforcement ID | `?enforcement=123` |
 | `executor` | Filter by executor ID | `?executor=1` |
-| `status` | Filter by execution status | `?status=running` |
+| `trace_tag` | Filter by trace tag | `?trace_tag=core.timer.1234` |
+| `status` | Filter by execution status. Repeat for multiple statuses. | `?status=running&status=failed` |
+| `view` | Select the execution list or workflow tree | `?view=workflow` |
+| `page` | Open a specific page of results | `?page=2` |
 
 ### Valid Status Values
 
@@ -56,6 +60,8 @@ http://localhost:3000/executions?pack_name=core&status=running&action_ref=core.e
 | Parameter | Description | Example |
 |-----------|-------------|---------|
 | `trigger_ref` | Filter by trigger reference | `?trigger_ref=core.webhook` |
+| `rule_ref` | Filter by rule reference | `?rule_ref=core.on_timer` |
+| `page` | Open a specific page of results | `?page=2` |
 
 ### Examples
 
@@ -76,9 +82,11 @@ http://localhost:3000/events?trigger_ref=core.timer
 | Parameter | Description | Example |
 |-----------|-------------|---------|
 | `rule_ref` | Filter by rule reference | `?rule_ref=core.on_timer` |
+| `rule` | Filter by rule ID | `?rule=123` |
 | `trigger_ref` | Filter by trigger reference | `?trigger_ref=core.webhook` |
 | `event` | Filter by event ID | `?event=123` |
-| `status` | Filter by enforcement status | `?status=processed` |
+| `status` | Filter by enforcement status. Repeat for multiple statuses. | `?status=created&status=processed` |
+| `page` | Open a specific page of results | `?page=2` |
 
 ### Valid Status Values
 
@@ -123,8 +131,6 @@ Save frequently used filter combinations as browser bookmarks for quick access.
 
 ## Implementation Notes
 
-- Query parameters are read on page load and initialize the filter state
-- Changing filters in the UI does **not** update the URL (stateless filtering)
-- Multiple query parameters can be combined
-- Invalid parameter values are ignored (filters default to empty)
-- Parameter names match the API field names for consistency
+- Free-text edits replace the current history entry. Status changes, pagination, and Clear Filters create history entries.
+- Clearing filters removes their parameters and keeps other query parameters.
+- Filter parameters can be combined. Unrecognized statuses and invalid page numbers fall back to the default behavior.

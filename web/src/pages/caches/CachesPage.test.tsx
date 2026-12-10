@@ -1,5 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import userEvent from "@testing-library/user-event";
+import { Link, MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { CacheRefreshConcurrency, OwnerType } from "@/api";
 import CachesPage from "./CachesPage";
@@ -114,5 +115,42 @@ describe("CachesPage", () => {
         freshness: "stale",
       }),
     );
+  });
+
+  it("drops the previous cursor when opening another filtered URL", async () => {
+    useCacheNamespaces.mockReturnValue({
+      data: {
+        data: {
+          namespaces: [namespace(OwnerType.PACK, "core", "users")],
+          next_cursor: "users-page-2",
+        },
+      },
+      isLoading: false,
+      error: null,
+    });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/caches?namespace=users"]}>
+        <Link to="/caches?namespace=teams">Teams</Link>
+        <CachesPage />
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(useCacheNamespaces).toHaveBeenLastCalledWith(
+      { kind: "all" },
+      expect.objectContaining({ namespace: "users", cursor: "users-page-2" }),
+    );
+
+    useCacheNamespaces.mockClear();
+    await user.click(screen.getByRole("link", { name: "Teams" }));
+    expect(screen.getByPlaceholderText("Filter on the server…")).toHaveValue(
+      "teams",
+    );
+    expect(useCacheNamespaces).toHaveBeenCalled();
+    for (const [, shape] of useCacheNamespaces.mock.calls) {
+      expect(shape).toMatchObject({ namespace: "teams", cursor: undefined });
+    }
   });
 });

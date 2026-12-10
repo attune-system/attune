@@ -1,3 +1,4 @@
+import { useListSearchParams } from "@/hooks/useListSearchParams";
 import { Link, useParams } from "react-router-dom";
 import { useInfinitePacks, usePack, useDeletePack } from "@/hooks/usePacks";
 import { usePackActions } from "@/hooks/useActions";
@@ -37,9 +38,12 @@ import { ContractValueRows } from "@/components/common/ContractDataCard";
 import { SchemaValueRows } from "@/components/common/CuratedDataPanel";
 
 export default function PacksPage() {
+  const { searchParams, updateSearchParams } = useListSearchParams();
   const { ref } = useParams<{ ref?: string }>();
   const { user } = useAuth();
-  const [searchQuery, setSearchQuery] = useState("");
+  const searchQuery = searchParams.get("q") ?? "";
+  const setSearchQuery = (q: string, replace = true) =>
+    updateSearchParams({ q }, { replace });
   const debouncedSearchQuery = useDebouncedValue(searchQuery.trim());
   const {
     data,
@@ -170,7 +174,7 @@ export default function PacksPage() {
             />
             {searchQuery && (
               <button
-                onClick={() => setSearchQuery("")}
+                onClick={() => setSearchQuery("", false)}
                 className="absolute inset-y-0 right-0 pr-3 flex items-center"
               >
                 <X className="h-4 w-4 text-gray-400 hover:text-gray-600" />
@@ -188,7 +192,7 @@ export default function PacksPage() {
               </p>
               {debouncedSearchQuery ? (
                 <button
-                  onClick={() => setSearchQuery("")}
+                  onClick={() => setSearchQuery("", false)}
                   className="mt-2 text-sm text-blue-600 hover:text-blue-800"
                 >
                   Clear search
@@ -222,7 +226,10 @@ export default function PacksPage() {
               {packs.map((pack: PackSummary) => (
                 <Link
                   key={pack.id}
-                  to={`/packs/${pack.ref}`}
+                  to={{
+                    pathname: `/packs/${pack.ref}`,
+                    search: searchParams.toString(),
+                  }}
                   className={`block p-3 rounded-lg transition-colors ${
                     ref === pack.ref
                       ? "bg-blue-50 border-2 border-blue-500"
@@ -269,7 +276,7 @@ export default function PacksPage() {
         className={`${ref ? "block" : "hidden md:block"} min-w-0 flex-1 overflow-y-auto`}
       >
         {ref ? (
-          <PackDetail packRef={ref} />
+          <PackDetail packRef={ref} listSearch={searchParams.toString()} />
         ) : (
           <div className="flex items-center justify-center h-full">
             <div className="text-center text-gray-500">
@@ -288,7 +295,13 @@ export default function PacksPage() {
   );
 }
 
-function PackDetail({ packRef }: { packRef: string }) {
+function PackDetail({
+  packRef,
+  listSearch,
+}: {
+  packRef: string;
+  listSearch: string;
+}) {
   const { user } = useAuth();
   const { data: pack, isLoading, error } = usePack(packRef);
   const { data: actions } = usePackActions(packRef);
@@ -407,7 +420,7 @@ function PackDetail({ packRef }: { packRef: string }) {
   return (
     <div className="p-6 max-w-7xl mx-auto">
       <Link
-        to="/packs"
+        to={{ pathname: "/packs", search: listSearch }}
         className="mb-4 inline-block text-sm font-medium text-blue-600 hover:text-blue-800 md:hidden"
       >
         Back to packs

@@ -1,4 +1,5 @@
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import { useListSearchParams } from "@/hooks/useListSearchParams";
+import { Link, useParams } from "react-router-dom";
 import {
   useInfiniteSensors,
   useSensor,
@@ -24,10 +25,12 @@ import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { safeErrorSummary } from "@/lib/safe-error-summary";
 
 export default function SensorsPage() {
+  const { searchParams, updateSearchParams } = useListSearchParams();
   const { ref } = useParams<{ ref?: string }>();
-  const [searchParams] = useSearchParams();
   const requestedPack = searchParams.get("pack")?.trim() || "";
-  const [searchQuery, setSearchQuery] = useState("");
+  const searchQuery = searchParams.get("q") ?? "";
+  const setSearchQuery = (q: string, replace = true) =>
+    updateSearchParams({ q }, { replace });
   const debouncedSearchQuery = useDebouncedValue(searchQuery.trim());
   const {
     data,
@@ -124,14 +127,18 @@ export default function SensorsPage() {
               />
               {searchQuery && (
                 <button
-                  onClick={() => setSearchQuery("")}
+                  onClick={() => setSearchQuery("", false)}
                   className="absolute inset-y-0 right-0 pr-3 flex items-center"
                 >
                   <X className="h-4 w-4 text-gray-400 hover:text-gray-600" />
                 </button>
               )}
             </div>
-            <PackFilter className="w-32 shrink-0" />
+            <PackFilter
+              className="w-32 shrink-0"
+              value={requestedPack}
+              onChange={(pack) => updateSearchParams({ pack })}
+            />
           </div>
         </div>
         <div className="p-2">
@@ -144,7 +151,7 @@ export default function SensorsPage() {
               </p>
               {debouncedSearchQuery && (
                 <button
-                  onClick={() => setSearchQuery("")}
+                  onClick={() => setSearchQuery("", false)}
                   className="mt-2 text-sm text-blue-600 hover:text-blue-800"
                 >
                   Clear search
@@ -188,7 +195,10 @@ export default function SensorsPage() {
                           {packSensors.map((sensor: SensorSummary) => (
                             <Link
                               key={sensor.id}
-                              to={`/sensors/${sensor.ref}`}
+                              to={{
+                                pathname: `/sensors/${sensor.ref}`,
+                                search: searchParams.toString(),
+                              }}
                               className={`block p-3 rounded transition-colors ${
                                 ref === sensor.ref
                                   ? "bg-blue-50 border-2 border-blue-500"

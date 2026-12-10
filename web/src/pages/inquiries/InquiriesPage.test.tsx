@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InquiryStatus } from "@/api";
 import InquiriesPage from "./InquiriesPage";
@@ -14,6 +14,17 @@ vi.mock("@/hooks/useInquiries", () => ({
 vi.mock("@/contexts/AuthContext", () => ({
   useAuth: () => ({ user: { id: 7, login: "reviewer" } }),
 }));
+
+function LocationControls() {
+  const { search } = useLocation();
+  const navigate = useNavigate();
+  return (
+    <>
+      <output aria-label="Current query">{search}</output>
+      <button onClick={() => navigate(-1)}>Back</button>
+    </>
+  );
+}
 
 describe("InquiriesPage", () => {
   beforeEach(() => {
@@ -111,6 +122,41 @@ describe("InquiriesPage", () => {
           offset: 0,
         }),
       ),
+    );
+  });
+
+  it("restores the applied form and offset when navigating back", async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/inquiries?status=responded&workflow_pack_ref=core&offset=25&context=keep",
+        ]}
+      >
+        <LocationControls />
+        <InquiriesPage />
+      </MemoryRouter>,
+    );
+
+    const pack = screen.getByRole("textbox", { name: "Workflow pack" });
+    expect(pack).toHaveValue("core");
+    await user.clear(pack);
+    await user.type(pack, "example");
+    expect(useInquiries).toHaveBeenLastCalledWith(
+      expect.objectContaining({ workflowPackRef: "core", offset: 25 }),
+    );
+    await user.click(screen.getByRole("button", { name: "Apply filters" }));
+    expect(screen.getByLabelText("Current query")).toHaveTextContent(
+      "?status=responded&workflow_pack_ref=example&context=keep",
+    );
+    expect(useInquiries).toHaveBeenLastCalledWith(
+      expect.objectContaining({ workflowPackRef: "example", offset: 0 }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    expect(pack).toHaveValue("core");
+    expect(useInquiries).toHaveBeenLastCalledWith(
+      expect.objectContaining({ workflowPackRef: "core", offset: 25 }),
     );
   });
 

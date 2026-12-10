@@ -15,6 +15,8 @@ interface ExecutionsQueryParams {
   pageSize?: number;
   status?: ExecutionStatus;
   actionRef?: string;
+  packName?: string;
+  enforcement?: number;
   ruleRef?: string;
   triggerRef?: string;
   traceTag?: string;
@@ -62,6 +64,8 @@ export function useExecutions(params?: ExecutionsQueryParams) {
   const hasFilters =
     params?.status ||
     params?.actionRef ||
+    params?.packName ||
+    params?.enforcement ||
     params?.ruleRef ||
     params?.triggerRef ||
     params?.traceTag ||
@@ -76,6 +80,8 @@ export function useExecutions(params?: ExecutionsQueryParams) {
         perPage: params?.pageSize,
         status: params?.status,
         actionRef: params?.actionRef,
+        packName: params?.packName,
+        enforcement: params?.enforcement,
         ruleRef: params?.ruleRef,
         triggerRef: params?.triggerRef,
         traceTag: params?.traceTag,

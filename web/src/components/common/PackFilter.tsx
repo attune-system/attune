@@ -1,16 +1,20 @@
 import { useMemo } from "react";
-import { useSearchParams } from "react-router-dom";
 import { usePacks } from "@/hooks/usePacks";
 import SearchableSelect from "@/components/common/SearchableSelect";
 
 interface PackFilterProps {
   className?: string;
   label?: string;
+  value: string;
+  onChange: (pack: string) => void;
 }
 
-export default function PackFilter({ className, label }: PackFilterProps) {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const selectedPack = searchParams.get("pack")?.trim() || "";
+export default function PackFilter({
+  className,
+  label,
+  value: selectedPack,
+  onChange,
+}: PackFilterProps) {
   const { data: packsData, isLoading } = usePacks({ pageSize: 1000 });
   const options = useMemo(() => {
     const packRefs = (packsData?.items ?? []).map((pack) => pack.ref);
@@ -24,19 +28,6 @@ export default function PackFilter({ className, label }: PackFilterProps) {
       .map((ref) => ({ value: ref, label: ref }));
   }, [packsData?.items, selectedPack]);
 
-  const updatePack = (value: string | number) => {
-    const packRef = String(value).trim();
-    const next = new URLSearchParams(searchParams);
-
-    if (packRef) {
-      next.set("pack", packRef);
-    } else {
-      next.delete("pack");
-    }
-
-    setSearchParams(next);
-  };
-
   return (
     <div className={className}>
       {label && (
@@ -49,7 +40,7 @@ export default function PackFilter({ className, label }: PackFilterProps) {
         ariaLabel="Filter by pack"
         options={options}
         value={selectedPack}
-        onChange={updatePack}
+        onChange={(value) => onChange(String(value).trim())}
         placeholder={isLoading ? "Loading packs..." : "All packs"}
         disabled={isLoading && !selectedPack}
       />

@@ -1,15 +1,11 @@
+import { useListSearchParams } from "@/hooks/useListSearchParams";
 import { checkCliOrderPrecision, parseActionLaunch } from "@/lib/action-launch";
 import { ParameterDelivery, ParameterFormat } from "@/api";
 import OutputPolicyEditor from "@/components/common/OutputPolicyEditor";
 import SchemaBuilder from "@/components/common/SchemaBuilder";
 import { isFlatSchema, type FlatSchema } from "@/lib/flat-schema";
 import type { OutputPolicy } from "@/api";
-import {
-  Link,
-  useParams,
-  useNavigate,
-  useSearchParams,
-} from "react-router-dom";
+import { Link, useParams, useNavigate } from "react-router-dom";
 import {
   useInfiniteActions,
   useAction,
@@ -68,12 +64,14 @@ import InfiniteScrollTrigger from "@/components/common/InfiniteScrollTrigger";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 
 export default function ActionsPage() {
+  const { searchParams, updateSearchParams } = useListSearchParams();
   const { ref } = useParams<{ ref?: string }>();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
   const { user } = useAuth();
   const requestedPack = searchParams.get("pack")?.trim() || "";
-  const [searchQuery, setSearchQuery] = useState("");
+  const searchQuery = searchParams.get("q") ?? "";
+  const setSearchQuery = (q: string, replace = true) =>
+    updateSearchParams({ q }, { replace });
   const debouncedSearchQuery = useDebouncedValue(searchQuery.trim());
   const {
     data,
@@ -234,14 +232,18 @@ export default function ActionsPage() {
               />
               {searchQuery && (
                 <button
-                  onClick={() => setSearchQuery("")}
+                  onClick={() => setSearchQuery("", false)}
                   className="absolute inset-y-0 right-0 pr-3 flex items-center"
                 >
                   <X className="h-4 w-4 text-gray-400 hover:text-gray-600" />
                 </button>
               )}
             </div>
-            <PackFilter className="w-32 shrink-0" />
+            <PackFilter
+              className="w-32 shrink-0"
+              value={requestedPack}
+              onChange={(pack) => updateSearchParams({ pack })}
+            />
           </div>
         </div>
         <div className="p-2">
@@ -254,7 +256,7 @@ export default function ActionsPage() {
               </p>
               {debouncedSearchQuery && (
                 <button
-                  onClick={() => setSearchQuery("")}
+                  onClick={() => setSearchQuery("", false)}
                   className="mt-2 text-sm text-blue-600 hover:text-blue-800"
                 >
                   Clear search
@@ -303,7 +305,10 @@ export default function ActionsPage() {
                         {packActions.map((action: ActionSummary) => (
                           <Link
                             key={action.id}
-                            to={`/actions/${action.ref}`}
+                            to={{
+                              pathname: `/actions/${action.ref}`,
+                              search: searchParams.toString(),
+                            }}
                             className={`block p-3 rounded transition-colors ${
                               ref === action.ref
                                 ? "bg-blue-50 border-2 border-blue-500"
