@@ -160,7 +160,7 @@ RULE3=$(curl -s -X POST "$API_URL/api/v1/rules" \
     "trigger_ref": "core.intervaltimer",
     "enabled": true,
     "trigger_params": {"unit": "seconds", "interval": 10},
-    "action_params": {"exit_code": 0, "message": "Test from Attune"}
+    "action_params": {"exit_code": 0}
   }')
 
 RULE3_ID=$(echo "$RULE3" | jq -r '.data.id // .id // empty')
