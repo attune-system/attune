@@ -52,6 +52,14 @@ and includes `sslmode=verify-full&sslrootcert=/private/postgres-ca.pem`. The
 driver disables GSS negotiation so libpq verifies TLS. Keep the administrator,
 migrator, and operator credentials outside the runtime namespace.
 
+The provider role creator is a standing owner-equivalent trust anchor for this
+procedure. PostgreSQL's implicit `ADMIN` grant lets it administer the owner and
+migrator that it creates, including granting itself `SET` or resetting the
+migrator's authentication. The runtime and offline roles remain narrowly
+scoped for ordinary use, but they do not isolate this installation from the
+provider creator. Keep that credential under the same controls as an
+installation-owner credential.
+
 ## Create the database and migrate
 
 1. As the provider role creator, provision a dedicated NOLOGIN database and
@@ -59,7 +67,16 @@ migrator, and operator credentials outside the runtime namespace.
    reader, and distinct service logins. Use the secret manager for passwords.
    With the exception of the provider role creator, use restricted roles with
    `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`. Reserve
-   another unused NOLOGIN role as the cache owner for the inventory.
+   another unused NOLOGIN role as the cache owner for the inventory. In every
+   creator session, clear `createrole_self_grant` before creating any role and
+   confirm the effective value is empty. This prevents an additional automatic
+   `SET` or `INHERIT` membership. It does not remove the creator's implicit
+   `ADMIN` authority.
+
+   ```sql
+   SET createrole_self_grant = '';
+   SELECT current_setting('createrole_self_grant') = '' AS self_grant_disabled;
+   ```
 2. Create the target database owned by the installation owner. Create the
    `attune` schema owned by the same role. The provider role creator needs
    permission to SET the owner while creating the database and schema. Install
@@ -70,6 +87,10 @@ migrator, and operator credentials outside the runtime namespace.
    startup role.
 
    ```sql
+   GRANT attune_install_owner TO CURRENT_USER
+       WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
+   -- Create the database and schema, then remove this creator-issued grant.
+   REVOKE attune_install_owner FROM CURRENT_USER GRANTED BY CURRENT_USER;
    GRANT attune_install_owner TO attune_migrator
        WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
    ALTER ROLE attune_migrator IN DATABASE attune SET role TO attune_install_owner;
@@ -105,7 +126,11 @@ migrator, and operator credentials outside the runtime namespace.
    `role_creator` and `readiness` as exact `{"name":"ROLE","oid":12345}`
    objects. Include the readiness login also in `runtimes`. Keep that login
    free of application data grants. The capability membership must exist
-   before this command runs.
+   before this command runs. The driver verifies that the owner, migrator,
+   operator, capability, and every runtime retain only the documented
+   memberships. This rejects a creator session that added automatic `SET` or
+   `INHERIT`, a temporary owner grant that was not removed, or any extra
+   administrator.
 
    ```sh
    python3 scripts/provision-rollout-admin.py --managed-postgresql \

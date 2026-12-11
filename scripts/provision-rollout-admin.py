@@ -136,6 +136,49 @@ def assume_managed_owner(cur, inventory):
     cur.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(owner['name'])))
 
 
+def verify_managed_role_custody(cur, inventory, creator):
+    """Require the documented PostgreSQL 16 ADMIN-only creator posture."""
+    owner = inventory['owner']
+    migrator = inventory['migrator']
+    cache_owner = inventory['cache_owner']
+    operator = inventory['operator']
+    capability = inventory['capability']
+    cur.execute("""
+        SELECT
+          (SELECT count(*) = 2 AND bool_and(
+              (member = %s::oid AND admin_option AND NOT inherit_option AND NOT set_option)
+              OR (member = %s::oid AND NOT admin_option AND NOT inherit_option AND set_option))
+           FROM pg_auth_members WHERE roleid = %s::oid),
+          (SELECT count(*) = 1 AND bool_and(
+              member = %s::oid AND admin_option AND NOT inherit_option AND NOT set_option)
+           FROM pg_auth_members WHERE roleid = %s::oid),
+          (SELECT count(*) = 1 AND bool_and(
+              member = %s::oid AND admin_option AND NOT inherit_option AND NOT set_option)
+           FROM pg_auth_members WHERE roleid = %s::oid),
+          (SELECT count(*) = 1 AND bool_and(
+              member = %s::oid AND admin_option AND NOT inherit_option AND NOT set_option)
+           FROM pg_auth_members WHERE roleid = %s::oid),
+          (SELECT count(*) = 2 AND bool_and(
+              (member = %s::oid AND admin_option AND NOT inherit_option AND NOT set_option)
+              OR (member = %s::oid AND NOT admin_option AND NOT inherit_option AND NOT set_option))
+           FROM pg_auth_members WHERE roleid = %s::oid),
+          NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(%s::jsonb) runtime
+              WHERE (SELECT count(*) = 1 AND bool_and(
+                         member = %s::oid AND admin_option
+                         AND NOT inherit_option AND NOT set_option)
+                     FROM pg_auth_members
+                     WHERE roleid = (runtime->>'oid')::oid) IS NOT TRUE)
+    """, (creator['oid'], migrator['oid'], owner['oid'],
+          creator['oid'], migrator['oid'],
+          creator['oid'], cache_owner['oid'],
+          creator['oid'], operator['oid'],
+          creator['oid'], operator['oid'], capability['oid'],
+          json.dumps(inventory['runtimes']), creator['oid']))
+    if cur.fetchone() != (True, True, True, True, True, True):
+        raise ValueError('managed role custody or createrole_self_grant conflict')
+
+
 def configure_managed(cur, root, inventory):
     from psycopg import sql
 
@@ -154,6 +197,7 @@ def configure_managed(cur, root, inventory):
     """, (creator['name'], creator['oid'], inventory['owner']['oid'], inventory['migrator']['oid']))
     if cur.fetchone() != (1,):
         raise ValueError('exact non-superuser role creator required')
+    verify_managed_role_custody(cur, inventory, creator)
     cur.execute("""
         SELECT EXISTS (
             SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
