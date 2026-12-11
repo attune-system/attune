@@ -599,8 +599,36 @@ async fn retry_keeps_original_release_a_after_b_activates() {
         ExecutionRepository::create_pinned(&pool, execution_input(&action, None), &snapshot_a)
             .await
             .expect("original execution");
+    ActionRepository::update(
+        &pool,
+        action.id,
+        UpdateActionInput {
+            stdout_log_inline_max_bytes: Some(attune_common::repositories::Patch::Set(0)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("configure the replacement threshold");
     let release_b = create_release(&pool, &pack, "2.0.0", 'b').await;
-    activate(&pool, pack.id, release_b.id).await;
+    activate_projected(
+        &pool,
+        pack.id,
+        release_b.id,
+        &PackProjectionIds {
+            actions: vec![action.id],
+            ..Default::default()
+        },
+    )
+    .await;
+    let snapshot_b = ExecutableSnapshotRepository::resolve_for_action(&pool, action.id)
+        .await
+        .expect("replacement release snapshot");
+    let fresh =
+        ExecutionRepository::create_pinned(&pool, execution_input(&action, None), &snapshot_b)
+            .await
+            .expect("fresh execution");
+    assert_eq!(fresh.pack_release, Some(release_b.id));
+    assert_eq!(fresh.stdout_log_inline_max_bytes, 0);
 
     let retry = ExecutionRepository::create_retry(
         &pool,

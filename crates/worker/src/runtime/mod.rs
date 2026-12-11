@@ -302,11 +302,18 @@ pub struct ExecutionResult {
     pub log_capture_incomplete: Option<(bool, bool)>,
     #[serde(default)]
     pub stdout_inline: bool,
-    #[serde(default)]
-    pub stdout_inline_fallback: bool,
 }
 
 impl ExecutionResult {
+    pub(crate) fn invalidate_inline_stdout(&mut self) {
+        if self.stdout_inline {
+            let (_, stderr_incomplete) = self.log_capture_incomplete.unwrap_or_default();
+            self.stdout_inline = false;
+            self.log_capture_incomplete = Some((true, stderr_incomplete));
+            self.logs_incomplete = true;
+        }
+    }
+
     /// Check if execution was successful
     pub fn is_success(&self) -> bool {
         self.exit_code == 0 && self.error.is_none()
@@ -329,7 +336,6 @@ impl ExecutionResult {
             logs_incomplete: false,
             log_capture_incomplete: None,
             stdout_inline: false,
-            stdout_inline_fallback: false,
         }
     }
 
@@ -350,7 +356,6 @@ impl ExecutionResult {
             logs_incomplete: false,
             log_capture_incomplete: None,
             stdout_inline: false,
-            stdout_inline_fallback: false,
         }
     }
 }

@@ -385,7 +385,7 @@ async fn early_public_stderr_subscription_does_not_require_secret_stdout_access(
         )
         .await?
         .is_none(),
-        "exercise the unallocated legacy fallback, not the recorded live-log path"
+        "exercise delegated discovery without a recorded admission"
     );
     let response = ctx
         .get(
@@ -399,8 +399,8 @@ async fn early_public_stderr_subscription_does_not_require_secret_stdout_access(
         .await?
         .unwrap()?;
     assert!(
-        String::from_utf8_lossy(&chunk).contains("event: waiting"),
-        "public stderr must remain authorized before lazy log allocation"
+        String::from_utf8_lossy(&chunk).contains("Log allocation pending"),
+        "delegated log discovery should use protected framing before allocation"
     );
     assert_eq!(
         ctx.get(
@@ -427,7 +427,7 @@ async fn early_public_stderr_subscription_does_not_require_secret_stdout_access(
         .unwrap()?;
     assert!(
         String::from_utf8_lossy(&chunk).contains("event: error"),
-        "channel-scoped guard must still reauthorize the live reader"
+        "channel-scoped guard must still reauthorize the delegated reader"
     );
     drop(body);
     wait_for_no_leases(&ctx).await?;
@@ -577,14 +577,14 @@ async fn inline_stdout_stream_reports_only_availability() -> Result<()> {
             RetentionPolicyType,
         },
         repositories::{
-            artifact::{
-                ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput, ExecutionLogKey,
-            },
+            artifact::{ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput},
             execution::UpdateExecutionInput,
             file_evidence_retention::FileEvidenceRetentionRepository,
+            log_stream::LogStreamRepository,
             FindById, Update,
         },
     };
+    use futures::StreamExt;
     let ctx = TestContext::new_with_stream_limits(2, 2)
         .await?
         .with_auth()
@@ -593,7 +593,7 @@ async fn inline_stdout_stream_reports_only_availability() -> Result<()> {
     let execution = ExecutionRepository::get_by_id(&ctx.pool, id).await?;
     let mut tx = ctx.pool.begin().await?;
     FileEvidenceRetentionRepository::lock_capture(&mut tx).await?;
-    let parent = ArtifactRepository::find_or_create_execution_log_parent(
+    let parent = ArtifactRepository::create_or_get(
         &mut tx,
         CreateArtifactInput {
             r#ref: format!("{}.stdout.log", execution.action_ref),
@@ -611,22 +611,36 @@ async fn inline_stdout_stream_reports_only_availability() -> Result<()> {
         },
     )
     .await?;
-    let old_version_parent = ArtifactRepository::pin_log_parent(&mut tx, parent.id).await?;
-    let (old_version, _, _) = ArtifactVersionRepository::allocate_execution_log(
-        &mut tx,
-        &old_version_parent,
-        ExecutionLogKey {
-            execution: id,
-            channel: "stdout",
-            attempt: uuid::Uuid::new_v4(),
-            assignment: None,
-        },
+    tx.commit().await?;
+    let old_version = ArtifactVersionRepository::create_log_pending(
+        &ctx.pool,
+        parent.id,
+        &parent.r#ref,
+        LogStreamBackend::SharedFile,
+        "text/plain".into(),
+        Some(id),
+        None,
+        Some("legacy-fixture".into()),
+    )
+    .await?;
+    assert!(old_version.version <= i64::from(i32::MAX));
+    assert!(old_version.meta.is_none());
+    LogStreamRepository::create_with_backend(
+        &ctx.pool,
+        old_version.id,
         LogStreamBackend::SharedFile,
         1024,
         100,
     )
     .await?;
-    tx.commit().await?;
+    let path = format!("/api/v1/executions/{id}/logs/stdout/stream");
+    let response = ctx.get(&path, Some(&token)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut open_stream = response.into_response().into_body().into_data_stream();
+    let chunk = tokio::time::timeout(Duration::from_secs(5), open_stream.next())
+        .await?
+        .unwrap()?;
+    assert!(String::from_utf8_lossy(&chunk).contains("Log stream found"));
     ExecutionRepository::update(
         &ctx.pool,
         id,
@@ -641,8 +655,17 @@ async fn inline_stdout_stream_reports_only_availability() -> Result<()> {
     )
     .await?;
 
-    let path = format!("/api/v1/executions/{id}/logs/stdout/stream");
-    for (suffix, event) in [("", "event: inline"), ("?offset=1", "offset_beyond_end")] {
+    let chunk = tokio::time::timeout(Duration::from_secs(5), open_stream.next())
+        .await?
+        .unwrap()?;
+    assert!(String::from_utf8_lossy(&chunk).contains("event: attempt_replaced"));
+    drop(open_stream);
+    wait_for_no_leases(&ctx).await?;
+
+    for (suffix, event) in [
+        ("", "event: inline"),
+        ("?offset=1", "inline_stdout_offset_beyond_end"),
+    ] {
         let response = ctx.get(&format!("{path}{suffix}"), Some(&token)).await?;
         assert_eq!(response.status(), StatusCode::OK);
         let text = tokio::time::timeout(Duration::from_secs(5), response.text()).await??;

@@ -31,14 +31,19 @@ export function artifactContentErrorMessage(error: unknown): string {
     : CONTENT_UNAVAILABLE;
 }
 
-export function artifactStreamErrorMessage(data: string): string {
+export function artifactStreamErrorCode(data: string): string | undefined {
   try {
     const { code } = JSON.parse(data) as { code?: string };
-    if (code === "log_stream_incomplete") return LOG_INCOMPLETE_MESSAGE;
+    return code;
   } catch {
-    /* Legacy and unknown frames remain generic. */
+    return undefined;
   }
-  return CONTENT_UNAVAILABLE;
+}
+
+export function artifactStreamErrorMessage(data: string): string {
+  return artifactStreamErrorCode(data) === "log_stream_incomplete"
+    ? LOG_INCOMPLETE_MESSAGE
+    : CONTENT_UNAVAILABLE;
 }
 
 /** Only known delivery codes may become UI text. Never display arbitrary error bodies. */

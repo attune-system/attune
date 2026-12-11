@@ -17,7 +17,6 @@ use futures::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
-use reqwest::header;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal, Write};
@@ -239,6 +238,7 @@ struct ChildWatchState {
     label: String,
     status: String,
     announced_terminal: bool,
+    inline_result_attempts_left: u8,
     log_streaming_supported: Option<bool>,
     stream_handles: Vec<StreamWatchHandle>,
 }
@@ -311,6 +311,7 @@ struct ChildUpdateContext<'a> {
     plain_progress: bool,
     base_url: &'a str,
     delivered_output: &'a Arc<AtomicBool>,
+    final_reconciliation: bool,
 }
 
 const MAX_TASK_TAIL_LINES: usize = 4;
@@ -738,8 +739,10 @@ pub async fn watch_execution(
     let restored = controls.close();
     let result = match interrupted {
         WatchEvent::Completion(result) => result.map(|summary| WatchOutcome::Completed {
+            suppress_final_stdout: delivered_output
+                && root_stdout_completed
+                && !is_inline_stdout(&summary.result),
             summary,
-            suppress_final_stdout: delivered_output && root_stdout_completed,
         }),
         WatchEvent::Control(Ok(WatchControl::Detach)) => {
             Ok(WatchOutcome::Stopped(WatchStop::Detached { execution_id }))
@@ -858,6 +861,7 @@ async fn watch_execution_output(
                     plain_progress,
                     base_url: &base_url,
                     delivered_output: &delivered_output,
+                    final_reconciliation: false,
                 },
                 child,
             )
@@ -965,6 +969,7 @@ async fn watch_execution_output(
                                 plain_progress,
                                 base_url: &base_url,
                                 delivered_output: &delivered_output,
+                                final_reconciliation: false,
                             },
                             child,
                         )
@@ -1002,6 +1007,7 @@ async fn watch_execution_output(
                         plain_progress,
                         base_url: &base_url,
                         delivered_output: &delivered_output,
+                        final_reconciliation: is_terminal(&execution.status),
                     },
                     child,
                 )
@@ -1242,6 +1248,7 @@ async fn apply_child_execution_update(ctx: ChildUpdateContext<'_>, child: Execut
                 label,
                 status: child.status.clone(),
                 announced_terminal: false,
+                inline_result_attempts_left: 3,
                 log_streaming_supported: None,
                 stream_handles: Vec::new(),
             }
@@ -1311,27 +1318,48 @@ async fn apply_child_execution_update(ctx: ChildUpdateContext<'_>, child: Execut
         }
     }
 
-    if !entry.announced_terminal && is_terminal(&child.status) {
+    if !entry.announced_terminal && child_is_terminal {
         entry.announced_terminal = true;
-        if ctx.stream_logs && should_stream_logs(&child) {
-            let path = format!("/executions/{}", child.id);
-            match ctx.client.get::<RestExecution>(&path).await {
-                Ok(execution) => {
-                    if let Some(stdout) = extract_inline_stdout(&execution.result) {
+        if ctx.plain_progress {
+            eprintln!("  [{}] {}", entry.label, child.status);
+        }
+    }
+    if !child_is_terminal || !ctx.stream_logs || !should_stream_logs(&child) {
+        return;
+    }
+    let attempts = if ctx.final_reconciliation { 2 } else { 1 };
+    for _ in 0..attempts.min(entry.inline_result_attempts_left) {
+        entry.inline_result_attempts_left -= 1;
+        let path = format!("/executions/{}", child.id);
+        match ctx.client.get::<RestExecution>(&path).await {
+            Ok(execution) => {
+                entry.inline_result_attempts_left = 0;
+                if is_inline_stdout(&execution.result) {
+                    if let Some(stdout) = extract_stdout(&execution.result) {
                         ctx.live_renderer.print_child_stdout(&entry.label, &stdout);
                     }
                 }
-                Err(error) if ctx.debug => {
+                break;
+            }
+            Err(error) => {
+                if error
+                    .downcast_ref::<crate::client::ApiRequestError>()
+                    .is_some_and(|error| {
+                        error.status.is_client_error()
+                            && error.status != reqwest::StatusCode::TOO_MANY_REQUESTS
+                            && error.status != reqwest::StatusCode::REQUEST_TIMEOUT
+                    })
+                {
+                    entry.inline_result_attempts_left = 0;
+                    break;
+                }
+                if ctx.debug {
                     eprintln!(
                         "  [watch] could not read child {} result: {error}",
                         child.id
                     );
                 }
-                Err(_) => {}
             }
-        }
-        if ctx.plain_progress {
-            eprintln!("  [{}] {}", entry.label, child.status);
         }
     }
 }
@@ -1999,14 +2027,12 @@ pub fn extract_stdout(result: &Option<serde_json::Value>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn extract_inline_stdout(result: &Option<serde_json::Value>) -> Option<String> {
-    (result
-        .as_ref()?
-        .pointer("/runtime_log_capture/stdout")?
-        .as_str()?
-        == "inline")
-        .then(|| extract_stdout(result))
-        .flatten()
+fn is_inline_stdout(result: &Option<serde_json::Value>) -> bool {
+    result
+        .as_ref()
+        .and_then(|result| result.pointer("/runtime_log_capture/stdout"))
+        .and_then(serde_json::Value::as_str)
+        == Some("inline")
 }
 
 fn format_task_label(
@@ -2045,7 +2071,7 @@ async fn stream_execution_log(task: StreamLogTask) {
             },
     } = task;
 
-    let mut stream_url = match url::Url::parse(&format!(
+    let stream_url = match url::Url::parse(&format!(
         "{}/api/v1/executions/{}/logs/{}/stream",
         base_url.trim_end_matches('/'),
         execution_id,
@@ -2059,37 +2085,44 @@ async fn stream_execution_log(task: StreamLogTask) {
             return;
         }
     };
-    let current_offset = offset.load(Ordering::Relaxed).to_string();
-    stream_url
-        .query_pairs_mut()
-        .append_pair("offset", &current_offset);
-
-    log_http_request("GET", stream_url.as_str());
-    let response = match reqwest::Client::new()
-        .get(stream_url)
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(err) => {
-            if debug {
-                eprintln!("  [watch] failed to open stream source: {}", err);
+    let client = reqwest::Client::new();
+    let open = async |current_offset: u64| {
+        let mut url = stream_url.clone();
+        url.query_pairs_mut()
+            .append_pair("offset", &current_offset.to_string());
+        log_http_request("GET", url.as_str());
+        match client.get(url).bearer_auth(&token).send().await {
+            Ok(response) if response.status().is_success() => {
+                Some(response.bytes_stream().eventsource())
             }
-            return;
+            Ok(response) => {
+                if debug {
+                    eprintln!(
+                        "  [watch] failed to open stream source: HTTP {}",
+                        response.status()
+                    );
+                }
+                None
+            }
+            Err(error) => {
+                if debug {
+                    eprintln!("  [watch] failed to open stream source: {error}");
+                }
+                None
+            }
         }
     };
-    if !response.status().is_success() {
-        if debug {
-            eprintln!(
-                "  [watch] failed to open stream source: HTTP {}",
-                response.status()
-            );
-        }
+    let Some(mut event_source) = open(offset.load(Ordering::Relaxed)).await else {
         return;
-    }
-    let mut event_source = response.bytes_stream().eventsource();
+    };
+    let mut restarted = false;
     let mut carry = String::new();
+    let reset_cursor = || {
+        offset.store(0, Ordering::Relaxed);
+        if let Some(flag) = &root_stdout_completed {
+            flag.store(false, Ordering::Relaxed);
+        }
+    };
 
     while let Some(event) = event_source.next().await {
         match event {
@@ -2127,16 +2160,28 @@ async fn stream_execution_log(task: StreamLogTask) {
                     }
                     break;
                 }
-                "inline" | "attempt_replaced" => {
-                    offset.store(0, Ordering::Relaxed);
-                    if let Some(flag) = &root_stdout_completed {
-                        flag.store(false, Ordering::Relaxed);
-                    }
+                "inline" => {
+                    reset_cursor();
                     carry.clear();
                     break;
                 }
-                "error" => {
-                    if debug && !message.data.is_empty() {
+                "attempt_replaced" | "error" => {
+                    let invalidated_cursor = offset.load(Ordering::Relaxed) != 0
+                        && serde_json::from_str::<serde_json::Value>(&message.data)
+                            .is_ok_and(|data| data["code"] == "inline_stdout_offset_beyond_end");
+                    if message.event == "attempt_replaced" || invalidated_cursor {
+                        reset_cursor();
+                        carry.clear();
+                        if !restarted {
+                            restarted = true;
+                            drop(event_source);
+                            let Some(next) = open(0).await else {
+                                break;
+                            };
+                            event_source = next;
+                            continue;
+                        }
+                    } else if debug && !message.data.is_empty() {
                         eprintln!("  [watch] {}", message.data);
                     }
                     break;
@@ -2778,6 +2823,100 @@ mod tests {
         stderr.assert_async().await;
         assert!(delivered_output.load(Ordering::Relaxed));
         assert!(!root_stdout_completed.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn stale_inline_stdout_cursor_is_retried_from_zero() {
+        let mut server = mockito::Server::new_async().await;
+        let path = "/api/v1/executions/42/logs/stdout/stream";
+        let stale = server
+            .mock("GET", path)
+            .match_query(mockito::Matcher::UrlEncoded("offset".into(), "7".into()))
+            .with_header("content-type", "text/event-stream")
+            .with_body("event: error\ndata: {\"code\":\"inline_stdout_offset_beyond_end\"}\n\n")
+            .create_async()
+            .await;
+        let fresh = server
+            .mock("GET", path)
+            .match_query(mockito::Matcher::UrlEncoded("offset".into(), "0".into()))
+            .with_header("content-type", "text/event-stream")
+            .with_body("event: inline\nid: 0\ndata: Stored in execution result\n\n")
+            .create_async()
+            .await;
+        let offset = Arc::new(AtomicU64::new(7));
+        let completion = Arc::new(AtomicBool::new(true));
+        stream_execution_log(StreamLogTask {
+            stream_name: "stdout",
+            offset: offset.clone(),
+            config: StreamWatchConfig {
+                tasks: OutputTasks::default(),
+                base_url: server.url(),
+                token: "fixture".into(),
+                execution_id: 42,
+                prefix: None,
+                debug: false,
+                emit_output: false,
+                task_id: None,
+                live_renderer: None,
+                delivered_output: Arc::new(AtomicBool::new(false)),
+                root_stdout_completed: Some(completion.clone()),
+            },
+        })
+        .await;
+        stale.assert_async().await;
+        fresh.assert_async().await;
+        assert_eq!(offset.load(Ordering::Relaxed), 0);
+        assert!(!completion.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn terminal_child_result_lookup_retries_a_transient_failure() {
+        let mut server = mockito::Server::new_async().await;
+        let path = "/api/v1/executions/42";
+        let unavailable = server
+            .mock("GET", path)
+            .with_status(503)
+            .with_body(r#"{"error":"temporarily unavailable"}"#)
+            .create_async()
+            .await;
+        let available = server.mock("GET", path).with_header("content-type", "application/json")
+            .with_body(r#"{"data":{"id":42,"action_ref":"fixture.child","status":"completed","created":"","updated":"","result":{"runtime_log_capture":{"stdout":"inline"}}}}"#)
+            .create_async().await;
+        let base_url = server.url();
+        let mut client = ApiClient::new(base_url.clone(), Some("fixture".into()));
+        let mut children = HashMap::new();
+        let tasks = OutputTasks::default();
+        let live_renderer = LiveRenderer::new(false);
+        let delivered_output = Arc::new(AtomicBool::new(false));
+        let child = ExecutionListItem {
+            id: 42,
+            action_ref: "fixture.child".into(),
+            status: "completed".into(),
+            parent: Some(1),
+            started_at: Some("2026-12-11T00:00:00Z".into()),
+            updated: "2026-12-11T00:00:01Z".into(),
+            workflow_task: None,
+        };
+        apply_child_execution_update(
+            ChildUpdateContext {
+                tasks: &tasks,
+                client: &mut client,
+                children: &mut children,
+                stream_logs: true,
+                debug: false,
+                live_renderer: &live_renderer,
+                plain_progress: false,
+                base_url: &base_url,
+                delivered_output: &delivered_output,
+                final_reconciliation: true,
+            },
+            child,
+        )
+        .await;
+        unavailable.assert_async().await;
+        available.assert_async().await;
+        assert!(children[&42].announced_terminal);
+        assert_eq!(children[&42].inline_result_attempts_left, 0);
     }
 
     #[tokio::test]

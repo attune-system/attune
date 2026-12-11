@@ -191,15 +191,43 @@ fn emit_runtime_log_truncation_events(execution_id: i64, result: &ExecutionResul
     }
 }
 
-pub(crate) fn record_runtime_log_capture(
+pub(crate) fn process_result_envelope(
+    result: &ExecutionResult,
+    succeeded: bool,
+    stderr_path: Option<&PathBuf>,
+    allocation: Option<(bool, bool)>,
+) -> serde_json::Value {
+    let mut envelope = serde_json::json!({
+        "exit_code": result.exit_code,
+        "duration_ms": result.duration_ms,
+        "succeeded": succeeded,
+    });
+    if !result.stdout.is_empty() {
+        envelope["stdout"] = serde_json::json!(result.stdout);
+    }
+    if !succeeded {
+        if let Some(error) = &result.error {
+            envelope["error"] = serde_json::json!(error);
+        }
+    }
+    if !result.stderr.trim().is_empty() {
+        if let Some(path) = stderr_path {
+            envelope["stderr_log"] = serde_json::json!(path.to_string_lossy());
+        }
+    }
+    if let Some(data) = &result.result {
+        ActionExecutor::copy_reserved_queue_ack(&mut envelope, data);
+        envelope["data"] = data.clone();
+    }
+    record_runtime_log_capture(&mut envelope, result, allocation);
+    envelope
+}
+
+fn record_runtime_log_capture(
     result_data: &mut serde_json::Value,
     result: &ExecutionResult,
     allocation: Option<(bool, bool)>,
 ) {
-    use attune_common::output_classification::{
-        output_fits_result_envelope, output_is_jsonb_compatible,
-    };
-
     if result.stdout_truncated {
         result_data["stdout_truncated"] = serde_json::json!(true);
         result_data["stdout_bytes_truncated"] = serde_json::json!(result.stdout_bytes_truncated);
@@ -240,51 +268,6 @@ pub(crate) fn record_runtime_log_capture(
     });
     if result.logs_incomplete {
         result_data["logs_incomplete"] = serde_json::json!(true);
-    }
-    if !result.stdout_inline_fallback
-        || (output_is_jsonb_compatible(result_data) && output_fits_result_envelope(result_data))
-    {
-        return;
-    }
-    let Some(fields) = result_data.as_object_mut() else {
-        return;
-    };
-    for channel in ["stdout", "stderr", "error", "queue_ack"] {
-        if fields
-            .get(channel)
-            .is_some_and(|value| !output_is_jsonb_compatible(value))
-        {
-            fields.remove(channel);
-        }
-    }
-    let keep_queue_ack = |fields: &mut serde_json::Map<String, serde_json::Value>| {
-        if fields.remove("data").is_some() {
-            if let Some(ack) = fields.get("queue_ack") {
-                fields.insert("data".into(), serde_json::json!({"queue_ack": ack}));
-            }
-        }
-    };
-    if fields
-        .get("data")
-        .is_some_and(|value| !output_is_jsonb_compatible(value))
-    {
-        keep_queue_ack(fields);
-    }
-    result_data["output_validation_warning"] = serde_json::json!({"code": "invalid_output"});
-    if !output_fits_result_envelope(result_data) {
-        let fields = result_data.as_object_mut().expect("action result object");
-        fields.remove("stdout");
-        if !output_fits_result_envelope(result_data) {
-            let fields = result_data.as_object_mut().expect("action result object");
-            keep_queue_ack(fields);
-            fields.remove("stderr");
-            fields.remove("error");
-        }
-        if !output_fits_result_envelope(result_data) {
-            let fields = result_data.as_object_mut().expect("action result object");
-            fields.remove("queue_ack");
-            fields.remove("data");
-        }
     }
 }
 
@@ -770,7 +753,7 @@ impl ActionExecutor {
         // Note: execute_action should rarely return Err - most failures should be
         // captured in ExecutionResult with non-zero exit codes
         let process_started = std::time::Instant::now();
-        let result = match self.execute_action(context).await {
+        let mut result = match self.execute_action(context).await {
             Ok(result) => result,
             Err(e) => {
                 error!("Action execution failed catastrophically: {}", e);
@@ -836,6 +819,7 @@ impl ActionExecutor {
                 .is_some_and(|e| e.contains("cancelled"));
 
         let transition = if was_cancelled {
+            result.invalidate_inline_stdout();
             self.handle_execution_cancelled(execution_id, &action, &result, &preparation)
                 .await?
         } else if result.timed_out {
@@ -872,7 +856,6 @@ impl ActionExecutor {
             }
         );
 
-        let mut result = result;
         let mut conn = self.pool.acquire().await?;
         if attune_common::repositories::delegated_execution::DelegatedExecutionRepository::find(
             &mut conn,
@@ -2131,6 +2114,7 @@ impl ActionExecutor {
                 self.max_stderr_bytes
             };
             let initialized_mirror = mirror_source.clone();
+            let result_path = (!is_stdout).then(|| path.clone());
             #[cfg(unix)]
             let async_delivery = if delivery.is_none()
                 && protected_delegation
@@ -2249,6 +2233,7 @@ impl ActionExecutor {
                 config.finalization_timeout_ms,
                 mirror_source,
             )
+            .with_result_path(result_path)
         };
         Ok(ExecutionLogArtifacts {
             stdout_writer: make_writer(
@@ -2653,32 +2638,12 @@ impl ActionExecutor {
         );
         emit_runtime_log_truncation_events(execution_id, result);
 
-        // Build comprehensive result with execution metadata
-        let mut result_data = serde_json::json!({
-            "exit_code": result.exit_code,
-            "duration_ms": result.duration_ms,
-            "succeeded": true,
-        });
-
-        // Include stdout content directly in result
-        if !result.stdout.is_empty() {
-            result_data["stdout"] = serde_json::json!(result.stdout);
-        }
-
-        // Include stderr log path only if stderr is non-empty and non-whitespace
-        if !result.stderr.trim().is_empty() {
-            if let Some(stderr_path) = preparation.stderr_path.get() {
-                result_data["stderr_log"] = serde_json::json!(stderr_path.to_string_lossy());
-            }
-        }
-
-        // Include parsed result if available
-        if let Some(parsed_result) = &result.result {
-            result_data["data"] = parsed_result.clone();
-            Self::copy_reserved_queue_ack(&mut result_data, parsed_result);
-        }
-
-        record_runtime_log_capture(&mut result_data, result, Some(preparation.log_allocation()));
+        let mut result_data = process_result_envelope(
+            result,
+            true,
+            preparation.stderr_path.get(),
+            Some(preparation.log_allocation()),
+        );
         if let Some(delivery) = preparation.recorded_delivery.get() {
             return self
                 .complete_recorded_execution(delivery, ExecutionStatus::Completed, result_data)
@@ -2806,7 +2771,7 @@ impl ActionExecutor {
             templates: Vec::new(),
         };
         origins.origins.extend(runtime_reads);
-        let classified = attune_common::output_classification::classify_action_output(
+        let classified = attune_common::output_classification::classify_process_output(
             result_data,
             binding.output.as_ref(),
             binding.output_format,
@@ -2907,44 +2872,13 @@ impl ActionExecutor {
             "succeeded": false,
         });
 
-        // If we have execution result, include detailed information
-        if let Some(exec_result) = result {
-            result_data["exit_code"] = serde_json::json!(exec_result.exit_code);
-            result_data["duration_ms"] = serde_json::json!(exec_result.duration_ms);
-
-            if let Some(ref error) = exec_result.error {
-                result_data["error"] = serde_json::json!(error);
-            }
-
-            // Include stdout content directly in result
-            if !exec_result.stdout.is_empty() {
-                result_data["stdout"] = serde_json::json!(exec_result.stdout);
-            }
-
-            // Include stderr log path only if stderr is non-empty and non-whitespace
-            if !exec_result.stderr.trim().is_empty() {
-                if let Some(stderr_path) = preparation.and_then(|context| context.stderr_path.get())
-                {
-                    result_data["stderr_log"] = serde_json::json!(stderr_path.to_string_lossy());
-                }
-            }
-
-            // Add truncation warnings if applicable
-            if exec_result.stdout_truncated {
-                result_data["stdout_truncated"] = serde_json::json!(true);
-                result_data["stdout_bytes_truncated"] =
-                    serde_json::json!(exec_result.stdout_bytes_truncated);
-            }
-            if exec_result.stderr_truncated {
-                result_data["stderr_truncated"] = serde_json::json!(true);
-                result_data["stderr_bytes_truncated"] =
-                    serde_json::json!(exec_result.stderr_bytes_truncated);
-            }
-
-            if let Some(parsed_result) = &exec_result.result {
-                result_data["data"] = parsed_result.clone();
-                Self::copy_reserved_queue_ack(&mut result_data, parsed_result);
-            }
+        if let Some(result) = result {
+            result_data = process_result_envelope(
+                result,
+                false,
+                preparation.and_then(|context| context.stderr_path.get()),
+                preparation.map(ExecutionPreparation::log_allocation),
+            );
         } else {
             // No execution result available (early failure during setup/preparation)
             // This should be rare - most errors should be captured in ExecutionResult
@@ -2984,13 +2918,6 @@ impl ActionExecutor {
             }
         }
 
-        if let Some(result) = result {
-            record_runtime_log_capture(
-                &mut result_data,
-                result,
-                preparation.map(ExecutionPreparation::log_allocation),
-            );
-        }
         if let Some(delivery) = preparation.and_then(|source| source.recorded_delivery.get()) {
             return self
                 .complete_recorded_execution(delivery, ExecutionStatus::Failed, result_data)
@@ -3265,14 +3192,27 @@ mod tests {
     #[test]
     fn stdout_fallback_keeps_valid_queue_ack_when_stdout_data_contains_nul() {
         let ack = serde_json::json!({"version": 1, "items": []});
-        let mut result = ExecutionResult::success(String::new(), None, 0);
-        result.stdout_inline_fallback = true;
+        let result = ExecutionResult::success(String::new(), None, 0);
         let mut envelope = serde_json::json!({
             "stdout": r#"{"bad":"\u0000"}"#,
-            "data": {"bad": "\0", "queue_ack": ack},
+            "data": {"bad": "\0", "valid": 42, "queue_ack": ack},
             "queue_ack": ack,
         });
         record_runtime_log_capture(&mut envelope, &result, Some((true, false)));
+        let envelope = attune_common::output_classification::classify_process_output(
+            envelope,
+            None,
+            attune_common::models::OutputFormat::Json,
+            attune_common::output_policy::OutputPolicy::default()
+                .resolve(None, attune_common::models::OutputFormat::Json)
+                .unwrap(),
+            42,
+            &attune_common::secret_provenance::SecretProvenance::default(),
+        )
+        .unwrap()
+        .public_result;
+        assert!(envelope["data"].get("bad").is_none());
+        assert_eq!(envelope["data"]["valid"], 42);
         assert_eq!(envelope["queue_ack"], ack);
         assert_eq!(envelope["data"]["queue_ack"], ack);
         assert_eq!(

@@ -138,7 +138,7 @@ impl LogDeliveryRepository {
         use crate::models::log_availability::{LogAvailability, LogAvailabilityState as State};
         let mut result = std::collections::BTreeMap::new();
         for name in ["stdout", "stderr"] {
-            use super::artifact::CURRENT_EXECUTION_LOG_ATTEMPT;
+            use super::artifact::CURRENT_EXECUTION_LOG;
             let inline = crate::runtime_log_completion::execution_stdout_is_inline(execution, name);
             let row: Option<AvailabilityRow> = if inline {
                 None
@@ -148,7 +148,7 @@ impl LogDeliveryRepository {
                      FROM artifact_version producer_version JOIN log_stream s ON s.artifact_version=producer_version.id
                      LEFT JOIN log_delivery_intent i ON i.artifact_version=producer_version.id
                      WHERE producer_version.execution=$1 AND producer_version.meta->>'stream'=$2
-                     {CURRENT_EXECUTION_LOG_ATTEMPT} ORDER BY producer_version.id DESC LIMIT 1"
+                     {CURRENT_EXECUTION_LOG} ORDER BY producer_version.id DESC LIMIT 1"
                 )).bind(execution.id).bind(name).fetch_optional(&mut *conn).await?
             };
             let availability = if let Some(AvailabilityRow {

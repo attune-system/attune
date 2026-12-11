@@ -38,6 +38,7 @@ use attune_common::repositories::{
     action::ActionRepository,
     artifact::{ArtifactRepository, ArtifactVersionRepository},
     dashboard::DashboardRepository,
+    delegated_execution::DelegatedExecutionRepository,
     executable_snapshot::ExecutableSnapshotRepository,
     execution::{
         CreateExecutionInput, ExecutionRepository, ExecutionSearchFilters, ExecutionSearchResult,
@@ -2940,6 +2941,7 @@ pub async fn stream_execution_log(
     )
     .await?
     .is_some()
+        || DelegatedExecutionRepository::uses_delegated_log_delivery(&state.db, id).await?
     {
         return streams::protected_log(
             state,
@@ -3560,7 +3562,7 @@ fn execution_log_inline_event(offset: u64) -> Event {
             .data("Stored in execution result")
     } else {
         execution_log_error_event(
-            "offset_beyond_end",
+            "inline_stdout_offset_beyond_end",
             "Inline stdout has no log cursor",
             false,
         )

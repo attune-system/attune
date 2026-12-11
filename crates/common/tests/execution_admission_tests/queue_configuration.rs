@@ -1751,6 +1751,15 @@ async fn queue_input_creation_marker_never_backfills_history_or_accepts_updated_
     .await
     .unwrap()
     .with_cleanup_on_drop();
+    // Current action and execution repositories need the threshold columns
+    // to seed this fixture without applying the queue migration under test.
+    sqlx::raw_sql(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../migrations/20261211000001_action_stdout_log_threshold.sql"
+    )))
+    .execute(db.pool())
+    .await
+    .unwrap();
     let (db, snapshot, policy, human) =
         fixture_with_queue_shape(db, false, false, None, false, false, None).await;
     let mut tx = db.begin().await.unwrap();

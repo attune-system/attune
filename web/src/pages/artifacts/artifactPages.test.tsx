@@ -369,42 +369,61 @@ describe("artifact browsing through production hooks", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  it("resets the cursor after replacement and reports inline stdout", async () => {
-    localStorage.setItem("access_token", "test-token");
-    vi.spyOn(axios, "request").mockResolvedValue({
-      status: 200,
-      data: page([{ ...header, selected_version: selected }]),
-      headers: {},
-    });
-    const fetch = vi
-      .fn()
-      .mockResolvedValueOnce(
-        new Response(
-          "event: content\nid: 3\ndata: old\n\nevent: attempt_replaced\nid: 0\ndata: Execution log producer changed\n\n",
-        ),
-      )
-      .mockResolvedValueOnce(
+  it.each(["connected", "disconnected"])(
+    "resets the %s cursor after replacement and reports inline stdout",
+    async (state) => {
+      localStorage.setItem("access_token", "test-token");
+      vi.spyOn(axios, "request").mockResolvedValue({
+        status: 200,
+        data: page([{ ...header, selected_version: selected }]),
+        headers: {},
+      });
+      const content = "event: content\nid: 3\ndata: old\n\n";
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            state === "connected"
+              ? content +
+                  "event: attempt_replaced\nid: 0\ndata: Execution log producer changed\n\n"
+              : content,
+          ),
+        );
+      if (state === "disconnected") {
+        fetch.mockResolvedValueOnce(
+          new Response(
+            'event: error\ndata: {"code":"inline_stdout_offset_beyond_end"}\n\n',
+          ),
+        );
+      }
+      fetch.mockResolvedValueOnce(
         new Response(
           "event: inline\nid: 0\ndata: Stored in execution result\n\n",
         ),
       );
-    vi.stubGlobal("fetch", fetch);
-    const view = mount(<ExecutionArtifactsPanel executionId={10} isRunning />);
-    fireEvent.click(await screen.findByRole("button", { name: /stdout/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
-    await screen.findByText(
-      "Stdout is stored in the execution result.",
-      {},
-      { timeout: 2500 },
-    );
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(fetch.mock.calls[1][0]).toMatch(
-      /\/executions\/10\/logs\/stdout\/stream$/,
-    );
-    expect(view.container.querySelector("pre")?.textContent).not.toContain(
-      "old",
-    );
-  });
+      vi.stubGlobal("fetch", fetch);
+      const view = mount(
+        <ExecutionArtifactsPanel executionId={10} isRunning />,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: /stdout/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+      await screen.findByText(
+        "Stdout is stored in the execution result.",
+        {},
+        { timeout: 4000 },
+      );
+      if (state === "disconnected") {
+        expect(fetch.mock.calls[1][0]).toMatch(/\?offset=3$/);
+      }
+      expect(fetch).toHaveBeenCalledTimes(state === "connected" ? 2 : 3);
+      expect(fetch.mock.lastCall?.[0]).toMatch(
+        /\/executions\/10\/logs\/stdout\/stream$/,
+      );
+      expect(view.container.querySelector("pre")?.textContent).not.toContain(
+        "old",
+      );
+    },
+  );
 
   it("keeps a fresh reconnect denial authoritative over any previously retained preview", async () => {
     localStorage.setItem("access_token", "test-token");

@@ -17,8 +17,8 @@ use super::{
         action_output_requires_delayed_mirror, safe_action_output_mirror,
         ActionOutputMirrorDecision, ActionOutputMirrorInput,
     },
-    parameter_passing, BoundedLogFileWriter, BoundedLogWriter, ExecutionResult, OutputFormat,
-    RuntimeError, RuntimeResult,
+    parameter_passing, BoundedLogFileWriter, BoundedLogResult, BoundedLogWriter, ExecutionResult,
+    OutputFormat, RuntimeError, RuntimeResult,
 };
 use attune_common::output_policy::{
     OutputPolicy, OutputVisibility, ResolvedOutputPolicy, StdoutPolicy,
@@ -31,7 +31,8 @@ use attune_common::runtime_windows_process::{resume_suspended_setup_thread, Wind
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
@@ -76,7 +77,6 @@ struct CapturedOutput {
     seal_error: Option<attune_common::Error>,
     mirror_source: Option<RuntimeLogSource>,
     inline: bool,
-    inline_fallback: bool,
 }
 
 /// Pipe capture and remote log settlement have distinct ownership boundaries.
@@ -89,15 +89,29 @@ struct CapturedPipe {
     logs_incomplete: bool,
     mirror_source: Option<RuntimeLogSource>,
     inline_pending: bool,
-    inline_fallback: bool,
+    result_path: Option<Arc<OnceLock<PathBuf>>>,
 }
 
 impl CapturedPipe {
-    fn needs_inline_fallback(&self, stderr: &Self, output_format: OutputFormat) -> bool {
-        self.inline_pending
-            && !self.logs_incomplete
-            && !self.writer.bytes().is_empty()
-            && !fits_inline_result(self.writer.bytes(), stderr.writer.bytes(), output_format)
+    fn can_inline(&self) -> bool {
+        self.inline_pending && !self.logs_incomplete && !self.writer.bytes().is_empty()
+    }
+
+    async fn stdout_needs_artifact(
+        bytes: &[u8],
+        fits_result: impl Future<Output = bool>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+            // These bytes require an artifact even while reserved-runtime
+            // cleanup is still confirming the process outcome.
+            return true;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            fits = fits_result => !fits,
+        }
     }
 
     async fn settle_stdout(&mut self, fallback: bool, cancel: &CancellationToken) {
@@ -114,7 +128,6 @@ impl CapturedPipe {
         }
 
         self.inline_pending = false;
-        self.inline_fallback = true;
         let Some(log) = self.file.as_mut() else {
             self.logs_incomplete = true;
             return;
@@ -142,7 +155,7 @@ impl CapturedPipe {
             mut logs_incomplete,
             mirror_source,
             inline_pending,
-            inline_fallback,
+            result_path: _,
         } = self;
         let inline = inline_pending && !writer.bytes().is_empty() && !cancel.is_cancelled();
         let seal_error = if let Some(log) = file {
@@ -178,38 +191,114 @@ impl CapturedPipe {
             seal_error,
             mirror_source,
             inline: inline && !logs_incomplete,
-            inline_fallback,
         }
     }
 }
 
-fn fits_inline_result(stdout: &[u8], stderr: &[u8], output_format: OutputFormat) -> bool {
+struct ProcessOutcome {
+    exit_code: i32,
+    wait_error: Option<String>,
+}
+
+impl ProcessOutcome {
+    fn from_status(status: &io::Result<std::process::ExitStatus>) -> Self {
+        match status {
+            Ok(status) => Self {
+                exit_code: status.code().unwrap_or(-1),
+                wait_error: None,
+            },
+            Err(error) => Self {
+                exit_code: -1,
+                wait_error: Some(format!("Process wait failed: {error}")),
+            },
+        }
+    }
+
+    fn error(&self, stdin_error: Option<&str>, stderr: &str, duration_ms: u64) -> Option<String> {
+        if let Some(error) = &self.wait_error {
+            return Some(error.clone());
+        }
+        if let Some(error) = stdin_error {
+            let broken_pipe = error.contains("Broken pipe") || error.contains("os error 32");
+            return (!(broken_pipe && duration_ms < 500 && self.exit_code == 0))
+                .then(|| error.to_owned());
+        }
+        if self.exit_code == 0 {
+            return None;
+        }
+        Some(if stderr.is_empty() {
+            format!("Command exited with code {}", self.exit_code)
+        } else if stderr.lines().count() > 5 {
+            stderr.lines().last().unwrap_or("").to_owned()
+        } else {
+            stderr.to_owned()
+        })
+    }
+
+    fn parse(&self, stdout: &str, format: OutputFormat) -> Option<serde_json::Value> {
+        (self.exit_code == 0)
+            .then(|| parse_output(stdout, format))
+            .flatten()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fits_inline_result(
+    stdout: &[u8],
+    stderr_capture: BoundedLogResult,
+    stderr_path: Option<&PathBuf>,
+    outcome: &ProcessOutcome,
+    stdin_error: Option<&str>,
+    duration_ms: u64,
+    format: OutputFormat,
+    policy: ResolvedOutputPolicy,
+    schema: Option<&attune_common::value_schema::Contract>,
+) -> bool {
     use attune_common::output_classification::{
-        output_fits_result_envelope, output_is_jsonb_compatible,
+        classify_action_output, output_fits_result_envelope, output_is_jsonb_compatible,
     };
 
     let Ok(stdout) = std::str::from_utf8(stdout) else {
         return false;
     };
-    // Reserve room for the terminal envelope, including a possible error derived from stderr.
-    let stderr = String::from_utf8_lossy(stderr);
-    let mut envelope = serde_json::json!({
-        "stdout": stdout,
-        "stderr": stderr,
-        "error": stderr,
-        "runtime_log_capture": {"stdout": "inline", "stderr": "incomplete"},
-        "exit_code": i32::MIN,
-        "duration_ms": u64::MAX,
-        "succeeded": false,
-        "stderr_truncated": true,
-        "stderr_bytes_truncated": u64::MAX,
-        "logs_incomplete": true,
-    });
-    if let Some(parsed) = parse_output(stdout, output_format) {
-        crate::executor::ActionExecutor::copy_reserved_queue_ack(&mut envelope, &parsed);
-        envelope["data"] = parsed;
+    let mut candidate = ExecutionResult::success(
+        stdout.to_owned(),
+        outcome.parse(stdout, format),
+        duration_ms,
+    );
+    candidate.exit_code = outcome.exit_code;
+    candidate.error = outcome.error(stdin_error, &stderr_capture.content, duration_ms);
+    candidate.stderr = stderr_capture.content;
+    candidate.stderr_truncated = stderr_capture.truncated;
+    candidate.stderr_bytes_truncated = stderr_capture.bytes_truncated;
+    candidate.stdout_inline = true;
+    let mut envelope = crate::executor::process_result_envelope(
+        &candidate,
+        candidate.is_success(),
+        stderr_path,
+        Some((false, !candidate.stderr.is_empty())),
+    );
+    // Reserve the terminal metadata needed if stderr delivery fails after EOF.
+    let stderr_state = envelope["runtime_log_capture"]["stderr"].clone();
+    envelope["runtime_log_capture"]["stderr"] = serde_json::json!("incomplete");
+    envelope["logs_incomplete"] = serde_json::json!(true);
+    if !output_fits_result_envelope(&envelope) || !output_is_jsonb_compatible(&envelope) {
+        return false;
     }
-    output_is_jsonb_compatible(&envelope) && output_fits_result_envelope(&envelope)
+    envelope["runtime_log_capture"]["stderr"] = stderr_state;
+    envelope
+        .as_object_mut()
+        .expect("process result object")
+        .remove("logs_incomplete");
+    classify_action_output(
+        envelope,
+        schema,
+        format,
+        policy,
+        1,
+        &attune_common::secret_provenance::SecretProvenance::default(),
+    )
+    .is_ok_and(|classified| output_is_jsonb_compatible(&classified.public_result))
 }
 
 #[derive(Clone, Copy)]
@@ -304,6 +393,7 @@ where
     R: AsyncBufRead + Unpin,
 {
     let mut buffer = vec![0_u8; 64 * 1024];
+    let result_path = file.as_ref().and_then(BoundedLogFileWriter::result_path);
     let mirror_source = file.as_ref().and_then(|log| log.mirror_source().cloned());
     let mut mirror = if live_mirror {
         file.as_ref().and_then(|log| {
@@ -408,7 +498,7 @@ where
         logs_incomplete,
         mirror_source,
         inline_pending,
-        inline_fallback: false,
+        result_path,
     }
 }
 
@@ -837,6 +927,7 @@ pub(super) async fn execute_streaming_with_ownership(
         elapsed_us = process_wait_elapsed_us,
         "Worker lifecycle phase"
     );
+    let (report_exit, exit_status) = oneshot::channel();
     let output_results = async {
         let (stdout, stderr) = tokio::join!(stdout_task, stderr_task);
         let mut stdout = stdout.map_err(|error| {
@@ -845,10 +936,34 @@ pub(super) async fn execute_streaming_with_ownership(
         let stderr = stderr.map_err(|error| {
             RuntimeError::ExecutionFailed(format!("stderr task failed: {error}"))
         })?;
-        let fallback =
-            !output_cancel.is_cancelled() && stdout.needs_inline_fallback(&stderr, output_format);
+        let stderr_preview = stdout
+            .can_inline()
+            .then(|| (stderr.writer.snapshot(), stderr.result_path.clone()));
         let stdout = async {
-            stdout.settle_stdout(fallback, &output_cancel).await;
+            if let Some((stderr_capture, stderr_path)) = stderr_preview {
+                let stdout_bytes = stdout.writer.bytes();
+                let fallback = CapturedPipe::stdout_needs_artifact(
+                    stdout_bytes,
+                    async {
+                        exit_status.await.is_ok_and(|outcome| {
+                            fits_inline_result(
+                                stdout_bytes,
+                                stderr_capture,
+                                stderr_path.as_deref().and_then(OnceLock::get),
+                                &outcome,
+                                stdin_write_error.as_deref(),
+                                duration_ms,
+                                output_format,
+                                output_policy,
+                                out_schema,
+                            )
+                        })
+                    },
+                    &output_cancel,
+                )
+                .await;
+                stdout.settle_stdout(fallback, &output_cancel).await;
+            }
             stdout
                 .finish_delivery(output_cancel.clone(), RuntimeLogStream::Stdout)
                 .await
@@ -912,8 +1027,9 @@ pub(super) async fn execute_streaming_with_ownership(
         };
         (outputs, finalization_started.elapsed())
     };
-    let (wait_result, (outputs, finalization_elapsed)) =
-        settlement.finish_with_logs(finalize_logs).await;
+    let (wait_result, (outputs, finalization_elapsed)) = settlement
+        .finish_with_logs(Some(report_exit), finalize_logs)
+        .await;
     let (stdout_output, stderr_output) = outputs?;
     info!(
         elapsed_ms = finalization_elapsed.as_millis() as u64,
@@ -925,7 +1041,9 @@ pub(super) async fn execute_streaming_with_ownership(
         stderr_seal_failed = stderr_output.seal_error.is_some(),
         "Runtime log finalization finished"
     );
-    let stdout_incomplete = stdout_output.logs_incomplete || stdout_output.seal_error.is_some();
+    let stdout_incomplete = stdout_output.logs_incomplete
+        || stdout_output.seal_error.is_some()
+        || (stdout_output.inline && (was_cancelled || was_timed_out));
     let stderr_incomplete = stderr_output.logs_incomplete || stderr_output.seal_error.is_some();
     logs_incomplete |= stdout_incomplete || stderr_incomplete;
     for (stream, failed) in [
@@ -983,13 +1101,11 @@ pub(super) async fn execute_streaming_with_ownership(
         elapsed_us = settlement_started.elapsed().as_micros() as u64,
         "Worker lifecycle phase"
     );
-    let (exit_code, process_error) = match wait_result {
-        Ok(status) => (status.code().unwrap_or(-1), None),
-        Err(e) => {
-            warn!("Process wait failed but captured output: {}", e);
-            (-1, Some(format!("Process wait failed: {}", e)))
-        }
-    };
+    let outcome = ProcessOutcome::from_status(&wait_result);
+    let exit_code = outcome.exit_code;
+    if let Some(error) = &outcome.wait_error {
+        warn!(%error, "Process wait failed but captured output");
+    }
 
     // A leader exiting does not release ownership of its remaining process
     // group. Retain the guard through log finalization so cancellation, failed
@@ -1009,7 +1125,7 @@ pub(super) async fn execute_streaming_with_ownership(
         ));
     } else {
         #[cfg(unix)]
-        if !was_cancelled && !was_timed_out && !logs_incomplete && process_error.is_none() {
+        if !was_cancelled && !was_timed_out && !logs_incomplete && outcome.wait_error.is_none() {
             process_group_guard.0 = None;
         }
     }
@@ -1033,7 +1149,6 @@ pub(super) async fn execute_streaming_with_ownership(
             logs_incomplete,
             log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
             stdout_inline: false,
-            stdout_inline_fallback: stdout_output.inline_fallback,
         });
     }
 
@@ -1054,7 +1169,6 @@ pub(super) async fn execute_streaming_with_ownership(
             logs_incomplete,
             log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
             stdout_inline: false,
-            stdout_inline_fallback: stdout_output.inline_fallback,
         });
     }
 
@@ -1063,51 +1177,12 @@ pub(super) async fn execute_streaming_with_ownership(
         exit_code, duration_ms, stdout_result.truncated, stderr_result.truncated
     );
 
-    // Parse result from stdout based on output_format
-    let result = if exit_code == 0 && !stdout_result.content.trim().is_empty() {
-        parse_output(&stdout_result.content, output_format)
-    } else {
-        None
-    };
-
-    // Determine error message
-    let error = if let Some(proc_err) = process_error {
-        Some(proc_err)
-    } else if let Some(stdin_err) = stdin_write_error {
-        // Ignore broken pipe errors for fast-exiting successful actions.
-        // These occur when the process exits before we finish writing secrets to stdin.
-        let is_broken_pipe = stdin_err.contains("Broken pipe") || stdin_err.contains("os error 32");
-        let is_fast_exit = duration_ms < 500;
-        let is_success = exit_code == 0;
-
-        if is_broken_pipe && is_fast_exit && is_success {
-            debug!(
-                "Ignoring broken pipe error for fast-exiting successful action ({}ms)",
-                duration_ms
-            );
-            None
-        } else {
-            Some(stdin_err)
-        }
-    } else if exit_code != 0 {
-        Some(if stderr_result.content.is_empty() {
-            format!("Command exited with code {}", exit_code)
-        } else {
-            // Use last line of stderr as error, or full stderr if short
-            if stderr_result.content.lines().count() > 5 {
-                stderr_result
-                    .content
-                    .lines()
-                    .last()
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                stderr_result.content.clone()
-            }
-        })
-    } else {
-        None
-    };
+    let result = outcome.parse(&stdout_result.content, output_format);
+    let error = outcome.error(
+        stdin_write_error.as_deref(),
+        &stderr_result.content,
+        duration_ms,
+    );
 
     Ok(ExecutionResult {
         exit_code,
@@ -1126,7 +1201,6 @@ pub(super) async fn execute_streaming_with_ownership(
         logs_incomplete,
         log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
         stdout_inline: stdout_output.inline,
-        stdout_inline_fallback: stdout_output.inline_fallback,
     })
 }
 
@@ -1229,13 +1303,18 @@ enum ActionSettlement<'a> {
 impl ActionSettlement<'_> {
     async fn finish_with_logs<T>(
         self,
+        report_exit: Option<oneshot::Sender<ProcessOutcome>>,
         finalize_logs: impl Future<Output = T>,
     ) -> (io::Result<std::process::ExitStatus>, T) {
         let wait = async {
-            match self {
+            let status = match self {
                 Self::Direct(status) => status,
                 Self::Reserved(owner) => owner.await.map_err(io::Error::other).flatten(),
+            };
+            if let Some(report) = report_exit {
+                let _ = report.send(ProcessOutcome::from_status(&status));
             }
+            status
         };
         tokio::join!(wait, finalize_logs)
     }
@@ -1803,7 +1882,7 @@ mod tests {
         // owner first would leave delivery blocked until the test deadline.
         let (status, sealed) = timeout(
             Duration::from_secs(1),
-            ActionSettlement::Reserved(&mut owner).finish_with_logs(async {
+            ActionSettlement::Reserved(&mut owner).finish_with_logs(None, async {
                 release.send(()).unwrap();
                 true
             }),
@@ -1834,6 +1913,71 @@ mod tests {
         assert_eq!(state, ActionLeaderState::TimedOut);
         assert!(stdin_error.is_none());
         assert!(cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn invalid_stdout_is_delivered_before_reserved_cleanup_confirms_exit() {
+        let (release, finish_cleanup) = oneshot::channel();
+        let mut owner = tokio::spawn(async {
+            let () = finish_cleanup.await.unwrap();
+            Err(io::Error::other("cleanup did not confirm exit"))
+        });
+        let (report_exit, exit_status) = oneshot::channel();
+        let transport = Arc::new(HangingLogTransport {
+            recorded: Some(Mutex::new(Vec::new())),
+            ..Default::default()
+        });
+        let config = attune_common::config::ArtifactsConfig::default().log_segment_writer_config();
+        let file = BoundedLogFileWriter::from_segmented_writer(
+            attune_common::log_stream::SegmentedLogWriter::new(transport.clone(), 1, config)
+                .unwrap(),
+            1024,
+            true,
+        )
+        .with_inline_threshold(64);
+        let cancel = CancellationToken::new();
+        let mut capture = capture_pipe(
+            BufReader::new(&b"invalid \xff"[..]),
+            BoundedLogWriter::new_stdout(1024),
+            Some(file),
+            cancel.clone(),
+            CancellationToken::new(),
+            RuntimeLogStream::Stdout,
+            false,
+        )
+        .await;
+        let settle =
+            ActionSettlement::Reserved(&mut owner).finish_with_logs(Some(report_exit), async {
+                let fallback = CapturedPipe::stdout_needs_artifact(
+                    capture.writer.bytes(),
+                    async {
+                        let _ = exit_status.await;
+                        false
+                    },
+                    &cancel,
+                )
+                .await;
+                capture.settle_stdout(fallback, &cancel).await;
+                let captured = capture
+                    .finish_delivery(cancel, RuntimeLogStream::Stdout)
+                    .await;
+                release.send(()).unwrap();
+                captured
+            });
+        let (status, captured) = timeout(Duration::from_secs(5), settle).await.unwrap();
+        assert!(status.is_err());
+        assert!(!captured.inline);
+        assert!(!captured.logs_incomplete);
+        assert_eq!(
+            transport
+                .recorded
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .as_slice(),
+            b"invalid \xff"
+        );
     }
 
     #[derive(Debug, Default)]
@@ -1984,6 +2128,53 @@ mod tests {
         assert!(parse_output("\n", OutputFormat::Jsonl).is_none());
     }
 
+    #[test]
+    fn inline_stdout_preflight_uses_the_process_exit_status() {
+        let stdout = br#"{"bad":"\u0000"}"#;
+        let schema = attune_common::value_schema::compile_inline(
+            "fixture.output",
+            attune_common::value_schema::SchemaContext::FlatDocument,
+            &serde_json::json!({"bad": {"type":"string","secret":true}}),
+        )
+        .unwrap();
+        let policy = attune_common::output_policy::OutputPolicy::default()
+            .resolve(Some(&schema), OutputFormat::Json)
+            .unwrap();
+        for (exit_code, expected) in [(0, false), (2, true)] {
+            assert_eq!(
+                fits_inline_result(
+                    stdout,
+                    BoundedLogWriter::new_stderr(1024).snapshot(),
+                    Some(&PathBuf::from("fixture.log")),
+                    &ProcessOutcome {
+                        exit_code,
+                        wait_error: None
+                    },
+                    None,
+                    1,
+                    OutputFormat::Json,
+                    policy,
+                    Some(&schema),
+                ),
+                expected
+            );
+        }
+        assert!(!fits_inline_result(
+            br#"{"$attune_secret":true}"#,
+            BoundedLogWriter::new_stderr(1024).snapshot(),
+            None,
+            &ProcessOutcome {
+                exit_code: 0,
+                wait_error: None
+            },
+            None,
+            1,
+            OutputFormat::Json,
+            policy,
+            Some(&schema),
+        ));
+    }
+
     #[tokio::test]
     async fn stdout_inline_threshold_preserves_bytes_on_both_log_backends() {
         use attune_common::log_stream::{SegmentedLogWriter, SharedFileLogWriter};
@@ -2063,7 +2254,21 @@ mod tests {
                     false,
                 )
                 .await;
-                let fallback = capture.needs_inline_fallback(&stderr, format);
+                let fallback = capture.can_inline()
+                    && !fits_inline_result(
+                        capture.writer.bytes(),
+                        stderr.writer.snapshot(),
+                        None,
+                        &ProcessOutcome {
+                            exit_code: 0,
+                            wait_error: None,
+                        },
+                        None,
+                        0,
+                        format,
+                        ResolvedOutputPolicy::default(),
+                        None,
+                    );
                 capture.settle_stdout(fallback, &cancel).await;
                 let settled = capture
                     .finish_delivery(cancel, RuntimeLogStream::Stdout)
@@ -2973,6 +3178,59 @@ mod tests {
         assert!(result.error.is_none());
         assert!(result.logs_incomplete);
         assert_eq!(result.log_capture_incomplete, Some((true, false)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_during_stderr_delivery_never_reports_drained_stdout_empty() {
+        let transport = Arc::new(HangingLogTransport::default());
+        let config = attune_common::config::ArtifactsConfig::default().log_segment_writer_config();
+        let stderr = BoundedLogFileWriter::from_segmented_writer(
+            attune_common::log_stream::SegmentedLogWriter::new(transport.clone(), 5, config)
+                .unwrap(),
+            1024,
+            false,
+        );
+        let stdout = BoundedLogFileWriter::lazy(
+            || async { panic!("short stdout must remain unallocated") },
+            1024,
+            true,
+            config.finalization_timeout_ms,
+            None,
+        )
+        .with_inline_threshold(64);
+        let cancel = CancellationToken::new();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf 'small stdout'; printf 'stderr delivery' >&2"]);
+        let parameters = HashMap::new();
+        let execute = execute_streaming_cancellable(
+            command,
+            &parameters,
+            None,
+            Some(30),
+            1024,
+            1024,
+            OutputFormat::Text,
+            ResolvedOutputPolicy::default(),
+            None,
+            Some(cancel.clone()),
+            None,
+            None,
+            Some(stdout),
+            Some(stderr),
+        );
+        let cancel_during_delivery = async {
+            tokio::time::timeout(Duration::from_secs(5), transport.started.notified())
+                .await
+                .unwrap();
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(execute, cancel_during_delivery);
+        let result = result.unwrap();
+        assert_eq!(result.stdout, "small stdout");
+        assert!(!result.stdout_inline);
+        assert_eq!(result.log_capture_incomplete, Some((true, true)));
+        assert_eq!(transport.active.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

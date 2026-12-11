@@ -35,6 +35,7 @@ import {
 } from "@/lib/artifact-live-preview";
 import {
   artifactContentErrorMessage,
+  artifactStreamErrorCode,
   artifactStreamErrorMessage,
   ARTIFACT_PREVIEW_BYTES,
   fetchArtifactPreview,
@@ -247,16 +248,17 @@ function TextFileDetail({
           finishStream();
           break;
         case "attempt_replaced":
-          offset = undefined;
-          preview = { text: "", truncated: false };
-          previewChanged = false;
-          if (publishFrame !== undefined) cancelAnimationFrame(publishFrame);
-          publishFrame = undefined;
-          setContent(null);
-          setTruncated(false);
-          setIsWaiting(true);
+          resetPreview();
           break;
         case "error":
+          if (
+            offset !== undefined &&
+            offset !== "0" &&
+            artifactStreamErrorCode(data) === "inline_stdout_offset_beyond_end"
+          ) {
+            resetPreview();
+            break;
+          }
           denied = true;
           if (publishFrame !== undefined) cancelAnimationFrame(publishFrame);
           publishFrame = undefined;
@@ -265,6 +267,17 @@ function TextFileDetail({
           setIsStreaming(false);
           controller.abort();
           break;
+      }
+
+      function resetPreview() {
+        offset = undefined;
+        preview = { text: "", truncated: false };
+        previewChanged = false;
+        if (publishFrame !== undefined) cancelAnimationFrame(publishFrame);
+        publishFrame = undefined;
+        setContent(null);
+        setTruncated(false);
+        setIsWaiting(true);
       }
 
       function finishStream() {

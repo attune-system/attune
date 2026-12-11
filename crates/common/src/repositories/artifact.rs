@@ -1662,15 +1662,28 @@ pub struct ExecutionLogKey<'a> {
 }
 
 /// Filter execution-scoped reads while keeping explicit version reads independent.
-pub(super) const CURRENT_EXECUTION_LOG_ATTEMPT: &str = "
+pub(super) const CURRENT_EXECUTION_LOG: &str = "
+    AND NOT EXISTS (
+        SELECT 1 FROM execution e
+        LEFT JOIN runtime_authority_execution_fence f ON f.execution = e.id
+        LEFT JOIN execution_authority_selection s ON s.execution = e.id
+        WHERE e.id = producer_version.execution
+        AND (CASE WHEN COALESCE(producer_version.log_channel, producer_version.meta->>'stream',
+                               (SELECT 'stdout' FROM artifact a WHERE a.id = producer_version.artifact
+                                AND a.ref = e.action_ref || '.stdout.log')) = 'stdout'
+                       AND e.status IN ('completed', 'failed', 'cancelled', 'timeout')
+                  THEN e.result #>> '{runtime_log_capture,stdout}' = 'inline'
+                  ELSE FALSE END
+            OR (producer_version.log_channel IN ('stdout', 'stderr')
+                AND (f.execution IS NOT NULL OR s.mode = 'recorded')
+                AND f.attempt IS DISTINCT FROM producer_version.log_attempt))
+    )
     AND (producer_version.log_attempt IS NULL OR (
         NOT EXISTS (SELECT 1 FROM worker_delivery_context c
             JOIN execution e ON e.id = c.execution
             WHERE c.execution = producer_version.execution
-            AND (c.attempt <> producer_version.log_attempt OR (
-                c.worker IS DISTINCT FROM e.worker AND (e.worker IS NOT NULL
-                    OR e.status NOT IN ('completed', 'failed', 'cancelled', 'timeout', 'abandoned'))
-            )))
+            AND c.worker IS DISTINCT FROM e.worker AND (e.worker IS NOT NULL
+                OR e.status NOT IN ('completed', 'failed', 'cancelled', 'timeout', 'abandoned')))
         AND NOT EXISTS (SELECT 1 FROM delegated_execution_attempt a
             JOIN execution e ON e.id = a.execution
             WHERE a.execution = producer_version.execution AND a.producer_kind = 'worker'
@@ -2309,7 +2322,7 @@ impl ArtifactVersionRepository {
         version: Id,
     ) -> Result<Option<ArtifactVersion>> {
         sqlx::query_as(&format!(
-            "SELECT {} FROM artifact_version AS producer_version WHERE id = $1 {CURRENT_EXECUTION_LOG_ATTEMPT}",
+            "SELECT {} FROM artifact_version AS producer_version WHERE id = $1 {CURRENT_EXECUTION_LOG}",
             artifact_version::SELECT_COLUMNS
         ))
         .bind(version)
@@ -2339,12 +2352,7 @@ impl ArtifactVersionRepository {
                                    SELECT 1 FROM log_stream WHERE artifact_version = producer_version.id
                                )
                            ) END))
-             {CURRENT_EXECUTION_LOG_ATTEMPT}
-             AND NOT EXISTS (
-                 SELECT 1 FROM execution e WHERE e.id = $2 AND $3 = 'stdout'
-                 AND e.status IN ('completed', 'failed', 'cancelled', 'timeout')
-                 AND e.result #>> '{{runtime_log_capture,stdout}}' = 'inline'
-             )
+             {CURRENT_EXECUTION_LOG}
              ORDER BY version DESC LIMIT 1",
             artifact_version::SELECT_COLUMNS
         ))

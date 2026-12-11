@@ -2,8 +2,12 @@
 //!
 //! Provides bounded log writers that limit output size to prevent OOM issues.
 
-use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::{
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+};
 use tokio::io::AsyncWrite;
 
 const TRUNCATION_NOTICE_STDOUT: &str = "\n\n[OUTPUT TRUNCATED: stdout exceeded size limit]\n";
@@ -93,6 +97,7 @@ type LogInitializer = Box<
 
 pub struct BoundedLogFileWriter {
     inline_max_bytes: usize,
+    result_path: Option<Arc<OnceLock<PathBuf>>>,
     writer: Option<RuntimeLogWriter>,
     initializer: Option<LogInitializer>,
     initialization_failed: bool,
@@ -182,6 +187,10 @@ impl BoundedLogWriter {
 
     /// Get the result with truncation information
     pub fn into_result(self) -> BoundedLogResult {
+        self.snapshot()
+    }
+
+    pub(super) fn snapshot(&self) -> BoundedLogResult {
         let content = String::from_utf8_lossy(&self.buffer).to_string();
 
         if self.truncated {
@@ -255,6 +264,15 @@ impl BoundedLogFileWriter {
         self.inline_max_bytes
     }
 
+    pub(crate) fn with_result_path(mut self, path: Option<Arc<OnceLock<PathBuf>>>) -> Self {
+        self.result_path = path;
+        self
+    }
+
+    pub(super) fn result_path(&self) -> Option<Arc<OnceLock<PathBuf>>> {
+        self.result_path.clone()
+    }
+
     /// Poll allocation only for the first nonempty write. A cancelled or failed
     /// initialization is latched and cannot later be sealed as intentional silence.
     pub fn lazy<F, Fut>(
@@ -270,6 +288,7 @@ impl BoundedLogFileWriter {
     {
         Self {
             inline_max_bytes: 0,
+            result_path: None,
             writer: None,
             initializer: Some(Box::new(|| Box::pin(initializer()))),
             initialization_failed: false,
@@ -309,6 +328,7 @@ impl BoundedLogFileWriter {
         let finalization_timeout_ms = writer.finalization_timeout_ms();
         Self {
             inline_max_bytes: 0,
+            result_path: None,
             writer: Some(RuntimeLogWriter::Segmented(writer)),
             initializer: None,
             initialization_failed: false,
@@ -335,6 +355,7 @@ impl BoundedLogFileWriter {
     ) -> Self {
         Self {
             inline_max_bytes: 0,
+            result_path: None,
             writer: Some(RuntimeLogWriter::Spooling(writer)),
             initializer: None,
             initialization_failed: false,
@@ -359,6 +380,7 @@ impl BoundedLogFileWriter {
     ) -> Self {
         Self {
             inline_max_bytes: 0,
+            result_path: None,
             writer: Some(RuntimeLogWriter::SharedFile(writer)),
             initializer: None,
             initialization_failed: false,
