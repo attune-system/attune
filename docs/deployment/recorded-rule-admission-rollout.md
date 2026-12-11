@@ -7,6 +7,9 @@ profile starts the exact processes chosen by the operator. The executor admits
 matching pack-managed rules only when those processes have published current
 evidence for the active rollout.
 
+For a fresh Cloud SQL or other managed PostgreSQL database, use the
+[managed PostgreSQL bootstrap](managed-postgresql-bootstrap.md).
+
 ## Plan and inventory
 
 Use a restore of the target database and equivalent storage, broker and
@@ -174,10 +177,14 @@ migrator, capability and operator credentials out of application Pods.
 4. With the original Deployments stopped, apply the profile first with
    `recordedAdmission.quiesced=true`. Wait for the old Pods to disappear.
    Confirm the paused StatefulSets have the correct Secrets, selectors,
-   sandbox settings, and placement. Activate the staged receipt, then apply
-   the same cohort with `quiesced=false`.
-   The chart leaves database migrations, ownership and pack publication to
-   offline provisioning. Avoid automatic Helm rollback across this boundary.
+   sandbox settings, and placement. Prepare the PostgreSQL CA Secret and a
+   separate readiness login with schema USAGE, database CONNECT, and EXECUTE
+   on `current_recorded_consumer_evidence(uuid)`. Supply the login through the
+   chart's readiness Secret. Activate the staged receipt, then apply the
+   same cohort with its generation UUID and `quiesced=false`.
+   Database migrations and ownership stay offline. The chart verifies core
+   publication with the authorized registrar and requires current evidence
+   for every member. Use forward recovery after the ownership transition.
 5. Confirm every expected process has published current evidence through
    the real transport. Include the two APIs, the action worker's live
    registration, and the executor's actual boot. HTTP health alone cannot

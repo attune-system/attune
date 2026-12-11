@@ -178,12 +178,11 @@ def install_owned_profile(cluster, dba, release):
             "snapshot": snapshot, "members": members,
         }),)).fetchone()[0]
     assert dba.execute("SELECT generation,revision FROM recorded_rollout_active WHERE singleton").fetchone() == (None, 0)
-    generation_ddl = {"recorded_consumer_binding", "recorded_consumer_observation"}
     # Keep all rollout state and authority controls outside the runtime DML grants.
     runtime_tables = [
         row[0]
         for row in dba.execute("SELECT tablename FROM pg_tables WHERE schemaname='attune' ORDER BY tablename")
-        if not row[0].startswith("recorded_rollout_") and row[0] not in generation_ddl
+        if not row[0].startswith(("recorded_rollout_", "recorded_consumer_"))
         and not row[0].startswith("_sqlx") and row[0] != "platform_catalog_state"
     ]
     customer_roles = {}
@@ -202,8 +201,17 @@ def install_owned_profile(cluster, dba, release):
             dba.execute(sql.SQL("GRANT EXECUTE ON FUNCTION report_recorded_consumer(JSONB,UUID,UUID,UUID,INTEGER,BIGINT,BOOLEAN) TO {}").format(ident))
             if name in ("api", "executor"):
                 dba.execute(sql.SQL("GRANT EXECUTE ON FUNCTION current_recorded_consumer_evidence(UUID) TO {}").format(ident))
-            dba.execute("SELECT bind_recorded_consumer(%s,%s,%s,%s::NAME)",
-                        (rollout, member["instance"], member["boot"], login))
+            bind = "SELECT bind_recorded_consumer(%s,%s,%s,%s::NAME,%s::OID)"
+            target = (rollout, member["instance"], member["boot"], login)
+            oid, = dba.execute("SELECT oid FROM pg_roles WHERE rolname = %s", (login,)).fetchone()
+            if name == "api":
+                try:
+                    dba.execute(bind, (*target, 0))
+                except psycopg.errors.InsufficientPrivilege:
+                    pass
+                else:
+                    raise AssertionError("reporter binding accepted a mismatched login OID")
+            dba.execute(bind, (*target, oid))
         with connect(database, login, password) as runtime:
             expect = runtime.execute("SELECT session_user::TEXT,current_user::TEXT,has_schema_privilege('attune','CREATE'),has_table_privilege('recorded_rollout_active','UPDATE'),has_function_privilege('issue_recorded_rollout_receipt(jsonb)','EXECUTE')").fetchone()
             assert expect == (login, login, False, False, False)

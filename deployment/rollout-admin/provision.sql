@@ -103,7 +103,9 @@ BEGIN
   EXECUTE format('REVOKE USAGE ON SCHEMA %I FROM %I',s,old_op);
   FOREACH t IN ARRAY tables LOOP EXECUTE format('REVOKE SELECT ON %I.%I FROM %I',s,t,old_op); END LOOP;
  ELSIF d->'previous_operator'<>'null'::JSONB THEN RAISE EXCEPTION 'Unexpected previous operator'; END IF;
- EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET FALSE',cap,op);
+ IF NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE roleid=(d->'capability'->>'oid')::OID AND member=(d->'operator'->>'oid')::OID AND NOT admin_option AND NOT inherit_option AND NOT set_option) THEN
+  EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET FALSE',cap,op);
+ END IF;
  EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I',s,op);
  FOREACH t IN ARRAY tables LOOP EXECUTE format('GRANT SELECT ON %I.%I TO %I',s,t,op); END LOOP;
  FOREACH fn IN ARRAY ARRAY['issue_recorded_rollout_receipt(jsonb)','consume_recorded_rollout_receipt(jsonb)','revoke_recorded_rollout_receipt(jsonb)','recorded_rollout_admin_ledger()'] LOOP

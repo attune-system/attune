@@ -89,6 +89,25 @@ class Assets(unittest.TestCase):
         for host in ('%2Ftmp', '@socket', 'db.example.test,other.example.test'):
             with self.subTest(host=host), self.assertRaises(ValueError):
                 dba.database_url(valid.replace('db.example.test', host))
+    def test_managed_role_custody_requires_exact_admin_only_creator(self):
+        inventory = {
+            'owner': {'name': 'owner', 'oid': 10},
+            'migrator': {'name': 'migrator', 'oid': 11},
+            'cache_owner': {'name': 'cache_owner', 'oid': 16},
+            'operator': {'name': 'operator', 'oid': 12},
+            'capability': {'name': 'capability', 'oid': 13},
+            'runtimes': [{'name': 'api', 'oid': 14}],
+        }
+        creator = {'name': 'creator', 'oid': 15}
+        cur = mock.Mock()
+        cur.fetchone.return_value = (True, True, True, True, True, True)
+        dba.verify_managed_role_custody(cur, inventory, creator)
+        parameters = cur.execute.call_args.args[1]
+        self.assertEqual(parameters[-1], creator['oid'])
+        self.assertEqual(json.loads(parameters[-2]), inventory['runtimes'])
+        cur.fetchone.return_value = (True, False, True, True, True, True)
+        with self.assertRaisesRegex(ValueError, 'role custody'):
+            dba.verify_managed_role_custody(cur, inventory, creator)
     def test_redacted_driver_argument_error(self):
         result=subprocess.run([sys.executable,str(ROOT/'scripts/provision-rollout-admin.py'),'--unexpected','dummy-secret-marker'],env={},capture_output=True,timeout=10)
         self.assertEqual(result.returncode,1)
