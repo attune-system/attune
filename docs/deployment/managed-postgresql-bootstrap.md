@@ -7,6 +7,18 @@ installation owner. The offline rollout operator stages and activates
 generations. Each runtime process uses a separate database login and each
 reporter uses a new login for each boot.
 
+Use this profile for deployments whose workloads do not use Attune caches.
+The managed bootstrap does not supply a supported cache partition DDL path.
+The first live cache write and snapshot generation creation need DDL that the
+scoped API login cannot perform, even when recorded readiness passes. Keep
+cache-dependent workloads disabled. On a fresh database, set
+`ATTUNE__CACHE_RETENTION__ENABLED=false` in the supervisor's environment before
+it seeds retention settings. If those settings already exist, update the
+persisted `cache_retention.enabled` value using `GET` and `PUT` on
+`/api/v1/retention-config`. The
+[runtime DDL inventory](../../deployment/rollout-admin/runtime-grants.md)
+describes the remaining ownership requirements.
+
 Cloud SQL's built-in PostgreSQL administrator can create databases and roles
 through its `CREATEDB` and `CREATEROLE` attributes. Use that authority for setup,
 then use the scoped migrator for the Attune tooling. See
@@ -64,8 +76,14 @@ migrator, and operator credentials outside the runtime namespace.
    the exact installation UUID and capability role name. Have the provider
    role creator create that exact NOLOGIN capability and grant it to the
    rollout login with `ADMIN FALSE, INHERIT FALSE, SET FALSE`. The role creator
-   retains the ADMIN-only grant that PostgreSQL creates automatically. Do not
-   grant it SET or INHERIT on the reporter logins.
+   retains the ADMIN-only grant that PostgreSQL creates automatically. Treat
+   this creator as a trusted credential administrator for the lifetime of the
+   reporter logins. It can change reporter authentication even without SET or
+   INHERIT membership. Someone with that authority and the staged identity
+   can authenticate as the reporter and claim an unused boot. Keep creator
+   credentials and staged identities in offline custody, and grant the creator
+   neither SET nor INHERIT on reporter logins.
+   [PostgreSQL role attributes](https://www.postgresql.org/docs/16/role-attributes.html)
 5. Prepare the mode-0600 inventory using the
    [offline provisioning inventory](../../deployment/rollout-admin/README.md#dba-ownership-and-configurerotation)
    with `operation: configure` and `previous_operator: null`. Add
@@ -105,9 +123,9 @@ For direct action workers, see `recorded_access_available` in the
 [worker delivery repository](../../crates/common/src/repositories/worker_delivery.rs).
 Those checks cover reporting prerequisites. The grant manifest also needs the
 enrollments, application operations, and background jobs enabled in your
-deployment, including the non-reporting sensor and supervisor. Cache DDL and
-supervisor maintenance have separate
-[runtime grant profiles](../../deployment/rollout-admin/runtime-grants.md).
+deployment, including the non-reporting sensor and supervisor. Review the
+[runtime grant inventory](../../deployment/rollout-admin/runtime-grants.md)
+for supervisor maintenance requirements.
 Exercise the enabled paths with the published images and actual logins on an
 owned environment before starting the cohort. Avoid fixture-wide table grants.
 
@@ -117,7 +135,9 @@ distinct instance and boot UUID per API, executor, notifier and direct action
 worker. Use the manifest's generation for `recordedAdmission.generation`.
 
 Write the exact staged roster and provisioned login OIDs to a mode-0600 binding
-inventory of this shape, with one entry for every reporter.
+inventory of this shape, with one entry for every reporter. Hold the same
+deployment change lock for role administration, binding, Secret preparation,
+and activation. Finish all role creation and changes before binding.
 
 ```json
 {
@@ -140,8 +160,9 @@ python3 scripts/provision-rollout-admin.py --bind-recorded-consumers /private/bi
 The bind transaction installs the reporter grants and checks that the complete
 inactive roster is present. It verifies role OIDs and rejects the dedicated
 readiness login, protected receipt and rollout grants, and inherited or SET
-access to reporter logins. Activate the staged receipt as the offline
-operator once all Secrets are in place. The
+access to reporter logins. Keep the exact reporter OIDs and credentials fixed
+until all Secrets have been matched to the roster and the offline operator
+has activated the staged receipt. The
 [operator command reference](offline-rollout-admin.md) covers receipt lifetime
 and recovery.
 

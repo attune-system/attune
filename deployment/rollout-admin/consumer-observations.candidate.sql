@@ -90,8 +90,10 @@ LANGUAGE SQL STABLE RETURNS NULL ON NULL INPUT AS $worker$
 $worker$;
 
 -- The DBA or the installation owner's SET-only migrator binds externally
--- provisioned logins. Runtime and rollout operator roles cannot bind.
-CREATE FUNCTION bind_recorded_consumer(target UUID, member_id UUID, boot_id UUID, login_name NAME) RETURNS VOID
+-- provisioned logins. The migrator must supply the inventoried OID.
+CREATE FUNCTION bind_recorded_consumer(
+    target UUID, member_id UUID, boot_id UUID, login_name NAME, expected_login_oid OID DEFAULT NULL
+) RETURNS VOID
 LANGUAGE plpgsql SECURITY DEFINER AS $bind$
 DECLARE
     rollout_id BIGINT;
@@ -103,7 +105,8 @@ BEGIN
         SELECT 1 FROM pg_roles AS actor
         WHERE actor.rolname = session_user AND (
             actor.rolsuper OR (
-                actor.rolcanlogin AND NOT actor.rolcreaterole AND NOT actor.rolcreatedb
+                expected_login_oid IS NOT NULL
+                AND actor.rolcanlogin AND NOT actor.rolcreaterole AND NOT actor.rolcreatedb
                 AND NOT actor.rolreplication AND NOT actor.rolbypassrls
                 AND (SELECT count(*) FROM pg_auth_members WHERE member = actor.oid) = 1
                 AND EXISTS (
@@ -116,7 +119,8 @@ BEGIN
             )
         )
     ) THEN
-        RAISE EXCEPTION 'Consumer binding requires the DBA session' USING ERRCODE = '42501';
+        RAISE EXCEPTION 'Consumer binding requires a DBA or a scoped migrator with the inventoried login OID'
+            USING ERRCODE = '42501';
     END IF;
 
     SELECT generation.id, member.value->>'role', (member.value->>'required_mask')::INTEGER
@@ -129,6 +133,7 @@ BEGIN
     SELECT role.oid INTO principal
     FROM pg_roles AS role
     WHERE role.rolname = login_name AND role.rolcanlogin AND NOT role.rolsuper
+        AND (expected_login_oid IS NULL OR role.oid = expected_login_oid)
         AND NOT role.rolcreaterole AND NOT role.rolcreatedb AND NOT role.rolreplication
         AND NOT role.rolbypassrls
         AND recorded_consumer_isolated_login(role.oid);
@@ -297,7 +302,7 @@ BEGIN
         'revision', active.revision, 'caller', caller, 'worker_targets', worker_targets);
 END $read$;
 
-REVOKE ALL ON FUNCTION bind_recorded_consumer(UUID, UUID, UUID, NAME),
+REVOKE ALL ON FUNCTION bind_recorded_consumer(UUID, UUID, UUID, NAME, OID),
     report_recorded_consumer(JSONB, UUID, UUID, UUID, INTEGER, BIGINT, BOOLEAN), current_recorded_consumer_evidence(UUID),
     recorded_consumer_isolated_login(OID),
     recorded_worker_registration_matches(worker, JSONB, UUID, UUID, TIMESTAMPTZ) FROM PUBLIC;
@@ -306,7 +311,7 @@ DO $path$
 DECLARE signature TEXT;
 BEGIN
     FOREACH signature IN ARRAY ARRAY[
-        'bind_recorded_consumer(UUID, UUID, UUID, NAME)',
+        'bind_recorded_consumer(UUID, UUID, UUID, NAME, OID)',
         'report_recorded_consumer(JSONB, UUID, UUID, UUID, INTEGER, BIGINT, BOOLEAN)',
         'recorded_consumer_isolated_login(OID)',
         'recorded_worker_registration_matches(worker, JSONB, UUID, UUID, TIMESTAMPTZ)',
@@ -332,7 +337,7 @@ BEGIN
         SELECT 1 FROM pg_proc AS procedure
         CROSS JOIN LATERAL aclexplode(COALESCE(procedure.proacl, acldefault('f', procedure.proowner))) AS acl
         WHERE procedure.oid IN (
-            'bind_recorded_consumer(UUID, UUID, UUID, NAME)'::REGPROCEDURE,
+            'bind_recorded_consumer(UUID, UUID, UUID, NAME, OID)'::REGPROCEDURE,
             'report_recorded_consumer(JSONB, UUID, UUID, UUID, INTEGER, BIGINT, BOOLEAN)'::REGPROCEDURE,
             'recorded_consumer_isolated_login(OID)'::REGPROCEDURE,
             'recorded_worker_registration_matches(worker, JSONB, UUID, UUID, TIMESTAMPTZ)'::REGPROCEDURE,

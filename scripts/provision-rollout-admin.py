@@ -215,7 +215,7 @@ def bind_managed(cur, inventory, bindings):
     target = cur.fetchone()
     if target is None or target[0] == active:
         raise ValueError('binding requires a staged inactive generation')
-    _, expected = target
+    rollout_id, expected = target
     members = {(UUID(member['instance']), UUID(member['boot'])): member['role']
                for member in expected['members']}
     reporters = bindings['reporters']
@@ -254,8 +254,8 @@ def bind_managed(cur, inventory, bindings):
         """, (inventory['schema'], inventory['schema'], inventory['schema'], login['name'], login['oid']))
         if cur.fetchone() != (True,):
             raise ValueError('conflicting reporter login')
-        cur.execute('SELECT bind_recorded_consumer(%s, %s, %s, %s::name)',
-                    (generation, instance, boot, login['name']))
+        cur.execute('SELECT bind_recorded_consumer(%s, %s, %s, %s::name, %s::oid)',
+                    (generation, instance, boot, login['name'], login['oid']))
         ident = sql.Identifier(login['name'])
         cur.execute(sql.SQL('GRANT CONNECT ON DATABASE {} TO {}').format(
             sql.Identifier(cur.connection.info.dbname), ident))
@@ -263,6 +263,23 @@ def bind_managed(cur, inventory, bindings):
         cur.execute(sql.SQL('GRANT EXECUTE ON FUNCTION report_recorded_consumer(jsonb,uuid,uuid,uuid,integer,bigint,boolean) TO {}').format(ident))
         if role in ('api', 'executor'):
             cur.execute(sql.SQL('GRANT EXECUTE ON FUNCTION current_recorded_consumer_evidence(uuid) TO {}').format(ident))
+
+    # GRANT takes role names. Recheck the bound OIDs and their authority
+    # together before committing any of the roster or grants.
+    cur.execute("""
+        SELECT count(*) FROM recorded_consumer_binding b
+        JOIN pg_roles role ON role.oid = b.reporter_oid AND role.rolname = b.reporter
+        WHERE b.rollout = %s AND recorded_consumer_isolated_login(role.oid)
+          AND has_database_privilege(role.oid, current_database(), 'CONNECT')
+          AND has_schema_privilege(role.oid, %s, 'USAGE')
+          AND has_function_privilege(
+              role.oid, 'report_recorded_consumer(jsonb,uuid,uuid,uuid,integer,bigint,boolean)', 'EXECUTE'
+          )
+          AND (b.role NOT IN ('api', 'executor')
+               OR has_function_privilege(role.oid, 'current_recorded_consumer_evidence(uuid)', 'EXECUTE'))
+    """, (rollout_id, inventory['schema']))
+    if cur.fetchone() != (len(reporters),):
+        raise ValueError('reporter identity or grants changed during binding')
 
 
 def main():

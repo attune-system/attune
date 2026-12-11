@@ -201,8 +201,17 @@ def install_owned_profile(cluster, dba, release):
             dba.execute(sql.SQL("GRANT EXECUTE ON FUNCTION report_recorded_consumer(JSONB,UUID,UUID,UUID,INTEGER,BIGINT,BOOLEAN) TO {}").format(ident))
             if name in ("api", "executor"):
                 dba.execute(sql.SQL("GRANT EXECUTE ON FUNCTION current_recorded_consumer_evidence(UUID) TO {}").format(ident))
-            dba.execute("SELECT bind_recorded_consumer(%s,%s,%s,%s::NAME)",
-                        (rollout, member["instance"], member["boot"], login))
+            bind = "SELECT bind_recorded_consumer(%s,%s,%s,%s::NAME,%s::OID)"
+            target = (rollout, member["instance"], member["boot"], login)
+            oid, = dba.execute("SELECT oid FROM pg_roles WHERE rolname = %s", (login,)).fetchone()
+            if name == "api":
+                try:
+                    dba.execute(bind, (*target, 0))
+                except psycopg.errors.InsufficientPrivilege:
+                    pass
+                else:
+                    raise AssertionError("reporter binding accepted a mismatched login OID")
+            dba.execute(bind, (*target, oid))
         with connect(database, login, password) as runtime:
             expect = runtime.execute("SELECT session_user::TEXT,current_user::TEXT,has_schema_privilege('attune','CREATE'),has_table_privilege('recorded_rollout_active','UPDATE'),has_function_privilege('issue_recorded_rollout_receipt(jsonb)','EXECUTE')").fetchone()
             assert expect == (login, login, False, False, False)
