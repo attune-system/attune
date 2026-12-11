@@ -2941,7 +2941,6 @@ pub async fn stream_execution_log(
     )
     .await?
     .is_some()
-        || DelegatedExecutionRepository::uses_delegated_log_delivery(&state.db, id).await?
     {
         return streams::protected_log(
             state,
@@ -2953,29 +2952,36 @@ pub async fn stream_execution_log(
         )
         .await;
     }
-    if let Some(artifact) = ArtifactRepository::find_by_ref(&state.db, &artifact_ref).await? {
-        if let Some(version) = ArtifactVersionRepository::find_execution_log(
-            &state.db,
-            artifact.id,
+    let version =
+        if let Some(artifact) = ArtifactRepository::find_by_ref(&state.db, &artifact_ref).await? {
+            ArtifactVersionRepository::find_execution_log(
+                &state.db,
+                artifact.id,
+                id,
+                stream_name.as_str(),
+            )
+            .await?
+        } else {
+            None
+        };
+    // Use the existing version's framing when a producer has allocated it.
+    // Before allocation, delegated workers will write protected frames.
+    let protected = match version {
+        Some(version) => version.meta.as_ref().is_some_and(|meta| {
+            meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
+        }),
+        None => DelegatedExecutionRepository::uses_delegated_log_delivery(&state.db, id).await?,
+    };
+    if protected {
+        return streams::protected_log(
+            state,
+            authenticated_user,
             id,
-            stream_name.as_str(),
+            stream_name.as_str().to_owned(),
+            start_offset,
+            permit,
         )
-        .await?
-        {
-            if version.meta.as_ref().is_some_and(|meta| {
-                meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
-            }) {
-                return streams::protected_log(
-                    state,
-                    authenticated_user,
-                    id,
-                    stream_name.as_str().to_owned(),
-                    start_offset,
-                    permit,
-                )
-                .await;
-            }
-        }
+        .await;
     }
     let stream_state = Arc::clone(&state);
 
@@ -3372,10 +3378,7 @@ async fn read_execution_log_chunk(
     if version.meta.as_ref().is_some_and(|meta| {
         meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
     }) {
-        return Err(attune_common::Error::PermissionDenied(
-            "Protected log requires authenticated delivery".into(),
-        )
-        .into());
+        return Err(ExecutionLogReadError::AttemptReplaced);
     }
     let shared_snapshot = if session.stream.backend == LogStreamBackend::SharedFile {
         Some(super::internal_files::resolve_shared_file_log_snapshot(state, &session.stream).await?)
