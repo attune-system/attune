@@ -300,6 +300,10 @@ pub struct ExecutionResult {
     pub logs_incomplete: bool,
     /// Independent capture outcomes; absent when capture never ran.
     pub log_capture_incomplete: Option<(bool, bool)>,
+    #[serde(default)]
+    pub stdout_inline: bool,
+    #[serde(default)]
+    pub stdout_inline_fallback: bool,
 }
 
 impl ExecutionResult {
@@ -324,6 +328,8 @@ impl ExecutionResult {
             timed_out: false,
             logs_incomplete: false,
             log_capture_incomplete: None,
+            stdout_inline: false,
+            stdout_inline_fallback: false,
         }
     }
 
@@ -343,6 +349,8 @@ impl ExecutionResult {
             timed_out: false,
             logs_incomplete: false,
             log_capture_incomplete: None,
+            stdout_inline: false,
+            stdout_inline_fallback: false,
         }
     }
 }

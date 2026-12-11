@@ -9,6 +9,18 @@ use sha2::{Digest, Sha256};
 /// settled. Missing metadata (including crash/supervisor settlement) is unknown.
 /// Callers still authorize execution visibility before interpreting this marker.
 pub fn execution_stream_is_empty(execution: &crate::models::Execution, stream: &str) -> bool {
+    execution_stream_has_capture(execution, stream, "empty")
+}
+
+pub fn execution_stdout_is_inline(execution: &crate::models::Execution, stream: &str) -> bool {
+    stream == "stdout" && execution_stream_has_capture(execution, stream, "inline")
+}
+
+fn execution_stream_has_capture(
+    execution: &crate::models::Execution,
+    stream: &str,
+    outcome: &str,
+) -> bool {
     matches!(
         execution.status,
         crate::models::ExecutionStatus::Completed
@@ -23,7 +35,7 @@ pub fn execution_stream_is_empty(execution: &crate::models::Execution, stream: &
                 .get("runtime_log_capture")
                 .and_then(|capture| capture.get(stream))
                 .and_then(serde_json::Value::as_str)
-                == Some("empty")
+                == Some(outcome)
         })
 }
 

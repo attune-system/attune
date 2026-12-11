@@ -75,6 +75,8 @@ struct CapturedOutput {
     logs_incomplete: bool,
     seal_error: Option<attune_common::Error>,
     mirror_source: Option<RuntimeLogSource>,
+    inline: bool,
+    inline_fallback: bool,
 }
 
 /// Pipe capture and remote log settlement have distinct ownership boundaries.
@@ -86,9 +88,48 @@ struct CapturedPipe {
     upload_task: Option<attune_common::log_stream::LogWriterTask>,
     logs_incomplete: bool,
     mirror_source: Option<RuntimeLogSource>,
+    inline_pending: bool,
+    inline_fallback: bool,
 }
 
 impl CapturedPipe {
+    fn needs_inline_fallback(&self, stderr: &Self, output_format: OutputFormat) -> bool {
+        self.inline_pending
+            && !self.logs_incomplete
+            && !self.writer.bytes().is_empty()
+            && !fits_inline_result(self.writer.bytes(), stderr.writer.bytes(), output_format)
+    }
+
+    async fn settle_stdout(&mut self, fallback: bool, cancel: &CancellationToken) {
+        let prefix = self.writer.bytes();
+        if !self.inline_pending || prefix.is_empty() || self.logs_incomplete {
+            return;
+        }
+        if cancel.is_cancelled() {
+            self.logs_incomplete = true;
+            return;
+        }
+        if !fallback {
+            return;
+        }
+
+        self.inline_pending = false;
+        self.inline_fallback = true;
+        let Some(log) = self.file.as_mut() else {
+            self.logs_incomplete = true;
+            return;
+        };
+        let written = tokio::select! {
+            _ = cancel.cancelled() => false,
+            result = log.write_all(prefix) => result.is_ok(),
+        };
+        self.upload_task = log.task_handle();
+        if !written {
+            self.logs_incomplete = true;
+            self.file = None;
+        }
+    }
+
     async fn finish_delivery(
         self,
         cancel: CancellationToken,
@@ -100,7 +141,10 @@ impl CapturedPipe {
             upload_task,
             mut logs_incomplete,
             mirror_source,
+            inline_pending,
+            inline_fallback,
         } = self;
+        let inline = inline_pending && !writer.bytes().is_empty() && !cancel.is_cancelled();
         let seal_error = if let Some(log) = file {
             let started = TokioInstant::now();
             tokio::select! {
@@ -133,8 +177,39 @@ impl CapturedPipe {
             logs_incomplete,
             seal_error,
             mirror_source,
+            inline: inline && !logs_incomplete,
+            inline_fallback,
         }
     }
+}
+
+fn fits_inline_result(stdout: &[u8], stderr: &[u8], output_format: OutputFormat) -> bool {
+    use attune_common::output_classification::{
+        output_fits_result_envelope, output_is_jsonb_compatible,
+    };
+
+    let Ok(stdout) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    // Reserve room for the terminal envelope, including a possible error derived from stderr.
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut envelope = serde_json::json!({
+        "stdout": stdout,
+        "stderr": stderr,
+        "error": stderr,
+        "runtime_log_capture": {"stdout": "inline", "stderr": "incomplete"},
+        "exit_code": i32::MIN,
+        "duration_ms": u64::MAX,
+        "succeeded": false,
+        "stderr_truncated": true,
+        "stderr_bytes_truncated": u64::MAX,
+        "logs_incomplete": true,
+    });
+    if let Some(parsed) = parse_output(stdout, output_format) {
+        crate::executor::ActionExecutor::copy_reserved_queue_ack(&mut envelope, &parsed);
+        envelope["data"] = parsed;
+    }
+    output_is_jsonb_compatible(&envelope) && output_fits_result_envelope(&envelope)
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +316,11 @@ where
     };
     let mut logs_incomplete = false;
     let mut task = file.as_ref().and_then(BoundedLogFileWriter::task_handle);
+    let inline_limit = file
+        .as_ref()
+        .map_or(0, BoundedLogFileWriter::inline_threshold)
+        .min(writer.data_limit());
+    let mut inline_pending = inline_limit > 0;
     loop {
         let read = tokio::select! {
             biased;
@@ -260,6 +340,7 @@ where
             Ok(0) => break,
             Ok(read) => {
                 let bytes = &buffer[..read];
+                let prior = writer.bytes().len();
                 if writer.write_all(bytes).await.is_err() {
                     logs_incomplete = true;
                     break;
@@ -271,8 +352,20 @@ where
                     }
                 }
                 if let Some(log) = file.as_mut() {
+                    let replay = if inline_pending {
+                        if read <= inline_limit - prior {
+                            continue;
+                        }
+                        inline_pending = false;
+                        &writer.bytes()[..prior]
+                    } else {
+                        &[]
+                    };
                     let write = tokio::select! {
-                        result = log.write_all(bytes) => Some(result),
+                        result = async {
+                            log.write_all(replay).await?;
+                            log.write_all(bytes).await
+                        } => Some(result),
                         _ = cancel.cancelled() => None,
                     };
                     if task.is_none() {
@@ -314,6 +407,8 @@ where
         upload_task: task,
         logs_incomplete,
         mirror_source,
+        inline_pending,
+        inline_fallback: false,
     }
 }
 
@@ -744,17 +839,25 @@ pub(super) async fn execute_streaming_with_ownership(
     );
     let output_results = async {
         let (stdout, stderr) = tokio::join!(stdout_task, stderr_task);
-        let stdout = stdout.map_err(|error| {
+        let mut stdout = stdout.map_err(|error| {
             RuntimeError::ExecutionFailed(format!("stdout task failed: {error}"))
         })?;
         let stderr = stderr.map_err(|error| {
             RuntimeError::ExecutionFailed(format!("stderr task failed: {error}"))
         })?;
+        let fallback =
+            !output_cancel.is_cancelled() && stdout.needs_inline_fallback(&stderr, output_format);
+        let stdout = async {
+            stdout.settle_stdout(fallback, &output_cancel).await;
+            stdout
+                .finish_delivery(output_cancel.clone(), RuntimeLogStream::Stdout)
+                .await
+        };
         // Capture can finish at EOF before child wait. Accept durable custody
         // only now, so an early-closed pipe cannot consume its delivery deadline
         // while the process is still running.
         let (stdout, stderr) = tokio::join!(
-            stdout.finish_delivery(output_cancel.clone(), RuntimeLogStream::Stdout),
+            stdout,
             stderr.finish_delivery(output_cancel.clone(), RuntimeLogStream::Stderr),
         );
         Ok::<_, RuntimeError>((stdout, stderr))
@@ -929,6 +1032,8 @@ pub(super) async fn execute_streaming_with_ownership(
             timed_out: true,
             logs_incomplete,
             log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
+            stdout_inline: false,
+            stdout_inline_fallback: stdout_output.inline_fallback,
         });
     }
 
@@ -948,6 +1053,8 @@ pub(super) async fn execute_streaming_with_ownership(
             timed_out: false,
             logs_incomplete,
             log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
+            stdout_inline: false,
+            stdout_inline_fallback: stdout_output.inline_fallback,
         });
     }
 
@@ -1018,6 +1125,8 @@ pub(super) async fn execute_streaming_with_ownership(
         timed_out: false,
         logs_incomplete,
         log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
+        stdout_inline: stdout_output.inline,
+        stdout_inline_fallback: stdout_output.inline_fallback,
     })
 }
 
@@ -1658,7 +1767,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     #[cfg(unix)]
     use tempfile::NamedTempFile;
     #[cfg(unix)]
@@ -1736,6 +1845,7 @@ mod tests {
         sealed: AtomicUsize,
         seal_denied: bool,
         commit_release: Option<Arc<tokio::sync::Semaphore>>,
+        recorded: Option<Mutex<Vec<u8>>>,
     }
 
     struct ActiveCommit<'a>(&'a AtomicUsize);
@@ -1756,7 +1866,11 @@ mod tests {
         ) -> attune_common::Result<()> {
             unreachable!()
         }
-        async fn append_log_file(&self, _: &str, _: &[u8]) -> attune_common::Result<()> {
+        async fn append_log_file(&self, _: &str, bytes: &[u8]) -> attune_common::Result<()> {
+            if let Some(recorded) = &self.recorded {
+                recorded.lock().unwrap().extend_from_slice(bytes);
+                return Ok(());
+            }
             self.started.notify_one();
             Err(attune_common::Error::PermissionDenied(
                 "injected append denial".into(),
@@ -1771,7 +1885,16 @@ mod tests {
         async fn delete_file(&self, _: &str) -> attune_common::Result<()> {
             unreachable!()
         }
-        async fn commit_log_segment(&self, _: i64, _: i64, _: &[u8]) -> attune_common::Result<()> {
+        async fn commit_log_segment(
+            &self,
+            _: i64,
+            _: i64,
+            bytes: &[u8],
+        ) -> attune_common::Result<()> {
+            if let Some(recorded) = &self.recorded {
+                recorded.lock().unwrap().extend_from_slice(bytes);
+                return Ok(());
+            }
             self.active.fetch_add(1, Ordering::SeqCst);
             let _active = ActiveCommit(&self.active);
             self.started.notify_one();
@@ -1859,6 +1982,111 @@ mod tests {
         assert!(parse_output("", OutputFormat::Json).is_none());
         assert!(parse_output("  ", OutputFormat::Yaml).is_none());
         assert!(parse_output("\n", OutputFormat::Jsonl).is_none());
+    }
+
+    #[tokio::test]
+    async fn stdout_inline_threshold_preserves_bytes_on_both_log_backends() {
+        use attune_common::log_stream::{SegmentedLogWriter, SharedFileLogWriter};
+
+        for shared in [false, true] {
+            for (threshold, bytes, format, output_inline) in [
+                (4096, Vec::new(), OutputFormat::Text, false),
+                (4096, vec![b'a'; 4095], OutputFormat::Text, true),
+                (4096, vec![b'a'; 4096], OutputFormat::Text, true),
+                (4096, vec![b'a'; 4097], OutputFormat::Text, false),
+                (1048576, vec![b'a'; 1048576], OutputFormat::Text, true),
+                (1048576, vec![b'a'; 1048577], OutputFormat::Text, false),
+                (4096, "δ".as_bytes().to_vec(), OutputFormat::Text, true),
+                (4096, b"\xff\0".to_vec(), OutputFormat::Text, false),
+                (
+                    4096,
+                    br#"{"value":"\u0000"}"#.to_vec(),
+                    OutputFormat::Json,
+                    false,
+                ),
+                (0, b"small".to_vec(), OutputFormat::Text, false),
+            ] {
+                let max_bytes = 2 * 1024 * 1024;
+                let storage = Arc::new(HangingLogTransport {
+                    recorded: Some(Mutex::new(Vec::new())),
+                    ..Default::default()
+                });
+                let config =
+                    attune_common::config::ArtifactsConfig::default().log_segment_writer_config();
+                let transport = storage.clone();
+                let writer = BoundedLogFileWriter::lazy(
+                    move || async move {
+                        Ok(if shared {
+                            BoundedLogFileWriter::from_shared_file_writer(
+                                SharedFileLogWriter::new(
+                                    transport,
+                                    1,
+                                    "fixture.log".into(),
+                                    config,
+                                ),
+                                max_bytes,
+                                true,
+                                config.finalization_timeout_ms,
+                            )
+                        } else {
+                            BoundedLogFileWriter::from_segmented_writer(
+                                SegmentedLogWriter::new(transport, 1, config)?,
+                                max_bytes,
+                                true,
+                            )
+                        })
+                    },
+                    max_bytes,
+                    true,
+                    config.finalization_timeout_ms,
+                    None,
+                )
+                .with_inline_threshold(threshold);
+                let cancel = CancellationToken::new();
+                let mut capture = capture_pipe(
+                    BufReader::new(bytes.as_slice()),
+                    BoundedLogWriter::new_stdout(max_bytes),
+                    Some(writer),
+                    cancel.clone(),
+                    CancellationToken::new(),
+                    RuntimeLogStream::Stdout,
+                    false,
+                )
+                .await;
+                let stderr = capture_pipe(
+                    BufReader::new(&b""[..]),
+                    BoundedLogWriter::new_stderr(max_bytes),
+                    None,
+                    cancel.clone(),
+                    CancellationToken::new(),
+                    RuntimeLogStream::Stderr,
+                    false,
+                )
+                .await;
+                let fallback = capture.needs_inline_fallback(&stderr, format);
+                capture.settle_stdout(fallback, &cancel).await;
+                let settled = capture
+                    .finish_delivery(cancel, RuntimeLogStream::Stdout)
+                    .await;
+                assert_eq!(settled.inline, output_inline);
+                assert!(!settled.logs_incomplete);
+                assert!(settled.seal_error.is_none());
+                let artifact_expected = !output_inline && !bytes.is_empty();
+                assert_eq!(
+                    storage.sealed.load(Ordering::SeqCst),
+                    usize::from(artifact_expected)
+                );
+                let stored = storage.recorded.as_ref().unwrap().lock().unwrap();
+                assert_eq!(
+                    stored.as_slice(),
+                    if artifact_expected {
+                        bytes.as_slice()
+                    } else {
+                        &[]
+                    }
+                );
+            }
+        }
     }
 
     #[tokio::test]

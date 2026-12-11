@@ -1414,7 +1414,7 @@ async fn mixed_queue_case(direct_key: bool, split_ceilings: bool, transferred: b
         1,
         Some(1),
         Some("owned retention fixture".into()),
-        execution.id,
+        &current,
     )
     .await
     .unwrap();

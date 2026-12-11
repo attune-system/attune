@@ -230,11 +230,14 @@ pub async fn execute(
         max_stderr_bytes: launch.max_stderr_bytes,
         stdout_log_path: None,
         stderr_log_path: None,
-        stdout_log_writer: Some(writer(
-            LogChannel::Stdout,
-            stdout_allocated.clone(),
-            launch.max_stdout_bytes,
-        )),
+        stdout_log_writer: Some(
+            writer(
+                LogChannel::Stdout,
+                stdout_allocated.clone(),
+                launch.max_stdout_bytes,
+            )
+            .with_inline_threshold(launch.stdout_log_inline_max_bytes),
+        ),
         stderr_log_writer: Some(writer(
             LogChannel::Stderr,
             stderr_allocated.clone(),

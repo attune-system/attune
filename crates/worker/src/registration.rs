@@ -715,6 +715,7 @@ mod tests {
             service_name: "attune".to_string(),
             environment: "test".to_string(),
             default_execution_timeout_seconds: 600,
+            default_stdout_log_inline_max_bytes: 4096,
             database: attune_common::config::DatabaseConfig::default(),
             message_queue: None,
             server: attune_common::config::ServerConfig::default(),

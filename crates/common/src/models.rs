@@ -1620,6 +1620,9 @@ pub mod action {
         pub reference_allowed_pack_refs: Vec<String>,
         pub log_retention_policy: Option<RetentionPolicyType>,
         pub log_retention_limit: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[sqlx(default)]
+        pub stdout_log_inline_max_bytes: Option<i32>,
         pub artifact_retention_policy: Option<RetentionPolicyType>,
         pub artifact_retention_limit: Option<i32>,
         /// Default execution timeout in seconds for this action. Snapshotted onto
@@ -1976,6 +1979,10 @@ pub mod execution {
         /// (for task children) -> action.timeout_seconds -> app config
         /// default_execution_timeout_seconds. NULL only for legacy/incomplete rows.
         pub timeout_seconds: Option<i32>,
+        /// Effective stdout log threshold, fixed when the execution is admitted.
+        #[serde(default)]
+        #[sqlx(default)]
+        pub stdout_log_inline_max_bytes: i32,
         /// Immutable trace tag snapshotted at execution creation time.
         pub trace_tag: Option<String>,
         pub result: Option<JsonDict>,
@@ -3498,6 +3505,7 @@ pub mod log_availability {
     #[serde(rename_all = "snake_case")]
     pub enum LogAvailabilityState {
         Empty,
+        Inline,
         Finalizing,
         Ready,
         Incomplete,

@@ -77,6 +77,7 @@ async fn create_pack_with_action(
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         },
     )

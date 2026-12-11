@@ -196,6 +196,10 @@ pub(crate) fn record_runtime_log_capture(
     result: &ExecutionResult,
     allocation: Option<(bool, bool)>,
 ) {
+    use attune_common::output_classification::{
+        output_fits_result_envelope, output_is_jsonb_compatible,
+    };
+
     if result.stdout_truncated {
         result_data["stdout_truncated"] = serde_json::json!(true);
         result_data["stdout_bytes_truncated"] = serde_json::json!(result.stdout_bytes_truncated);
@@ -221,12 +225,66 @@ pub(crate) fn record_runtime_log_capture(
             }
         }
     };
+    let (stdout_allocated, stderr_allocated) = allocation.unzip();
+    let (stdout_incomplete, stderr_incomplete) = result
+        .log_capture_incomplete
+        .unwrap_or((result.logs_incomplete, result.logs_incomplete));
+    let stdout_capture = if result.stdout_inline {
+        "inline"
+    } else {
+        state(stdout_allocated, stdout_incomplete)
+    };
     result_data["runtime_log_capture"] = serde_json::json!({
-        "stdout": state(allocation.map(|(stdout, _)| stdout), result.log_capture_incomplete.map(|(stdout,_)|stdout).unwrap_or(result.logs_incomplete)),
-        "stderr": state(allocation.map(|(_, stderr)| stderr), result.log_capture_incomplete.map(|(_,stderr)|stderr).unwrap_or(result.logs_incomplete)),
+        "stdout": stdout_capture,
+        "stderr": state(stderr_allocated, stderr_incomplete),
     });
     if result.logs_incomplete {
         result_data["logs_incomplete"] = serde_json::json!(true);
+    }
+    if !result.stdout_inline_fallback
+        || (output_is_jsonb_compatible(result_data) && output_fits_result_envelope(result_data))
+    {
+        return;
+    }
+    let Some(fields) = result_data.as_object_mut() else {
+        return;
+    };
+    for channel in ["stdout", "stderr", "error", "queue_ack"] {
+        if fields
+            .get(channel)
+            .is_some_and(|value| !output_is_jsonb_compatible(value))
+        {
+            fields.remove(channel);
+        }
+    }
+    let keep_queue_ack = |fields: &mut serde_json::Map<String, serde_json::Value>| {
+        if fields.remove("data").is_some() {
+            if let Some(ack) = fields.get("queue_ack") {
+                fields.insert("data".into(), serde_json::json!({"queue_ack": ack}));
+            }
+        }
+    };
+    if fields
+        .get("data")
+        .is_some_and(|value| !output_is_jsonb_compatible(value))
+    {
+        keep_queue_ack(fields);
+    }
+    result_data["output_validation_warning"] = serde_json::json!({"code": "invalid_output"});
+    if !output_fits_result_envelope(result_data) {
+        let fields = result_data.as_object_mut().expect("action result object");
+        fields.remove("stdout");
+        if !output_fits_result_envelope(result_data) {
+            let fields = result_data.as_object_mut().expect("action result object");
+            keep_queue_ack(fields);
+            fields.remove("stderr");
+            fields.remove("error");
+        }
+        if !output_fits_result_envelope(result_data) {
+            let fields = result_data.as_object_mut().expect("action result object");
+            fields.remove("queue_ack");
+            fields.remove("data");
+        }
     }
 }
 
@@ -2197,7 +2255,8 @@ impl ActionExecutor {
                 ExecutionLogArtifactStream::Stdout,
                 stdout_mirror,
                 preparation.stdout_path.clone(),
-            ),
+            )
+            .with_inline_threshold(execution.stdout_log_inline_max_bytes),
             stderr_writer: make_writer(
                 ExecutionLogArtifactStream::Stderr,
                 stderr_mirror,
@@ -3201,6 +3260,27 @@ mod tests {
             "truncated"
         );
         assert_eq!(classified.public_result["data"]["status"], "visible");
+    }
+
+    #[test]
+    fn stdout_fallback_keeps_valid_queue_ack_when_stdout_data_contains_nul() {
+        let ack = serde_json::json!({"version": 1, "items": []});
+        let mut result = ExecutionResult::success(String::new(), None, 0);
+        result.stdout_inline_fallback = true;
+        let mut envelope = serde_json::json!({
+            "stdout": r#"{"bad":"\u0000"}"#,
+            "data": {"bad": "\0", "queue_ack": ack},
+            "queue_ack": ack,
+        });
+        record_runtime_log_capture(&mut envelope, &result, Some((true, false)));
+        assert_eq!(envelope["queue_ack"], ack);
+        assert_eq!(envelope["data"]["queue_ack"], ack);
+        assert_eq!(
+            envelope["output_validation_warning"]["code"],
+            "invalid_output"
+        );
+        assert_eq!(envelope["runtime_log_capture"]["stdout"], "captured");
+        assert!(attune_common::output_classification::output_is_jsonb_compatible(&envelope));
     }
 
     #[test]

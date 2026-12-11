@@ -4,6 +4,7 @@
 /* eslint-disable */
 export enum LogAvailabilityState {
   EMPTY = "empty",
+  INLINE = "inline",
   FINALIZING = "finalizing",
   READY = "ready",
   INCOMPLETE = "incomplete",

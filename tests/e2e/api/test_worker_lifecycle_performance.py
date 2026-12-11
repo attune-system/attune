@@ -191,6 +191,7 @@ def _upload_workloads(client, tmp_path, acceptance=False):
         (actions / f"{name}.yaml").write_text(yaml.safe_dump({
             "ref": f"{pack_ref}.{name}", "label": name, "runner_type": "shell",
             "entry_point": f"{name}.sh", "parameters": {}, "output_format": output_format,
+            "stdout_log_inline_max_bytes": 0,
         }))
         scenarios.append((name, f"{pack_ref}.{name}", {}, status, stdout, stderr))
     if acceptance:
@@ -201,6 +202,7 @@ def _upload_workloads(client, tmp_path, acceptance=False):
         (actions / "slow.yaml").write_text(yaml.safe_dump({
             "ref": f"{pack_ref}.slow", "label": "Paced stream", "runner_type": "shell",
             "entry_point": "slow.sh", "parameters": {}, "output_format": "text",
+            "stdout_log_inline_max_bytes": 0,
         }))
     client.upload_pack(str(pack))
 

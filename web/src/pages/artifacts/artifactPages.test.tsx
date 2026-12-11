@@ -369,6 +369,43 @@ describe("artifact browsing through production hooks", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("resets the cursor after replacement and reports inline stdout", async () => {
+    localStorage.setItem("access_token", "test-token");
+    vi.spyOn(axios, "request").mockResolvedValue({
+      status: 200,
+      data: page([{ ...header, selected_version: selected }]),
+      headers: {},
+    });
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          "event: content\nid: 3\ndata: old\n\nevent: attempt_replaced\nid: 0\ndata: Execution log producer changed\n\n",
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          "event: inline\nid: 0\ndata: Stored in execution result\n\n",
+        ),
+      );
+    vi.stubGlobal("fetch", fetch);
+    const view = mount(<ExecutionArtifactsPanel executionId={10} isRunning />);
+    fireEvent.click(await screen.findByRole("button", { name: /stdout/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByText(
+      "Stdout is stored in the execution result.",
+      {},
+      { timeout: 2500 },
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[1][0]).toMatch(
+      /\/executions\/10\/logs\/stdout\/stream$/,
+    );
+    expect(view.container.querySelector("pre")?.textContent).not.toContain(
+      "old",
+    );
+  });
+
   it("keeps a fresh reconnect denial authoritative over any previously retained preview", async () => {
     localStorage.setItem("access_token", "test-token");
     vi.spyOn(axios, "request").mockResolvedValue({

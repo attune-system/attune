@@ -175,6 +175,7 @@ async fn ad_hoc_action_snapshots_current_definition_against_active_release() {
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         },
     )
@@ -592,7 +593,8 @@ async fn workflow_snapshot_pins_each_action_to_its_defining_release() {
 
 #[tokio::test]
 async fn retry_keeps_original_release_a_after_b_activates() {
-    let (pool, pack, action, release_a, snapshot_a) = action_fixture().await;
+    let (pool, pack, action, release_a, mut snapshot_a) = action_fixture().await;
+    snapshot_a.executable.action.stdout_log_inline_max_bytes = Some(1048576);
     let original =
         ExecutionRepository::create_pinned(&pool, execution_input(&action, None), &snapshot_a)
             .await
@@ -610,12 +612,13 @@ async fn retry_keeps_original_release_a_after_b_activates() {
         1,
         Some(1),
         Some("failed".to_string()),
-        original.id,
+        &original,
     )
     .await
     .expect("retry execution");
 
     assert_eq!(retry.pack_release, Some(release_a.id));
+    assert_eq!(retry.stdout_log_inline_max_bytes, 1048576);
     assert_eq!(retry.executable_snapshot.unwrap().release.id, release_a.id);
 
     let history: serde_json::Value = sqlx::query_scalar(

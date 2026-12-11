@@ -207,6 +207,7 @@ async fn bound_stream_fixture_with_policy(
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         },
     )
@@ -566,6 +567,104 @@ async fn wait_for_no_leases(ctx: &TestContext) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Err("execution log stream lease was not released".into())
+}
+
+#[tokio::test]
+async fn inline_stdout_stream_reports_only_availability() -> Result<()> {
+    use attune_common::{
+        models::{
+            ArtifactClassification, ArtifactType, ArtifactVisibility, LogStreamBackend, OwnerType,
+            RetentionPolicyType,
+        },
+        repositories::{
+            artifact::{
+                ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput, ExecutionLogKey,
+            },
+            execution::UpdateExecutionInput,
+            file_evidence_retention::FileEvidenceRetentionRepository,
+            FindById, Update,
+        },
+    };
+    let ctx = TestContext::new_with_stream_limits(2, 2)
+        .await?
+        .with_auth()
+        .await?;
+    let (id, token) = stream_fixture(&ctx).await?;
+    let execution = ExecutionRepository::get_by_id(&ctx.pool, id).await?;
+    let mut tx = ctx.pool.begin().await?;
+    FileEvidenceRetentionRepository::lock_capture(&mut tx).await?;
+    let parent = ArtifactRepository::find_or_create_execution_log_parent(
+        &mut tx,
+        CreateArtifactInput {
+            r#ref: format!("{}.stdout.log", execution.action_ref),
+            scope: OwnerType::Action,
+            owner: execution.action_ref.clone(),
+            r#type: ArtifactType::FileText,
+            visibility: ArtifactVisibility::Private,
+            classification: ArtifactClassification::RuntimeLog,
+            retention_policy: RetentionPolicyType::Days,
+            retention_limit: 7,
+            name: None,
+            description: None,
+            content_type: Some("text/plain".into()),
+            data: None,
+        },
+    )
+    .await?;
+    let old_version_parent = ArtifactRepository::pin_log_parent(&mut tx, parent.id).await?;
+    let (old_version, _, _) = ArtifactVersionRepository::allocate_execution_log(
+        &mut tx,
+        &old_version_parent,
+        ExecutionLogKey {
+            execution: id,
+            channel: "stdout",
+            attempt: uuid::Uuid::new_v4(),
+            assignment: None,
+        },
+        LogStreamBackend::SharedFile,
+        1024,
+        100,
+    )
+    .await?;
+    tx.commit().await?;
+    ExecutionRepository::update(
+        &ctx.pool,
+        id,
+        UpdateExecutionInput {
+            status: Some(ExecutionStatus::Completed),
+            result: Some(serde_json::json!({
+                "stdout": "fixture result body",
+                "runtime_log_capture": {"stdout": "inline", "stderr": "empty"}
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let path = format!("/api/v1/executions/{id}/logs/stdout/stream");
+    for (suffix, event) in [("", "event: inline"), ("?offset=1", "offset_beyond_end")] {
+        let response = ctx.get(&format!("{path}{suffix}"), Some(&token)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = tokio::time::timeout(Duration::from_secs(5), response.text()).await??;
+        assert!(text.contains(event), "{text}");
+        assert!(!text.contains("fixture result body"));
+    }
+
+    let response = ctx
+        .get(&format!("/api/v1/executions/{id}"), Some(&token))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail: serde_json::Value = response.json().await?;
+    assert_eq!(detail["data"]["log_delivery"]["stdout"]["state"], "inline");
+    assert!(detail["data"]["log_delivery"]["stdout"]["artifact_version"].is_null());
+    assert_eq!(detail["data"]["result"]["stdout"], "fixture result body");
+    assert!(
+        ArtifactVersionRepository::find_by_id(&ctx.pool, old_version.id)
+            .await?
+            .is_some()
+    );
+    ctx.cleanup().await?;
+    Ok(())
 }
 
 #[tokio::test]

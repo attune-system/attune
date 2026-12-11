@@ -129,6 +129,29 @@ pub fn output_channel_projections(
     Ok(projections)
 }
 
+pub fn output_fits_result_envelope(value: &Value) -> bool {
+    let limits = Limits::default();
+    crate::value_schema::check_json(value, limits, limits.max_value_bytes.saturating_mul(4)).is_ok()
+}
+
+pub fn output_is_jsonb_compatible(value: &Value) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) if text.contains('\0') => return false,
+            Value::Array(values) => pending.extend(values),
+            Value::Object(fields) => {
+                if fields.keys().any(|key| key.contains('\0')) {
+                    return false;
+                }
+                pending.extend(fields.values());
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 pub fn classify_action_output(
     result: Value,
     output: Option<&Contract>,
@@ -140,13 +163,11 @@ pub fn classify_action_output(
     if !result.is_object() || execution_id <= 0 {
         return Err(Error::validation("Invalid action output envelope"));
     }
-    let envelope_limits = Limits::default();
-    crate::value_schema::check_json(
-        &result,
-        envelope_limits,
-        envelope_limits.max_value_bytes.saturating_mul(4),
-    )
-    .map_err(|_| Error::validation("Action output envelope exceeds its bound"))?;
+    if !output_fits_result_envelope(&result) {
+        return Err(Error::validation(
+            "Action output envelope exceeds its bound",
+        ));
+    }
     if result.get("output_channels").is_some() || !redacted_paths(&result).is_empty() {
         return Err(Error::validation(
             "Action output uses reserved protection metadata",

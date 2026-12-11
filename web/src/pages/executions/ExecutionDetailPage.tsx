@@ -806,6 +806,11 @@ export default function ExecutionDetailPage() {
           />
 
           {/* Log delivery can outlive the action result. */}
+          {execution.log_delivery?.stdout?.state === "inline" && (
+            <p className="text-sm text-gray-600">
+              Stdout is stored in the execution result.
+            </p>
+          )}
           {!isRunning &&
             Object.values(execution.log_delivery ?? {}).some(
               (delivery) => delivery.state === "finalizing",
@@ -1127,11 +1132,13 @@ function ExecutionResultCard({
                 Duration: {formatDuration(durationMs)}
               </span>
             )}
-            {hasLogCapture && typeof capture.stdout === "string" && (
-              <span className="text-sm text-gray-600">
-                Stdout capture: {capture.stdout}
-              </span>
-            )}
+            {hasLogCapture &&
+              typeof capture.stdout === "string" &&
+              capture.stdout !== "inline" && (
+                <span className="text-sm text-gray-600">
+                  Stdout capture: {capture.stdout}
+                </span>
+              )}
             {hasLogCapture && typeof capture.stderr === "string" && (
               <span className="text-sm text-gray-600">
                 Stderr capture: {capture.stderr}

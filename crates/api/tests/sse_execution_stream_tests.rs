@@ -95,6 +95,7 @@ async fn setup_test_pack_and_action(pool: &PgPool) -> Result<(Pack, Action)> {
         artifact_retention_limit: None,
         log_retention_policy: None,
         log_retention_limit: None,
+        stdout_log_inline_max_bytes: None,
         timeout_seconds: None,
     };
     let action = ActionRepository::create(pool, action_input).await?;

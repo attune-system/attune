@@ -2837,6 +2837,8 @@ struct ExecutionLogPublicError {
 
 #[derive(Debug, thiserror::Error)]
 enum ExecutionLogReadError {
+    #[error("execution log producer attempt changed")]
+    AttemptReplaced,
     #[error(transparent)]
     Repository(#[from] attune_common::error::Error),
     #[error(transparent)]
@@ -3046,12 +3048,18 @@ pub async fn stream_execution_log(
                             ))
                         }
                         Ok(None) => {
-                            let (terminal, empty) = execution_log_terminal_state(
+                            let (terminal, empty, inline) = execution_log_terminal_state(
                                 &stream_state,
                                 execution_id,
                                 empty_stream_name,
                             )
                             .await;
+                            if inline {
+                                return Some((
+                                    Ok(execution_log_inline_event(start_offset)),
+                                    ExecutionLogTailState::Finished,
+                                ));
+                            }
                             if empty {
                                 let event = if start_offset == 0 {
                                     Event::default()
@@ -3353,12 +3361,14 @@ async fn read_execution_log_chunk(
     session.stream = LogStreamRepository::find_by_id_in_pool(&state.db, session.stream.id).await?;
     // A late allocation must never send framed ciphertext through the legacy
     // plaintext-offset transport. Reconnecting selects the protected decoder.
-    let version =
-        ArtifactVersionRepository::find_by_id(&state.db, session.stream.artifact_version).await?;
-    if version.as_ref().is_none_or(|version| {
-        version.meta.as_ref().is_some_and(|meta| {
-            meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
-        })
+    let version = ArtifactVersionRepository::find_current_execution_log_version(
+        &state.db,
+        session.stream.artifact_version,
+    )
+    .await?
+    .ok_or(ExecutionLogReadError::AttemptReplaced)?;
+    if version.meta.as_ref().is_some_and(|meta| {
+        meta.get("log_encoding").is_some() || meta.get("encrypted_log_manifest").is_some()
     }) {
         return Err(attune_common::Error::PermissionDenied(
             "Protected log requires authenticated delivery".into(),
@@ -3519,13 +3529,13 @@ async fn execution_log_terminal_state(
     state: &AppState,
     execution_id: i64,
     stream: &str,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     state.execution_log_streams.record_tail_database_query();
     let execution = ExecutionRepository::find_by_id(&state.db, execution_id)
         .await
         .ok()
         .flatten();
-    execution.map_or((false, false), |execution| {
+    execution.map_or((false, false, false), |execution| {
         let terminal = matches!(
             execution.status,
             ExecutionStatus::Completed
@@ -3537,8 +3547,31 @@ async fn execution_log_terminal_state(
         (
             terminal,
             attune_common::runtime_log_completion::execution_stream_is_empty(&execution, stream),
+            attune_common::runtime_log_completion::execution_stdout_is_inline(&execution, stream),
         )
     })
+}
+
+fn execution_log_inline_event(offset: u64) -> Event {
+    if offset == 0 {
+        Event::default()
+            .id("0")
+            .event("inline")
+            .data("Stored in execution result")
+    } else {
+        execution_log_error_event(
+            "offset_beyond_end",
+            "Inline stdout has no log cursor",
+            false,
+        )
+    }
+}
+
+fn execution_log_attempt_replaced_event() -> Event {
+    Event::default()
+        .id("0")
+        .event("attempt_replaced")
+        .data("Execution log producer changed")
 }
 
 pub(crate) fn advance_terminal_grace(
@@ -3672,6 +3705,7 @@ fn execution_log_internal_error_event(_: &attune_common::error::Error) -> Event 
 
 fn execution_log_read_error_event(error: &ExecutionLogReadError) -> Event {
     match error {
+        ExecutionLogReadError::AttemptReplaced => execution_log_attempt_replaced_event(),
         ExecutionLogReadError::OffsetBeyondEnd { .. }
         | ExecutionLogReadError::SplitUtf8CodePoint(_) => execution_log_error_event(
             "invalid_log_cursor",

@@ -1743,6 +1743,24 @@ impl TransactionalPackComponentLoader<'_> {
                 reference_visibility,
                 &reference_allowed_pack_refs,
             )?;
+            let stdout_log_inline_max_bytes = data
+                .get("stdout_log_inline_max_bytes")
+                .map(|value| {
+                    value
+                        .as_i64()
+                        .and_then(|bytes| i32::try_from(bytes).ok())
+                        .filter(|bytes| {
+                            crate::config::validate_stdout_log_inline_max_bytes(*bytes).is_ok()
+                        })
+                        .ok_or_else(|| {
+                            super::diagnostics::metadata_error(
+                                &format!("actions/{filename}"),
+                                "/stdout_log_inline_max_bytes",
+                                "Expected an integer between 0 and 1048576",
+                            )
+                        })
+                })
+                .transpose()?;
             let log_retention_policy = parse_log_retention_policy(data.get("log_retention_policy"))
                 .map_err(|error| {
                     super::diagnostics::located(
@@ -1861,6 +1879,9 @@ impl TransactionalPackComponentLoader<'_> {
                         Some(value) => Patch::Set(value),
                         None => Patch::Clear,
                     }),
+                    stdout_log_inline_max_bytes: Some(
+                        stdout_log_inline_max_bytes.map_or(Patch::Clear, Patch::Set),
+                    ),
                     timeout_seconds: Some(match timeout_seconds {
                         Some(value) => Patch::Set(value),
                         None => Patch::Clear,
@@ -1941,6 +1962,7 @@ impl TransactionalPackComponentLoader<'_> {
                     reference_allowed_pack_refs,
                     log_retention_policy,
                     log_retention_limit,
+                    stdout_log_inline_max_bytes,
                     artifact_retention_policy,
                     artifact_retention_limit,
                     timeout_seconds,

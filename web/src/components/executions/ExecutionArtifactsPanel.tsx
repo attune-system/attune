@@ -236,14 +236,25 @@ function TextFileDetail({
           preview = appendArtifactPreviewTail(preview, data);
           previewChanged = true;
           break;
+        case "inline":
+          preview = {
+            text: "Stdout is stored in the execution result.",
+            truncated: false,
+          };
+          finishStream();
+          break;
         case "done":
+          finishStream();
+          break;
+        case "attempt_replaced":
+          offset = undefined;
+          preview = { text: "", truncated: false };
+          previewChanged = false;
           if (publishFrame !== undefined) cancelAnimationFrame(publishFrame);
           publishFrame = undefined;
-          publishPreview(true);
-          setStreamDone(true);
-          setIsStreaming(false);
-          setIsWaiting(false);
-          controller.abort();
+          setContent(null);
+          setTruncated(false);
+          setIsWaiting(true);
           break;
         case "error":
           denied = true;
@@ -254,6 +265,16 @@ function TextFileDetail({
           setIsStreaming(false);
           controller.abort();
           break;
+      }
+
+      function finishStream() {
+        if (publishFrame !== undefined) cancelAnimationFrame(publishFrame);
+        publishFrame = undefined;
+        publishPreview(true);
+        setStreamDone(true);
+        setIsStreaming(false);
+        setIsWaiting(false);
+        controller.abort();
       }
     };
 
@@ -281,10 +302,18 @@ function TextFileDetail({
       if (
         (eventName !== "message" && dataLines.length === 0) ||
         (["content", "append"].includes(eventName) && eventId === undefined) ||
+        (["inline", "attempt_replaced"].includes(eventName) &&
+          eventId !== "0") ||
         (dataLines.length > 0 &&
-          !["content", "append", "done", "waiting", "error"].includes(
-            eventName,
-          ))
+          ![
+            "content",
+            "append",
+            "done",
+            "waiting",
+            "error",
+            "inline",
+            "attempt_replaced",
+          ].includes(eventName))
       ) {
         throw new ArtifactSseProtocolError("Invalid execution log event");
       }

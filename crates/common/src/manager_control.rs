@@ -225,6 +225,7 @@ pub struct ActionLaunch {
     pub trigger: Option<String>,
     pub timeout_seconds: u64,
     pub max_stdout_bytes: usize,
+    pub stdout_log_inline_max_bytes: i32,
     pub max_stderr_bytes: usize,
     pub child_token: Option<String>,
 }

@@ -11,7 +11,7 @@ use attune_common::{
     },
     rbac::Action,
     repositories::{
-        artifact::ArtifactRepository,
+        artifact::{ArtifactRepository, ArtifactVersionRepository},
         log_stream::LogStreamRepository,
         runtime_read::{
             RuntimeReadOrigin, RuntimeReadOwner, RuntimeReadRepository as Reads, RuntimeReadTarget,
@@ -220,6 +220,23 @@ impl LogPin {
         state: Arc<AppState>,
         user: AuthenticatedUser,
     ) -> ApiResult<axum::response::Response> {
+        self.log_response(state, user, false).await
+    }
+
+    pub(crate) async fn execution_response(
+        self,
+        state: Arc<AppState>,
+        user: AuthenticatedUser,
+    ) -> ApiResult<axum::response::Response> {
+        self.log_response(state, user, true).await
+    }
+
+    async fn log_response(
+        self,
+        state: Arc<AppState>,
+        user: AuthenticatedUser,
+        require_current_attempt: bool,
+    ) -> ApiResult<axum::response::Response> {
         let reader = crate::log_decoder::live_ciphertext(state.clone(), self.clone());
         use futures::StreamExt;
         let plaintext = if self.encrypted {
@@ -239,6 +256,17 @@ impl LogPin {
         let stream = crate::recorded_reads::guarded_chunks(plaintext, move || {
             let (state, user, pin) = (state.clone(), user.clone(), self.clone());
             async move {
+                if require_current_attempt
+                    && ArtifactVersionRepository::find_current_execution_log_version(
+                        &state.db,
+                        pin.version,
+                    )
+                    .await
+                    .map_err(std::io::Error::other)?
+                    .is_none()
+                {
+                    return Err(std::io::Error::other("Execution log producer changed"));
+                }
                 pin.authorize_chunk(&state, &user)
                     .await
                     .map(|_| ())

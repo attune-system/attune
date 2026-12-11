@@ -144,6 +144,7 @@ async fn setup_executable_action(pool: &PgPool, suffix: &str) -> TResult<(Pack, 
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         },
     )
@@ -220,6 +221,7 @@ async fn create_action_with_default_access(
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         },
     )
@@ -1094,7 +1096,7 @@ async fn execution_tokens_are_limited_to_embedded_permission_sets() -> TResult<(
         1,
         Some(1),
         None,
-        stored.id
+        &stored
     )
     .await
     .is_err());
@@ -1117,7 +1119,7 @@ async fn execution_tokens_are_limited_to_embedded_permission_sets() -> TResult<(
         1,
         Some(1),
         None,
-        stored.id,
+        &stored,
     )
     .await?;
     assert_eq!(retry.env_vars, stored.env_vars);
@@ -1866,7 +1868,7 @@ async fn workflow_task_standard_access_includes_workflow_action_scope() -> TResu
         1,
         Some(1),
         None,
-        child.id,
+        &child,
     )
     .await?;
     SchemaContractRepository::attach(&mut retry_tx, BindingOwner::Execution, retry.id, &binding)

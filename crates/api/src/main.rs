@@ -309,6 +309,9 @@ async fn run() -> Result<()> {
     attune_common::config::set_app_default_execution_timeout_seconds(
         config.default_execution_timeout_seconds,
     );
+    attune_common::config::set_app_default_stdout_log_inline_max_bytes(
+        config.default_stdout_log_inline_max_bytes,
+    );
 
     if args.migrate || args.upgrade_pack_releases {
         info!("Connecting to database...");

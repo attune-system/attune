@@ -261,7 +261,6 @@ impl RetryManager {
 
         let retry_count = original.retry_count;
         let max_retries = original.max_retries.unwrap_or(0);
-        let original_execution_id = original.original_execution.unwrap_or(execution_id);
 
         // Create new execution (reusing original parameters)
         let retry_execution = CreateExecutionInput {
@@ -326,7 +325,7 @@ impl RetryManager {
             retry_count + 1,
             Some(max_retries),
             Some(reason.as_str().to_string()),
-            original_execution_id,
+            &original,
         )
         .await?;
         if let Some(admission) = admission {

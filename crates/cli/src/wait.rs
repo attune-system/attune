@@ -484,6 +484,18 @@ impl LiveRenderer {
         }
     }
 
+    fn print_child_stdout(&self, label: &str, stdout: &str) {
+        let mut state = self.state.lock().expect("live renderer poisoned");
+        let mut stderr = io::stderr().lock();
+        if state.rendered_lines > 0 {
+            let _ = write!(stderr, "\x1b[{}F\x1b[J", state.rendered_lines);
+            state.rendered_lines = 0;
+        }
+        for line in stdout.lines() {
+            let _ = writeln!(stderr, "[{label}] {line}");
+        }
+    }
+
     fn render(&self, force: bool) {
         if !self.enabled {
             return;
@@ -969,8 +981,8 @@ async fn watch_execution_output(
             }
         }
 
-        if !used_notifier_update
-            && (Instant::now() >= next_descendant_refresh || is_terminal(&execution.status))
+        if is_terminal(&execution.status)
+            || (!used_notifier_update && Instant::now() >= next_descendant_refresh)
         {
             let child_items = list_descendant_executions(client, execution_id)
                 .await
@@ -1301,6 +1313,23 @@ async fn apply_child_execution_update(ctx: ChildUpdateContext<'_>, child: Execut
 
     if !entry.announced_terminal && is_terminal(&child.status) {
         entry.announced_terminal = true;
+        if ctx.stream_logs && should_stream_logs(&child) {
+            let path = format!("/executions/{}", child.id);
+            match ctx.client.get::<RestExecution>(&path).await {
+                Ok(execution) => {
+                    if let Some(stdout) = extract_inline_stdout(&execution.result) {
+                        ctx.live_renderer.print_child_stdout(&entry.label, &stdout);
+                    }
+                }
+                Err(error) if ctx.debug => {
+                    eprintln!(
+                        "  [watch] could not read child {} result: {error}",
+                        child.id
+                    );
+                }
+                Err(_) => {}
+            }
+        }
         if ctx.plain_progress {
             eprintln!("  [{}] {}", entry.label, child.status);
         }
@@ -1970,6 +1999,16 @@ pub fn extract_stdout(result: &Option<serde_json::Value>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn extract_inline_stdout(result: &Option<serde_json::Value>) -> Option<String> {
+    (result
+        .as_ref()?
+        .pointer("/runtime_log_capture/stdout")?
+        .as_str()?
+        == "inline")
+        .then(|| extract_stdout(result))
+        .flatten()
+}
+
 fn format_task_label(
     workflow_task: &Option<WorkflowTaskMetadata>,
     action_ref: &str,
@@ -2074,7 +2113,7 @@ async fn stream_execution_log(task: StreamLogTask) {
                 }
                 "done" => {
                     if let Some(flag) = &root_stdout_completed {
-                        flag.store(true, Ordering::Relaxed);
+                        flag.store(offset.load(Ordering::Relaxed) > 0, Ordering::Relaxed);
                     }
                     if let Some(line) = take_remaining_stream_chunk(&mut carry) {
                         emit_stream_lines(
@@ -2086,6 +2125,14 @@ async fn stream_execution_log(task: StreamLogTask) {
                             vec![line],
                         );
                     }
+                    break;
+                }
+                "inline" | "attempt_replaced" => {
+                    offset.store(0, Ordering::Relaxed);
+                    if let Some(flag) = &root_stdout_completed {
+                        flag.store(false, Ordering::Relaxed);
+                    }
+                    carry.clear();
                     break;
                 }
                 "error" => {
@@ -2690,6 +2737,47 @@ mod tests {
         let known_ids = HashSet::from([1_i64, 10_i64]);
 
         assert!(notification_to_execution_update(1, &known_ids, notification).is_none());
+    }
+
+    #[tokio::test]
+    async fn streamed_stderr_does_not_hide_root_inline_stdout() {
+        let mut server = mockito::Server::new_async().await;
+        let stdout = server
+            .mock("GET", "/api/v1/executions/42/logs/stdout/stream")
+            .match_query(mockito::Matcher::UrlEncoded("offset".into(), "0".into()))
+            .with_header("content-type", "text/event-stream")
+            .with_body("event: inline\nid: 0\ndata: Stored in execution result\n\n")
+            .create_async()
+            .await;
+        let stderr = server
+            .mock("GET", "/api/v1/executions/42/logs/stderr/stream")
+            .match_query(mockito::Matcher::UrlEncoded("offset".into(), "0".into()))
+            .with_header("content-type", "text/event-stream")
+            .with_body("event: content\nid: 4\ndata: warn\n\nevent: done\ndata: sealed\n\n")
+            .create_async()
+            .await;
+        let delivered_output = Arc::new(AtomicBool::new(false));
+        let root_stdout_completed = Arc::new(AtomicBool::new(false));
+        let tasks = OutputTasks::default();
+        let handles = spawn_execution_log_streams(StreamWatchConfig {
+            tasks: tasks.clone(),
+            base_url: server.url(),
+            token: "fixture".into(),
+            execution_id: 42,
+            prefix: None,
+            debug: false,
+            emit_output: false,
+            task_id: None,
+            live_renderer: None,
+            delivered_output: delivered_output.clone(),
+            root_stdout_completed: Some(root_stdout_completed.clone()),
+        });
+        wait_for_stream_handles(handles).await;
+        tasks.shutdown().await;
+        stdout.assert_async().await;
+        stderr.assert_async().await;
+        assert!(delivered_output.load(Ordering::Relaxed));
+        assert!(!root_stdout_completed.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

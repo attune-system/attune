@@ -63,6 +63,9 @@ async fn main() -> Result<()> {
     attune_common::config::set_app_default_execution_timeout_seconds(
         config.default_execution_timeout_seconds,
     );
+    attune_common::config::set_app_default_stdout_log_inline_max_bytes(
+        config.default_stdout_log_inline_max_bytes,
+    );
 
     info!(
         level = %tracing_init.resolved.level_directive,
