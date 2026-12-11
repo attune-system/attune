@@ -743,7 +743,7 @@ async fn protected_inline_stdout_notice_is_fenced_by_shutdown() -> Result<()> {
     .await;
     let cleanup = ctx.cleanup().await;
     match result {
-        Ok(result) => result.and(cleanup.map_err(Into::into)),
+        Ok(result) => result.and(cleanup),
         Err(panic) => {
             if let Err(error) = cleanup {
                 eprintln!("Execution log fixture cleanup failed: {error}");
