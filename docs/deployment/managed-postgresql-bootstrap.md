@@ -86,14 +86,18 @@ migrator, and operator credentials outside the runtime namespace.
 4. As the owner, read `SELECT attune.recorded_rollout_installation()`. Inventory
    the exact installation UUID and capability role name. Have the provider
    role creator create that exact NOLOGIN capability and grant it to the
-   rollout login with `ADMIN FALSE, INHERIT FALSE, SET FALSE`. The role creator
-   retains the ADMIN-only grant that PostgreSQL creates automatically. Treat
-   this creator as a trusted credential administrator for the lifetime of the
-   reporter logins. It can change reporter authentication even without SET or
-   INHERIT membership. Someone with that authority and the staged identity
-   can authenticate as the reporter and claim an unused boot. Keep creator
-   credentials and staged identities in offline custody, and grant the creator
-   neither SET nor INHERIT on reporter logins.
+   rollout login with `ADMIN FALSE, INHERIT FALSE, SET FALSE`. PostgreSQL gives
+   the creator an ADMIN-only membership in each role it creates, including the
+   offline rollout login and reporter logins. Treat the creator as a standing
+   trusted credential administrator for both classes of login. It can reset
+   the offline rollout login and exercise receipt and activation authority
+   without the separately held operator password. The operator boundary is
+   therefore not independent of the creator. It can also change reporter
+   authentication. Someone with that authority and a staged identity can
+   authenticate as the reporter and claim an unused boot. Keep creator
+   credentials and staged identities in separate offline custody, hold the
+   deployment change lock through activation, and grant the creator neither
+   SET nor INHERIT on the operator, capability, or reporter logins.
    [PostgreSQL role attributes](https://www.postgresql.org/docs/16/role-attributes.html)
 5. Prepare the mode-0600 inventory using the
    [offline provisioning inventory](../../deployment/rollout-admin/README.md#dba-ownership-and-configurerotation)
