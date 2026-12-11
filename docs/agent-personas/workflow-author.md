@@ -141,7 +141,7 @@ tasks:
           - fail_validation
 
   - name: maybe_approve
-    action: core.noop
+    action: core.echo
     input:
       message: "Validation complete for {{ parameters.app_name }}"
     next:
