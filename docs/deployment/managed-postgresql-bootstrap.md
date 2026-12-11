@@ -31,8 +31,10 @@ maintenance candidate. Disabling caches does not resolve that independent
 native-maintenance blocker.
 
 Cloud SQL's built-in PostgreSQL administrator can create databases and roles
-through its `CREATEDB` and `CREATEROLE` attributes. Use that authority for setup,
-then use the scoped migrator for the Attune tooling. See
+through its `CREATEDB` and `CREATEROLE` attributes. Use a login with those
+attributes and `NOSUPERUSER` as the provider role creator for setup, then use
+the scoped migrator for the Attune tooling. A superuser is outside this
+procedure's supported authority model. See
 [Cloud SQL roles](https://docs.cloud.google.com/sql/docs/postgres/users).
 
 ## Establish verified connections
@@ -62,10 +64,11 @@ installation-owner credential.
 
 ## Create the database and migrate
 
-1. As the provider role creator, provision a dedicated NOLOGIN database and
+1. As a `LOGIN CREATEDB CREATEROLE NOSUPERUSER` provider role creator,
+   provision a dedicated NOLOGIN database and
    schema owner, a migrator login, an offline rollout login, a readiness
    reader, and distinct service logins. Use the secret manager for passwords.
-   With the exception of the provider role creator, use restricted roles with
+   Create every Attune role with
    `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`. Reserve
    another unused NOLOGIN role as the cache owner for the inventory. In every
    creator session, clear `createrole_self_grant` before creating any role and
@@ -77,9 +80,10 @@ installation-owner credential.
    SET createrole_self_grant = '';
    SELECT current_setting('createrole_self_grant') = '' AS self_grant_disabled;
    ```
-2. Create the target database owned by the installation owner. Create the
-   `attune` schema owned by the same role. The provider role creator needs
-   permission to SET the owner while creating the database and schema. Install
+2. Create the target database owned by the installation owner. Reconnect to
+   that database, SET the installation-owner role, and create the `attune`
+   schema. Reset to the provider role creator before removing its temporary
+   SET membership. Install
    `uuid-ossp` and `pgcrypto` in `public` using the provider's extension
    permissions. Revoke PUBLIC database CONNECT and grant CONNECT to the
    intended logins. Keep schema CREATE with the installation owner. Grant the
@@ -89,7 +93,11 @@ installation-owner credential.
    ```sql
    GRANT attune_install_owner TO CURRENT_USER
        WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
-   -- Create the database and schema, then remove this creator-issued grant.
+   CREATE DATABASE attune OWNER attune_install_owner;
+   \connect attune
+   SET ROLE attune_install_owner;
+   CREATE SCHEMA attune AUTHORIZATION attune_install_owner;
+   RESET ROLE;
    REVOKE attune_install_owner FROM CURRENT_USER GRANTED BY CURRENT_USER;
    GRANT attune_install_owner TO attune_migrator
        WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
