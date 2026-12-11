@@ -41,19 +41,22 @@ CREATE TABLE recorded_consumer_observation (
 );
 
 -- PostgreSQL 16+ gives a non-superuser role creator an ADMIN-only membership.
--- The managed bootstrap pins that exact external administrator here.
-CREATE TABLE recorded_consumer_role_creator (
+-- The managed bootstrap pins that administrator and the non-reporting reader.
+CREATE TABLE recorded_consumer_managed_roles (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
-    role_oid OID NOT NULL,
-    role_name NAME NOT NULL
+    creator_oid OID NOT NULL,
+    creator_name NAME NOT NULL,
+    readiness_oid OID NOT NULL CHECK (readiness_oid <> creator_oid)
 );
 
 REVOKE ALL ON recorded_consumer_binding, recorded_consumer_observation,
-    recorded_consumer_role_creator FROM PUBLIC;
+    recorded_consumer_managed_roles FROM PUBLIC;
 
 CREATE FUNCTION recorded_consumer_isolated_login(principal OID) RETURNS BOOLEAN
 LANGUAGE SQL STABLE AS $isolated$
     SELECT NOT EXISTS (
+        SELECT 1 FROM recorded_consumer_managed_roles WHERE readiness_oid = principal
+    ) AND NOT EXISTS (
         SELECT 1 FROM pg_auth_members AS membership
         LEFT JOIN pg_roles AS administrator ON administrator.oid = membership.member
         WHERE membership.member = principal OR (
@@ -61,8 +64,8 @@ LANGUAGE SQL STABLE AS $isolated$
                 membership.admin_option AND NOT membership.inherit_option AND NOT membership.set_option
                 AND administrator.rolcanlogin AND administrator.rolcreaterole AND NOT administrator.rolsuper
                 AND EXISTS (
-                    SELECT 1 FROM recorded_consumer_role_creator creator
-                    WHERE creator.role_oid = administrator.oid AND creator.role_name = administrator.rolname
+                    SELECT 1 FROM recorded_consumer_managed_roles roles
+                    WHERE roles.creator_oid = administrator.oid AND roles.creator_name = administrator.rolname
                 ), FALSE
             )
         )
@@ -323,7 +326,7 @@ BEGIN
         CROSS JOIN LATERAL aclexplode(COALESCE(relation.relacl, acldefault('r', relation.relowner))) AS acl
         WHERE relation.oid IN (
             'recorded_consumer_binding'::REGCLASS, 'recorded_consumer_observation'::REGCLASS,
-            'recorded_consumer_role_creator'::REGCLASS
+            'recorded_consumer_managed_roles'::REGCLASS
         ) AND acl.grantee <> relation.relowner
     ) OR EXISTS (
         SELECT 1 FROM pg_proc AS procedure

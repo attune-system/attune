@@ -52,21 +52,20 @@ def database_url(value):
     return value
 
 
-def verify_ledger(cur, root, schema, managed_owner=None):
+def verify_ledger(cur, root, schema):
     """Compare the authoritative runner's exact history to this checkout."""
     from hashlib import sha384
     from psycopg import sql
 
     cur.execute("""
         SELECT n.nspname, c.relname, c.relkind = 'r' AND
-            c.relowner = CASE WHEN c.relname = '_attune_migration_runner' AND n.nspname = 'public'
-                THEN COALESCE(%s::oid, n.nspowner) ELSE n.nspowner END
+            c.relowner = (SELECT nspowner FROM pg_namespace WHERE nspname = %s)
             AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname IN (%s, 'public')
             AND c.relname IN ('_sqlx_migrations', '_migrations', '_attune_migration_runner')
         ORDER BY n.nspname, c.relname
-    """, (managed_owner, schema))
+    """, (schema, schema))
     records = {(ns, table): trusted for ns, table, trusted in cur.fetchall()}
     marker = ('public', '_attune_migration_runner')
     has_marker = marker in records
@@ -179,8 +178,10 @@ def configure_managed(cur, root, inventory):
     schema = sql.Identifier(inventory['schema'])
     cur.execute(sql.SQL('SET LOCAL search_path TO {}, pg_temp').format(schema))
     cur.execute((root / 'deployment/rollout-admin/consumer-observations.candidate.sql').read_text())
-    cur.execute('INSERT INTO recorded_consumer_role_creator (role_oid, role_name) VALUES (%s::oid, %s::name)',
-                (creator['oid'], creator['name']))
+    cur.execute("""
+        INSERT INTO recorded_consumer_managed_roles (creator_oid, creator_name, readiness_oid)
+        VALUES (%s::oid, %s::name, %s::oid)
+    """, (creator['oid'], creator['name'], readiness['oid']))
     cur.execute('SET LOCAL search_path TO pg_catalog, pg_temp')
     cur.execute('CREATE TEMP TABLE rollout_provision_input(document JSONB) ON COMMIT DROP')
     cur.execute('INSERT INTO rollout_provision_input VALUES (%s::jsonb)', (json.dumps(inventory),))
@@ -227,19 +228,30 @@ def bind_managed(cur, inventory, bindings):
         role = members.pop((instance, boot))
         login = reporter['login']
         cur.execute("""
-            SELECT NOT has_schema_privilege(oid, %s, 'CREATE')
-                   AND NOT has_database_privilege(oid, current_database(), 'CREATE')
+            SELECT NOT has_schema_privilege(role.oid, %s, 'CREATE')
+                   AND NOT has_database_privilege(role.oid, current_database(), 'CREATE')
                    AND NOT EXISTS (
                        SELECT 1 FROM pg_class c
                        JOIN pg_namespace n ON n.oid = c.relnamespace
                        WHERE n.nspname = %s AND c.relkind = 'r'
                          AND (starts_with(c.relname, 'recorded_rollout_') OR starts_with(c.relname, 'recorded_consumer_')
                               OR c.relname IN ('_sqlx_migrations', '_migrations'))
-                         AND (has_table_privilege(pg_roles.oid, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-                              OR has_any_column_privilege(pg_roles.oid, c.oid, 'INSERT,UPDATE,REFERENCES'))
+                         AND (has_table_privilege(role.oid, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                              OR has_any_column_privilege(role.oid, c.oid, 'INSERT,UPDATE,REFERENCES')
+                              OR (c.relname IN ('recorded_rollout_offline_receipt', 'recorded_rollout_receipt_terminal')
+                                  AND has_any_column_privilege(role.oid, c.oid, 'SELECT')))
                    )
-            FROM pg_roles WHERE rolname = %s AND oid = %s::oid
-        """, (inventory['schema'], inventory['schema'], login['name'], login['oid']))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_proc p
+                       JOIN pg_namespace n ON n.oid = p.pronamespace
+                       WHERE n.nspname = %s
+                         AND p.proname IN ('stage_recorded_rollout', 'activate_recorded_rollout',
+                                          'issue_recorded_rollout_receipt', 'consume_recorded_rollout_receipt',
+                                          'revoke_recorded_rollout_receipt', 'recorded_rollout_admin_ledger')
+                         AND has_function_privilege(role.oid, p.oid, 'EXECUTE')
+                   )
+            FROM pg_roles role WHERE role.rolname = %s AND role.oid = %s::oid
+        """, (inventory['schema'], inventory['schema'], inventory['schema'], login['name'], login['oid']))
         if cur.fetchone() != (True,):
             raise ValueError('conflicting reporter login')
         cur.execute('SELECT bind_recorded_consumer(%s, %s, %s, %s::name)',
@@ -293,7 +305,7 @@ def main():
                     raise ValueError('explicit DBA session required')
             root = Path(__file__).resolve().parents[1]
             cur.execute('SELECT pg_advisory_xact_lock(78210015)')
-            verify_ledger(cur, root, inventory['schema'], inventory['owner']['oid'] if managed else None)
+            verify_ledger(cur, root, inventory['schema'])
             if managed:
                 from psycopg import sql
 

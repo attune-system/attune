@@ -88,18 +88,35 @@ migrator, and operator credentials outside the runtime namespace.
 ## Prepare and start the service cohort
 
 Use the [recorded Helm profile](https://github.com/attune-system/attune-charts/tree/main/charts/attune#operator-staged-recorded-admission)
-with the fresh database. Apply the deployment's per-service DML and function
-grants directly. Use a database-scoped `search_path` of `attune, public` for
-each application login, including the notifier. The offline bootstrap grants
-only rollout and reporting privileges. Cache DDL and supervisor maintenance
-have separate [runtime grant profiles](../../deployment/rollout-admin/runtime-grants.md).
+with the fresh database. This profile starts services on a migrated,
+preprovisioned database. Alongside the rollout inventory, maintain a
+deployment-owned PostgreSQL grant manifest for the exact service images and
+enabled features. Apply its CONNECT, schema USAGE, table and column,
+sequence, and function grants directly to each service login. Use a
+database-scoped `search_path` of `attune, public` for each login, including
+the notifier. The bootstrap supplies the rollout and reporting grants.
+
+Use the published services' access checks as the minimum for a reporter to
+become ready. For API, executor, and notifier, see
+`api_access_available`, `executor_access_available`, and
+`notifier_access_available` in the
+[recorded consumer repository](../../crates/common/src/repositories/recorded_consumer_observations.rs).
+For direct action workers, see `recorded_access_available` in the
+[worker delivery repository](../../crates/common/src/repositories/worker_delivery.rs).
+Those checks cover reporting prerequisites. The grant manifest also needs the
+enrollments, application operations, and background jobs enabled in your
+deployment, including the non-reporting sensor and supervisor. Cache DDL and
+supervisor maintenance have separate
+[runtime grant profiles](../../deployment/rollout-admin/runtime-grants.md).
+Exercise the enabled paths with the published images and actual logins on an
+owned environment before starting the cohort. Avoid fixture-wide table grants.
 
 Use `attune-rollout-admin verify-provisioning` as the offline operator. Stage
 the manifest with the reconciled catalog revision, image set digest, and a
 distinct instance and boot UUID per API, executor, notifier and direct action
 worker. Use the manifest's generation for `recordedAdmission.generation`.
 
-Write the exact staged roster and IAM-owned login OIDs to a mode-0600 binding
+Write the exact staged roster and provisioned login OIDs to a mode-0600 binding
 inventory of this shape, with one entry for every reporter.
 
 ```json
@@ -121,8 +138,9 @@ python3 scripts/provision-rollout-admin.py --bind-recorded-consumers /private/bi
 ```
 
 The bind transaction installs the reporter grants and checks that the complete
-inactive roster is present. It verifies role OIDs and rejects inherited or SET
-access to those reporter logins. Activate the staged receipt as the offline
+inactive roster is present. It verifies role OIDs and rejects the dedicated
+readiness login, protected receipt and rollout grants, and inherited or SET
+access to reporter logins. Activate the staged receipt as the offline
 operator once all Secrets are in place. The
 [operator command reference](offline-rollout-admin.md) covers receipt lifetime
 and recovery.
