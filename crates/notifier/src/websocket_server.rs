@@ -27,7 +27,7 @@ use attune_common::auth::{
 };
 use attune_common::config::Config;
 use attune_common::{
-    models::enums::ActionReferenceVisibility,
+    models::enums::{ActionReferenceVisibility, ExecutionStatus},
     rbac::{Action, AuthorizationContext, Grant, GrantConstraints, Resource},
     repositories::{
         action::ActionRepository,
@@ -36,7 +36,7 @@ use attune_common::{
             EnforcementRepository, EnforcementVisibilityFilter, EventRepository,
             EventVisibilityFilter, VisibilityGrantFilter, VisibilityReadScope,
         },
-        execution::ExecutionRepository,
+        execution::{ExecutionNotificationRow, ExecutionRepository},
         iam_ownership::IamOwnershipRepository,
         identity::{IdentityRepository, IdentityRoleAssignmentRepository, PermissionSetRepository},
         inquiry::InquiryRepository,
@@ -900,13 +900,14 @@ async fn notification_readable_on(
         return Ok(allowed);
     }
 
-    let mut context = AuthorizationContext::new(auth.identity_id);
-    context.identity_attributes = auth.identity_attributes.clone();
+    let context = notification_context(auth);
     let entity_id = notification.entity_id;
     match notification.entity_type.as_str() {
-        "execution" => {
-            execution_notification_readable(auth, connection, notification, context).await
-        }
+        "execution" => Ok(
+            readable_execution_notification(auth, connection, notification)
+                .await?
+                .is_some(),
+        ),
         "event" => {
             let visibility = event_visibility_filter_from_grants(
                 &auth.grants,
@@ -1217,21 +1218,29 @@ fn enforcement_visibility_filter_from_grants(grants: &[Grant]) -> EnforcementVis
     }
 }
 
-async fn execution_notification_readable(
+fn notification_context(auth: &WebSocketAuthContext) -> AuthorizationContext {
+    let mut context = AuthorizationContext::new(auth.identity_id);
+    context.identity_attributes = auth.identity_attributes.clone();
+    context
+}
+
+async fn readable_execution_notification(
     auth: &WebSocketAuthContext,
     connection: &mut PgConnection,
     notification: &Notification,
-    mut context: AuthorizationContext,
-) -> attune_common::Result<bool> {
+) -> attune_common::Result<Option<ExecutionNotificationRow>> {
+    if !notification_matches_identity(notification, auth) {
+        return Ok(None);
+    }
     let timing = HotPath::new(Some(notification), auth);
     let Some(execution) = timing
         .measure(
             "execution_row",
-            ExecutionRepository::find_by_id(&mut *connection, notification.entity_id),
+            ExecutionRepository::find_notification_row(connection, notification.entity_id),
         )
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let (anchor_id, action_ref, ancestor_ids) = if execution.parent.is_some() {
         let lineage = timing
@@ -1244,7 +1253,7 @@ async fn execution_notification_readable(
             )
             .await?;
         let Some(lineage) = lineage else {
-            return Ok(false);
+            return Ok(None);
         };
         (
             lineage.anchor_id,
@@ -1252,9 +1261,10 @@ async fn execution_notification_readable(
             lineage.ancestor_identity_ids,
         )
     } else {
-        (execution.id, execution.action_ref, Vec::new())
+        (execution.id, execution.action_ref.clone(), Vec::new())
     };
 
+    let mut context = notification_context(auth);
     context.target_id = Some(anchor_id);
     context.target_ref = Some(action_ref.clone());
     context.pack_ref = action_ref.split_once('.').map(|(pack, _)| pack.to_string());
@@ -1263,18 +1273,19 @@ async fn execution_notification_readable(
     context.execution_ancestor_identity_ids = ancestor_ids;
 
     if has_operational_read(&auth.grants, Resource::Executions, context) {
-        return Ok(true);
+        return Ok(Some(execution));
     }
     if auth.token_type != TokenType::Access {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(timing
+    let is_public = timing
         .measure(
             "execution_action_visibility",
             ActionRepository::find_by_ref(connection, &action_ref),
         )
         .await?
-        .is_some_and(|action| action.reference_visibility == ActionReferenceVisibility::Public))
+        .is_some_and(|action| action.reference_visibility == ActionReferenceVisibility::Public);
+    Ok(is_public.then_some(execution))
 }
 
 async fn artifact_notification_readable(
@@ -1673,9 +1684,6 @@ async fn send_checked_frame(
         _ => None,
     };
     let timing = HotPath::new(notification, auth);
-    let Ok(json) = timing.measure_sync("serialize", || serde_json::to_string(&message)) else {
-        return false;
-    };
     if timing
         .measure(
             "socket_ready",
@@ -1687,17 +1695,21 @@ async fn send_checked_frame(
         return false;
     }
     let mut access_authorization_us = None;
+    let mut execution = None;
     if auth.token_type == TokenType::Access {
         let start = hot_path::start();
-        if !human_delivery::allowed(pool, auth, &message).await {
-            let _ = socket
-                .send(Message::Close(Some(CloseFrame {
-                    code: CLOSE_CODE_TOKEN_EXPIRED,
-                    reason: "authorization no longer valid".into(),
-                })))
-                .await;
-            return false;
-        }
+        execution = match human_delivery::authorize_frame(pool, auth, &message).await {
+            Ok(execution) => execution,
+            Err(_) => {
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CLOSE_CODE_TOKEN_EXPIRED,
+                        reason: "authorization no longer valid".into(),
+                    })))
+                    .await;
+                return false;
+            }
+        };
         access_authorization_us = hot_path::elapsed_us(start);
     }
     if auth.workload_claims.is_some()
@@ -1758,6 +1770,16 @@ async fn send_checked_frame(
             .await;
         return false;
     }
+    let Ok(json) = timing.measure_sync("serialize", || {
+        if let (Some(notification), Some(execution)) = (notification, execution) {
+            let delivery = execution_summary_delivery(notification, execution)?;
+            serde_json::to_string(&ClientMessage::Notification(delivery))
+        } else {
+            serde_json::to_string(&message)
+        }
+    }) else {
+        return false;
+    };
     // No await lies between the final DB-clock check and handing this frame to
     // the ready socket. Flush only transports an already-authorized frame.
     if Pin::new(&mut *socket)
@@ -1770,6 +1792,50 @@ async fn send_checked_frame(
     timing.record_elapsed("access_authorization", access_authorization_us);
     timing.record_elapsed("recorded_clock", recorded_clock_us);
     flushed
+}
+
+fn execution_summary_delivery(
+    notification: &Notification,
+    execution: ExecutionNotificationRow,
+) -> serde_json::Result<Notification> {
+    let mut delivery = notification.clone();
+    let mut payload = serde_json::to_value(execution)?;
+    payload["entity_type"] = serde_json::json!("execution");
+    payload["entity_id"] = serde_json::json!(notification.entity_id);
+    payload["auth_mode"] = serde_json::json!("full");
+    // The row may have advanced while the socket waited. Preserve the status
+    // transition from this notification so status-filtered lists can count it.
+    for key in ["status", "old_status"] {
+        if let Some(status) = notification
+            .payload
+            .get(key)
+            .and_then(|value| serde_json::from_value::<ExecutionStatus>(value.clone()).ok())
+        {
+            payload[key] = serde_json::json!(status);
+        }
+    }
+    if let (Some(previous), Some(current)) = (
+        notification.payload.get("old_executor"),
+        notification.payload.get("executor"),
+    ) {
+        if [previous, current]
+            .iter()
+            .all(|id| id.is_null() || id.is_i64())
+        {
+            payload["old_executor"] = previous.clone();
+            payload["executor"] = current.clone();
+        }
+    }
+    if let Some(updated) = notification
+        .payload
+        .get("updated")
+        .and_then(|value| value.as_str())
+        .filter(|updated| chrono::DateTime::parse_from_rfc3339(updated).is_ok())
+    {
+        payload["updated"] = serde_json::json!(updated);
+    }
+    delivery.payload = payload;
+    Ok(delivery)
 }
 
 /// Push an `Error` frame back to the client via the control channel.

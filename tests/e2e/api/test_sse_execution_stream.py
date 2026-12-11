@@ -392,8 +392,8 @@ class TestSSEExecutionStream:
 
 @pytest.mark.api
 @pytest.mark.websocket
-def test_websocket_keeps_trace_tags_private():
-    """Verify real notifier frames omit stored trace tags."""
+def test_websocket_delivers_authorized_execution_trace_tags():
+    """Verify execution summaries and transition fields on an authorized socket."""
     token = _get_auth_token()
     ws_url = os.getenv("ATTUNE_WS_URL", "ws://localhost:8081").rstrip("/") + "/ws"
     trace_tag = f"ws-trace-{_uid()}"
@@ -466,7 +466,16 @@ def test_websocket_keeps_trace_tags_private():
                                 continue
                             key = (frame["notification_type"], frame["entity_id"])
                             if key in pending:
-                                assert "trace_tag" not in frame["payload"], key
+                                payload = frame["payload"]
+                                if frame["entity_type"] == "execution":
+                                    assert payload["trace_tag"] == trace_tag, key
+                                    if frame["notification_type"].endswith("status_changed"):
+                                        assert payload["old_status"] == "completed", key
+                                        assert payload["status"] == "failed", key
+                                        assert payload["old_executor"] is None, key
+                                        assert payload["executor"] is None, key
+                                else:
+                                    assert "trace_tag" not in payload, key
                                 pending.remove(key)
                 except TimeoutError:
                     pytest.fail(f"Missing notifier frames: {sorted(pending)}")

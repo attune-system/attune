@@ -1,4 +1,4 @@
-//! Registered deferred candidates stay metadata-only; value reads use HTTP.
+//! Registered sockets deliver authorized metadata. Protected value reads use HTTP.
 use super::*;
 use super::{
     c_native_human_transport::{Change, HumanReader},
@@ -58,8 +58,8 @@ async fn native_access_socket_checks_original_jwt_after_registered_target_wait()
     Ok(())
 }
 #[tokio::test]
-async fn native_cache_expired_source_only_allows_deferred_metadata_not_value_disclosure_on_socket(
-) -> Result<()> {
+async fn native_cache_expired_source_preserves_socket_metadata_and_denies_value_reads() -> Result<()>
+{
     for at in [
         Checkpoint::Socket,
         Checkpoint::Human(Change::SourceDeadline, Boundary::Socket),
@@ -77,6 +77,36 @@ pub(super) async fn exercise(
     source_expiry_status: Option<StatusCode>,
     human: Option<&HumanReader>,
 ) -> Result<()> {
+    // Pin the allowed wire fields independently of the notifier serializer so
+    // new execution columns cannot silently expand this disclosure contract.
+    let expected_payload = if human.is_some() {
+        let mut conn = fixture.ctx.pool.acquire().await?;
+        let row = ExecutionRepository::find_notification_row(&mut conn, execution)
+            .await?
+            .ok_or("execution metadata missing")?;
+        json!({
+            "auth_mode": "full",
+            "entity_type": "execution",
+            "entity_id": execution,
+            "id": execution,
+            "action_id": row.action,
+            "action_ref": row.action_ref,
+            "status": row.status,
+            "trace_tag": row.trace_tag,
+            "parent": row.parent,
+            "enforcement": row.enforcement,
+            "executor": row.executor,
+            "rule_ref": row.rule_ref,
+            "trigger_ref": row.trigger_ref,
+            "workflow_def": row.workflow_def,
+            "workflow_task": row.workflow_task,
+            "started_at": row.started_at,
+            "created": row.created,
+            "updated": row.updated,
+        })
+    } else {
+        json!({"auth_mode": "deferred"})
+    };
     let mut socket = SocketHarness::connect_for(fixture, token, execution).await?;
     let notification = Notification {
         notification_type: "execution_status_changed".into(),
@@ -95,10 +125,8 @@ pub(super) async fn exercise(
         "baseline metadata delivery requires a Text frame"
     );
     let body: Value = serde_json::from_str(&frame.into_text()?)?;
-    assert!(
-        body["type"] == "notification" && body["payload"] == json!({"auth_mode":"deferred"}),
-        "the real socket baseline must be a deferred metadata frame"
-    );
+    assert_eq!(body["type"], "notification");
+    assert_eq!(body["payload"], expected_payload);
     let candidate = socket
         .manager
         .collect_delivery_candidates(&notification)
@@ -155,10 +183,8 @@ pub(super) async fn exercise(
                 "authorized metadata requires a Text frame, not a close/control frame"
             );
             let body: Value = serde_json::from_str(&frame.into_text()?)?;
-            assert!(
-                body["type"] == "notification"
-                    && body["payload"] == json!({"auth_mode":"deferred"})
-            );
+            assert_eq!(body["type"], "notification");
+            assert_eq!(body["payload"], expected_payload);
             let value_read = fixture
                 .ctx
                 .get(
@@ -169,7 +195,7 @@ pub(super) async fn exercise(
             assert_eq!(
                 value_read.status(),
                 expected_status,
-                "the deferred hint cannot authorize the expired native value read"
+                "metadata delivery cannot authorize the expired native value read"
             );
             let denied: Value = value_read.json().await?;
             assert_eq!(

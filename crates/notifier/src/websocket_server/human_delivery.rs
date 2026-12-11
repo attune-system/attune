@@ -5,18 +5,27 @@ use sqlx::Connection;
 
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
 pub(super) async fn allowed(
     pool: &PgPool,
     auth: &WebSocketAuthContext,
     message: &ClientMessage,
 ) -> bool {
+    authorize_frame(pool, auth, message).await.is_ok()
+}
+
+pub(super) async fn authorize_frame(
+    pool: &PgPool,
+    auth: &WebSocketAuthContext,
+    message: &ClientMessage,
+) -> anyhow::Result<Option<ExecutionNotificationRow>> {
     let notification = match message {
         ClientMessage::Notification(notification) => Some(notification),
         _ => None,
     };
     let timing = HotPath::new(notification, auth);
     let start = hot_path::start();
-    let allowed = tokio::time::timeout(AUTHORIZATION_TIMEOUT, async {
+    let result = tokio::time::timeout(AUTHORIZATION_TIMEOUT, async {
         let mut owner = timing
             .measure("access_acquire", AuthorizationConnection::acquire(pool))
             .await?;
@@ -30,28 +39,30 @@ pub(super) async fn allowed(
                     .begin_with("BEGIN; SET LOCAL statement_timeout = '5s'"),
             )
             .await?;
-        let authorization = authorize(&mut tx, auth, notification, &timing).await;
-        match authorization {
-            Ok(()) => tx.commit().await?,
+        let execution = match authorize(&mut tx, auth, notification, &timing).await {
+            Ok(execution) => {
+                tx.commit().await?;
+                execution
+            }
             Err(error) => {
                 tx.rollback().await?;
                 owner.release_clean();
                 return Err(error);
             }
-        }
+        };
         owner.release_clean();
         // No application await follows this check before start_send.
         if is_token_expired(auth.token_exp, chrono::Utc::now().timestamp()) {
             return Err(anyhow::anyhow!("Access token expired"));
         }
-        Ok::<_, anyhow::Error>(())
+        Ok(execution)
     })
     .await
-    .is_ok_and(|outcome| outcome.is_ok());
-    if !allowed {
+    .unwrap_or_else(|error| Err(error.into()));
+    if result.is_err() {
         timing.record("access_denied", start);
     }
-    allowed
+    result
 }
 
 async fn authorize(
@@ -59,7 +70,7 @@ async fn authorize(
     auth: &WebSocketAuthContext,
     notification: Option<&Notification>,
     timing: &HotPath<'_>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<ExecutionNotificationRow>> {
     // Control frames only inspect IAM. They never resolve a graph-dependent
     // target or proceed to another lock class after the permission reads.
     if notification.is_some() {
@@ -149,6 +160,16 @@ async fn authorize(
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Notification target unavailable"))?;
         }
+        if notification.entity_type == "execution" {
+            let execution = timing
+                .measure(
+                    "access_visibility",
+                    readable_execution_notification(&current, tx, notification),
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Current notification grant unavailable"))?;
+            return Ok(Some(execution));
+        }
         let queue = if let Some(target) = queue_target {
             Some(
                 timing
@@ -176,5 +197,5 @@ async fn authorize(
             return Err(anyhow::anyhow!("Current notification grant unavailable"));
         }
     }
-    Ok(())
+    Ok(None)
 }

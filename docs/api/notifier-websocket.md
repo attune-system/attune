@@ -137,7 +137,7 @@ Delivery checks vary by entity family:
 
 Unknown entity and notification types are denied at subscription time. Known queue/item/inquiry streams accept scoped read grants and check each concrete target before delivery. Inquiry stream admission also allows Access-token participants; each delivered target must still satisfy the persisted participant or read-grant check. These streams do not gain the Access-token baseline reads used by existing operational streams.
 
-The notifier captures roles and grants when the connection opens for dispatch filtering. Access-token frames recheck current identity and permission assignments after socket readiness, so revocation prevents queued delivery. Recorded credentials retain their separate current source and target fences and receive deferred deliveries. Sensor subscriptions remain restricted to admitted trigger refs. Fetch trace tags through authorized API reads of the underlying records.
+The notifier captures roles and grants when the connection opens for dispatch filtering. Access-token frames recheck current identity and permission assignments after socket readiness, so revocation prevents queued delivery. The execution row read for this check supplies the execution list fields, including the trace tag, to the authorized socket. Recorded credentials retain their separate current source and target fences and receive deferred deliveries. Sensor subscriptions remain restricted to admitted trigger refs.
 
 Sources: [`SubscriptionFilter::matches()`](../../crates/notifier/src/subscriber_manager.rs#L17-L61), [filter authorization](../../crates/notifier/src/websocket_server.rs#L405-L467), [delivery authorization](../../crates/notifier/src/websocket_server.rs#L701-L730), [filter parser](../../crates/notifier/src/websocket_server.rs#L1454-L1486).
 
@@ -180,7 +180,9 @@ interface ExecutionCreatedPayload {
   action_id: number | null;
   action_ref: string;
   status: string;
+  trace_tag: string | null;
   enforcement: number | null;
+  executor: number | null;
   rule_ref: string | null;
   trigger_ref: string | null;
   parent: number | null;
@@ -192,9 +194,9 @@ interface ExecutionCreatedPayload {
 }
 ```
 
-`execution_status_changed` adds `old_status: string` to the full payload.
+`execution_status_changed` adds `old_status` and `old_executor`. The nullable executor IDs identify the assignment immediately before and after the status change, including when delivery is delayed.
 
-If a full payload exceeds 7,000 bytes, the trigger emits this compact form:
+The shared PostgreSQL channel omits trace tags. If the trigger payload exceeds 7,000 bytes, it emits this compact form:
 
 ```typescript
 interface CompactExecutionPayload {
@@ -203,11 +205,14 @@ interface CompactExecutionPayload {
   id: number;
   status: string;
   old_status?: string;
+  old_executor?: number | null;
+  executor?: number | null;
+  updated?: string;
   auth_mode: "deferred";
 }
 ```
 
-`old_status` is present only for `execution_status_changed`. When `auth_mode` is `deferred`, fetch the execution through the API before using fields omitted from the compact payload.
+`old_status` is present on status-change notifications. An authorized Access socket receives the execution list fields even when the trigger sent a compact wakeup hint. Consumers of deferred WebSocket deliveries resolve omitted fields through the API.
 
 If the execution has an enforcement, the trigger looks up `rule_ref` and `trigger_ref` from that enforcement. Either field can still be null if the referenced enforcement does not exist.
 
@@ -333,6 +338,8 @@ interface WorkflowExecutionStatusChangedPayload {
   action_ref: string;
   status: string;
   old_status: string;
+  old_executor: number | null;
+  executor: number | null;
   workflow_def: number;
   parent: number | null;
   created: string;
@@ -344,12 +351,12 @@ Despite the channel name, `entity_type` is `execution`, and all three ID fields 
 
 One workflow status transition emits both `execution_status_changed` and
 `workflow_execution_status_changed`. A client subscribed with
-`entity_type:execution` receives both and may deduplicate refreshes. If the
+`entity_type:execution` can handle either frame and deduplicate the pair by execution ID, update timestamp, and status transition. If the
 workflow status payload exceeds the size budget, the deferred form keeps
-`entity_type`, `entity_id`, `id`, `created`, `status`, and `old_status`.
+`entity_type`, `entity_id`, `id`, `created`, `updated`, both statuses, and both executor IDs.
 Use `entity_id` to refresh the execution through the API.
 
-Sources: [workflow execution payload](../../migrations/20261129000002_bound_shared_notification_metadata.sql), [trigger attachment](../../migrations/20250101000006_workflow_system.sql#L229-L233).
+Sources: [execution transition payloads](../../migrations/20261210000001_execution_transition_notifications.sql), [trigger attachment](../../migrations/20250101000006_workflow_system.sql#L229-L233).
 
 ## Artifact streams
 

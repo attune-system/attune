@@ -1,5 +1,9 @@
-import { useCallback } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useRef } from "react";
+import {
+  type QueryClient,
+  type QueryKey,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   useEntityNotifications,
   type Notification,
@@ -43,7 +47,10 @@ const NOTIFICATION_META_FIELDS = [
   "entity_type",
   "entity_id",
   "old_status",
+  "old_executor",
   "action_id",
+  "auth_mode",
+  "workflow_def",
 ] as const;
 
 /**
@@ -70,11 +77,16 @@ interface ExecutionNotification {
 }
 
 /** The raw payload from the PostgreSQL trigger, which includes extra meta fields */
-interface ExecutionNotificationPayload extends Partial<ExecutionSummary> {
+type LiveExecution = ExecutionSummary & { executor?: number | null };
+
+interface ExecutionNotificationPayload extends Partial<LiveExecution> {
   entity_type?: string;
   entity_id?: number;
   old_status?: string;
+  old_executor?: number | null;
   action_id?: number;
+  auth_mode?: "full" | "deferred";
+  workflow_def?: number | null;
 }
 
 /** Query params shape used in execution list query keys */
@@ -93,7 +105,7 @@ interface ExecutionQueryParams {
 
 /** Shape of the paginated API response stored in React Query cache */
 interface ExecutionListCache {
-  items: ExecutionSummary[];
+  items: LiveExecution[];
   pagination?: {
     total_items?: number;
     total_pages?: number;
@@ -115,7 +127,7 @@ interface ExecutionDetailCache {
  */
 function stripNotificationMeta(
   payload: ExecutionNotificationPayload,
-): Partial<ExecutionSummary> {
+): Partial<LiveExecution> {
   if (!payload || typeof payload !== "object") return payload;
   const cleaned = { ...payload };
   for (const key of NOTIFICATION_META_FIELDS) {
@@ -129,7 +141,7 @@ function stripNotificationMeta(
  * Only checks fields that are reliably present in WebSocket payloads.
  */
 function executionMatchesParams(
-  execution: Partial<ExecutionSummary> & { parent?: number | null },
+  execution: Partial<LiveExecution>,
   params: ExecutionQueryParams | undefined,
 ): boolean {
   if (!params) return true;
@@ -160,6 +172,10 @@ function executionMatchesParams(
     return false;
   }
 
+  if (params.executor !== undefined && execution.executor !== params.executor) {
+    return false;
+  }
+
   if (
     params.packName &&
     execution.action_ref?.split(".")[0] !== params.packName
@@ -176,9 +192,6 @@ function executionMatchesParams(
     return false;
   }
 
-  // Note: executor is not part of ExecutionSummary so we cannot filter on it
-  // from WebSocket payloads. Executor-filtered queries rely on API refetch.
-
   // Check rule filter. Execution notifications include rule_ref from the
   // execution/enforcement trigger payload, so rule-filtered lists can be
   // updated incrementally from the WebSocket stream.
@@ -194,14 +207,66 @@ function executionMatchesParams(
   return true;
 }
 
-/**
- * Check if query params include filters not present in WebSocket payloads.
- */
-function hasUnsupportedFilters(
-  params: ExecutionQueryParams | undefined,
+// Several mounted execution views share the same cache and receive the same frame.
+const handledFrames = new WeakMap<Notification, WeakSet<QueryClient>>();
+const pendingLists = new WeakMap<QueryClient, Set<QueryKey>>();
+
+// Keep unmatched workflow frames bounded when a subscriber misses one channel.
+const workflowTransitions = new WeakMap<QueryClient, Map<string, string>>();
+function pairedWorkflowFrame(
+  client: QueryClient,
+  frame: ExecutionNotification,
 ): boolean {
-  if (!params) return false;
-  return !!params.executor;
+  const { payload, notification_type: channel } = frame;
+  if (
+    !payload.old_status ||
+    !payload.updated ||
+    (payload.workflow_def == null &&
+      channel !== "workflow_execution_status_changed")
+  )
+    return false;
+  const key = JSON.stringify([
+    frame.entity_id,
+    payload.updated,
+    payload.old_status,
+    payload.status,
+  ]);
+  const pending = workflowTransitions.get(client) ?? new Map<string, string>();
+  const previous = pending.get(key);
+  if (previous && previous !== channel) {
+    pending.delete(key);
+    return true;
+  }
+  pending.set(key, channel);
+  if (pending.size > 1024) {
+    const oldest = pending.keys().next();
+    if (!oldest.done) pending.delete(oldest.value);
+  }
+  workflowTransitions.set(client, pending);
+  return false;
+}
+
+// Reconcile uncertain page membership once per affected list per batch.
+// Leave time for a fetch to finish before starting the next batch.
+function reconcileList(client: QueryClient, key: QueryKey) {
+  const pending = pendingLists.get(client);
+  if (pending) {
+    pending.add(key);
+    return;
+  }
+
+  const keys = new Set([key]);
+  pendingLists.set(client, keys);
+  const flush = async () => {
+    const batch = new Set(keys);
+    keys.clear();
+    await client.invalidateQueries({
+      predicate: (query) => batch.has(query.queryKey),
+    });
+    if (keys.size) setTimeout(flush, 2000);
+    else pendingLists.delete(client);
+  };
+  setTimeout(flush, 2000);
 }
 
 /**
@@ -240,6 +305,13 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
       if (executionId && executionNotification.entity_id !== executionId) {
         return;
       }
+
+      const clients =
+        handledFrames.get(notification) ?? new WeakSet<QueryClient>();
+      if (clients.has(queryClient)) return;
+      clients.add(queryClient);
+      handledFrames.set(notification, clients);
+      if (pairedWorkflowFrame(queryClient, executionNotification)) return;
 
       // Extract execution data from notification payload (flat structure).
       // Keep raw payload for old_status inspection, but use cleaned data for cache.
@@ -314,13 +386,21 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
         const mergedExecution =
           existingIndex >= 0
             ? { ...old.items[existingIndex], ...executionData }
-            : (executionData as ExecutionSummary);
+            : (executionData as LiveExecution);
+        if (
+          existingIndex >= 0 &&
+          mergedExecution.executor === undefined &&
+          queryParams?.executor !== undefined
+        ) {
+          // A row loaded from an executor-filtered list already matched it.
+          mergedExecution.executor = queryParams.executor;
+        }
         const matchesQuery = executionMatchesParams(
           mergedExecution,
           queryParams,
         );
 
-        let updatedData: ExecutionSummary[];
+        let updatedData: LiveExecution[];
         let totalItemsDelta = 0;
 
         if (existingIndex >= 0) {
@@ -338,10 +418,52 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
             totalItemsDelta = -1;
           }
         } else {
+          if (rawPayload?.auth_mode === "deferred") return;
+
           // ── Execution is NOT in the local data array ──
           // This happens when the execution is beyond the fetched page boundary
           // (e.g., running count query with pageSize=1) or was pushed out by
           // the 50-item cap after many new executions were prepended.
+
+          const partialPage =
+            !!old.pagination?.has_next ||
+            (old.pagination?.page ?? 1) > 1 ||
+            (old.pagination?.total_items ?? 0) > old.items.length;
+
+          // A delayed creation can already be counted outside the loaded page.
+          // Only prepend directly when its timestamp puts it ahead of page one.
+          if (!oldStatus && matchesQuery && partialPage) {
+            const newerThanPage =
+              Date.parse(executionData.created ?? "") >
+              Date.parse(old.items[0]?.created ?? "");
+            if ((old.pagination?.page ?? 1) > 1 || !newerThanPage) {
+              reconcileList(queryClient, queryKey);
+              return;
+            }
+          }
+
+          // Off-page transitions can already be counted in a REST snapshot.
+          // Refresh only filters whose membership could have changed.
+          if (oldStatus && queryParams?.executor !== undefined && partialPage) {
+            const previousExecutor = rawPayload.old_executor;
+            const previouslyMatched = executionMatchesParams(
+              {
+                ...mergedExecution,
+                status: oldStatus as ExecutionStatus,
+                executor:
+                  previousExecutor === undefined
+                    ? queryParams.executor
+                    : previousExecutor,
+              },
+              queryParams,
+            );
+            const membershipMayHaveChanged =
+              previousExecutor === undefined
+                ? previouslyMatched || matchesQuery
+                : previouslyMatched !== matchesQuery;
+            if (membershipMayHaveChanged) reconcileList(queryClient, queryKey);
+            return;
+          }
 
           if (oldStatus) {
             // This is a status-change notification (has old_status from the
@@ -352,10 +474,9 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
               ...mergedExecution,
               status: oldStatus as ExecutionStatus,
             };
-            const oldMatchedQuery = executionMatchesParams(
-              virtualOldExecution,
-              queryParams,
-            );
+            const oldMatchedQuery =
+              queryParams?.executor === undefined &&
+              executionMatchesParams(virtualOldExecution, queryParams);
 
             if (oldMatchedQuery && !matchesQuery) {
               // Execution LEFT this query's result set (e.g., was running,
@@ -365,15 +486,9 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
               totalItemsDelta = -1;
             } else if (!oldMatchedQuery && matchesQuery) {
               // Execution ENTERED this query's result set.
-              if (hasUnsupportedFilters(queryParams)) {
-                return;
-              }
               updatedData = isChildQuery
-                ? [...old.items, executionData as ExecutionSummary]
-                : [executionData as ExecutionSummary, ...old.items].slice(
-                    0,
-                    maxListItems,
-                  );
+                ? [...old.items, mergedExecution]
+                : [mergedExecution, ...old.items].slice(0, maxListItems);
               totalItemsDelta = 1;
             } else {
               // No boundary crossing: either both match (execution was
@@ -384,19 +499,12 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
           } else {
             // No old_status: this is likely an execution_created notification
             // (INSERT trigger). Use the standard add-if-matches logic.
-            if (hasUnsupportedFilters(queryParams)) {
-              return;
-            }
-
             if (matchesQuery) {
               // Add to the list. Child queries keep all items (no cap);
               // other lists cap at 50 to prevent unbounded growth.
               updatedData = isChildQuery
-                ? [...old.items, executionData as ExecutionSummary]
-                : [executionData as ExecutionSummary, ...old.items].slice(
-                    0,
-                    maxListItems,
-                  );
+                ? [...old.items, mergedExecution]
+                : [mergedExecution, ...old.items].slice(0, maxListItems);
               totalItemsDelta = 1;
             } else {
               return;
@@ -435,6 +543,10 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
           }
         }
 
+        if (queryClient.getQueryState(queryKey)?.fetchStatus === "fetching") {
+          // An older in-flight snapshot can overwrite this write on completion.
+          reconcileList(queryClient, queryKey);
+        }
         queryClient.setQueryData(queryKey, {
           ...old,
           items: updatedData,
@@ -450,6 +562,30 @@ export function useExecutionStream(options: UseExecutionStreamOptions = {}) {
     handleNotification,
     enabled && !paused,
   );
+
+  const missedUpdates = useRef(false);
+  const subscribed = enabled && !paused && connected;
+  useEffect(() => {
+    if (subscribed && missedUpdates.current) {
+      const lists = queryClient.getQueryCache().findAll({
+        queryKey: ["executions"],
+        predicate: ({ queryKey }) =>
+          queryKey.length === 2 && typeof queryKey[1] !== "number",
+      });
+      for (const list of lists) {
+        if (list.state.data !== undefined) {
+          reconcileList(queryClient, list.queryKey);
+        } else if (list.promise) {
+          // The first GET may already have taken its snapshot before subscription.
+          void list.promise.then(
+            () => reconcileList(queryClient, list.queryKey),
+            () => {},
+          );
+        }
+      }
+    }
+    missedUpdates.current = !subscribed;
+  }, [subscribed, queryClient]);
 
   return {
     isConnected: connected,
