@@ -40,7 +40,34 @@ CREATE TABLE recorded_consumer_observation (
     FOREIGN KEY (rollout, instance) REFERENCES recorded_consumer_binding (rollout, instance)
 );
 
-REVOKE ALL ON recorded_consumer_binding, recorded_consumer_observation FROM PUBLIC;
+-- PostgreSQL 16+ gives a non-superuser role creator an ADMIN-only membership.
+-- The managed bootstrap pins that exact external administrator here.
+CREATE TABLE recorded_consumer_role_creator (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    role_oid OID NOT NULL,
+    role_name NAME NOT NULL
+);
+
+REVOKE ALL ON recorded_consumer_binding, recorded_consumer_observation,
+    recorded_consumer_role_creator FROM PUBLIC;
+
+CREATE FUNCTION recorded_consumer_isolated_login(principal OID) RETURNS BOOLEAN
+LANGUAGE SQL STABLE AS $isolated$
+    SELECT NOT EXISTS (
+        SELECT 1 FROM pg_auth_members AS membership
+        LEFT JOIN pg_roles AS administrator ON administrator.oid = membership.member
+        WHERE membership.member = principal OR (
+            membership.roleid = principal AND NOT COALESCE(
+                membership.admin_option AND NOT membership.inherit_option AND NOT membership.set_option
+                AND administrator.rolcanlogin AND administrator.rolcreaterole AND NOT administrator.rolsuper
+                AND EXISTS (
+                    SELECT 1 FROM recorded_consumer_role_creator creator
+                    WHERE creator.role_oid = administrator.oid AND creator.role_name = administrator.rolname
+                ), FALSE
+            )
+        )
+    )
+$isolated$;
 
 CREATE UNIQUE INDEX recorded_action_worker_boot ON worker ((meta->>'registration_incarnation'))
 WHERE capabilities ? 'recorded_execution_authority_v1';
@@ -59,8 +86,8 @@ LANGUAGE SQL STABLE RETURNS NULL ON NULL INPUT AS $worker$
             jsonb_build_object('instance', member_id, 'boot', boot_id, 'snapshot', snapshot)
 $worker$;
 
--- Invoked by the DBA that provisions the dedicated PostgreSQL LOGIN. The
--- rollout operator and all runtime services keep their existing privileges.
+-- The DBA or the installation owner's SET-only migrator binds externally
+-- provisioned logins. Runtime and rollout operator roles cannot bind.
 CREATE FUNCTION bind_recorded_consumer(target UUID, member_id UUID, boot_id UUID, login_name NAME) RETURNS VOID
 LANGUAGE plpgsql SECURITY DEFINER AS $bind$
 DECLARE
@@ -69,7 +96,23 @@ DECLARE
     member_role TEXT;
     principal OID;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = session_user AND rolsuper) THEN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_roles AS actor
+        WHERE actor.rolname = session_user AND (
+            actor.rolsuper OR (
+                actor.rolcanlogin AND NOT actor.rolcreaterole AND NOT actor.rolcreatedb
+                AND NOT actor.rolreplication AND NOT actor.rolbypassrls
+                AND (SELECT count(*) FROM pg_auth_members WHERE member = actor.oid) = 1
+                AND EXISTS (
+                    SELECT 1 FROM pg_auth_members AS membership
+                    JOIN pg_roles AS owner ON owner.oid = membership.roleid
+                    WHERE membership.member = actor.oid AND owner.rolname = current_user
+                        AND NOT owner.rolcanlogin AND membership.set_option
+                        AND NOT membership.inherit_option AND NOT membership.admin_option
+                )
+            )
+        )
+    ) THEN
         RAISE EXCEPTION 'Consumer binding requires the DBA session' USING ERRCODE = '42501';
     END IF;
 
@@ -85,9 +128,7 @@ BEGIN
     WHERE role.rolname = login_name AND role.rolcanlogin AND NOT role.rolsuper
         AND NOT role.rolcreaterole AND NOT role.rolcreatedb AND NOT role.rolreplication
         AND NOT role.rolbypassrls
-        AND NOT EXISTS (
-            SELECT 1 FROM pg_auth_members WHERE member = role.oid OR roleid = role.oid
-        );
+        AND recorded_consumer_isolated_login(role.oid);
 
     IF rollout_id IS NULL OR principal IS NULL THEN
         RAISE EXCEPTION 'Invalid rollout member or reporter login' USING ERRCODE = '42501';
@@ -126,9 +167,7 @@ BEGIN
         AND b.reporter = session_user AND principal.rolcanlogin AND NOT principal.rolsuper
         AND NOT principal.rolcreaterole AND NOT principal.rolcreatedb AND NOT principal.rolreplication
         AND NOT principal.rolbypassrls
-        AND NOT EXISTS (
-            SELECT 1 FROM pg_auth_members WHERE member = principal.oid OR roleid = principal.oid
-        );
+        AND recorded_consumer_isolated_login(principal.oid);
 
     IF NOT FOUND OR claim IS NULL OR claim = '00000000-0000-0000-0000-000000000000'
         OR reserve_worker IS NULL
@@ -243,9 +282,7 @@ BEGIN
         WHERE o.rollout = active.generation AND o.observed > sample.sampled_at - INTERVAL '30 seconds'
             AND principal.rolcanlogin AND NOT principal.rolsuper AND NOT principal.rolcreaterole
             AND NOT principal.rolcreatedb AND NOT principal.rolreplication AND NOT principal.rolbypassrls
-            AND NOT EXISTS (
-                SELECT 1 FROM pg_auth_members WHERE member = principal.oid OR roleid = principal.oid
-            )
+            AND recorded_consumer_isolated_login(principal.oid)
             AND CASE WHEN b.role = 'worker' THEN
                 recorded_worker_registration_matches(
                     registration, expected->'snapshot', b.instance, b.boot, sample.sampled_at
@@ -259,6 +296,7 @@ END $read$;
 
 REVOKE ALL ON FUNCTION bind_recorded_consumer(UUID, UUID, UUID, NAME),
     report_recorded_consumer(JSONB, UUID, UUID, UUID, INTEGER, BIGINT, BOOLEAN), current_recorded_consumer_evidence(UUID),
+    recorded_consumer_isolated_login(OID),
     recorded_worker_registration_matches(worker, JSONB, UUID, UUID, TIMESTAMPTZ) FROM PUBLIC;
 
 DO $path$
@@ -267,6 +305,7 @@ BEGIN
     FOREACH signature IN ARRAY ARRAY[
         'bind_recorded_consumer(UUID, UUID, UUID, NAME)',
         'report_recorded_consumer(JSONB, UUID, UUID, UUID, INTEGER, BIGINT, BOOLEAN)',
+        'recorded_consumer_isolated_login(OID)',
         'recorded_worker_registration_matches(worker, JSONB, UUID, UUID, TIMESTAMPTZ)',
         'current_recorded_consumer_evidence(UUID)'
     ] LOOP
@@ -283,7 +322,8 @@ BEGIN
         SELECT 1 FROM pg_class AS relation
         CROSS JOIN LATERAL aclexplode(COALESCE(relation.relacl, acldefault('r', relation.relowner))) AS acl
         WHERE relation.oid IN (
-            'recorded_consumer_binding'::REGCLASS, 'recorded_consumer_observation'::REGCLASS
+            'recorded_consumer_binding'::REGCLASS, 'recorded_consumer_observation'::REGCLASS,
+            'recorded_consumer_role_creator'::REGCLASS
         ) AND acl.grantee <> relation.relowner
     ) OR EXISTS (
         SELECT 1 FROM pg_proc AS procedure
@@ -291,6 +331,7 @@ BEGIN
         WHERE procedure.oid IN (
             'bind_recorded_consumer(UUID, UUID, UUID, NAME)'::REGPROCEDURE,
             'report_recorded_consumer(JSONB, UUID, UUID, UUID, INTEGER, BIGINT, BOOLEAN)'::REGPROCEDURE,
+            'recorded_consumer_isolated_login(OID)'::REGPROCEDURE,
             'recorded_worker_registration_matches(worker, JSONB, UUID, UUID, TIMESTAMPTZ)'::REGPROCEDURE,
             'current_recorded_consumer_evidence(UUID)'::REGPROCEDURE
         ) AND acl.grantee <> procedure.proowner

@@ -1,0 +1,152 @@
+# Bootstrap recorded admission on managed PostgreSQL
+
+Use this procedure for a fresh Attune installation on PostgreSQL 16 or later.
+The role creator provisions the database and cluster roles. The offline
+migrator runs Attune's migrations and configures recorded admission as the
+installation owner. The offline rollout operator stages and activates
+generations. Each runtime process uses a separate database login and each
+reporter uses a new login for each boot.
+
+Cloud SQL's built-in PostgreSQL administrator can create databases and roles
+through its `CREATEDB` and `CREATEROLE` attributes. Use that authority for setup,
+then use the scoped migrator for the Attune tooling. See
+[Cloud SQL roles](https://docs.cloud.google.com/sql/docs/postgres/users).
+
+## Establish verified connections
+
+Use a PostgreSQL endpoint whose DNS name matches the server certificate.
+For direct Cloud SQL connections, choose a CA mode and endpoint with a DNS name
+that the certificate covers. Cloud SQL documents which networking and CA modes
+support hostname verification. Use the matching CA chain with
+`sslmode=verify-full` on every connection and provide its absolute path with
+`sslrootcert`. A private IP or a DNS alias alone does not establish certificate
+identity. See [Cloud SQL server identity verification](https://docs.cloud.google.com/sql/docs/postgres/configure-ssl-instance#server-identity-verification).
+
+Use a DBA-managed environment with Python, psycopg 3 and the matching Attune
+source. The bootstrap driver accepts a regular, owner-only mode-0600 JSON
+file containing just `database_url`. The URL uses the migrator's credentials
+and includes `sslmode=verify-full&sslrootcert=/private/postgres-ca.pem`. The
+driver disables GSS negotiation so libpq verifies TLS. Keep the administrator,
+migrator, and operator credentials outside the runtime namespace.
+
+## Create the database and migrate
+
+1. As the provider role creator, provision a dedicated NOLOGIN database and
+   schema owner, a migrator login, an offline rollout login, a readiness
+   reader, and distinct service logins. Use the secret manager for passwords.
+   With the exception of the provider role creator, use restricted roles with
+   `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`. Reserve
+   another unused NOLOGIN role as the cache owner for the inventory.
+2. Create the target database owned by the installation owner. Create the
+   `attune` schema owned by the same role. The provider role creator needs
+   permission to SET the owner while creating the database and schema. Install
+   `uuid-ossp` and `pgcrypto` in `public` using the provider's extension
+   permissions. Revoke PUBLIC database CONNECT and grant CONNECT to the
+   intended logins. Keep schema CREATE with the installation owner. Grant the
+   migrator one direct SET-only membership and configure its database-scoped
+   startup role.
+
+   ```sql
+   GRANT attune_install_owner TO attune_migrator
+       WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
+   ALTER ROLE attune_migrator IN DATABASE attune SET role TO attune_install_owner;
+   ```
+
+3. Run the published `attune-api --migrate` command for the exact release as
+   the migrator. In the API container the executable is
+   `/usr/local/bin/attune-service --migrate`. Set
+   `ATTUNE__DATABASE__URL` from a private secret and make the CA file readable
+   at the path in the URL. The command records the SQLx migration ledger and
+   reconciles the platform catalog. Before running it, use the same DSN to
+   confirm that `session_user` is the migrator and `current_user` is the
+   installation owner.
+4. As the owner, read `SELECT attune.recorded_rollout_installation()`. Inventory
+   the exact installation UUID and capability role name. Have the provider
+   role creator create that exact NOLOGIN capability and grant it to the
+   rollout login with `ADMIN FALSE, INHERIT FALSE, SET FALSE`. The role creator
+   retains the ADMIN-only grant that PostgreSQL creates automatically. Do not
+   grant it SET or INHERIT on the reporter logins.
+5. Prepare the mode-0600 inventory using the
+   [offline provisioning inventory](../../deployment/rollout-admin/README.md#dba-ownership-and-configurerotation)
+   with `operation: configure` and `previous_operator: null`. Add
+   `role_creator` and `readiness` as exact `{"name":"ROLE","oid":12345}`
+   objects. Include the readiness login also in `runtimes`. Keep that login
+   free of application data grants. The capability membership must exist
+   before this command runs.
+
+   ```sh
+   python3 scripts/provision-rollout-admin.py --managed-postgresql \
+     --credentials /private/migrator.json --inventory /private/roles.json
+   ```
+
+   This transaction verifies the owner and entire migration history, installs
+   the observation transport, configures the offline operator, and grants the
+   readiness reader access to the aggregate evidence function. It rejects a
+   pre-existing transport. If PostgreSQL drops the connection during commit,
+   inspect the exact installation before retrying.
+
+## Prepare and start the service cohort
+
+Use the [recorded Helm profile](https://github.com/attune-system/attune-charts/tree/main/charts/attune#operator-staged-recorded-admission)
+with the fresh database. Apply the deployment's per-service DML and function
+grants directly. Use a database-scoped `search_path` of `attune, public` for
+each application login, including the notifier. The offline bootstrap grants
+only rollout and reporting privileges. Cache DDL and supervisor maintenance
+have separate [runtime grant profiles](../../deployment/rollout-admin/runtime-grants.md).
+
+Use `attune-rollout-admin verify-provisioning` as the offline operator. Stage
+the manifest with the reconciled catalog revision, image set digest, and a
+distinct instance and boot UUID per API, executor, notifier and direct action
+worker. Use the manifest's generation for `recordedAdmission.generation`.
+
+Write the exact staged roster and IAM-owned login OIDs to a mode-0600 binding
+inventory of this shape, with one entry for every reporter.
+
+```json
+{
+  "generation": "00000000-0000-0000-0000-000000000001",
+  "reporters": [
+    {
+      "instance": "00000000-0000-0000-0000-000000000002",
+      "boot": "00000000-0000-0000-0000-000000000003",
+      "login": {"name": "api_boot_1", "oid": 12345}
+    }
+  ]
+}
+```
+
+```sh
+python3 scripts/provision-rollout-admin.py --bind-recorded-consumers /private/bindings.json \
+  --credentials /private/migrator.json --inventory /private/roles.json
+```
+
+The bind transaction installs the reporter grants and checks that the complete
+inactive roster is present. It verifies role OIDs and rejects inherited or SET
+access to those reporter logins. Activate the staged receipt as the offline
+operator once all Secrets are in place. The
+[operator command reference](offline-rollout-admin.md) covers receipt lifetime
+and recovery.
+
+For the chart's optional initial administrator Job, provision a separate login
+with CONNECT, schema USAGE, and the following bootstrap-only grants. These
+allow the existing init-user script to create a chosen administrator and
+assign `core.admin`. Install these grants as the installation owner with
+`search_path` set to `attune, public`. Retire this login after the administrator
+has changed their password and issued the core registrar token.
+
+```sql
+GRANT SELECT (id, login, password_hash, attributes),
+      INSERT (login, display_name, password_hash, attributes),
+      UPDATE (password_hash) ON identity TO attune_initial_user;
+GRANT SELECT (id, ref, management_origin) ON permission_set TO attune_initial_user;
+GRANT SELECT (identity, permset), INSERT (identity, permset)
+    ON permission_assignment TO attune_initial_user;
+GRANT USAGE ON SEQUENCE identity_id_seq, permission_assignment_id_seq
+    TO attune_initial_user;
+```
+
+For a restart, quiesce and join all existing Pods, prepare new reporter logins
+with the same runtime grants, and stage, bind and activate a fresh generation.
+Use new Secret names for the reporter boots. Resume the chart with the new
+generation and confirm its recorded readiness hook succeeds. A Pod restarted
+with its old Secret cannot reclaim its consumed boot.

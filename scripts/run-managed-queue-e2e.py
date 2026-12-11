@@ -178,12 +178,11 @@ def install_owned_profile(cluster, dba, release):
             "snapshot": snapshot, "members": members,
         }),)).fetchone()[0]
     assert dba.execute("SELECT generation,revision FROM recorded_rollout_active WHERE singleton").fetchone() == (None, 0)
-    generation_ddl = {"recorded_consumer_binding", "recorded_consumer_observation"}
     # Keep all rollout state and authority controls outside the runtime DML grants.
     runtime_tables = [
         row[0]
         for row in dba.execute("SELECT tablename FROM pg_tables WHERE schemaname='attune' ORDER BY tablename")
-        if not row[0].startswith("recorded_rollout_") and row[0] not in generation_ddl
+        if not row[0].startswith(("recorded_rollout_", "recorded_consumer_"))
         and not row[0].startswith("_sqlx") and row[0] != "platform_catalog_state"
     ]
     customer_roles = {}

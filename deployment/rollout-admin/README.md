@@ -10,6 +10,11 @@ The receipt and provisioning assets configure the offline operator. Recorded
 rule and queue admission also requires the observation transport and the service
 identities below.
 
+For a fresh managed database, use the [managed PostgreSQL bootstrap](../../docs/deployment/managed-postgresql-bootstrap.md).
+It uses the scoped offline migrator over verified TLS and installs the service
+binding transport and readiness reader. The procedure below applies to the
+existing DBA configure, rotation, and ownership-transfer paths.
+
 ## DBA ownership and configure/rotation
 
 A DBA/IaC system must first own the exact existing role **names and cluster OIDs**.
