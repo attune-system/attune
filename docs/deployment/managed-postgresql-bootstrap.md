@@ -7,17 +7,28 @@ installation owner. The offline rollout operator stages and activates
 generations. Each runtime process uses a separate database login and each
 reporter uses a new login for each boot.
 
-Use this profile for deployments whose workloads do not use Attune caches.
-The managed bootstrap does not supply a supported cache partition DDL path.
-The first live cache write and snapshot generation creation need DDL that the
-scoped API login cannot perform, even when recorded readiness passes. Keep
-cache-dependent workloads disabled. On a fresh database, set
+This bootstrap does not yet provide a supported production deployment path.
+Native maintenance is enabled by default and its partition reconciliation
+requires schema `CREATE` and parent ownership. The managed provisioner rejects
+both authorities for an inventoried runtime, so the documented scoped
+supervisor cannot create or retire native partitions. The optional native
+maintenance candidate remains offline pending its listed production
+validation. This is a deployment blocker, including for installations that
+disable Attune caches.
+
+For an owned pre-production validation environment, keep cache-dependent
+workloads disabled. The managed bootstrap does not supply a supported cache
+partition DDL path. The first live cache write and snapshot generation creation
+need DDL that the scoped API login cannot perform, even when recorded readiness
+passes. On a fresh database, set
 `ATTUNE__CACHE_RETENTION__ENABLED=false` in the supervisor's environment before
 it seeds retention settings. If those settings already exist, update the
 persisted `cache_retention.enabled` value using `GET` and `PUT` on
 `/api/v1/retention-config`. The
 [runtime DDL inventory](../../deployment/rollout-admin/runtime-grants.md)
-describes the remaining ownership requirements.
+describes the remaining ownership requirements and the offline native
+maintenance candidate. Disabling caches does not resolve that independent
+native-maintenance blocker.
 
 Cloud SQL's built-in PostgreSQL administrator can create databases and roles
 through its `CREATEDB` and `CREATEROLE` attributes. Use that authority for setup,
