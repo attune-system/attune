@@ -2086,33 +2086,54 @@ async fn stream_execution_log(task: StreamLogTask) {
         }
     };
     let client = reqwest::Client::new();
-    let open = async |current_offset: u64| {
+    let open = async |current_offset: u64, retry_admission: bool| {
         let mut url = stream_url.clone();
         url.query_pairs_mut()
             .append_pair("offset", &current_offset.to_string());
-        log_http_request("GET", url.as_str());
-        match client.get(url).bearer_auth(&token).send().await {
-            Ok(response) if response.status().is_success() => {
-                Some(response.bytes_stream().eventsource())
-            }
-            Ok(response) => {
-                if debug {
-                    eprintln!(
-                        "  [watch] failed to open stream source: HTTP {}",
-                        response.status()
-                    );
+        // Dropping the old response releases the shared lease asynchronously.
+        // Allow a bounded retry if that lease still occupies the last slot.
+        let mut retries = if retry_admission { 3 } else { 0 };
+        loop {
+            log_http_request("GET", url.as_str());
+            let response = client.get(url.clone()).bearer_auth(&token).send().await;
+            match response {
+                Ok(response) if response.status().is_success() => {
+                    return Some(response.bytes_stream().eventsource());
                 }
-                None
-            }
-            Err(error) => {
-                if debug {
-                    eprintln!("  [watch] failed to open stream source: {error}");
+                Ok(response)
+                    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        && retries > 0 =>
+                {
+                    retries -= 1;
+                    let seconds = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 5);
+                    drop(response);
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
                 }
-                None
+                Ok(response) => {
+                    if debug {
+                        eprintln!(
+                            "  [watch] failed to open stream source: HTTP {}",
+                            response.status()
+                        );
+                    }
+                    return None;
+                }
+                Err(error) => {
+                    if debug {
+                        eprintln!("  [watch] failed to open stream source: {error}");
+                    }
+                    return None;
+                }
             }
         }
     };
-    let Some(mut event_source) = open(offset.load(Ordering::Relaxed)).await else {
+    let Some(mut event_source) = open(offset.load(Ordering::Relaxed), false).await else {
         return;
     };
     let mut restarted = false;
@@ -2175,7 +2196,7 @@ async fn stream_execution_log(task: StreamLogTask) {
                         if !restarted {
                             restarted = true;
                             drop(event_source);
-                            let Some(next) = open(0).await else {
+                            let Some(next) = open(0, true).await else {
                                 break;
                             };
                             event_source = next;
@@ -2826,7 +2847,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_inline_stdout_cursor_is_retried_from_zero() {
+    async fn stale_inline_stdout_cursor_restarts_after_admission_is_released() {
         let mut server = mockito::Server::new_async().await;
         let path = "/api/v1/executions/42/logs/stdout/stream";
         let stale = server
@@ -2834,6 +2855,13 @@ mod tests {
             .match_query(mockito::Matcher::UrlEncoded("offset".into(), "7".into()))
             .with_header("content-type", "text/event-stream")
             .with_body("event: error\ndata: {\"code\":\"inline_stdout_offset_beyond_end\"}\n\n")
+            .create_async()
+            .await;
+        let busy = server
+            .mock("GET", path)
+            .match_query(mockito::Matcher::UrlEncoded("offset".into(), "0".into()))
+            .with_status(429)
+            .with_header("retry-after", "1")
             .create_async()
             .await;
         let fresh = server
@@ -2864,6 +2892,7 @@ mod tests {
         })
         .await;
         stale.assert_async().await;
+        busy.assert_async().await;
         fresh.assert_async().await;
         assert_eq!(offset.load(Ordering::Relaxed), 0);
         assert!(!completion.load(Ordering::Relaxed));

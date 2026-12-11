@@ -691,6 +691,69 @@ async fn inline_stdout_stream_reports_only_availability() -> Result<()> {
 }
 
 #[tokio::test]
+async fn protected_inline_stdout_notice_is_fenced_by_shutdown() -> Result<()> {
+    use attune_common::repositories::{execution::UpdateExecutionInput, Update};
+    use futures::{FutureExt, StreamExt};
+    use std::panic::AssertUnwindSafe;
+
+    let ctx = TestContext::new_with_stream_limits(1, 1)
+        .await?
+        .with_auth()
+        .await?;
+    let result = AssertUnwindSafe(async {
+        let (id, token) = bound_stream_fixture(&ctx, LogAccess::Named, false).await?;
+        let path = format!("/api/v1/executions/{id}/logs/stdout/stream");
+        let response = ctx.get(&path, Some(&token)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_response().into_body().into_data_stream();
+        let waiting = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await?
+            .expect("initial waiting event")?;
+        assert!(String::from_utf8_lossy(&waiting).contains("Log allocation pending"));
+
+        ExecutionRepository::update(
+            &ctx.pool,
+            id,
+            UpdateExecutionInput {
+                status: Some(ExecutionStatus::Completed),
+                result: Some(serde_json::json!({
+                    "stdout": "fixture result body",
+                    "runtime_log_capture": {"stdout": "inline", "stderr": "empty"}
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        ctx.state.execution_log_streams.begin_shutdown();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await?
+            .expect("terminal shutdown event")?;
+        let event = String::from_utf8_lossy(&event);
+        assert!(event.contains("server_shutting_down"), "{event}");
+        assert!(!event.contains("event: inline"), "{event}");
+        assert!(tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await?
+            .is_none());
+        drop(body);
+        wait_for_no_leases(&ctx).await?;
+        Ok(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = ctx.cleanup().await;
+    match result {
+        Ok(result) => result.and(cleanup.map_err(Into::into)),
+        Err(panic) => {
+            if let Err(error) = cleanup {
+                eprintln!("Execution log fixture cleanup failed: {error}");
+            }
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
+#[tokio::test]
 async fn route_returns_429_and_dropping_sse_body_releases_lease() -> Result<()> {
     let ctx = TestContext::new_with_stream_limits(2, 1)
         .await?

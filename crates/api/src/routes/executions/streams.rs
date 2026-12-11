@@ -345,7 +345,8 @@ pub(super) async fn protected_log(
                 if finished {
                     return None;
                 }
-                let result = async {
+                let shutdown = state.execution_log_streams.shutdown_token();
+                let next_event = async {
                     if body.is_none() {
                         let execution =
                             log_execution(&state, &user, execution_id, Some(&name)).await?;
@@ -429,6 +430,7 @@ pub(super) async fn protected_log(
                             .await?
                             .is_none()
                         {
+                            log_execution(&state, &user, execution_id, Some(&name)).await?;
                             return Ok((execution_log_attempt_replaced_event(), true));
                         }
                         let bytes = next.map_err(|_| {
@@ -436,13 +438,6 @@ pub(super) async fn protected_log(
                                 "Execution log is incomplete or authority expired".into(),
                             )
                         })?;
-                        if lost.is_cancelled()
-                            || state.execution_log_streams.shutdown_token().is_cancelled()
-                        {
-                            return Err(ApiError::Forbidden(
-                                "Execution log stream lease ended".into(),
-                            ));
-                        }
                         let Some(bytes) = bytes else {
                             if cursor < start {
                                 return Err(ApiError::BadRequest(
@@ -484,11 +479,33 @@ pub(super) async fn protected_log(
                         first = false;
                         return Ok((event, false));
                     }
-                }
-                .await;
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => None,
+                    _ = lost.cancelled() => None,
+                    result = next_event => Some(result),
+                };
+                // Both tokens can change during a read or its authorization.
                 let (event, finished) = match result {
-                    Ok(value) => value,
-                    Err(_) => (
+                    _ if shutdown.is_cancelled() => (
+                        execution_log_error_event(
+                            "server_shutting_down",
+                            "The API is restarting; reconnect using the last event ID",
+                            true,
+                        ),
+                        true,
+                    ),
+                    _ if lost.is_cancelled() => (
+                        execution_log_error_event(
+                            "stream_lease_lost",
+                            "The stream admission lease expired; reconnect using the last event ID",
+                            true,
+                        ),
+                        true,
+                    ),
+                    Some(Ok(value)) => value,
+                    _ => (
                         Event::default()
                             .event("error")
                             .data("Execution log delivery is unavailable or incomplete"),
