@@ -7952,6 +7952,7 @@ mod tests {
                 reference_allowed_pack_refs: vec![],
                 log_retention_policy: None,
                 log_retention_limit: None,
+                stdout_log_inline_max_bytes: None,
                 artifact_retention_policy: None,
                 artifact_retention_limit: None,
                 timeout_seconds: None,

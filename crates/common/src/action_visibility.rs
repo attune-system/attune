@@ -211,6 +211,7 @@ mod tests {
             reference_allowed_pack_refs: allowed.into_iter().map(ToOwned::to_owned).collect(),
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             artifact_retention_policy: None,
             artifact_retention_limit: None,
             timeout_seconds: None,

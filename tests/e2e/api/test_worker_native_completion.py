@@ -119,7 +119,8 @@ sys.exit(7 if attempt < parameters["success_after"] else 0)
             assert all(row["parent"] == execution and row["action_ref"] == ref + ".attempt" for row in children)
             assert all(row["original_execution"] == children[0]["id"] for row in children[1:])
             assert all(not row["result"].get("logs_incomplete", False) for row in children)
-            assert all(row["result"]["runtime_log_capture"] == {"stdout": "captured", "stderr": "empty"} for row in children)
+            assert all(row["result"]["runtime_log_capture"] == {"stdout": "inline", "stderr": "empty"} for row in children)
+            assert all(row["log_delivery"]["stdout"]["artifact_version"] is None for row in children)
         finally:
             if execution is not None and not settled:
                 client.cancel_execution(execution)
@@ -196,7 +197,8 @@ def test_worker_managed_queue_completion(client, tmp_path):
         assert execution["status"] == "completed", execution
         assert execution["config"]["queue_item"]["id"] == item_id
         assert execution["result"]["queue_ack"]["items"][0]["id"] == item_id
-        assert execution["result"]["runtime_log_capture"] == {"stdout": "captured", "stderr": "empty"}
+        assert execution["result"]["runtime_log_capture"] == {"stdout": "inline", "stderr": "empty"}
+        assert execution["log_delivery"]["stdout"]["artifact_version"] is None
         assert not execution["result"].get("logs_incomplete", False)
     finally:
         # Operational toggles stop this owned queue before any failure cleanup.

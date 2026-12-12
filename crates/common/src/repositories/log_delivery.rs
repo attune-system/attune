@@ -138,7 +138,19 @@ impl LogDeliveryRepository {
         use crate::models::log_availability::{LogAvailability, LogAvailabilityState as State};
         let mut result = std::collections::BTreeMap::new();
         for name in ["stdout", "stderr"] {
-            let row:Option<AvailabilityRow>=sqlx::query_as("SELECT v.id AS version,s.id AS stream,v.body_state::text AS body,s.sealed,i.state AS intent,i.revision,i.finalize_by,COALESCE(i.finalize_by>clock_timestamp(),FALSE) AS future FROM artifact_version v JOIN log_stream s ON s.artifact_version=v.id LEFT JOIN log_delivery_intent i ON i.artifact_version=v.id WHERE v.execution=$1 AND v.meta->>'stream'=$2 ORDER BY v.id DESC LIMIT 1").bind(execution.id).bind(name).fetch_optional(&mut *conn).await?;
+            use super::artifact::CURRENT_EXECUTION_LOG;
+            let inline = crate::runtime_log_completion::execution_stdout_is_inline(execution, name);
+            let row: Option<AvailabilityRow> = if inline {
+                None
+            } else {
+                sqlx::query_as(&format!(
+                    "SELECT producer_version.id AS version,s.id AS stream,producer_version.body_state::text AS body,s.sealed,i.state AS intent,i.revision,i.finalize_by,COALESCE(i.finalize_by>clock_timestamp(),FALSE) AS future
+                     FROM artifact_version producer_version JOIN log_stream s ON s.artifact_version=producer_version.id
+                     LEFT JOIN log_delivery_intent i ON i.artifact_version=producer_version.id
+                     WHERE producer_version.execution=$1 AND producer_version.meta->>'stream'=$2
+                     {CURRENT_EXECUTION_LOG} ORDER BY producer_version.id DESC LIMIT 1"
+                )).bind(execution.id).bind(name).fetch_optional(&mut *conn).await?
+            };
             let availability = if let Some(AvailabilityRow {
                 version,
                 stream,
@@ -178,7 +190,9 @@ impl LogDeliveryRepository {
                 }
             } else {
                 LogAvailability {
-                    state: if crate::runtime_log_completion::execution_stream_is_empty(
+                    state: if inline {
+                        State::Inline
+                    } else if crate::runtime_log_completion::execution_stream_is_empty(
                         execution, name,
                     ) {
                         State::Empty

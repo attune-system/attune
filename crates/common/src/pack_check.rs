@@ -737,6 +737,18 @@ impl PackChecker {
 
     fn check_action(&mut self, map: &Mapping, rel: &str) {
         self.check_action_output_policy(map, rel);
+        if let Some(value) = yaml_get(map, "stdout_log_inline_max_bytes") {
+            if !value.as_i64().is_some_and(|bytes| {
+                (0..=i64::from(crate::config::MAX_STDOUT_LOG_INLINE_BYTES)).contains(&bytes)
+            }) {
+                self.error_at(
+                    rel,
+                    "stdout_log_inline_max_bytes",
+                    "metadata.invalid_field",
+                    "Expected an integer between 0 and 1048576",
+                );
+            }
+        }
         for (field, allowed) in [
             ("parameter_delivery", &["stdin", "file", "none"][..]),
             ("parameter_format", &["json", "yaml", "dotenv"][..]),

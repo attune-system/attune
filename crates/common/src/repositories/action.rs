@@ -24,7 +24,7 @@ pub const ACTION_COLUMNS: &str = "id, ref, pack, pack_ref, label, description, e
     default_execution_permission_set_refs, \
     reference_visibility, reference_allowed_pack_refs, \
     log_retention_policy, log_retention_limit, artifact_retention_policy, artifact_retention_limit, \
-    timeout_seconds, \
+    timeout_seconds, stdout_log_inline_max_bytes, \
     parameter_delivery, parameter_format, output_format, retired_at, created, updated";
 
 /// Columns selected in all Policy queries. Must match the `Policy` model's `FromRow` fields.
@@ -191,6 +191,7 @@ pub struct CreateActionInput {
     pub reference_allowed_pack_refs: Vec<String>,
     pub log_retention_policy: Option<RetentionPolicyType>,
     pub log_retention_limit: Option<i32>,
+    pub stdout_log_inline_max_bytes: Option<i32>,
     pub artifact_retention_policy: Option<RetentionPolicyType>,
     pub artifact_retention_limit: Option<i32>,
     pub timeout_seconds: Option<i32>,
@@ -222,6 +223,7 @@ pub struct UpdateActionInput {
     pub reference_allowed_pack_refs: Option<Vec<String>>,
     pub log_retention_policy: Option<Patch<RetentionPolicyType>>,
     pub log_retention_limit: Option<Patch<i32>>,
+    pub stdout_log_inline_max_bytes: Option<Patch<i32>>,
     pub artifact_retention_policy: Option<Patch<RetentionPolicyType>>,
     pub artifact_retention_limit: Option<Patch<i32>>,
     pub timeout_seconds: Option<Patch<i32>>,
@@ -303,6 +305,9 @@ impl ActionRepository {
         if let Some(limit) = input.log_retention_limit {
             validate_log_retention_limit(limit)?;
         }
+        if let Some(bytes) = input.stdout_log_inline_max_bytes {
+            crate::config::validate_stdout_log_inline_max_bytes(bytes)?;
+        }
         if let Some(limit) = input.artifact_retention_limit {
             validate_log_retention_limit(limit)?;
         }
@@ -327,8 +332,8 @@ impl ActionRepository {
                                   default_execution_permission_set_refs,
                                   reference_visibility, reference_allowed_pack_refs,
                                   log_retention_policy, log_retention_limit,
-                                  artifact_retention_policy, artifact_retention_limit, timeout_seconds, output_policy, output_format, launch, parameter_delivery, parameter_format)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
+                                  artifact_retention_policy, artifact_retention_limit, timeout_seconds, output_policy, output_format, launch, parameter_delivery, parameter_format, stdout_log_inline_max_bytes)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
             RETURNING {}
             "#,
             ACTION_COLUMNS
@@ -363,6 +368,7 @@ impl ActionRepository {
         .bind(input.launch.as_ref().map(sqlx::types::Json))
         .bind(&input.parameter_delivery)
         .bind(&input.parameter_format)
+        .bind(input.stdout_log_inline_max_bytes)
         .fetch_one(executor)
         .await
         .map_err(|e| {
@@ -396,6 +402,9 @@ impl ActionRepository {
         }
         if let Some(Patch::Set(limit)) = &input.log_retention_limit {
             validate_log_retention_limit(*limit)?;
+        }
+        if let Some(Patch::Set(bytes)) = &input.stdout_log_inline_max_bytes {
+            crate::config::validate_stdout_log_inline_max_bytes(*bytes)?;
         }
         if let Some(Patch::Set(limit)) = &input.artifact_retention_limit {
             validate_log_retention_limit(*limit)?;
@@ -668,6 +677,19 @@ impl ActionRepository {
                 Patch::Set(value) => query.push_bind(value),
                 Patch::Clear => query.push_bind(Option::<RetentionPolicyType>::None),
             };
+            has_updates = true;
+        }
+
+        if let Some(bytes) = input.stdout_log_inline_max_bytes {
+            if has_updates {
+                query.push(", ");
+            }
+            query
+                .push("stdout_log_inline_max_bytes = ")
+                .push_bind(match bytes {
+                    Patch::Set(value) => Some(value),
+                    Patch::Clear => None,
+                });
             has_updates = true;
         }
 

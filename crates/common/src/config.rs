@@ -2246,6 +2246,10 @@ pub struct Config {
     /// at execution creation time.
     #[serde(default = "default_execution_timeout_seconds")]
     pub default_execution_timeout_seconds: u64,
+
+    /// Largest stdout stream to keep in the result unless the action overrides it.
+    #[serde(default = "default_stdout_log_inline_max_bytes")]
+    pub default_stdout_log_inline_max_bytes: i32,
 }
 
 /// Aggregate cache admission limits enforced across live namespaces and all
@@ -2363,6 +2367,33 @@ fn default_artifacts_dir() -> String {
 
 fn default_execution_timeout_seconds() -> u64 {
     600 // 10 minutes
+}
+
+pub const MAX_STDOUT_LOG_INLINE_BYTES: i32 = 1024 * 1024;
+
+const fn default_stdout_log_inline_max_bytes() -> i32 {
+    4096
+}
+
+static STDOUT_LOG_INLINE_DEFAULT: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(default_stdout_log_inline_max_bytes());
+
+pub fn validate_stdout_log_inline_max_bytes(bytes: i32) -> crate::Result<()> {
+    if !(0..=MAX_STDOUT_LOG_INLINE_BYTES).contains(&bytes) {
+        return Err(crate::Error::validation(
+            "stdout_log_inline_max_bytes must be between 0 and 1048576",
+        ));
+    }
+    Ok(())
+}
+
+/// Publish the validated deployment default to execution admission repositories.
+pub fn set_app_default_stdout_log_inline_max_bytes(bytes: i32) {
+    STDOUT_LOG_INLINE_DEFAULT.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn app_default_stdout_log_inline_max_bytes() -> i32 {
+    STDOUT_LOG_INLINE_DEFAULT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Process-global snapshot of the app-level default execution timeout (seconds).
@@ -2836,6 +2867,7 @@ impl Config {
             ));
         }
 
+        validate_stdout_log_inline_max_bytes(self.default_stdout_log_inline_max_bytes)?;
         if self.default_execution_timeout_seconds == 0 {
             return Err(crate::Error::validation(
                 "default_execution_timeout_seconds must be greater than zero",
@@ -3143,6 +3175,7 @@ mod tests {
             cache_retention: CacheRetentionConfig::default(),
             cache_admission: CacheAdmissionConfig::default(),
             default_execution_timeout_seconds: default_execution_timeout_seconds(),
+            default_stdout_log_inline_max_bytes: 4096,
         };
 
         assert_eq!(config.service_name, "attune");
@@ -3752,6 +3785,7 @@ mod tests {
             cache_retention: CacheRetentionConfig::default(),
             cache_admission: CacheAdmissionConfig::default(),
             default_execution_timeout_seconds: default_execution_timeout_seconds(),
+            default_stdout_log_inline_max_bytes: 4096,
         };
 
         assert!(config.validate().is_ok());
@@ -3818,6 +3852,7 @@ mod tests {
             cache_retention: CacheRetentionConfig::default(),
             cache_admission: CacheAdmissionConfig::default(),
             default_execution_timeout_seconds: default_execution_timeout_seconds(),
+            default_stdout_log_inline_max_bytes: 4096,
         };
 
         assert!(config.validate().is_ok());

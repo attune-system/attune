@@ -97,6 +97,10 @@ export type PaginatedResponse_ActionSummary = {
      */
     runtime_version_constraint?: string | null;
     /**
+     * Per-action stdout threshold in raw bytes. Null inherits the deployment default.
+     */
+    stdout_log_inline_max_bytes?: number | null;
+    /**
      * Default execution timeout (seconds) snapshotted onto executions of this action.
      */
     timeout_seconds?: number | null;

@@ -295,6 +295,7 @@ impl WorkflowRegistrar {
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
         };
 
         let action = ActionRepository::create(&self.pool, action_input).await?;
@@ -357,6 +358,7 @@ label: Some(effective_label.to_string()),
             artifact_retention_limit: None,
                 log_retention_policy: None,
                 log_retention_limit: None,
+                stdout_log_inline_max_bytes: None,
             };
 
             ActionRepository::update(&self.pool, action.id, update_input).await?;

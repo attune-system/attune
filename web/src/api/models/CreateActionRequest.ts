@@ -100,6 +100,10 @@ export type CreateActionRequest = {
    */
   runtime_version_constraint?: string | null;
   /**
+   * Largest stdout stream to keep in the execution result. Omission inherits the deployment default.
+   */
+  stdout_log_inline_max_bytes?: number | null;
+  /**
    * Optional default execution timeout in seconds for executions of this action.
    * When omitted, executions fall back to the app-level
    * `default_execution_timeout_seconds`.

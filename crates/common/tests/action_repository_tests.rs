@@ -7,10 +7,71 @@ mod helpers;
 
 use attune_common::repositories::{
     action::{ActionRepository, CreateActionInput, UpdateActionInput},
-    Delete, FindById, FindByRef, List, PackRepository,
+    execution::{CreateExecutionInput, ExecutionRepository},
+    Create, Delete, FindById, FindByRef, List, PackRepository, Patch,
 };
 use helpers::*;
 use serde_json::json;
+
+#[tokio::test]
+async fn admission_snapshots_the_action_stdout_log_threshold() {
+    use attune_common::models::ExecutionStatus;
+
+    let mut tx = create_test_transaction().await.unwrap();
+    let pack = PackFixture::new_unique("stdout_threshold")
+        .create(&mut *tx)
+        .await
+        .unwrap();
+    let action = ActionFixture::new_unique(pack.id, &pack.r#ref, "action")
+        .create(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(action.stdout_log_inline_max_bytes, None);
+    let execution_input = || CreateExecutionInput {
+        action: Some(action.id),
+        action_ref: action.r#ref.clone(),
+        status: ExecutionStatus::Requested,
+        ..Default::default()
+    };
+    let inherited = ExecutionRepository::create(&mut *tx, execution_input())
+        .await
+        .unwrap();
+    assert_eq!(inherited.stdout_log_inline_max_bytes, 4096);
+    for value in [1048576, 0] {
+        let updated = ActionRepository::update(
+            &mut *tx,
+            action.id,
+            UpdateActionInput {
+                stdout_log_inline_max_bytes: Some(Patch::Set(value)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.stdout_log_inline_max_bytes, Some(value));
+        let execution = ExecutionRepository::create(&mut *tx, execution_input())
+            .await
+            .unwrap();
+        assert_eq!(execution.stdout_log_inline_max_bytes, value);
+    }
+    let original = ExecutionRepository::find_by_id(&mut *tx, inherited.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.stdout_log_inline_max_bytes, 4096);
+    let cleared = ActionRepository::update(
+        &mut *tx,
+        action.id,
+        UpdateActionInput {
+            stdout_log_inline_max_bytes: Some(Patch::Clear),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared.stdout_log_inline_max_bytes, None);
+    tx.rollback().await.unwrap();
+}
 
 #[tokio::test]
 async fn inline_schema_validation_precedes_action_create_and_update() {
@@ -387,6 +448,7 @@ async fn test_action_foreign_key_constraint() {
         artifact_retention_limit: None,
         log_retention_policy: None,
         log_retention_limit: None,
+        stdout_log_inline_max_bytes: None,
         timeout_seconds: None,
     };
 

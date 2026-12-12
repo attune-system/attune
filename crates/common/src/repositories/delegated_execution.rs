@@ -62,6 +62,15 @@ impl ProtectedQueueAck {
 }
 
 impl DelegatedExecutionRepository {
+    /// Immutable producer selection used to choose log framing before allocation.
+    pub async fn uses_delegated_log_delivery(pool: &sqlx::PgPool, execution: Id) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM execution_authority_selection WHERE execution = $1 AND mode = 'delegated')")
+            .bind(execution)
+            .fetch_one(pool)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn find(
         conn: &mut PgConnection,
         execution: Id,

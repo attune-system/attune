@@ -8594,7 +8594,20 @@ async fn wrong_action_subject_attempt_and_admission_are_denied() {
 
 #[tokio::test]
 async fn worker_attempt_rotation_fences_old_tokens_and_cannot_replay_retired_attempts() {
+    use attune_common::{
+        models::{
+            ArtifactClassification, ArtifactType, ArtifactVisibility, LogStreamBackend, OwnerType,
+            RetentionPolicyType,
+        },
+        repositories::{
+            artifact::{
+                ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput, ExecutionLogKey,
+            },
+            file_evidence_retention::FileEvidenceRetentionRepository,
+        },
+    };
     let (db, fixture) = fixture().await;
+    let execution_id = fixture.credential.execution_id;
     let worker = WorkerRepository::create(
         &db,
         CreateWorkerInput {
@@ -8620,6 +8633,57 @@ async fn worker_attempt_rotation_fences_old_tokens_and_cannot_replay_retired_att
     )
     .await
     .unwrap();
+    let execution = ExecutionRepository::get_by_id(&db, execution_id)
+        .await
+        .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    FileEvidenceRetentionRepository::lock_capture(&mut tx)
+        .await
+        .unwrap();
+    let parent = ArtifactRepository::find_or_create_execution_log_parent(
+        &mut tx,
+        CreateArtifactInput {
+            r#ref: format!("{}.stdout.log", execution.action_ref),
+            scope: OwnerType::Action,
+            owner: execution.action_ref.clone(),
+            r#type: ArtifactType::FileText,
+            visibility: ArtifactVisibility::Private,
+            classification: ArtifactClassification::RuntimeLog,
+            retention_policy: RetentionPolicyType::Days,
+            retention_limit: 7,
+            name: None,
+            description: None,
+            content_type: Some("text/plain".into()),
+            data: None,
+        },
+    )
+    .await
+    .unwrap();
+    let parent = ArtifactRepository::pin_log_parent(&mut tx, parent.id)
+        .await
+        .unwrap();
+    let (old_version, _, _) = ArtifactVersionRepository::allocate_execution_log(
+        &mut tx,
+        &parent,
+        ExecutionLogKey {
+            execution: execution_id,
+            channel: "stdout",
+            attempt: fixture.credential.attempt,
+            assignment: None,
+        },
+        LogStreamBackend::SharedFile,
+        1024,
+        100,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        ArtifactVersionRepository::find_current_execution_log_version(&db, old_version.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let mut tx = db.begin().await.unwrap();
     let attempt = uuid::Uuid::new_v4();
     let credential = RuntimeAuthorityRepository::begin_execution_attempt(
@@ -8672,6 +8736,22 @@ async fn worker_attempt_rotation_fences_old_tokens_and_cannot_replay_retired_att
         fixture.admission.authority.grants
     );
     tx.commit().await.unwrap();
+    assert!(
+        ArtifactVersionRepository::find_current_execution_log_version(&db, old_version.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        ArtifactVersionRepository::find_execution_log(&db, parent.id, execution_id, "stdout")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(ArtifactVersionRepository::find_by_id(&db, old_version.id)
+        .await
+        .unwrap()
+        .is_some());
     db.cleanup().await.unwrap();
 }
 

@@ -110,6 +110,7 @@ def test_worker_log_stream_discovered_after_subscription(client, tmp_path, sensi
         "ref": reference + ".wait", "label": "Wait for subscribed reader",
         "runner_type": "python", "entry_point": "wait.py", "parameters": parameters,
         "output_format": "text", "default_execution_permission_set_refs": [],
+        "stdout_log_inline_max_bytes": 0,
     }))
     client.upload_pack(str(pack))
     base = client.base_url + "/api/v1"

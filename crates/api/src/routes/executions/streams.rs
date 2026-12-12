@@ -299,12 +299,13 @@ pub(super) async fn protected_log(
             .await?
             {
                 let pin = crate::live_logs::LogPin::select(&state, &user, version).await?;
-                Some(
-                    pin.response(state.clone(), user.clone())
+                Some((
+                    pin.version,
+                    pin.execution_response(state.clone(), user.clone())
                         .await?
                         .into_body()
                         .into_data_stream(),
-                )
+                ))
             } else {
                 log_execution(&state, &user, execution_id, Some(&name)).await?;
                 None
@@ -344,12 +345,18 @@ pub(super) async fn protected_log(
                 if finished {
                     return None;
                 }
-                let result = async {
+                let shutdown = state.execution_log_streams.shutdown_token();
+                let next_event = async {
                     if body.is_none() {
                         let execution =
                             log_execution(&state, &user, execution_id, Some(&name)).await?;
                         if execution.action_ref != action_ref {
                             return Err(ApiError::Forbidden("Execution source changed".into()));
+                        }
+                        if attune_common::runtime_log_completion::execution_stdout_is_inline(
+                            &execution, &name,
+                        ) {
+                            return Ok((execution_log_inline_event(start), true));
                         }
                         if let Some(artifact) =
                             ArtifactRepository::find_by_ref(&state.db, &reference).await?
@@ -364,12 +371,13 @@ pub(super) async fn protected_log(
                             {
                                 let pin = crate::live_logs::LogPin::select(&state, &user, version)
                                     .await?;
-                                body = Some(
-                                    pin.response(state.clone(), user.clone())
+                                body = Some((
+                                    pin.version,
+                                    pin.execution_response(state.clone(), user.clone())
                                         .await?
                                         .into_body()
                                         .into_data_stream(),
-                                );
+                                ));
                             }
                         }
                         if body.is_none() {
@@ -413,18 +421,23 @@ pub(super) async fn protected_log(
                         }
                     }
                     loop {
-                        let bytes = body.as_mut().unwrap().try_next().await.map_err(|_| {
+                        let (version, data) = body.as_mut().expect("execution log body");
+                        let next = data.try_next().await;
+                        if !matches!(&next, Ok(Some(_)))
+                            && ArtifactVersionRepository::find_current_execution_log_version(
+                                &state.db, *version,
+                            )
+                            .await?
+                            .is_none()
+                        {
+                            log_execution(&state, &user, execution_id, Some(&name)).await?;
+                            return Ok((execution_log_attempt_replaced_event(), true));
+                        }
+                        let bytes = next.map_err(|_| {
                             ApiError::Forbidden(
                                 "Execution log is incomplete or authority expired".into(),
                             )
                         })?;
-                        if lost.is_cancelled()
-                            || state.execution_log_streams.shutdown_token().is_cancelled()
-                        {
-                            return Err(ApiError::Forbidden(
-                                "Execution log stream lease ended".into(),
-                            ));
-                        }
                         let Some(bytes) = bytes else {
                             if cursor < start {
                                 return Err(ApiError::BadRequest(
@@ -466,11 +479,33 @@ pub(super) async fn protected_log(
                         first = false;
                         return Ok((event, false));
                     }
-                }
-                .await;
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => None,
+                    _ = lost.cancelled() => None,
+                    result = next_event => Some(result),
+                };
+                // Both tokens can change during a read or its authorization.
                 let (event, finished) = match result {
-                    Ok(value) => value,
-                    Err(_) => (
+                    _ if shutdown.is_cancelled() => (
+                        execution_log_error_event(
+                            "server_shutting_down",
+                            "The API is restarting; reconnect using the last event ID",
+                            true,
+                        ),
+                        true,
+                    ),
+                    _ if lost.is_cancelled() => (
+                        execution_log_error_event(
+                            "stream_lease_lost",
+                            "The stream admission lease expired; reconnect using the last event ID",
+                            true,
+                        ),
+                        true,
+                    ),
+                    Some(Ok(value)) => value,
+                    _ => (
                         Event::default()
                             .event("error")
                             .data("Execution log delivery is unavailable or incomplete"),

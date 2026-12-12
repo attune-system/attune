@@ -244,6 +244,7 @@ pub(crate) async fn launch(
             trigger: enforcement.map(|item| item.trigger_ref),
             timeout_seconds,
             max_stdout_bytes: super::manager_logs::max_plaintext(&state, LogChannel::Stdout),
+            stdout_log_inline_max_bytes: execution.stdout_log_inline_max_bytes,
             max_stderr_bytes: super::manager_logs::max_plaintext(&state, LogChannel::Stderr),
             child_token,
         }),

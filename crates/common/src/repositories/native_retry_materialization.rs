@@ -419,7 +419,7 @@ impl PreparedNativeRetry {
             next,
             Some(expected.max_retries),
             Some(format!("{:?}", actual.status).to_lowercase()),
-            actual.original_execution.unwrap_or(actual.id),
+            &actual,
         )
         .await?;
         // attach invokes canonical DeclaredInputRepository::copy_deliveries,

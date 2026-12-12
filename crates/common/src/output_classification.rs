@@ -129,6 +129,138 @@ pub fn output_channel_projections(
     Ok(projections)
 }
 
+pub fn output_fits_result_envelope(value: &Value) -> bool {
+    let limits = Limits::default();
+    crate::value_schema::check_json(value, limits, limits.max_value_bytes.saturating_mul(4)).is_ok()
+}
+
+pub fn output_is_jsonb_compatible(value: &Value) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) if text.contains('\0') => return false,
+            Value::Array(values) => pending.extend(values),
+            Value::Object(fields) => {
+                if fields.keys().any(|key| key.contains('\0')) {
+                    return false;
+                }
+                pending.extend(fields.values());
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Keep usable process results when the original stdout requires artifact storage.
+/// Classify before removing unrepresentable public strings so protected originals
+/// remain available through their existing encrypted channel.
+pub fn classify_process_output(
+    mut result: Value,
+    output: Option<&Contract>,
+    format: OutputFormat,
+    policy: ResolvedOutputPolicy,
+    execution_id: i64,
+    origins: &SecretProvenance,
+) -> Result<ClassifiedActionOutput> {
+    fn replace_data_with_ack(fields: &mut serde_json::Map<String, Value>) {
+        fields.remove("data");
+        if let Some(ack) = fields.get("queue_ack") {
+            fields.insert("data".into(), json!({"queue_ack": ack}));
+        }
+    }
+
+    let mut invalid = false;
+    if !output_fits_result_envelope(&result) {
+        result
+            .as_object_mut()
+            .ok_or_else(|| Error::validation("Invalid action output envelope"))?
+            .remove("stdout");
+        if !output_fits_result_envelope(&result) {
+            let fields = result.as_object_mut().expect("process result object");
+            if fields.contains_key("data") {
+                replace_data_with_ack(fields);
+            }
+            fields.remove("stderr");
+            fields.remove("error");
+        }
+        if !output_fits_result_envelope(&result) {
+            let fields = result.as_object_mut().expect("process result object");
+            fields.remove("queue_ack");
+            fields.remove("data");
+        }
+        invalid = true;
+    }
+    if result
+        .get("queue_ack")
+        .is_some_and(|ack| !output_is_jsonb_compatible(ack) || !redacted_paths(ack).is_empty())
+    {
+        if let Some(fields) = result.as_object_mut() {
+            fields.remove("queue_ack");
+        }
+        if let Some(data) = result.get_mut("data").and_then(Value::as_object_mut) {
+            data.remove("queue_ack");
+        }
+        invalid = true;
+    }
+    if let Some(data) = result.get_mut("data") {
+        if is_redaction_marker(data) {
+            replace_data_with_ack(result.as_object_mut().expect("process result object"));
+            invalid = true;
+        } else {
+            invalid |= prune_process_values(data, true);
+        }
+    }
+    let mut classified =
+        classify_action_output(result, output, format, policy, execution_id, origins)?;
+    invalid |= prune_process_values(&mut classified.public_result, false);
+    if classified.public_result["runtime_log_capture"]["stdout"] == "inline"
+        && classified.public_result.get("stdout").is_none()
+    {
+        classified.public_result["runtime_log_capture"]["stdout"] = json!("incomplete");
+        classified.public_result["logs_incomplete"] = json!(true);
+        invalid = true;
+    }
+    if invalid {
+        classified.public_result["output_validation_warning"] = json!({"code":"invalid_output"});
+    }
+    Ok(classified)
+}
+
+/// Remove invalid object members and retain array positions for classified paths.
+fn prune_process_values(value: &mut Value, before_classification: bool) -> bool {
+    let invalid_value = |value: &Value| {
+        if before_classification {
+            is_redaction_marker(value)
+        } else {
+            value.as_str().is_some_and(|text| text.contains('\0'))
+        }
+    };
+    let mut changed = false;
+    match value {
+        Value::Object(fields) => fields.retain(|key, value| {
+            if key.contains('\0') || invalid_value(value) {
+                changed = true;
+                return false;
+            }
+            changed |= prune_process_values(value, before_classification);
+            true
+        }),
+        Value::Array(values) => {
+            for value in values {
+                if invalid_value(value) {
+                    *value = Value::Null;
+                    changed = true;
+                } else {
+                    changed |= prune_process_values(value, before_classification);
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
 pub fn classify_action_output(
     result: Value,
     output: Option<&Contract>,
@@ -140,13 +272,11 @@ pub fn classify_action_output(
     if !result.is_object() || execution_id <= 0 {
         return Err(Error::validation("Invalid action output envelope"));
     }
-    let envelope_limits = Limits::default();
-    crate::value_schema::check_json(
-        &result,
-        envelope_limits,
-        envelope_limits.max_value_bytes.saturating_mul(4),
-    )
-    .map_err(|_| Error::validation("Action output envelope exceeds its bound"))?;
+    if !output_fits_result_envelope(&result) {
+        return Err(Error::validation(
+            "Action output envelope exceeds its bound",
+        ));
+    }
     if result.get("output_channels").is_some() || !redacted_paths(&result).is_empty() {
         return Err(Error::validation(
             "Action output uses reserved protection metadata",
@@ -719,6 +849,65 @@ mod tests {
             .structured_secrets
             .iter()
             .any(|field| field.json_path == "/queue_ack/summary"));
+    }
+
+    #[test]
+    fn forged_root_marker_cannot_bypass_queue_acknowledgement_classification() {
+        let schema = contract(json!({
+            "queue_ack": {"type":"object","properties":{"summary":{"type":"string","secret":true}}}
+        }));
+        let ack = json!({"summary": "private-result"});
+        let result = classify_process_output(
+            json!({"data":{"$attune_secret":true,"queue_ack":ack},"queue_ack":ack}),
+            Some(&schema),
+            OutputFormat::Json,
+            OutputPolicy::default()
+                .resolve(Some(&schema), OutputFormat::Json)
+                .unwrap(),
+            42,
+            &SecretProvenance::default(),
+        )
+        .unwrap();
+        assert!(!result.public_result.to_string().contains("private-result"));
+        assert_eq!(
+            result.public_result["output_validation_warning"]["code"],
+            "invalid_output"
+        );
+        for path in ["/data/queue_ack/summary", "/queue_ack/summary"] {
+            assert!(result
+                .structured_secrets
+                .iter()
+                .any(|input| input.json_path == path && input.value == "private-result"));
+        }
+    }
+
+    #[test]
+    fn process_result_repair_preserves_protected_nul_values() {
+        let schema = contract(json!({"token": {"type":"string","secret":true}}));
+        let result = classify_process_output(
+            json!({"stdout":"raw\u{0}stdout","stderr":"raw\u{0}stderr","data":{"token":"raw\u{0}token","public":"raw\u{0}value","valid":true}}),
+            Some(&schema),
+            OutputFormat::Json,
+            OutputPolicy {
+                stderr: Some(OutputVisibility::Secret),
+                ..OutputPolicy::default()
+            }.resolve(Some(&schema), OutputFormat::Json).unwrap(),
+            42,
+            &SecretProvenance::default(),
+        ).unwrap();
+        assert!(output_is_jsonb_compatible(&result.public_result));
+        assert_eq!(result.public_result["data"]["valid"], true);
+        assert!(result.public_result["data"].get("public").is_none());
+        assert!(result
+            .structured_secrets
+            .iter()
+            .any(|input| input.json_path == "/data/token" && input.value == "raw\u{0}token"));
+        assert_eq!(result.channel_secrets.len(), 2);
+        assert!(result.channel_secrets.iter().all(|input| input
+            .value
+            .as_str()
+            .unwrap()
+            .contains('\0')));
     }
 
     #[test]

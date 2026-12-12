@@ -230,11 +230,14 @@ pub async fn execute(
         max_stderr_bytes: launch.max_stderr_bytes,
         stdout_log_path: None,
         stderr_log_path: None,
-        stdout_log_writer: Some(writer(
-            LogChannel::Stdout,
-            stdout_allocated.clone(),
-            launch.max_stdout_bytes,
-        )),
+        stdout_log_writer: Some(
+            writer(
+                LogChannel::Stdout,
+                stdout_allocated.clone(),
+                launch.max_stdout_bytes,
+            )
+            .with_inline_threshold(launch.stdout_log_inline_max_bytes),
+        ),
         stderr_log_writer: Some(writer(
             LogChannel::Stderr,
             stderr_allocated.clone(),
@@ -247,7 +250,7 @@ pub async fn execute(
         out_schema: launch.schema.output,
         cancel_token: Some(cancel.clone()),
     };
-    let result = if runtime_name == "native" {
+    let mut result = if runtime_name == "native" {
         NativeRuntime::new()
             .with_child_environment(environment.clone())
             .execute(context)
@@ -265,6 +268,7 @@ pub async fn execute(
     }
     .map_err(|_| Error::execution("Local action runtime could not complete"))?;
     let status = if cancel.is_cancelled() {
+        result.invalidate_inline_stdout();
         ExecutionStatus::Cancelled
     } else if result.timed_out {
         ExecutionStatus::Timeout
@@ -273,24 +277,10 @@ pub async fn execute(
     } else {
         ExecutionStatus::Failed
     };
-    let mut summary = json!({
-        "exit_code": result.exit_code,
-        "duration_ms": result.duration_ms,
-        "succeeded": status == ExecutionStatus::Completed,
-    });
-    if !result.stdout.is_empty() {
-        summary["stdout"] = json!(result.stdout);
-    }
-    if let Some(error) = &result.error {
-        summary["error"] = json!(error);
-    }
-    if let Some(data) = &result.result {
-        crate::executor::ActionExecutor::copy_reserved_queue_ack(&mut summary, data);
-        summary["data"] = data.clone();
-    }
-    crate::executor::record_runtime_log_capture(
-        &mut summary,
+    let summary = crate::executor::process_result_envelope(
         &result,
+        status == ExecutionStatus::Completed,
+        None,
         Some((
             stdout_allocated.load(Ordering::Relaxed),
             stderr_allocated.load(Ordering::Relaxed),

@@ -253,7 +253,7 @@ impl WorkerDeliveryRepository {
             entity_id: execution,
             path: field.json_path,
         }));
-        let classified = crate::output_classification::classify_action_output(
+        let classified = crate::output_classification::classify_process_output(
             result,
             binding.output.as_ref(),
             binding.output_format,

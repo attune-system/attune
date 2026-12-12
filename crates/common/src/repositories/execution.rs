@@ -185,7 +185,7 @@ pub const SELECT_COLUMNS: &str = "\
     executor, permission_set_refs, artifact_retention_policy, artifact_retention_limit, \
     worker_selector, worker_tolerations, worker_affinity, \
     worker, status, trace_tag, result, retry_count, max_retries, retry_reason, \
-    original_execution, started_at, timeout_seconds, workflow_task, created, updated";
+    original_execution, started_at, timeout_seconds, stdout_log_inline_max_bytes, workflow_task, created, updated";
 
 /// An atomic transition with the status locked immediately before it.
 #[derive(Debug, sqlx::FromRow)]
@@ -724,6 +724,14 @@ fn validate_execution_placement(input: &CreateExecutionInput) -> Result<()> {
     Ok(())
 }
 
+fn pinned_stdout_log_inline_max_bytes(snapshot: &ExecutionExecutableSnapshot) -> i32 {
+    snapshot
+        .executable
+        .action
+        .stdout_log_inline_max_bytes
+        .unwrap_or_else(crate::config::app_default_stdout_log_inline_max_bytes)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateExecutionInput {
     pub status: Option<ExecutionStatus>,
@@ -857,8 +865,9 @@ impl ExecutionRepository {
             "INSERT INTO execution \
              (action, action_ref, pack_release, pack_release_digest, executable_snapshot, config, env_vars, parent, enforcement, executor, permission_set_refs, \
               artifact_retention_policy, artifact_retention_limit, worker_selector, worker_tolerations, \
-              worker_affinity, worker, status, trace_tag, result, timeout_seconds, workflow_task) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) \
+              worker_affinity, worker, status, trace_tag, result, timeout_seconds, workflow_task, stdout_log_inline_max_bytes) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, \
+                 COALESCE($23, (SELECT stdout_log_inline_max_bytes FROM action WHERE id = $1), $24)) \
              RETURNING {SELECT_COLUMNS}"
         );
         sqlx::query_as::<_, Execution>(&sql)
@@ -884,6 +893,8 @@ impl ExecutionRepository {
             .bind(&input.result)
             .bind(input.timeout_seconds)
             .bind(sqlx::types::Json(&input.workflow_task))
+            .bind(snapshot.map(pinned_stdout_log_inline_max_bytes))
+            .bind(crate::config::app_default_stdout_log_inline_max_bytes())
             .fetch_one(executor)
             .await
             .map_err(Into::into)
@@ -922,7 +933,7 @@ impl ExecutionRepository {
         retry_count: i32,
         max_retries: Option<i32>,
         retry_reason: Option<String>,
-        original_execution: Id,
+        source: &Execution,
     ) -> Result<Execution>
     where
         E: Executor<'e, Database = Postgres> + 'e,
@@ -944,8 +955,8 @@ impl ExecutionRepository {
              (action, action_ref, pack_release, pack_release_digest, executable_snapshot, config, env_vars, parent, enforcement, executor, permission_set_refs, \
               artifact_retention_policy, artifact_retention_limit, worker_selector, worker_tolerations, \
               worker_affinity, worker, status, trace_tag, result, timeout_seconds, workflow_task, \
-              retry_count, max_retries, retry_reason, original_execution) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) \
+              retry_count, max_retries, retry_reason, original_execution, stdout_log_inline_max_bytes) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) \
              RETURNING {SELECT_COLUMNS}"
         );
         sqlx::query_as::<_, Execution>(&sql)
@@ -974,7 +985,8 @@ impl ExecutionRepository {
             .bind(retry_count)
             .bind(max_retries)
             .bind(&retry_reason)
-            .bind(original_execution)
+            .bind(source.original_execution.unwrap_or(source.id))
+            .bind(source.stdout_log_inline_max_bytes)
             .fetch_one(executor)
             .await
             .map_err(Into::into)
@@ -1025,8 +1037,8 @@ impl ExecutionRepository {
         let inserted = sqlx::query_as::<_, Execution>(&format!(
             "INSERT INTO execution \
              (action, action_ref, pack_release, pack_release_digest, executable_snapshot, config, env_vars, parent, enforcement, executor, permission_set_refs, \
-              worker_selector, worker_tolerations, worker_affinity, worker, status, trace_tag, result, timeout_seconds, workflow_task) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+              worker_selector, worker_tolerations, worker_affinity, worker, status, trace_tag, result, timeout_seconds, workflow_task, stdout_log_inline_max_bytes) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
              ON CONFLICT (enforcement)
              WHERE enforcement IS NOT NULL
                AND parent IS NULL
@@ -1054,6 +1066,7 @@ impl ExecutionRepository {
         .bind(&input.result)
         .bind(input.timeout_seconds)
         .bind(sqlx::types::Json(&input.workflow_task))
+        .bind(pinned_stdout_log_inline_max_bytes(snapshot))
         .fetch_optional(&mut *conn)
         .await?;
 

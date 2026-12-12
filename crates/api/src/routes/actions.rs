@@ -334,6 +334,7 @@ pub async fn create_action(
         artifact_retention_limit: request.artifact_retention_limit,
         log_retention_policy: request.log_retention_policy,
         log_retention_limit: request.log_retention_limit,
+        stdout_log_inline_max_bytes: request.stdout_log_inline_max_bytes,
         timeout_seconds: request.timeout_seconds,
     };
 
@@ -427,6 +428,12 @@ pub async fn update_action(
         }
     }
 
+    if request.stdout_log_inline_max_bytes.is_some() && !existing_action.is_adhoc {
+        return Err(ApiError::BadRequest(
+            "Set the stdout log threshold for a managed action in its pack metadata".into(),
+        ));
+    }
+
     // Create update input
     let update_input = UpdateActionInput {
         label: request.label,
@@ -477,6 +484,9 @@ pub async fn update_action(
             LogRetentionLimitPatch::Set(value) => Patch::Set(value),
             LogRetentionLimitPatch::Clear => Patch::Clear,
         }),
+        stdout_log_inline_max_bytes: request
+            .stdout_log_inline_max_bytes
+            .map(|bytes| bytes.map_or(Patch::Clear, Patch::Set)),
         timeout_seconds: request.timeout_seconds.map(|patch| match patch {
             TimeoutSecondsPatch::Set(value) => Patch::Set(value),
             TimeoutSecondsPatch::Clear => Patch::Clear,
@@ -1118,6 +1128,7 @@ mod tests {
             reference_allowed_pack_refs: Vec::new(),
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             artifact_retention_policy: None,
             artifact_retention_limit: None,
             timeout_seconds: None,

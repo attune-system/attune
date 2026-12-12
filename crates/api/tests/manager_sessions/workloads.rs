@@ -420,10 +420,18 @@ async fn scoped_managers_execute_and_emit_on_private_runtime_roots() -> Result<(
         }).await?;
         assert!(!format!("{:?}", completed.result).contains("disposable-protected-output"));
         assert_eq!(completed.result.as_ref().and_then(|r| r.get("exit_code")), Some(&json!(0)));
-        for channel in ["stdout", "stderr"] {
-            let reference = format!("{}.{channel}.log", fixture.action.r#ref);
-            wait_for("verified action log", || log_ready(pool, &reference)).await?;
-        }
+        assert_eq!(completed.result.as_ref().and_then(|r| r.get("runtime_log_capture")),
+            Some(&json!({"stdout": "inline", "stderr": "captured"})));
+        let stdout_records: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(DISTINCT v.id), count(DISTINCT s.id), count(DISTINCT i.artifact_version)
+             FROM artifact_version v
+             LEFT JOIN log_stream s ON s.artifact_version = v.id
+             LEFT JOIN log_delivery_intent i ON i.artifact_version = v.id
+             WHERE v.execution = $1 AND v.log_channel = 'stdout'",
+        ).bind(execution.id).fetch_one(pool).await?;
+        assert_eq!(stdout_records, (0, 0, 0));
+        let stderr = format!("{}.stderr.log", fixture.action.r#ref);
+        wait_for("verified action stderr", || log_ready(pool, &stderr)).await?;
         wait_for("sensor child event", || async {
             Ok(sqlx::query_scalar::<_, Id>("SELECT id FROM event WHERE trigger_ref=$1 AND payload->>'source'='sandboxed sensor' LIMIT 1")
                 .bind(&fixture.trigger).fetch_optional(pool).await?)

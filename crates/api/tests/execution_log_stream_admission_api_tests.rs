@@ -207,6 +207,7 @@ async fn bound_stream_fixture_with_policy(
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         },
     )
@@ -384,7 +385,7 @@ async fn early_public_stderr_subscription_does_not_require_secret_stdout_access(
         )
         .await?
         .is_none(),
-        "exercise the unallocated legacy fallback, not the recorded live-log path"
+        "exercise delegated discovery without a recorded admission"
     );
     let response = ctx
         .get(
@@ -398,8 +399,8 @@ async fn early_public_stderr_subscription_does_not_require_secret_stdout_access(
         .await?
         .unwrap()?;
     assert!(
-        String::from_utf8_lossy(&chunk).contains("event: waiting"),
-        "public stderr must remain authorized before lazy log allocation"
+        String::from_utf8_lossy(&chunk).contains("Log allocation pending"),
+        "delegated log discovery should use protected framing before allocation"
     );
     assert_eq!(
         ctx.get(
@@ -426,7 +427,7 @@ async fn early_public_stderr_subscription_does_not_require_secret_stdout_access(
         .unwrap()?;
     assert!(
         String::from_utf8_lossy(&chunk).contains("event: error"),
-        "channel-scoped guard must still reauthorize the live reader"
+        "channel-scoped guard must still reauthorize the delegated reader"
     );
     drop(body);
     wait_for_no_leases(&ctx).await?;
@@ -566,6 +567,190 @@ async fn wait_for_no_leases(ctx: &TestContext) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Err("execution log stream lease was not released".into())
+}
+
+#[tokio::test]
+async fn inline_stdout_stream_reports_only_availability() -> Result<()> {
+    use attune_common::{
+        models::{
+            ArtifactClassification, ArtifactType, ArtifactVisibility, LogStreamBackend, OwnerType,
+            RetentionPolicyType,
+        },
+        repositories::{
+            artifact::{ArtifactRepository, ArtifactVersionRepository, CreateArtifactInput},
+            execution::UpdateExecutionInput,
+            file_evidence_retention::FileEvidenceRetentionRepository,
+            log_stream::LogStreamRepository,
+            FindById, Update,
+        },
+    };
+    use futures::StreamExt;
+    let ctx = TestContext::new_with_stream_limits(2, 2)
+        .await?
+        .with_auth()
+        .await?;
+    let (id, token) = stream_fixture(&ctx).await?;
+    let execution = ExecutionRepository::get_by_id(&ctx.pool, id).await?;
+    let mut tx = ctx.pool.begin().await?;
+    FileEvidenceRetentionRepository::lock_capture(&mut tx).await?;
+    let parent = ArtifactRepository::create_or_get(
+        &mut tx,
+        CreateArtifactInput {
+            r#ref: format!("{}.stdout.log", execution.action_ref),
+            scope: OwnerType::Action,
+            owner: execution.action_ref.clone(),
+            r#type: ArtifactType::FileText,
+            visibility: ArtifactVisibility::Private,
+            classification: ArtifactClassification::RuntimeLog,
+            retention_policy: RetentionPolicyType::Days,
+            retention_limit: 7,
+            name: None,
+            description: None,
+            content_type: Some("text/plain".into()),
+            data: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let old_version = ArtifactVersionRepository::create_log_pending(
+        &ctx.pool,
+        parent.id,
+        &parent.r#ref,
+        LogStreamBackend::SharedFile,
+        "text/plain".into(),
+        Some(id),
+        None,
+        Some("legacy-fixture".into()),
+    )
+    .await?;
+    assert!(old_version.version <= i64::from(i32::MAX));
+    assert!(old_version.meta.is_none());
+    LogStreamRepository::create_with_backend(
+        &ctx.pool,
+        old_version.id,
+        LogStreamBackend::SharedFile,
+        1024,
+        100,
+    )
+    .await?;
+    let path = format!("/api/v1/executions/{id}/logs/stdout/stream");
+    let response = ctx.get(&path, Some(&token)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut open_stream = response.into_response().into_body().into_data_stream();
+    let chunk = tokio::time::timeout(Duration::from_secs(5), open_stream.next())
+        .await?
+        .unwrap()?;
+    assert!(String::from_utf8_lossy(&chunk).contains("Log stream found"));
+    ExecutionRepository::update(
+        &ctx.pool,
+        id,
+        UpdateExecutionInput {
+            status: Some(ExecutionStatus::Completed),
+            result: Some(serde_json::json!({
+                "stdout": "fixture result body",
+                "runtime_log_capture": {"stdout": "inline", "stderr": "empty"}
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let chunk = tokio::time::timeout(Duration::from_secs(5), open_stream.next())
+        .await?
+        .unwrap()?;
+    assert!(String::from_utf8_lossy(&chunk).contains("event: attempt_replaced"));
+    drop(open_stream);
+    wait_for_no_leases(&ctx).await?;
+
+    for (suffix, event) in [
+        ("", "event: inline"),
+        ("?offset=1", "inline_stdout_offset_beyond_end"),
+    ] {
+        let response = ctx.get(&format!("{path}{suffix}"), Some(&token)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = tokio::time::timeout(Duration::from_secs(5), response.text()).await??;
+        assert!(text.contains(event), "{text}");
+        assert!(!text.contains("fixture result body"));
+    }
+
+    let response = ctx
+        .get(&format!("/api/v1/executions/{id}"), Some(&token))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail: serde_json::Value = response.json().await?;
+    assert_eq!(detail["data"]["log_delivery"]["stdout"]["state"], "inline");
+    assert!(detail["data"]["log_delivery"]["stdout"]["artifact_version"].is_null());
+    assert_eq!(detail["data"]["result"]["stdout"], "fixture result body");
+    assert!(
+        ArtifactVersionRepository::find_by_id(&ctx.pool, old_version.id)
+            .await?
+            .is_some()
+    );
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_inline_stdout_notice_is_fenced_by_shutdown() -> Result<()> {
+    use attune_common::repositories::{execution::UpdateExecutionInput, Update};
+    use futures::{FutureExt, StreamExt};
+    use std::panic::AssertUnwindSafe;
+
+    let ctx = TestContext::new_with_stream_limits(1, 1)
+        .await?
+        .with_auth()
+        .await?;
+    let result = AssertUnwindSafe(async {
+        let (id, token) = bound_stream_fixture(&ctx, LogAccess::Named, false).await?;
+        let path = format!("/api/v1/executions/{id}/logs/stdout/stream");
+        let response = ctx.get(&path, Some(&token)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_response().into_body().into_data_stream();
+        let waiting = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await?
+            .expect("initial waiting event")?;
+        assert!(String::from_utf8_lossy(&waiting).contains("Log allocation pending"));
+
+        ExecutionRepository::update(
+            &ctx.pool,
+            id,
+            UpdateExecutionInput {
+                status: Some(ExecutionStatus::Completed),
+                result: Some(serde_json::json!({
+                    "stdout": "fixture result body",
+                    "runtime_log_capture": {"stdout": "inline", "stderr": "empty"}
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        ctx.state.execution_log_streams.begin_shutdown();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await?
+            .expect("terminal shutdown event")?;
+        let event = String::from_utf8_lossy(&event);
+        assert!(event.contains("server_shutting_down"), "{event}");
+        assert!(!event.contains("event: inline"), "{event}");
+        assert!(tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await?
+            .is_none());
+        drop(body);
+        wait_for_no_leases(&ctx).await?;
+        Ok(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = ctx.cleanup().await;
+    match result {
+        Ok(result) => result.and(cleanup),
+        Err(panic) => {
+            if let Err(error) = cleanup {
+                eprintln!("Execution log fixture cleanup failed: {error}");
+            }
+            std::panic::resume_unwind(panic)
+        }
+    }
 }
 
 #[tokio::test]

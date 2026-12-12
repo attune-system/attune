@@ -315,10 +315,14 @@ committed frontier and leaves the file for reconciliation or retention.
 
 ## Empty execution output
 
-Execution stdout and stderr allocate independently on their first nonempty write.
-A successful or failed action that stays silent creates no log artifact version,
-stream or stream-delivery permit. Whitespace still counts as output. Execution
-attempt registration remains independent of output.
+Execution stdout and stderr allocate independently. Nonempty stderr always
+allocates on the first write. Stdout allocates when it crosses the configured
+threshold or when the captured bytes cannot be represented in the result.
+The application setting `default_stdout_log_inline_max_bytes` defaults to 4096.
+An action can set `stdout_log_inline_max_bytes` from 0 through 1048576, with 0
+allocating stdout on the first write. The threshold is fixed at execution
+admission. A silent stream creates no artifact version, stream, or delivery
+permit. Whitespace counts as output. Attempt registration precedes allocation.
 
 The worker records positive per-stream capture state only after capture has
 settled. A terminal stream known to be empty returns SSE `done` at cursor `0`
@@ -328,6 +332,11 @@ crashed worker, or supervisor settlement without positive capture evidence must
 not become successful empty output; missing or incomplete logs retain their
 existing error behavior. Fresh allocation under an already-canceling recorded
 execution is still denied and is reported as incomplete capture.
+
+A terminal stdout stream reported as `inline` has no artifact version. Its SSE
+stream ends with an `inline` event at cursor 0. Read the execution result with
+the result permissions to recover its stdout. A live stream whose producing
+attempt was replaced ends with an `attempt_replaced` event at cursor 0.
 
 ## Size worker log buffers
 

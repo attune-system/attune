@@ -1661,6 +1661,38 @@ pub struct ExecutionLogKey<'a> {
     pub assignment: Option<i64>,
 }
 
+/// Filter execution-scoped reads while keeping explicit version reads independent.
+pub(super) const CURRENT_EXECUTION_LOG: &str = "
+    AND NOT EXISTS (
+        SELECT 1 FROM execution e
+        LEFT JOIN runtime_authority_execution_fence f ON f.execution = e.id
+        LEFT JOIN execution_authority_selection s ON s.execution = e.id
+        WHERE e.id = producer_version.execution
+        AND (CASE WHEN COALESCE(producer_version.log_channel, producer_version.meta->>'stream',
+                               (SELECT 'stdout' FROM artifact a WHERE a.id = producer_version.artifact
+                                AND a.ref = e.action_ref || '.stdout.log')) = 'stdout'
+                       AND e.status IN ('completed', 'failed', 'cancelled', 'timeout')
+                  THEN e.result #>> '{runtime_log_capture,stdout}' = 'inline'
+                  ELSE FALSE END
+            OR (producer_version.log_channel IN ('stdout', 'stderr')
+                AND (f.execution IS NOT NULL OR s.mode = 'recorded')
+                AND f.attempt IS DISTINCT FROM producer_version.log_attempt))
+    )
+    AND (producer_version.log_attempt IS NULL OR (
+        NOT EXISTS (SELECT 1 FROM worker_delivery_context c
+            JOIN execution e ON e.id = c.execution
+            WHERE c.execution = producer_version.execution
+            AND c.worker IS DISTINCT FROM e.worker AND (e.worker IS NOT NULL
+                OR e.status NOT IN ('completed', 'failed', 'cancelled', 'timeout', 'abandoned')))
+        AND NOT EXISTS (SELECT 1 FROM delegated_execution_attempt a
+            JOIN execution e ON e.id = a.execution
+            WHERE a.execution = producer_version.execution AND a.producer_kind = 'worker'
+            AND (a.attempt <> producer_version.log_attempt OR (
+                a.worker IS DISTINCT FROM e.worker AND (e.worker IS NOT NULL
+                    OR e.status NOT IN ('completed', 'failed', 'cancelled', 'timeout', 'abandoned'))
+            )))
+    ))";
+
 pub const VERSION_SUMMARY_SELECT_COLUMNS: &str =
     "id, version, execution, content_type, size_bytes, file_path, body_state, object_key, provider_version, sha256, created_by, created";
 
@@ -2285,6 +2317,20 @@ impl ArtifactVersionRepository {
             .map_err(Into::into)
     }
 
+    pub async fn find_current_execution_log_version(
+        pool: &sqlx::PgPool,
+        version: Id,
+    ) -> Result<Option<ArtifactVersion>> {
+        sqlx::query_as(&format!(
+            "SELECT {} FROM artifact_version AS producer_version WHERE id = $1 {CURRENT_EXECUTION_LOG}",
+            artifact_version::SELECT_COLUMNS
+        ))
+        .bind(version)
+        .fetch_optional(pool)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Locate a producer's log even if an ordinary upload for the same
     /// execution was subsequently appended to the shared artifact.
     pub async fn find_execution_log<'e, E>(
@@ -2306,6 +2352,7 @@ impl ArtifactVersionRepository {
                                    SELECT 1 FROM log_stream WHERE artifact_version = producer_version.id
                                )
                            ) END))
+             {CURRENT_EXECUTION_LOG}
              ORDER BY version DESC LIMIT 1",
             artifact_version::SELECT_COLUMNS
         ))

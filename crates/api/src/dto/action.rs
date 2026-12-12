@@ -138,6 +138,11 @@ pub struct CreateActionRequest {
     #[schema(example = 4, nullable = true)]
     pub log_retention_limit: Option<i32>,
 
+    /// Largest stdout stream to keep in the execution result. Omission inherits the deployment default.
+    #[validate(range(min = 0, max = 1048576))]
+    #[schema(example = 4096, minimum = 0, maximum = 1048576, nullable = true)]
+    pub stdout_log_inline_max_bytes: Option<i32>,
+
     /// Optional default execution timeout in seconds for executions of this action.
     /// When omitted, executions fall back to the app-level
     /// `default_execution_timeout_seconds`.
@@ -251,6 +256,11 @@ pub struct UpdateActionRequest {
 
     /// Patch the per-action retention limit override for stdout/stderr execution log artifacts.
     pub log_retention_limit: Option<LogRetentionLimitPatch>,
+
+    /// Omission preserves the override, null restores the deployment default, and zero streams from the first byte.
+    #[serde(default, deserialize_with = "nullable_field")]
+    #[schema(value_type = Option<i32>, minimum = 0, maximum = 1048576, nullable = true)]
+    pub stdout_log_inline_max_bytes: Option<Option<i32>>,
 
     /// Patch the per-action default execution timeout (seconds).
     pub timeout_seconds: Option<TimeoutSecondsPatch>,
@@ -420,6 +430,9 @@ pub struct ActionResponse {
     #[schema(example = 4, nullable = true)]
     pub log_retention_limit: Option<i32>,
 
+    /// Per-action stdout threshold in raw bytes. Null inherits the deployment default.
+    pub stdout_log_inline_max_bytes: Option<i32>,
+
     /// Default execution timeout (seconds) snapshotted onto executions of this action.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(example = 300, nullable = true)]
@@ -545,6 +558,9 @@ pub struct ActionSummary {
     #[schema(example = 4, nullable = true)]
     pub log_retention_limit: Option<i32>,
 
+    /// Per-action stdout threshold in raw bytes. Null inherits the deployment default.
+    pub stdout_log_inline_max_bytes: Option<i32>,
+
     /// Default execution timeout (seconds) snapshotted onto executions of this action.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(example = 300, nullable = true)]
@@ -611,6 +627,7 @@ impl From<attune_common::models::action::Action> for ActionResponse {
             artifact_retention_limit: action.artifact_retention_limit,
             log_retention_policy: action.log_retention_policy,
             log_retention_limit: action.log_retention_limit,
+            stdout_log_inline_max_bytes: action.stdout_log_inline_max_bytes,
             timeout_seconds: action.timeout_seconds,
             retired_at: action.retired_at,
             created: action.created,
@@ -653,6 +670,7 @@ impl From<attune_common::models::action::Action> for ActionSummary {
             artifact_retention_limit: action.artifact_retention_limit,
             log_retention_policy: action.log_retention_policy,
             log_retention_limit: action.log_retention_limit,
+            stdout_log_inline_max_bytes: action.stdout_log_inline_max_bytes,
             timeout_seconds: action.timeout_seconds,
             retired_at: action.retired_at,
             created: action.created,
@@ -851,6 +869,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stdout_inline_threshold_patch_supports_inherit_zero_and_omission() {
+        for (input, expected) in [
+            (json!({}), None),
+            (json!({"stdout_log_inline_max_bytes": null}), Some(None)),
+            (json!({"stdout_log_inline_max_bytes": 0}), Some(Some(0))),
+            (
+                json!({"stdout_log_inline_max_bytes": 1048576}),
+                Some(Some(1048576)),
+            ),
+        ] {
+            let request: UpdateActionRequest = serde_json::from_value(input).unwrap();
+            assert_eq!(request.stdout_log_inline_max_bytes, expected);
+        }
+    }
 
     #[test]
     fn test_create_action_request_validation() {
@@ -883,6 +918,7 @@ mod tests {
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         };
 
@@ -920,6 +956,7 @@ mod tests {
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         };
 
@@ -955,6 +992,7 @@ mod tests {
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         };
 

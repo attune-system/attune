@@ -335,6 +335,18 @@ describe("runtime log capture", () => {
 });
 
 describe("completed executions with delayed logs", () => {
+  it("identifies inline stdout and displays the result", () => {
+    state.execution = {
+      ...execution,
+      log_delivery: { stdout: { state: LogAvailabilityState.INLINE } },
+    };
+    render(<Page />);
+    expect(
+      screen.getByText("Stdout is stored in the execution result."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("public-sanitized-stdout")).toBeInTheDocument();
+  });
+
   it("keeps the action result visible while log availability settles", () => {
     const delivery = {
       state: LogAvailabilityState.FINALIZING,

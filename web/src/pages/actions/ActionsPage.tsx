@@ -1232,6 +1232,9 @@ export function ConfigureActionModal({
   const [timeoutSeconds, setTimeoutSeconds] = useState<number | null>(
     action.timeout_seconds ?? null,
   );
+  const [stdoutInlineMaxBytes, setStdoutInlineMaxBytes] = useState<
+    number | null
+  >(action.stdout_log_inline_max_bytes ?? null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
@@ -1309,6 +1312,9 @@ export function ConfigureActionModal({
           log_retention_limit: logRetention.limit
             ? { op: "set", value: logRetention.limit }
             : { op: "clear" },
+          ...(action.is_adhoc
+            ? { stdout_log_inline_max_bytes: stdoutInlineMaxBytes }
+            : {}),
           artifact_retention_policy: artifactRetention.policy
             ? {
                 op: "set",
@@ -1621,6 +1627,30 @@ export function ConfigureActionModal({
               Retention Defaults
             </h3>
             <div className="space-y-3">
+              <label className="block text-sm font-medium text-gray-700">
+                Inline stdout limit (bytes)
+                <input
+                  type="number"
+                  min={0}
+                  max={1048576}
+                  step={1}
+                  disabled={!action.is_adhoc}
+                  value={stdoutInlineMaxBytes ?? ""}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setStdoutInlineMaxBytes(
+                      value === "" ? null : Number(value),
+                    );
+                  }}
+                  placeholder="Deployment default"
+                  className="mt-1 block w-48 rounded-md border border-gray-300 px-3 py-2 text-sm"
+                />
+              </label>
+              <p className="text-xs text-gray-500">
+                {action.is_adhoc
+                  ? "Leave empty to inherit the deployment default. Set to 0 to create a stdout log from the first byte."
+                  : "Set this limit in the action's pack metadata."}
+              </p>
               <RetentionPolicyControls
                 title="Execution logs"
                 description="Default retention for stdout/stderr log artifacts produced by this action."

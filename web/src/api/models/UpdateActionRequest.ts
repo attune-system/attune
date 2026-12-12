@@ -77,6 +77,10 @@ export type UpdateActionRequest = {
    */
   runtime_ref?: string | null;
   runtime_version_constraint?: null | RuntimeVersionConstraintPatch;
+  /**
+   * Omission preserves the override, null restores the deployment default, and zero streams from the first byte.
+   */
+  stdout_log_inline_max_bytes?: number | null;
   timeout_seconds?: null | TimeoutSecondsPatch;
   worker_affinity?: null | WorkerAffinity;
   /**

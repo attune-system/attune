@@ -2,8 +2,12 @@
 //!
 //! Provides bounded log writers that limit output size to prevent OOM issues.
 
-use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::{
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+};
 use tokio::io::AsyncWrite;
 
 const TRUNCATION_NOTICE_STDOUT: &str = "\n\n[OUTPUT TRUNCATED: stdout exceeded size limit]\n";
@@ -92,6 +96,8 @@ type LogInitializer = Box<
 >;
 
 pub struct BoundedLogFileWriter {
+    inline_max_bytes: usize,
+    result_path: Option<Arc<OnceLock<PathBuf>>>,
     writer: Option<RuntimeLogWriter>,
     initializer: Option<LogInitializer>,
     initialization_failed: bool,
@@ -147,6 +153,14 @@ impl RuntimeLogWriter {
 }
 
 impl BoundedLogWriter {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.buffer
+    }
+
+    pub(super) fn data_limit(&self) -> usize {
+        self.max_bytes.saturating_sub(NOTICE_RESERVE_BYTES)
+    }
+
     /// Create a new bounded log writer for stdout
     pub fn new_stdout(max_bytes: usize) -> Self {
         Self {
@@ -173,6 +187,10 @@ impl BoundedLogWriter {
 
     /// Get the result with truncation information
     pub fn into_result(self) -> BoundedLogResult {
+        self.snapshot()
+    }
+
+    pub(super) fn snapshot(&self) -> BoundedLogResult {
         let content = String::from_utf8_lossy(&self.buffer).to_string();
 
         if self.truncated {
@@ -198,7 +216,7 @@ impl BoundedLogWriter {
 
         let current_size = self.buffer.len();
         // Reserve space for truncation notice
-        let effective_limit = self.max_bytes.saturating_sub(NOTICE_RESERVE_BYTES);
+        let effective_limit = self.data_limit();
         let remaining_space = effective_limit.saturating_sub(current_size);
 
         if remaining_space == 0 {
@@ -237,6 +255,24 @@ impl BoundedLogWriter {
 }
 
 impl BoundedLogFileWriter {
+    pub(crate) fn with_inline_threshold(mut self, bytes: i32) -> Self {
+        self.inline_max_bytes = bytes as usize;
+        self
+    }
+
+    pub(super) fn inline_threshold(&self) -> usize {
+        self.inline_max_bytes
+    }
+
+    pub(crate) fn with_result_path(mut self, path: Option<Arc<OnceLock<PathBuf>>>) -> Self {
+        self.result_path = path;
+        self
+    }
+
+    pub(super) fn result_path(&self) -> Option<Arc<OnceLock<PathBuf>>> {
+        self.result_path.clone()
+    }
+
     /// Poll allocation only for the first nonempty write. A cancelled or failed
     /// initialization is latched and cannot later be sealed as intentional silence.
     pub fn lazy<F, Fut>(
@@ -251,6 +287,8 @@ impl BoundedLogFileWriter {
         Fut: std::future::Future<Output = attune_common::Result<Self>> + Send + 'static,
     {
         Self {
+            inline_max_bytes: 0,
+            result_path: None,
             writer: None,
             initializer: Some(Box::new(|| Box::pin(initializer()))),
             initialization_failed: false,
@@ -289,6 +327,8 @@ impl BoundedLogFileWriter {
     ) -> Self {
         let finalization_timeout_ms = writer.finalization_timeout_ms();
         Self {
+            inline_max_bytes: 0,
+            result_path: None,
             writer: Some(RuntimeLogWriter::Segmented(writer)),
             initializer: None,
             initialization_failed: false,
@@ -314,6 +354,8 @@ impl BoundedLogFileWriter {
         finalization_timeout_ms: u64,
     ) -> Self {
         Self {
+            inline_max_bytes: 0,
+            result_path: None,
             writer: Some(RuntimeLogWriter::Spooling(writer)),
             initializer: None,
             initialization_failed: false,
@@ -337,6 +379,8 @@ impl BoundedLogFileWriter {
         finalization_timeout_ms: u64,
     ) -> Self {
         Self {
+            inline_max_bytes: 0,
+            result_path: None,
             writer: Some(RuntimeLogWriter::SharedFile(writer)),
             initializer: None,
             initialization_failed: false,

@@ -16,6 +16,13 @@ accepted by action create/update and returned in action responses. See
 [action output secrecy](../action-output-secrecy.md) for authoring examples,
 policy defaults, and publication constraints.
 
+`stdout_log_inline_max_bytes` is an optional integer from 0 through 1048576.
+Omit it on creation to inherit `default_stdout_log_inline_max_bytes` (4096 by
+default). On update, omission preserves the current setting and `null` restores
+inheritance. Set it to 0 to create the stdout log on the first byte. For a
+positive value, eligible stdout through that size is available in the execution
+result. Nonempty stderr always uses its log artifact.
+
 ## Data Model
 
 ### Action

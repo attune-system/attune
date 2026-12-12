@@ -413,6 +413,7 @@ async fn ad_hoc_components_do_not_inherit_pack_authority_from_namespace_associat
             artifact_retention_limit: None,
             log_retention_policy: None,
             log_retention_limit: None,
+            stdout_log_inline_max_bytes: None,
             timeout_seconds: None,
         },
     )
