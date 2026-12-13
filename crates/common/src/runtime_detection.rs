@@ -634,13 +634,11 @@ impl RuntimeDetector {
         command.args(&args);
         let output = async {
             let command = child_environment.sandbox_workload(command, &[])?;
-            let mut command = tokio::process::Command::from(command);
-            command
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true);
-            tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
-                .await
-                .map_err(std::io::Error::other)?
+            crate::runtime_setup_process::probe_output(
+                tokio::process::Command::from(command),
+                std::time::Duration::from_secs(10),
+            )
+            .await
         }
         .await;
         let output = match output {

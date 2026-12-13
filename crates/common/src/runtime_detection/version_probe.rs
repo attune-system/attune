@@ -1,4 +1,5 @@
 //! Local verification of an exact registered runtime version.
+use crate::runtime_setup_process::probe_output;
 use crate::{child_process_environment::ChildProcessEnvironment, models::RuntimeVersion};
 use std::{sync::LazyLock, time::Duration};
 use tokio::process::Command;
@@ -192,23 +193,14 @@ async fn run_verification_command(
     let mut command = Command::new(&cmd.binary);
     child_environment.apply(command.as_std_mut());
     command.args(&cmd.args);
-    let mut command = Command::from(
+    let command = Command::from(
         child_environment
             .sandbox_workload(command.into_std(), &[])
             .map_err(|e| format!("Failed to isolate verification for '{}': {e}", cmd.binary))?,
     );
-    let output = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("Failed to spawn '{}': {}", cmd.binary, e))?;
-
-    let result = tokio::time::timeout(Duration::from_secs(10), output.wait_with_output())
+    let result = probe_output(command, Duration::from_secs(10))
         .await
-        .map_err(|_| format!("Verification command '{}' timed out after 10s", cmd.binary))?
-        .map_err(|e| format!("Failed to wait for '{}': {}", cmd.binary, e))?;
+        .map_err(|e| format!("Verification command '{}' failed: {}", cmd.binary, e))?;
 
     // Check exit code
     let actual_exit = result.status.code().unwrap_or(-1);
@@ -290,35 +282,17 @@ async fn run_basic_binary_check(binary: &str, child_environment: &ChildProcessEn
     child_environment.apply(command.as_std_mut());
     command.arg("--version");
     let command = child_environment.sandbox_workload(command.into_std(), &[]);
-    let mut command = match command {
+    let command = match command {
         Ok(command) => Command::from(command),
         Err(error) => {
             debug!("Failed to isolate binary check for '{}': {}", binary, error);
             return false;
         }
     };
-    match command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(child) => {
-            match tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await {
-                Ok(Ok(output)) => output.status.success(),
-                Ok(Err(e)) => {
-                    debug!("Binary check for '{}' failed: {}", binary, e);
-                    false
-                }
-                Err(_) => {
-                    debug!("Binary check for '{}' timed out", binary);
-                    false
-                }
-            }
-        }
+    match probe_output(command, Duration::from_secs(10)).await {
+        Ok(output) => output.status.success(),
         Err(e) => {
-            debug!("Failed to spawn '{}': {}", binary, e);
+            debug!("Binary check for '{}' failed: {}", binary, e);
             false
         }
     }

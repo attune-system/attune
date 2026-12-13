@@ -15,6 +15,36 @@ use tokio_util::sync::CancellationToken;
 
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
 
+/// Capture a short-lived probe while retaining teardown ownership on timeout
+/// or cancellation. The probe's deadline excludes the bounded cleanup.
+pub(crate) async fn probe_output(command: Command, budget: Duration) -> io::Result<Output> {
+    let tree = SetupProcessTree::spawn(command)?;
+    let cancellation = CancellationToken::new();
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    let token = cancellation.clone();
+    let mut owner = tokio::spawn(async move { tree.collect(&token).await });
+    let (completion, timed_out) = match timeout(budget, &mut owner).await {
+        Ok(completion) => (completion, false),
+        Err(_) => {
+            cancellation.cancel();
+            (owner.await, true)
+        }
+    };
+    let (output, exit) = completion.map_err(io::Error::other)?;
+    if !exit.shutdown_confirmed() {
+        return Err(io::Error::other(
+            "Runtime probe process-tree shutdown could not be confirmed",
+        ));
+    }
+    if timed_out {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Runtime probe timed out",
+        ));
+    }
+    output
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupProcessExit {
     /// The leader exited, all descendants stopped, and the pipes drained.
@@ -700,6 +730,34 @@ fn unix_group_has_no_peers(_group: Option<libc::pid_t>) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timed_out_probe_reaps_leader_and_stops_descendant() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_path = root.path().join("pids");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "sleep 5 >/dev/null 2>&1 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; wait",
+                "probe-fixture",
+            ])
+            .arg(&pid_path);
+
+        let result = probe_output(command, Duration::from_secs(1)).await;
+        let pids = std::fs::read_to_string(pid_path).unwrap();
+        let (leader, descendant) = pids.split_once(' ').unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            !std::path::Path::new(&format!("/proc/{leader}")).exists(),
+            "probe leader was not reaped before returning"
+        );
+        match std::fs::read(format!("/proc/{descendant}/stat")) {
+            Ok(stat) => assert!(linux_process_state(&stat).unwrap().1, "descendant survived"),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        }
+    }
 
     #[tokio::test]
     async fn deadline_rechecks_exit_while_notification_is_pending() {

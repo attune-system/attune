@@ -3,6 +3,20 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+mod reaper;
+
+/// Let a PID namespace init reap orphaned workload children while the service
+/// retains ownership of its directly spawned workloads. Call at startup, before
+/// starting any threads, and after protecting the service parent.
+pub fn reap_workload_orphans_as_pid1() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::process::id() == 1 {
+        reaper::supervise()?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub enum WorkloadSandbox {
     #[default]
@@ -31,15 +45,12 @@ impl WorkloadSandbox {
 
     async fn verify_available(self) -> io::Result<()> {
         let command = self.wrap(Command::new("true"), &[])?;
-        let output = tokio::time::timeout(
+        let output = crate::runtime_setup_process::probe_output(
+            tokio::process::Command::from(command),
             std::time::Duration::from_secs(10),
-            tokio::process::Command::from(command)
-                .kill_on_drop(true)
-                .output(),
         )
         .await
-        .map_err(|_| io::Error::other("Bubblewrap startup probe timed out"))?
-        .map_err(|error| io::Error::other(format!("Cannot start /usr/bin/bwrap: {error}")))?;
+        .map_err(|error| io::Error::other(format!("Bubblewrap startup probe failed: {error}")))?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
                 "Bubblewrap startup probe failed: {}",

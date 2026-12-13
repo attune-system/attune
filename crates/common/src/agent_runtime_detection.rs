@@ -4,6 +4,7 @@
 //! without requiring database access.
 
 use crate::child_process_environment::ChildProcessEnvironment;
+use crate::runtime_setup_process::probe_output;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
@@ -171,7 +172,8 @@ async fn which_binary(binary: &str, environment: &ChildProcessEnvironment) -> Op
 
     let mut command = Command::new("which");
     environment.apply(command.as_std_mut());
-    match command.arg(binary).output().await {
+    command.arg(binary);
+    match probe_output(command, Duration::from_secs(10)).await {
         Ok(output) if output.status.success() => {
             let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if path.is_empty() {
@@ -185,11 +187,8 @@ async fn which_binary(binary: &str, environment: &ChildProcessEnvironment) -> Op
             debug!("'which' command failed ({}), trying 'command -v'", e);
             let mut command = Command::new("sh");
             environment.apply(command.as_std_mut());
-            match command
-                .args(["-c", &format!("command -v {}", binary)])
-                .output()
-                .await
-            {
+            command.args(["-c", &format!("command -v {}", binary)]);
+            match probe_output(command, Duration::from_secs(10)).await {
                 Ok(output) if output.status.success() => {
                     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     if path.is_empty() {
@@ -213,7 +212,7 @@ async fn get_version(
     let mut command = Command::new(binary_path);
     environment.apply(command.as_std_mut());
     command.args(version_args);
-    let mut command = if environment.uses_workload_sandbox() {
+    let command = if environment.uses_workload_sandbox() {
         let path = Path::new(binary_path);
         let identity = path.canonicalize().ok()?;
         command.env("HOME", "/tmp").env("TMPDIR", "/tmp");
@@ -226,20 +225,13 @@ async fn get_version(
     } else {
         command
     };
-    let output =
-        match tokio::time::timeout(Duration::from_secs(10), command.kill_on_drop(true).output())
-            .await
-        {
-            Ok(Ok(output)) => output,
-            Ok(Err(error)) => {
-                debug!(%error, binary_path, "Failed to run runtime version command");
-                return None;
-            }
-            Err(_) => {
-                debug!(binary_path, "Runtime version command timed out");
-                return None;
-            }
-        };
+    let output = match probe_output(command, Duration::from_secs(10)).await {
+        Ok(output) => output,
+        Err(error) => {
+            debug!(%error, binary_path, "Failed to run runtime version command");
+            return None;
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
