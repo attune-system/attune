@@ -1,5 +1,4 @@
 use std::io;
-use std::mem::MaybeUninit;
 use std::os::unix::process::CommandExt;
 use std::process::{self, Command};
 
@@ -41,22 +40,21 @@ pub(super) fn supervise() -> io::Result<()> {
 }
 
 fn block_signals() -> io::Result<(libc::sigset_t, libc::sigset_t)> {
-    let mut signals = MaybeUninit::uninit();
-    let mut original_mask = MaybeUninit::uninit();
-    // SAFETY: sigemptyset and sigprocmask initialize their output sets before
-    // use. All added signals are valid Linux signal numbers.
+    // SAFETY: All-zero storage is valid for sigset_t. Initialize the whole
+    // object because Linux libc may only write the kernel-sized signal set.
     unsafe {
-        check_syscall(libc::sigemptyset(signals.as_mut_ptr()))?;
-        let mut signals = signals.assume_init();
+        let mut signals: libc::sigset_t = std::mem::zeroed();
+        let mut original_mask: libc::sigset_t = std::mem::zeroed();
+        check_syscall(libc::sigemptyset(&mut signals))?;
         for signal in FORWARDED_SIGNALS.into_iter().chain([libc::SIGCHLD]) {
             check_syscall(libc::sigaddset(&mut signals, signal))?;
         }
         check_syscall(libc::sigprocmask(
             libc::SIG_BLOCK,
             &signals,
-            original_mask.as_mut_ptr(),
+            &mut original_mask,
         ))?;
-        Ok((signals, original_mask.assume_init()))
+        Ok((signals, original_mask))
     }
 }
 

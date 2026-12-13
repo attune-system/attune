@@ -74,7 +74,11 @@ ATTUNE_TEST_RUN_ID=bwrap-boundary cargo test -p attune-common --lib \
   workload_sandbox::tests::bubblewrap_ -- --ignored --nocapture --test-threads=4
 ATTUNE_TEST_RUN_ID=bwrap-recipe cargo test -p attune-common --test runtime_lifecycle_tests \
   bubblewrap_ -- --ignored --nocapture --test-threads=4
+cargo run --locked -p attune-common --example verify_bubblewrap_pid1
 ```
+
+The PID 1 probe uses `unshare` and `timeout` to verify repeated reaping, action
+exit status and shutdown signal forwarding in a disposable namespace.
 
 ## Mantis findings s-2 and s-23
 
