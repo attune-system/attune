@@ -10,6 +10,11 @@ keeps only the workload's explicitly configured stdio descriptors across exec.
 A failed probe stops startup before automatic interpreter discovery. A failed
 workload sandbox prevents that workload from running.
 
+When a Bubblewrap-enabled action or sensor manager starts as PID 1, a supervisor
+starts the manager as a child, forwards shutdown signals, and reaps sandbox
+processes that outlive their launcher. The manager still waits for its direct
+children and collects their exit status.
+
 Each sandbox runs as a local child process of the existing worker or sensor
 manager. It mounts a private procfs, minimal devices and a private `/tmp`.
 System executables and libraries, public DNS/TLS configuration and the selected

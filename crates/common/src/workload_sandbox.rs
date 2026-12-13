@@ -3,6 +3,23 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+mod reaper;
+
+/// Let a PID namespace init reap orphaned Bubblewrap children while the service
+/// retains ownership of its directly spawned workloads. Call at startup, before
+/// starting any threads, and after protecting the service parent.
+pub fn reap_workload_orphans_as_pid1() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::process::id() == 1
+        && std::env::var_os("ATTUNE_WORKLOAD_SANDBOX").as_deref()
+            == Some(std::ffi::OsStr::new("bubblewrap"))
+    {
+        reaper::supervise()?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub enum WorkloadSandbox {
     #[default]
