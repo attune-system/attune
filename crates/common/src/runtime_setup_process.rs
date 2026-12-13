@@ -781,29 +781,43 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn timed_out_probe_reaps_leader_and_stops_descendant() {
+        assert_probe_timeout_stops_tree(
+            "sleep 5 >/dev/null 2>&1 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; wait",
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timed_out_probe_stops_pipe_holding_descendant_after_leader_exit() {
+        // The descendant inherits the probe's output pipes and stays alive
+        // beyond both the probe deadline and the bounded teardown window.
+        assert_probe_timeout_stops_tree("sleep 10 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; exit 0")
+            .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_probe_timeout_stops_tree(script: &str) {
         let root = tempfile::tempdir().unwrap();
         let pid_path = root.path().join("pids");
         let mut command = Command::new("/bin/sh");
-        command
-            .args([
-                "-c",
-                "sleep 5 >/dev/null 2>&1 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; wait",
-                "probe-fixture",
-            ])
-            .arg(&pid_path);
+        command.args(["-c", script, "probe-fixture"]).arg(&pid_path);
 
         let result = probe_output(command, Duration::from_secs(1)).await;
         let pids = std::fs::read_to_string(pid_path).unwrap();
         let (leader, descendant) = pids.split_once(' ').unwrap();
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(
             !std::path::Path::new(&format!("/proc/{leader}")).exists(),
             "probe leader was not reaped before returning"
         );
         match std::fs::read(format!("/proc/{descendant}/stat")) {
-            Ok(stat) => assert!(linux_process_state(&stat).unwrap().1, "descendant survived"),
+            Ok(stat) => assert!(
+                linux_process_state(&stat).unwrap().1,
+                "probe descendant {descendant} was still running after timeout"
+            ),
             Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
         }
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]
