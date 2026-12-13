@@ -699,7 +699,10 @@ pub(super) async fn execute_streaming_with_ownership(
         .max()
         .unwrap_or(1_000);
 
-    if environment_reader.is_none() {
+    // Recipe invocations without a reserved environment retain the stricter
+    // group-absence check before their generation may be deleted.
+    let use_process_tree = environment_reader.is_some() || (cfg!(unix) && !require_group_exit);
+    if !use_process_tree {
         configure_child_process(&mut cmd)?;
     }
     let mut environment_use = environment_reader
@@ -754,6 +757,7 @@ pub(super) async fn execute_streaming_with_ownership(
             &mut environment_use,
             cancel_token.as_ref(),
             execution_deadline,
+            use_process_tree,
         ) {
             Ok(process) => break process,
             Err(error) if error.raw_os_error() == Some(26) && attempt < ETXTBSY_RETRY_ATTEMPTS => {
@@ -774,7 +778,7 @@ pub(super) async fn execute_streaming_with_ownership(
     #[cfg(unix)]
     let mut process_group_guard = KillProcessGroupOnDrop(match &process {
         ActionProcess::Direct { child, .. } => child.id(),
-        ActionProcess::Reserved { .. } => None,
+        ActionProcess::Owned { .. } => None,
     });
 
     // Create bounded writers
@@ -834,19 +838,19 @@ pub(super) async fn execute_streaming_with_ownership(
         Ok(None)
     };
 
-    // After the reserved leader reports, log delivery can begin while the
-    // owner settles the tree and retains the environment reader.
+    // After the leader reports, log delivery can begin while the owner
+    // settles the tree and retains any reserved environment reader.
     let (settlement, leader_finished_at, mut was_cancelled, was_timed_out, stdin_write_error) =
-        if let ActionProcess::Reserved {
+        if let ActionProcess::Owned {
             leader,
             owner,
             cancellation,
         } = &mut process
         {
             let ((state, observed_at), stdin_write_error) =
-                observe_reserved_action(leader, cancellation, stdin_result).await;
+                observe_owned_action(leader, cancellation, stdin_result).await;
             (
-                ActionSettlement::Reserved(owner),
+                ActionSettlement::Owned(owner),
                 Some(observed_at),
                 state == ActionLeaderState::Cancelled,
                 state == ActionLeaderState::TimedOut,
@@ -1227,11 +1231,14 @@ impl StreamingAction {
         environment_use: &mut Option<RuntimeEnvironmentExecution>,
         cancel_token: Option<&CancellationToken>,
         deadline: Option<TokioInstant>,
+        use_process_tree: bool,
     ) -> io::Result<Self> {
-        if environment_use.is_some() {
+        if use_process_tree {
             let mut tree = SetupProcessTree::spawn_streaming(command)?;
-            let mut environment_use = environment_use.take().expect("action reservation");
-            environment_use.started();
+            let mut environment_use = environment_use.take();
+            if let Some(reservation) = environment_use.as_mut() {
+                reservation.started();
+            }
             let (stdin, stdout, stderr) = tree.take_stdio();
             let cancellation = cancel_token
                 .map(CancellationToken::child_token)
@@ -1245,17 +1252,21 @@ impl StreamingAction {
                     })
                     .await;
                 if stopped {
-                    let cleanup = environment_use.confirm_shutdown().map_err(io::Error::other);
-                    status.and_then(|status| cleanup.map(|()| status))
+                    if let Some(reservation) = environment_use {
+                        let cleanup = reservation.confirm_shutdown().map_err(io::Error::other);
+                        status.and_then(|status| cleanup.map(|()| status))
+                    } else {
+                        status
+                    }
                 } else {
-                    warn!("Retained runtime environment fence after unconfirmed action shutdown");
+                    warn!("Action process-tree shutdown could not be confirmed");
                     status.and(Err(io::Error::other(
                         "Action process-tree shutdown could not be confirmed",
                     )))
                 }
             });
             return Ok(Self {
-                process: ActionProcess::Reserved {
+                process: ActionProcess::Owned {
                     leader,
                     owner,
                     cancellation,
@@ -1297,7 +1308,7 @@ type ActionLeaderReport = (ActionLeaderState, Instant);
 
 enum ActionSettlement<'a> {
     Direct(io::Result<std::process::ExitStatus>),
-    Reserved(&'a mut tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>),
+    Owned(&'a mut tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>),
 }
 
 impl ActionSettlement<'_> {
@@ -1309,7 +1320,7 @@ impl ActionSettlement<'_> {
         let wait = async {
             let status = match self {
                 Self::Direct(status) => status,
-                Self::Reserved(owner) => owner.await.map_err(io::Error::other).flatten(),
+                Self::Owned(owner) => owner.await.map_err(io::Error::other).flatten(),
             };
             if let Some(report) = report_exit {
                 let _ = report.send(ProcessOutcome::from_status(&status));
@@ -1326,14 +1337,14 @@ enum ActionProcess {
         #[cfg(windows)]
         tree: WindowsProcessTree,
     },
-    Reserved {
+    Owned {
         leader: oneshot::Receiver<ActionLeaderReport>,
         owner: tokio::task::JoinHandle<io::Result<std::process::ExitStatus>>,
         cancellation: CancellationToken,
     },
 }
 
-async fn observe_reserved_action(
+async fn observe_owned_action(
     leader: &mut oneshot::Receiver<ActionLeaderReport>,
     cancellation: &CancellationToken,
     stdin_result: Result<Option<String>, ExecutionInterrupt>,
@@ -1359,7 +1370,7 @@ impl ActionProcess {
     async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         match self {
             Self::Direct { child, .. } => child.wait().await,
-            Self::Reserved { owner, .. } => owner.await.map_err(io::Error::other)?,
+            Self::Owned { owner, .. } => owner.await.map_err(io::Error::other)?,
         }
     }
 
@@ -1375,7 +1386,7 @@ impl ActionProcess {
                 terminate_process(child, reason);
                 wait_for_terminated_child(child).await
             }
-            Self::Reserved { cancellation, .. } => {
+            Self::Owned { cancellation, .. } => {
                 cancellation.cancel();
                 self.wait().await
             }
@@ -1385,8 +1396,8 @@ impl ActionProcess {
 
 impl Drop for ActionProcess {
     fn drop(&mut self) {
-        if let Self::Reserved { cancellation, .. } = self {
-            // The tracked owner retains the reader and its marker through teardown.
+        if let Self::Owned { cancellation, .. } = self {
+            // The tracked owner retains the child and any environment reservation.
             cancellation.cancel();
         }
     }
@@ -1869,7 +1880,7 @@ mod tests {
             .unwrap();
         let (report, stdin_error) = timeout(
             Duration::from_secs(1),
-            observe_reserved_action(&mut leader, &cancellation, Ok(None)),
+            observe_owned_action(&mut leader, &cancellation, Ok(None)),
         )
         .await
         .unwrap();
@@ -1882,7 +1893,7 @@ mod tests {
         // owner first would leave delivery blocked until the test deadline.
         let (status, sealed) = timeout(
             Duration::from_secs(1),
-            ActionSettlement::Reserved(&mut owner).finish_with_logs(None, async {
+            ActionSettlement::Owned(&mut owner).finish_with_logs(None, async {
                 release.send(()).unwrap();
                 true
             }),
@@ -1904,7 +1915,7 @@ mod tests {
             .send((ActionLeaderState::Exited, Instant::now()))
             .unwrap();
 
-        let ((state, _), stdin_error) = observe_reserved_action(
+        let ((state, _), stdin_error) = observe_owned_action(
             &mut leader,
             &cancellation,
             Err(ExecutionInterrupt::TimedOut),
@@ -1947,7 +1958,7 @@ mod tests {
         )
         .await;
         let settle =
-            ActionSettlement::Reserved(&mut owner).finish_with_logs(Some(report_exit), async {
+            ActionSettlement::Owned(&mut owner).finish_with_logs(Some(report_exit), async {
                 let fallback = CapturedPipe::stdout_needs_artifact(
                     capture.writer.bytes(),
                     async {
@@ -2763,9 +2774,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn shutdown_after_leader_exit_stops_owned_descendant() {
-        for abort in [false, true] {
-            let transport = Arc::new(HangingLogTransport::default());
+    async fn leader_exit_stops_owned_descendant_even_with_complete_output() {
+        for mode in ["finish", "cancel", "abort"] {
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let transport = Arc::new(HangingLogTransport {
+                commit_release: Some(release.clone()),
+                ..Default::default()
+            });
             let mut config =
                 attune_common::config::ArtifactsConfig::default().log_segment_writer_config();
             config.initial_segment_bytes = 1;
@@ -2786,7 +2801,7 @@ mod tests {
             tasks.spawn(track_runtime_tasks(tracker.clone(), async move {
                 let mut cmd = Command::new("/bin/sh");
                 cmd.arg("-c")
-                    .arg("sleep 30 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; printf x; exit 0")
+                    .arg("sleep 30 >/dev/null 2>&1 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; printf x; exit 0")
                     .arg("shutdown-test")
                     .arg(command_path);
                 execute_streaming_cancellable(
@@ -2825,22 +2840,32 @@ mod tests {
             })
             .await
             .expect("leader must exit and be reaped before cancellation");
-            assert_eq!(unsafe { libc::kill(descendant, 0) }, 0);
-            if abort {
+            if mode == "abort" {
                 tasks.shutdown().await;
             } else {
-                token.cancel();
+                if mode == "finish" {
+                    release.add_permits(1);
+                } else {
+                    token.cancel();
+                }
                 let result = timeout(Duration::from_secs(5), tasks.join_next())
                     .await
                     .unwrap()
                     .unwrap()
                     .unwrap()
                     .unwrap();
-                assert!(result.logs_incomplete);
-                assert!(result
-                    .error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("cancelled")));
+                if mode == "finish" {
+                    assert_eq!(result.exit_code, 0);
+                    assert_eq!(result.stdout, "x");
+                    assert!(!result.logs_incomplete);
+                    assert!(result.error.is_none(), "{:?}", result.error);
+                } else {
+                    assert!(result.logs_incomplete);
+                    assert!(result
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("cancelled")));
+                }
             }
             tracker.close();
             timeout(Duration::from_secs(5), tracker.wait())
@@ -2862,9 +2887,12 @@ mod tests {
                 }
             })
             .await
-            .expect("same-group descendant survived finalization cancellation");
+            .expect("same-group descendant survived action completion");
             assert_eq!(transport.active.load(Ordering::SeqCst), 0);
-            assert_eq!(transport.sealed.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                transport.sealed.load(Ordering::SeqCst),
+                usize::from(mode == "finish")
+            );
             root.close().unwrap();
         }
     }

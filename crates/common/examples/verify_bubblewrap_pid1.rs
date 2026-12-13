@@ -1,4 +1,4 @@
-//! Exercise the sandbox supervisor in an isolated Linux PID namespace.
+//! Exercise the workload supervisor in isolated Linux PID namespaces.
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
@@ -8,25 +8,33 @@ fn main() -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
     if std::env::args().nth(1).as_deref() != Some("--in-namespace") {
-        let status = Command::new("timeout")
-            .args([
-                "--kill-after=2s",
-                "20s",
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--pid",
-                "--fork",
-                "--mount-proc",
-                "--kill-child",
-            ])
-            .arg(std::env::current_exe()?)
-            .arg("--in-namespace")
-            .env("ATTUNE_WORKLOAD_SANDBOX", "bubblewrap")
-            .status()?;
-        ensure!(status.code() == Some(42), "PID 1 probe returned {status}");
-        println!("64 sandboxes preserved their exit status and left no adopted children");
-        println!("PID 1 forwarded SIGTERM and propagated the service's exit status");
+        let executable = std::env::current_exe()?;
+        for mode in ["bubblewrap", "disabled"] {
+            let status = Command::new("timeout")
+                .args([
+                    "--kill-after=2s",
+                    "20s",
+                    "unshare",
+                    "--user",
+                    "--map-root-user",
+                    "--pid",
+                    "--fork",
+                    "--mount-proc",
+                    "--kill-child",
+                ])
+                .arg(&executable)
+                .arg("--in-namespace")
+                .env("ATTUNE_WORKLOAD_SANDBOX", mode)
+                .status()?;
+            ensure!(
+                status.code() == Some(42),
+                "PID 1 probe ({mode}) returned {status}"
+            );
+            println!(
+                "64 workloads ({mode}) preserved their exit status and left no adopted children"
+            );
+            println!("PID 1 forwarded SIGTERM and propagated the service's exit status");
+        }
         return Ok(());
     }
 
@@ -43,17 +51,23 @@ fn main() -> anyhow::Result<()> {
         "PID 1 must be the probe's supervisor"
     );
 
-    for (script, expected) in [("exit 0", 0), ("exit 23", 23)]
-        .into_iter()
-        .cycle()
-        .take(64)
-    {
+    let (sandbox, script) = match std::env::var("ATTUNE_WORKLOAD_SANDBOX")?.as_str() {
+        "bubblewrap" => (WorkloadSandbox::Bubblewrap, "exit \"$1\""),
+        "disabled" => (
+            WorkloadSandbox::Disabled,
+            "sleep 0.05 </dev/null >/dev/null 2>&1 & exit \"$1\"",
+        ),
+        _ => anyhow::bail!("unknown PID 1 probe mode"),
+    };
+    for expected in [0, 23].into_iter().cycle().take(64) {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", script]).env_clear();
-        let status = WorkloadSandbox::Bubblewrap.wrap(command, &[])?.status()?;
+        command
+            .args(["-c", script, "workload-fixture", &expected.to_string()])
+            .env_clear();
+        let status = sandbox.wrap(command, &[])?.status()?;
         ensure!(
             status.code() == Some(expected),
-            "sandbox returned {status}, expected {expected}"
+            "workload returned {status}, expected {expected}"
         );
     }
 

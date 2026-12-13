@@ -10,10 +10,15 @@ keeps only the workload's explicitly configured stdio descriptors across exec.
 A failed probe stops startup before automatic interpreter discovery. A failed
 workload sandbox prevents that workload from running.
 
-When a Bubblewrap-enabled action or sensor manager starts as PID 1, a supervisor
-starts the manager as a child, forwards shutdown signals, and reaps sandbox
-processes that outlive their launcher. The manager still waits for its direct
-children and collects their exit status.
+When a Linux action or sensor manager starts as PID 1, a supervisor starts the
+manager as a child, forwards shutdown signals, and reaps adopted workload
+children. This applies with and without Bubblewrap. The manager still waits for
+its direct children. A running action or sensor owns the exit status of each
+child it starts.
+
+On Linux, the action worker stops the owned process group after the action
+leader exits, including on ordinary completion. Runtime probes await bounded
+process-tree cleanup when they time out.
 
 Each sandbox runs as a local child process of the existing worker or sensor
 manager. It mounts a private procfs, minimal devices and a private `/tmp`.
@@ -78,7 +83,8 @@ cargo run --locked -p attune-common --example verify_bubblewrap_pid1
 ```
 
 The PID 1 probe uses `unshare` and `timeout` to verify repeated reaping, action
-exit status and shutdown signal forwarding in a disposable namespace.
+exit status and shutdown signal forwarding in disposable namespaces for both
+workload modes.
 
 ## Mantis findings s-2 and s-23
 
