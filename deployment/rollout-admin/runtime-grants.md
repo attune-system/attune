@@ -85,9 +85,19 @@ needs repair. Check the completion audit's `deferred_pinned` count or the
 retry after the pins clear.
 
 The [native profile smoke runner](../../scripts/test-native-maintenance-profile.sh)
-contains the fixture grants and exercises scoped repair, expiry, and summary jobs
-with cache cleanup and corrective maintenance disabled. It uses Docker,
-OpenSSL, and Python with psycopg 3. The supervisor needs
+contains the fixture grants and exercises scoped repair, expiry, summary jobs,
+and preservation of reporter bindings and grants during the supplement. Cache
+cleanup and corrective maintenance are disabled in the fixture. It uses Docker,
+OpenSSL, and Python with psycopg 3. Run both migration paths on disposable PostgreSQL.
+For SQLx, use the API image whose embedded migrations match the checkout.
+
+```sh
+bash scripts/test-native-maintenance-profile.sh
+ATTUNE_NATIVE_PROFILE_MIGRATION_RUNNER=sqlx bash scripts/test-native-maintenance-profile.sh
+```
+
+Set `ATTUNE_NATIVE_PROFILE_API_IMAGE` to override the pinned API image for SQLx.
+The supervisor needs
 `DeferredPinned` handling to schedule repair around pinned DEFAULT rows.
 The profile is applied offline after migration. Include its function definitions
 and grants in release validation for later migrations that change these entrypoints.

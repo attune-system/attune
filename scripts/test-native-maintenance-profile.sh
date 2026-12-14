@@ -3,6 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 -c 'import psycopg'
+migration_runner=${ATTUNE_NATIVE_PROFILE_MIGRATION_RUNNER:-docker}
+case "$migration_runner" in
+    docker|sqlx) ;;
+    *) echo 'ATTUNE_NATIVE_PROFILE_MIGRATION_RUNNER must be docker or sqlx' >&2; exit 2 ;;
+esac
 out=$(mktemp -d "${ATTUNE_NATIVE_PROFILE_EVIDENCE_DIR:-${TMPDIR:-/tmp}}/attune-native-profile-XXXXXX")
 private=$(mktemp -d "${TMPDIR:-/tmp}/attune-native-profile-inputs-XXXXXX")
 echo "Evidence: $out"
@@ -18,17 +23,28 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=attune-native-fixture' \
-    -addext 'subjectAltName=IP:127.0.0.1' -keyout "$private/server.key" -out "$private/server.crt" 2>"$out/openssl.log"
+# Use a separate CA so both libpq and the API image's rustls client can verify TLS.
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=attune-native-fixture-ca' \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout "$private/ca.key" -out "$private/ca.crt" 2>"$out/openssl.log"
+openssl req -new -newkey rsa:2048 -nodes -subj '/CN=attune-native-fixture' \
+    -keyout "$private/server.key" -out "$private/server.csr" 2>>"$out/openssl.log"
+cat >"$private/server.ext" <<'EXT'
+basicConstraints=critical,CA:FALSE
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1
+EXT
+openssl x509 -req -days 1 -in "$private/server.csr" -CA "$private/ca.crt" -CAkey "$private/ca.key" \
+    -CAcreateserial -extfile "$private/server.ext" -out "$private/server.crt" 2>>"$out/openssl.log"
+chmod 644 "$private/ca.crt"
 database_container_id=$(docker run -d --publish 127.0.0.1::5432 --name "$container" \
     --tmpfs /var/lib/postgresql/data -e PGDATA=/var/lib/postgresql/data \
     --label attune.validation=native-profile -e POSTGRES_PASSWORD=native-profile-fixture \
     "${ATTUNE_NATIVE_PROFILE_POSTGRES_IMAGE:-postgres:18}")
 owned_containers+=("$database_container_id")
-docker cp migrations "$container:/attune-migrations"
-docker cp docker/run-migrations.sh "$container:/run-attune-migrations"
 pg() { docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 "$@"; }
 runtime_pg() { docker exec -i -e PGPASSWORD=native-profile-fixture "$container" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -d native_trial "$@"; }
+provision() { python3 scripts/provision-rollout-admin.py --credentials "$private/database.json" "$@"; }
 for i in $(seq 1 45); do docker exec "$container" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1; done
 docker cp "$private/server.key" "$container:/tmp/native-profile.key"
 docker cp "$private/server.crt" "$container:/tmp/native-profile.crt"
@@ -48,6 +64,9 @@ CREATE ROLE offline_migrator LOGIN PASSWORD 'native-profile-fixture';
 GRANT installation_owner TO offline_migrator WITH INHERIT FALSE, SET TRUE;
 CREATE ROLE trial_supervisor LOGIN PASSWORD 'native-profile-fixture';
 CREATE ROLE trial_api LOGIN PASSWORD 'native-profile-fixture';
+CREATE ROLE trial_executor LOGIN;
+CREATE ROLE trial_notifier LOGIN;
+CREATE ROLE trial_worker LOGIN;
 CREATE ROLE trial_cache_owner NOLOGIN;
 CREATE ROLE trial_operator LOGIN;
 CREATE ROLE trial_readiness LOGIN;
@@ -60,7 +79,22 @@ pg -U postgres -d native_trial <<'SQL'
 CREATE EXTENSION pgcrypto;
 CREATE EXTENSION "uuid-ossp";
 SQL
-docker exec "$container" env DB_HOST=127.0.0.1 DB_USER=offline_migrator DB_NAME=native_trial DB_PASSWORD=native-profile-fixture MIGRATIONS_DIR=/attune-migrations STANDARD_INDEX_SEEDER=/usr/bin/true bash /run-attune-migrations >"$out/migrations.log" 2>&1
+if [ "$migration_runner" = sqlx ]; then
+    api_image=${ATTUNE_NATIVE_PROFILE_API_IMAGE:-ghcr.io/attune-system/attune/api@sha256:4c94d1ab28c770754c119662b92c90635b8e780c9e2c0b12ae8cfefb1ceeea77}
+    migration_id=$(docker create --name "$container-migrator" --network "container:$container" \
+        -e 'ATTUNE__DATABASE__URL=postgresql://offline_migrator:native-profile-fixture@127.0.0.1:5432/native_trial?sslmode=verify-full&sslrootcert=/tmp/native-profile-ca.crt' \
+        -e ATTUNE__DATABASE__SCHEMA=attune "$api_image" /usr/local/bin/attune-service --migrate)
+    owned_containers=("$migration_id" "${owned_containers[@]}")
+    docker cp "$private/ca.crt" "$migration_id:/tmp/native-profile-ca.crt"
+    docker start --attach "$migration_id" >"$out/migrations.log" 2>&1
+    test "$(docker inspect --format '{{.State.ExitCode}}' "$migration_id")" = 0
+else
+    docker cp migrations "$container:/attune-migrations"
+    docker cp docker/run-migrations.sh "$container:/run-attune-migrations"
+    docker exec "$container" env DB_HOST=127.0.0.1 DB_USER=offline_migrator DB_NAME=native_trial \
+        DB_PASSWORD=native-profile-fixture MIGRATIONS_DIR=/attune-migrations STANDARD_INDEX_SEEDER=/usr/bin/true \
+        bash /run-attune-migrations >"$out/migrations.log" 2>&1
+fi
 pg -U postgres -d native_trial <<'SQL'
 SELECT attune.recorded_rollout_operator_role() AS capability \gset
 SET SESSION AUTHORIZATION trial_creator;
@@ -87,7 +121,9 @@ SELECT jsonb_build_object(
     'readiness',(SELECT identity FROM roles WHERE rolname='trial_readiness'),
     'supervisor',(SELECT identity FROM roles WHERE rolname='trial_supervisor'),
     'previous_operator',NULL,
-    'runtimes',(SELECT jsonb_agg(identity) FROM roles WHERE rolname IN ('trial_api','trial_readiness','trial_supervisor'))
+    'runtimes',(SELECT jsonb_agg(identity) FROM roles WHERE rolname IN (
+        'trial_api','trial_executor','trial_notifier','trial_readiness','trial_supervisor','trial_worker'
+    ))
 );
 SQL
     python3 - "$private" "$port" <<'PY'
@@ -97,7 +133,7 @@ import sys
 from urllib.parse import urlencode
 
 inputs = Path(sys.argv[1])
-query = urlencode({"sslmode": "verify-full", "sslrootcert": str(inputs / "server.crt")})
+query = urlencode({"sslmode": "verify-full", "sslrootcert": str(inputs / "ca.crt")})
 url = f"postgresql://offline_migrator:native-profile-fixture@{sys.argv[2]}/native_trial?{query}"
 (inputs / "database.json").write_text(json.dumps({"database_url": url}))
 roles = json.loads((inputs / "roles.json").read_text())
@@ -105,13 +141,69 @@ roles["supervisor"] = roles["readiness"]
 (inputs / "conflicting-roles.json").write_text(json.dumps(roles))
 PY
 )
-if python3 scripts/provision-rollout-admin.py --managed-postgresql \
-    --credentials "$private/database.json" --inventory "$private/conflicting-roles.json" >"$out/conflicting-roles.log" 2>&1; then
+if provision --managed-postgresql --inventory "$private/conflicting-roles.json" >"$out/conflicting-roles.log" 2>&1; then
     echo 'Bootstrap accepted a supervisor sharing the readiness login' >&2
     exit 1
 fi
-python3 scripts/provision-rollout-admin.py --managed-postgresql \
-    --credentials "$private/database.json" --inventory "$private/roles.json" | tee "$out/validation.log"
+provision --managed-postgresql --inventory "$private/roles.json" | tee "$out/validation.log"
+
+# Stage a full cohort through the operator entrypoint and build exact binding
+# inventories. The same generation will bind successfully with a dedicated API login.
+(
+    umask 077
+    pg -qAt -U postgres -d native_trial <<'SQL' >"$private/bindings.json"
+WITH members(role, mask) AS (VALUES ('api',15), ('executor',65), ('notifier',16), ('worker',40))
+SELECT jsonb_build_object(
+    'snapshot', jsonb_build_object(
+        'contract_version',1,'catalog_epoch',compatibility_epoch,'catalog_revision',revision,
+        'release_digest',repeat('a',64),'rollout_generation',gen_random_uuid()
+    ),
+    'members', (SELECT jsonb_agg(jsonb_build_object(
+        'role',role,'required_mask',mask,'instance',gen_random_uuid(),'boot',gen_random_uuid()
+    )) FROM members)
+) AS manifest FROM attune.platform_catalog_state WHERE singleton \gset
+SET SESSION AUTHORIZATION trial_operator;
+SELECT attune.issue_recorded_rollout_receipt(:'manifest'::jsonb) AS receipt \gset
+RESET SESSION AUTHORIZATION;
+SELECT jsonb_build_object(
+    'generation', generation.generation,
+    'reporters', jsonb_agg(jsonb_build_object(
+        'instance', member->'instance', 'boot', member->'boot',
+        'login', jsonb_build_object('name',role.rolname,'oid',role.oid::bigint)
+    ))
+)
+FROM attune.recorded_rollout_generation AS generation
+CROSS JOIN LATERAL jsonb_array_elements(generation.expected->'members') AS member
+JOIN pg_roles AS role ON role.rolname = 'trial_' || (member->>'role')
+GROUP BY generation.generation;
+SQL
+    python3 - "$private" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+inputs = Path(sys.argv[1])
+roles = json.loads((inputs / "roles.json").read_text())
+bindings = json.loads((inputs / "bindings.json").read_text())
+for reporter in bindings["reporters"]:
+    if reporter["login"]["name"] == "trial_api":
+        api = reporter["login"]
+        reporter["login"] = roles["supervisor"]
+        break
+else:
+    raise ValueError("API reporter missing from the staged cohort")
+(inputs / "supervisor-reporter-bindings.json").write_text(json.dumps(bindings))
+roles["supervisor"] = api
+(inputs / "reporter-supervisor-roles.json").write_text(json.dumps(roles))
+PY
+)
+if provision --bind-recorded-consumers "$private/supervisor-reporter-bindings.json" \
+    --inventory "$private/roles.json" >"$out/supervisor-reporter-denial.log" 2>&1; then
+    echo 'Binding accepted the supervisor as a recorded reporter' >&2
+    exit 1
+fi
+pg -qAt -U postgres -d native_trial -c 'SELECT count(*) FROM attune.recorded_consumer_binding' | grep -Fx 0
+echo 'Reporter binding denied for the scoped supervisor' | tee -a "$out/validation.log"
 pg -U postgres -d native_trial <<'SQL' | tee -a "$out/validation.log"
 BEGIN;
 SET LOCAL ROLE installation_owner;
@@ -342,7 +434,7 @@ pg -At -U postgres -d native_trial -c 'SELECT bool_and(clean_shutdown) FROM attu
 echo 'Published supervisor created and retired partitions through its normal loop and shut down cleanly' | tee -a "$out/validation.log"
 
 # Model an installation bootstrapped before the partition entrypoints shipped.
-# Restore the invoker functions and retain the transport and all live leaves.
+# Restore the invoker functions and seed an old leaf before applying the supplement.
 pg -U postgres -d native_trial <<'SQL' | tee -a "$out/validation.log"
 BEGIN;
 SET LOCAL ROLE installation_owner;
@@ -355,9 +447,53 @@ ALTER FUNCTION native_partition_expire_private(native_partition_parent,bigint,ti
     RENAME TO native_partition_expire;
 GRANT EXECUTE ON FUNCTION native_partition_ensure_day(native_partition_parent,timestamptz,bigint),
     native_partition_expire(native_partition_parent,bigint,timestamptz) TO PUBLIC;
+SELECT outcome FROM native_partition_ensure_day('event','2000-02-02',100);
+INSERT INTO event(trigger_ref, created) VALUES ('native.profile.upgrade','2000-02-02 12:00:00+00');
 COMMIT;
 SQL
-python3 scripts/provision-rollout-admin.py --managed-native-maintenance \
-    --credentials "$private/database.json" --inventory "$private/roles.json" | tee -a "$out/validation.log"
+provision --bind-recorded-consumers "$private/bindings.json" --inventory "$private/roles.json" | tee -a "$out/validation.log"
+
+reporter_bindings() {
+    pg -qAt -U postgres -d native_trial <<'SQL'
+SET search_path = attune, pg_temp;
+SELECT row_to_json(binding),
+    has_database_privilege(binding.reporter_oid, current_database(), 'CONNECT'),
+    has_schema_privilege(binding.reporter_oid, current_schema(), 'USAGE'),
+    has_function_privilege(binding.reporter_oid, 'report_recorded_consumer(jsonb,uuid,uuid,uuid,integer,bigint,boolean)', 'EXECUTE'),
+    has_function_privilege(binding.reporter_oid, 'current_recorded_consumer_evidence(uuid)', 'EXECUTE')
+FROM recorded_consumer_binding AS binding ORDER BY binding.instance;
+SQL
+}
+reporter_bindings >"$out/bindings-before.txt"
+test "$(wc -l <"$out/bindings-before.txt")" -eq 4
+if provision --managed-native-maintenance --inventory "$private/reporter-supervisor-roles.json" \
+    >"$out/reporter-supervisor-denial.log" 2>&1; then
+    echo 'Native maintenance accepted an existing reporter as supervisor' >&2
+    exit 1
+fi
+provision --managed-native-maintenance --inventory "$private/roles.json" | tee -a "$out/validation.log"
+reporter_bindings >"$out/bindings-after.txt"
+diff -u "$out/bindings-before.txt" "$out/bindings-after.txt"
+echo 'Supplement denied for the bound reporter and preserved the four reporter bindings and grants' | tee -a "$out/validation.log"
+
 runtime_pg -At -U trial_supervisor -c \
-    "SELECT outcome FROM attune.native_partition_ensure_day('event','2000-02-03',100)" | grep -Fx applied
+    "SELECT outcome FROM attune.native_partition_ensure_day('event','2000-02-03',100)" | tee -a "$out/validation.log" | grep -Fx applied
+partition_id=$(pg -At -U postgres -d native_trial -c \
+    "SELECT id FROM attune.native_partition_registry WHERE parent='event' AND lower_bound='2000-02-02'")
+test -n "$partition_id"
+if runtime_pg -U trial_api -v partition_id="$partition_id" >"$out/reporter-expiry-denial.log" 2>&1 <<'SQL'
+SELECT attune.native_partition_expire('event', :partition_id, '2000-02-03');
+SQL
+then
+    echo 'Bound API reporter retired a native partition after the upgrade' >&2
+    exit 1
+fi
+grep -F 'permission denied for function native_partition_expire' "$out/reporter-expiry-denial.log"
+runtime_pg -qAt -U trial_supervisor -v partition_id="$partition_id" <<'SQL' | grep -Fx t
+SELECT attune.native_partition_expire('event', :partition_id, '2000-02-03');
+SQL
+pg -qAt -U postgres -d native_trial <<'SQL' | grep -Fx t
+SELECT to_regclass('attune.event_p20000202') IS NULL
+AND NOT EXISTS (SELECT 1 FROM attune.event WHERE trigger_ref='native.profile.upgrade');
+SQL
+echo 'Supplement allowed the scoped supervisor to retire a pre-upgrade leaf and denied the bound API reporter' | tee -a "$out/validation.log"
