@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
-use tokio::time::timeout;
+use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
@@ -18,31 +18,23 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
 /// Capture a short-lived probe while retaining teardown ownership on timeout
 /// or cancellation. The probe's deadline excludes the bounded cleanup.
 pub(crate) async fn probe_output(command: Command, budget: Duration) -> io::Result<Output> {
+    let deadline = Instant::now() + budget;
     let tree = SetupProcessTree::spawn(command)?;
     let cancellation = CancellationToken::new();
     let _cancel_on_drop = cancellation.clone().drop_guard();
-    let token = cancellation.clone();
-    let mut owner = tokio::spawn(async move { tree.collect(&token).await });
-    let (completion, timed_out) = match timeout(budget, &mut owner).await {
-        Ok(completion) => (completion, false),
-        Err(_) => {
-            cancellation.cancel();
-            (owner.await, true)
-        }
-    };
-    let (output, exit) = completion.map_err(io::Error::other)?;
+    let owner =
+        tokio::spawn(async move { tree.collect_output(&cancellation, Some(deadline)).await });
+    let (output, exit) = owner.await.map_err(io::Error::other)?;
     if !exit.shutdown_confirmed() {
         return Err(io::Error::other(
             "Runtime probe process-tree shutdown could not be confirmed",
         ));
     }
-    if timed_out {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Runtime probe timed out",
-        ));
-    }
     output
+}
+
+fn probe_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "Runtime probe timed out")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,8 +275,16 @@ impl SetupProcessTree {
     }
 
     pub async fn collect(
+        self,
+        cancellation: &CancellationToken,
+    ) -> (io::Result<Output>, SetupProcessExit) {
+        self.collect_output(cancellation, None).await
+    }
+
+    async fn collect_output(
         mut self,
         cancellation: &CancellationToken,
+        probe_deadline: Option<Instant>,
     ) -> (io::Result<Output>, SetupProcessExit) {
         #[cfg(unix)]
         let group = self.group;
@@ -314,7 +314,9 @@ impl SetupProcessTree {
         });
         let mut capture_finished = false;
         let leader = async {
-            self.resume(None)?;
+            if !self.resume(probe_deadline)? {
+                return Err(probe_timeout());
+            }
             tokio::select! {
                 status = self.wait_for_leader() => status,
                 result = wait_for_setup_capture(capture.as_mut(), &mut read_errors, &mut capture_finished) => {
@@ -327,26 +329,37 @@ impl SetupProcessTree {
             biased;
             _ = &mut cancelled => Err(io::Error::new(io::ErrorKind::Interrupted, "Runtime setup cancelled")),
             status = leader => status,
+            _ = async {
+                match probe_deadline {
+                    Some(deadline) => sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => Err(probe_timeout()),
         };
 
-        // Observe the leader independently of EOF. Give remaining work a short
-        // chance to finish normally, including descendants that retain a pipe.
+        // Probe descendants can produce output until the original deadline.
+        // Setup commands keep their short grace period for pipes and peers.
         let completion = if leader.is_ok() {
+            let deadline = probe_deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_BUDGET);
             tokio::select! {
                 biased;
                 _ = &mut cancelled => Err(io::Error::new(io::ErrorKind::Interrupted, "Runtime setup cancelled")),
-                result = timeout(SHUTDOWN_BUDGET, async {
+                result = timeout_at(deadline, async {
                     if !capture_finished {
                         wait_for_setup_capture(capture.as_mut(), &mut read_errors, &mut capture_finished).await?;
                     }
-                    #[cfg(unix)]
-                    wait_until_stopped(|| unix_group_has_no_peers(group)).await?;
-                    #[cfg(windows)]
-                    wait_until_stopped(|| self.job.is_stopped()).await?;
+                    if probe_deadline.is_none() {
+                        #[cfg(unix)]
+                        wait_until_stopped(|| unix_group_has_no_peers(group)).await?;
+                        #[cfg(windows)]
+                        wait_until_stopped(|| self.job.is_stopped()).await?;
+                    }
                     Ok(())
-                }) => result.unwrap_or_else(|_| Err(io::Error::new(
-                    io::ErrorKind::TimedOut, "Runtime setup did not finish before process-tree teardown",
-                ))),
+                }) => result.unwrap_or_else(|_| Err(if probe_deadline.is_some() {
+                    probe_timeout()
+                } else {
+                    io::Error::new(io::ErrorKind::TimedOut, "Runtime setup did not finish before process-tree teardown")
+                })),
             }
         } else {
             Err(io::Error::other("Setup leader did not complete"))
@@ -356,7 +369,7 @@ impl SetupProcessTree {
             .settle_tree(
                 #[cfg(unix)]
                 group,
-                completion.is_err(),
+                probe_deadline.is_some() || completion.is_err(),
             )
             .await;
 
@@ -418,7 +431,7 @@ impl SetupProcessTree {
         // Preserve a known installer exit code even if forced teardown had to
         // finish the job, but never turn a forced stop into a successful setup.
         let result = leader.and(status).and_then(|status| {
-            if status.success() {
+            if probe_deadline.is_some() || status.success() {
                 completion?;
                 if !shutdown_confirmed {
                     return Err(io::Error::other(
@@ -733,30 +746,78 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn probe_drains_delayed_output_past_the_setup_grace() {
+        let delayed_output = || {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "(sleep 2; printf 1.2.3) & exit 0"]);
+            command
+        };
+        let setup = SetupProcessTree::spawn(delayed_output()).unwrap();
+        let cancellation = CancellationToken::new();
+        let (probe, (setup, exit)) = tokio::join!(
+            probe_output(delayed_output(), Duration::from_secs(10)),
+            setup.collect(&cancellation),
+        );
+
+        let probe = probe.unwrap();
+        assert!(probe.status.success());
+        assert_eq!(probe.stdout, b"1.2.3");
+        assert_eq!(setup.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(exit, SetupProcessExit::Forced);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn probe_output_deadline_applies_after_the_leader_exits() {
+        let mut command = Command::new("/bin/sh");
+        // Neither phase exceeds one second alone. They share one probe budget.
+        command.args(["-c", "sleep 0.6; (sleep 0.6; printf late) & exit 17"]);
+        let error = probe_output(command, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn timed_out_probe_reaps_leader_and_stops_descendant() {
+        assert_probe_timeout_stops_tree(
+            "sleep 5 >/dev/null 2>&1 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; wait",
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timed_out_probe_stops_pipe_holding_descendant_after_leader_exit() {
+        // The descendant inherits the probe's output pipes and stays alive
+        // beyond both the probe deadline and the bounded teardown window.
+        assert_probe_timeout_stops_tree("sleep 10 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; exit 0")
+            .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_probe_timeout_stops_tree(script: &str) {
         let root = tempfile::tempdir().unwrap();
         let pid_path = root.path().join("pids");
         let mut command = Command::new("/bin/sh");
-        command
-            .args([
-                "-c",
-                "sleep 5 >/dev/null 2>&1 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; wait",
-                "probe-fixture",
-            ])
-            .arg(&pid_path);
+        command.args(["-c", script, "probe-fixture"]).arg(&pid_path);
 
         let result = probe_output(command, Duration::from_secs(1)).await;
         let pids = std::fs::read_to_string(pid_path).unwrap();
         let (leader, descendant) = pids.split_once(' ').unwrap();
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(
             !std::path::Path::new(&format!("/proc/{leader}")).exists(),
             "probe leader was not reaped before returning"
         );
         match std::fs::read(format!("/proc/{descendant}/stat")) {
-            Ok(stat) => assert!(linux_process_state(&stat).unwrap().1, "descendant survived"),
+            Ok(stat) => assert!(
+                linux_process_state(&stat).unwrap().1,
+                "probe descendant {descendant} was still running after timeout"
+            ),
             Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
         }
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]
