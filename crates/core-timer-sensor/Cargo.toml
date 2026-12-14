@@ -60,5 +60,5 @@ base64 = "0.23"
 
 [dev-dependencies]
 tokio = { version = "1.52", features = ["test-util"] }
-mockall = "0.14"
+mockall = "0.15"
 tempfile = "3.27"
