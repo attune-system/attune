@@ -1,13 +1,14 @@
 -- Apply in one transaction as the dedicated NOLOGIN installation owner.
 -- The caller sets the installation schema first on the local search_path.
--- After installation, the DBA grants these two entrypoints directly to the
--- separate supervisor login. Existing repository lock/deadline logic is unchanged.
+-- The managed provisioner grants these entrypoints directly to the separate
+-- supervisor login in the same transaction.
 DO $profile$
 DECLARE
     installation_schema NAME := current_schema();
     installation_owner OID := current_user::REGROLE;
     target RECORD;
     checked INTEGER := 0;
+    parent_oid REGCLASS;
 BEGIN
     IF NOT EXISTS (
         SELECT 1
@@ -28,6 +29,23 @@ BEGIN
         RAISE EXCEPTION 'Native maintenance requires a trusted installation schema' USING ERRCODE = '42501';
     END IF;
 
+    FOREACH parent_oid IN ARRAY ARRAY['event'::REGCLASS, 'execution_history'::REGCLASS, 'audit_event'::REGCLASS]
+    LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_class
+            WHERE oid = parent_oid AND relkind = 'p'
+                AND relnamespace = installation_schema::REGNAMESPACE AND relowner = installation_owner
+        ) OR EXISTS (
+            SELECT 1 FROM pg_inherits AS inheritance
+            JOIN pg_class AS leaf ON leaf.oid = inheritance.inhrelid
+            WHERE inheritance.inhparent = parent_oid
+                AND (leaf.relkind <> 'r' OR leaf.relnamespace <> installation_schema::REGNAMESPACE
+                     OR leaf.relowner <> installation_owner)
+        ) THEN
+            RAISE EXCEPTION 'Native parents and leaves must belong to the installation owner' USING ERRCODE = '42501';
+        END IF;
+    END LOOP;
+
     FOR target IN
         SELECT p.oid, p.proname, p.oid::REGPROCEDURE AS signature
         FROM pg_catalog.pg_proc AS p
@@ -35,6 +53,7 @@ BEGIN
             'native_partition_ensure_day(native_partition_parent,timestamptz,bigint)'::REGPROCEDURE,
             'native_partition_expire(native_partition_parent,bigint,timestamptz)'::REGPROCEDURE
         ) AND p.pronamespace = installation_schema::REGNAMESPACE AND p.proowner = installation_owner
+            AND NOT p.prosecdef AND p.proconfig IS NULL
     LOOP
         -- Omit pg_catalog so PostgreSQL searches it implicitly first while
         -- unqualified CREATE TABLE still targets the installation schema.
@@ -66,6 +85,9 @@ BEGIN
         BEGIN
             IF current_setting('transaction_isolation') <> 'read committed' THEN
                 RAISE EXCEPTION 'Native maintenance requires READ COMMITTED' USING ERRCODE = '25000';
+            END IF;
+            IF managed IS NULL OR day IS NULL OR row_cap IS NULL THEN
+                RAISE EXCEPTION 'Native partition repair arguments must be non-null' USING ERRCODE = '22023';
             END IF;
             PERFORM file_evidence_gc_entry();
             -- The event DELETE guard suppresses pinned rows during a physical
@@ -99,6 +121,9 @@ BEGIN
         BEGIN
             IF current_setting('transaction_isolation') <> 'read committed' THEN
                 RAISE EXCEPTION 'Native maintenance requires READ COMMITTED' USING ERRCODE = '25000';
+            END IF;
+            IF managed IS NULL OR registry_id IS NULL OR cutoff IS NULL OR NOT isfinite(cutoff) THEN
+                RAISE EXCEPTION 'Native partition expiry requires a parent, registry ID and finite cutoff' USING ERRCODE = '22023';
             END IF;
             RETURN native_partition_expire_private(managed, registry_id, cutoff);
         END
