@@ -772,10 +772,19 @@ impl MaintenanceRepository {
                     OR e.status IN ('completed', 'failed', 'cancelled', 'timeout', 'abandoned')
                   )
              ),
+             locked_items AS MATERIALIZED (
+                SELECT item.id, item.leased_execution, item.lease_token,
+                       candidate.id AS dispatch, candidate.retry_limit
+                FROM work_queue_item item
+                JOIN active_dispatch candidate ON candidate.execution = item.leased_execution
+                WHERE item.status = 'leased'
+                ORDER BY item.id
+                FOR UPDATE OF item
+             ),
              updated_items AS (
                 UPDATE work_queue_item item
                 SET status = CASE
-                        WHEN item.attempt_count < active_dispatch.retry_limit
+                        WHEN item.attempt_count < locked_items.retry_limit
                             THEN 'retry'::work_queue_item_status_enum
                         ELSE 'failed'::work_queue_item_status_enum
                     END,
@@ -785,22 +794,23 @@ impl MaintenanceRepository {
                     last_error = jsonb_build_object(
                         'code', 'supervisor_stale_dispatch_reconciled',
                         'message', 'Supervisor released stale queue dispatch lease',
-                        'execution_id', active_dispatch.execution,
-                        'dispatch_id', active_dispatch.id
+                        'execution_id', locked_items.leased_execution,
+                        'dispatch_id', locked_items.dispatch
                     ),
                     ack_summary = jsonb_build_object(
                         'status', 'retry',
                         'effective_status', CASE
-                            WHEN item.attempt_count < active_dispatch.retry_limit
+                            WHEN item.attempt_count < locked_items.retry_limit
                                 THEN 'retry'
                             ELSE 'failed'
                         END,
                         'corrected_by', 'attune-supervisor'
                     ),
                     updated = NOW()
-                FROM active_dispatch
-                WHERE item.status = 'leased'
-                  AND item.leased_execution = active_dispatch.execution
+                FROM locked_items
+                WHERE item.id = locked_items.id AND item.status = 'leased'
+                  AND item.leased_execution = locked_items.leased_execution
+                  AND item.lease_token IS NOT DISTINCT FROM locked_items.lease_token
                 RETURNING item.id
              ),
              updated_dispatches AS (
@@ -809,11 +819,14 @@ impl MaintenanceRepository {
                     updated = NOW()
                 FROM active_dispatch
                 WHERE d.id = active_dispatch.id
+                  AND d.status IN ('leased', 'dispatched')
+                  AND (SELECT COUNT(*) FROM locked_items) >= 0
                 RETURNING d.id
              ),
              orphan_items AS (
                 SELECT
                     item.id,
+                    item.leased_execution, item.lease_token, item.lease_expires_at,
                     COALESCE((q.config->'dispatch'->>'retry_limit')::INT, 0) AS retry_limit
                 FROM work_queue_item item
                 JOIN work_queue q ON q.id = item.queue
@@ -853,6 +866,10 @@ impl MaintenanceRepository {
                     updated = NOW()
                 FROM orphan_items
                 WHERE item.id = orphan_items.id
+                  AND item.status = 'leased'
+                  AND item.leased_execution IS NOT DISTINCT FROM orphan_items.leased_execution
+                  AND item.lease_token IS NOT DISTINCT FROM orphan_items.lease_token
+                  AND item.lease_expires_at IS NOT DISTINCT FROM orphan_items.lease_expires_at
                 RETURNING item.id
              )
              SELECT

@@ -142,6 +142,10 @@ impl SetupProcessTree {
         }
     }
 
+    pub fn leader_pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     #[cfg(unix)]
     fn terminate_group(&mut self) {
         if let Some(group) = self.group.take() {

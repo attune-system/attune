@@ -2059,7 +2059,8 @@ impl ExecutionRepository {
             .await?)
     }
 
-    /// Aggregates only the newest retry attempt for every materialized index.
+    /// Aggregates the newest attempt for each index. A retryable failure
+    /// occupies its slot until retry admission or the tasks settle.
     pub async fn summarize_workflow_task_latest_attempts<'e, E>(
         executor: E,
         workflow_execution_id: Id,
@@ -2070,7 +2071,8 @@ impl ExecutionRepository {
     {
         let (in_flight, has_failed): (i64, bool) = sqlx::query_as(
             "WITH ranked AS ( \
-                 SELECT status, ROW_NUMBER() OVER ( \
+                 SELECT status, retry_count, COALESCE((workflow_task->>'max_retries')::INT, 0) AS max_retries, \
+                        ROW_NUMBER() OVER ( \
                      PARTITION BY (workflow_task->>'task_index')::int \
                      ORDER BY retry_count DESC, created DESC, id DESC) AS attempt_rank \
                  FROM execution \
@@ -2079,9 +2081,10 @@ impl ExecutionRepository {
                    AND workflow_task->>'task_index' IS NOT NULL \
              ) \
              SELECT COUNT(*) FILTER (WHERE status NOT IN \
-                        ('completed', 'failed', 'timeout', 'cancelled', 'abandoned'))::BIGINT, \
-                    COALESCE(BOOL_OR(status IN \
-                        ('failed', 'timeout', 'cancelled', 'abandoned')), FALSE) \
+                        ('completed', 'failed', 'timeout', 'cancelled', 'abandoned') \
+                        OR (status IN ('failed', 'timeout') AND retry_count < max_retries))::BIGINT, \
+                    COALESCE(BOOL_OR(status IN ('cancelled', 'abandoned') \
+                        OR (status IN ('failed', 'timeout') AND retry_count >= max_retries)), FALSE) \
              FROM ranked WHERE attempt_rank = 1",
         )
         .bind(workflow_execution_id.to_string())

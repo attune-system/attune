@@ -397,6 +397,7 @@ pub(crate) fn action_name(action: RbacAction) -> &'static str {
         RbacAction::Delete => "delete",
         RbacAction::Execute => "execute",
         RbacAction::Cancel => "cancel",
+        RbacAction::Recover => "recover",
         RbacAction::Respond => "respond",
         RbacAction::Manage => "manage",
         RbacAction::Decrypt => "decrypt",

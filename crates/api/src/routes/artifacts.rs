@@ -4468,6 +4468,7 @@ fn action_name_lower(action: Action) -> &'static str {
         Action::Delete => "delete",
         Action::Execute => "execute",
         Action::Cancel => "cancel",
+        Action::Recover => "recover",
         Action::Respond => "respond",
         Action::Manage => "manage",
         Action::Decrypt => "decrypt",

@@ -327,3 +327,15 @@ export function useChildExecutions(
     },
   });
 }
+export const workflowRecoveryLineageKey = (executionId: number) =>
+  ["executions", executionId, "workflow-recovery-lineage"] as const;
+
+export function useWorkflowRecoveryLineage(executionId?: number) {
+  return useQuery({
+    queryKey: workflowRecoveryLineageKey(executionId ?? 0),
+    queryFn: () =>
+      ExecutionsService.getWorkflowRecoveryLineage({ id: executionId! }),
+    enabled: executionId != null,
+    retry: false,
+  });
+}

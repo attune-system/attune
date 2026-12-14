@@ -27,7 +27,7 @@ use std::collections::HashSet;
 
 use serde_json::Value as JsonValue;
 
-use super::expression::{parse_expression, Expr};
+use super::expression::{parse_expression, Expr, TokenKind, Tokenizer};
 use super::parser::{PublishDirective, WorkflowDefinition};
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -342,6 +342,19 @@ fn extract_expressions(template: &str) -> Vec<&str> {
     results
 }
 
+/// Identify template calls whose value depends on the current completion callback.
+pub(crate) fn template_uses_task_outcome(template: &str) -> bool {
+    extract_expressions(template).into_iter().any(|expression| {
+        Tokenizer::new(expression).tokenize().map_or(true, |tokens| {
+            tokens.windows(2).any(|pair| {
+                matches!(&pair[0].kind, TokenKind::Ident(name)
+                    if matches!(name.as_str(), "result" | "succeeded" | "failed" | "timed_out" | "cancelled"))
+                    && pair[1].kind == TokenKind::LParen
+            })
+        })
+    })
+}
+
 /// Collect bare `Ident` nodes that appear at the *top level* of an
 /// expression — i.e. identifiers that are not the right-hand side of a
 /// `.field` access (those are field names, not variable references).
@@ -405,6 +418,7 @@ mod tests {
             parameters: None,
             output: None,
             vars: HashMap::new(),
+            recovery_policies: Default::default(),
             tasks,
             output_map: None,
             tags: vec![],

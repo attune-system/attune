@@ -67,10 +67,11 @@ impl NativeRuntime {
         stdout_log_writer: Option<BoundedLogFileWriter>,
         stderr_log_writer: Option<BoundedLogFileWriter>,
         cancel_token: Option<CancellationToken>,
+        observe_recovery_exit: bool,
     ) -> RuntimeResult<ExecutionResult> {
         // Check if binary exists and is executable
         if !binary_path.exists() {
-            return Err(RuntimeError::ExecutionFailed(format!(
+            return Err(RuntimeError::BeforeLaunch(format!(
                 "Binary not found: {}",
                 binary_path.display()
             )));
@@ -79,10 +80,12 @@ impl NativeRuntime {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let metadata = std::fs::metadata(&binary_path)?;
+            let metadata = std::fs::metadata(&binary_path).map_err(|error| {
+                RuntimeError::BeforeLaunch(format!("Inspecting {}: {error}", binary_path.display()))
+            })?;
             let permissions = metadata.permissions();
             if permissions.mode() & 0o111 == 0 {
-                return Err(RuntimeError::ExecutionFailed(format!(
+                return Err(RuntimeError::BeforeLaunch(format!(
                     "Binary is not executable: {}",
                     binary_path.display()
                 )));
@@ -113,17 +116,18 @@ impl NativeRuntime {
         {
             read_paths.push(binary_path.as_path());
         }
-        let cmd = Command::from(
-            self.child_environment
-                .sandbox_workload_with_invocation_name(
-                    cmd.into_std(),
-                    &read_paths,
-                    invocation_name,
-                )?,
-        );
+        let (cmd, sandbox_exit) = self
+            .child_environment
+            .sandbox_workload_observed(
+                cmd.into_std(),
+                &read_paths,
+                invocation_name,
+                observe_recovery_exit,
+            )
+            .map_err(|error| RuntimeError::BeforeLaunch(error.to_string()))?;
 
-        super::process_executor::execute_streaming_cancellable(
-            cmd,
+        super::process_executor::execute_streaming_with_ownership(
+            Command::from(cmd),
             &std::collections::HashMap::new(),
             parameters_stdin,
             timeout,
@@ -137,6 +141,10 @@ impl NativeRuntime {
             None,
             stdout_log_writer,
             stderr_log_writer,
+            false,
+            sandbox_exit,
+            None,
+            None,
         )
         .await
     }
@@ -220,8 +228,8 @@ impl Runtime for NativeRuntime {
                 attune_common::action_cli::verify_selected_program(&selected)
             })
             .await
-            .map_err(|_| RuntimeError::InvalidAction("Program verification task failed".into()))?
-            .map_err(|error| RuntimeError::InvalidAction(error.to_string()))?;
+            .map_err(|_| RuntimeError::BeforeLaunch("Program verification task failed".into()))?
+            .map_err(|error| RuntimeError::BeforeLaunch(error.to_string()))?;
         }
         let binary_path = context
             .native_invocation
@@ -229,7 +237,7 @@ impl Runtime for NativeRuntime {
             .map(|invocation| invocation.selected.path.clone())
             .or(context.code_path.clone())
             .ok_or_else(|| {
-                RuntimeError::InvalidAction(
+                RuntimeError::BeforeLaunch(
                     "Native runtime requires code_path to be set".to_string(),
                 )
             })?;
@@ -242,7 +250,7 @@ impl Runtime for NativeRuntime {
                 std::env::consts::OS,
                 std::env::consts::ARCH,
             )
-            .map_err(RuntimeError::InvalidAction)?
+            .map_err(RuntimeError::BeforeLaunch)?
         };
         self.execute_binary(
             binary_path,
@@ -271,6 +279,7 @@ impl Runtime for NativeRuntime {
             context.stdout_log_writer,
             context.stderr_log_writer,
             context.cancel_token,
+            context.observe_recovery_exit,
         )
         .await
     }
@@ -347,6 +356,7 @@ mod tests {
                 );
         let mut context = ExecutionContext::test_context("test.native".into(), None);
         context.code_path = Some(script);
+        context.observe_recovery_exit = true;
         context
             .env
             .insert("ATTUNE_API_TOKEN".into(), "scoped-token".into());
@@ -359,6 +369,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_success(), "{}", result.stderr);
+        assert!(result.contained_process_stopped);
         assert_eq!(result.stdout.trim(), "native-ok");
         assert_eq!(
             std::fs::read_to_string(hidden).unwrap(),
@@ -869,10 +880,7 @@ mod tests {
 
         let result = runtime.execute(context).await;
         assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            RuntimeError::ExecutionFailed(_)
-        ));
+        assert!(matches!(result.unwrap_err(), RuntimeError::BeforeLaunch(_)));
     }
 
     #[tokio::test]
@@ -884,10 +892,7 @@ mod tests {
 
         let result = runtime.execute(context).await;
         assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            RuntimeError::InvalidAction(_)
-        ));
+        assert!(matches!(result.unwrap_err(), RuntimeError::BeforeLaunch(_)));
     }
 }
 

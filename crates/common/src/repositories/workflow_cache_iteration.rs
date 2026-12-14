@@ -8,7 +8,9 @@ use crate::{
     Error, Result,
 };
 use chrono::{Duration, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::{Executor, FromRow, PgPool, Postgres};
+use std::collections::BTreeMap;
 
 use super::{FindById, Repository};
 
@@ -83,6 +85,39 @@ impl FindById for WorkflowCacheIterationRepository {
 }
 
 impl WorkflowCacheIterationRepository {
+    /// Bind a replay to the admitted public config and ordered cache membership.
+    /// Hash the JSONB representation to retain exact integer values.
+    pub(super) async fn recovery_batch_fingerprints(
+        conn: &mut sqlx::PgConnection,
+        iteration: Id,
+        generation: Id,
+        ordinals: &[i32],
+        admitted: bool,
+    ) -> Result<BTreeMap<i32, String>> {
+        let batches: Vec<(i32, String)> = sqlx::query_as(
+            "SELECT batch.ordinal::INTEGER,
+                    encode(sha256(convert_to(jsonb_build_array($2::BIGINT, batch.membership_digest, child.config)::TEXT, 'UTF8')), 'hex')
+             FROM workflow_cache_batch_witness batch
+             LEFT JOIN workflow_cache_iteration scan ON scan.id=batch.iteration
+             JOIN execution child ON child.id=batch.execution
+             WHERE batch.iteration=$1 AND batch.ordinal=ANY($3::INTEGER[])
+               AND (scan.generation=$2 OR (scan.id IS NULL AND $4))
+               AND jsonb_typeof(child.config)='object'
+               AND NOT EXISTS (
+                    SELECT 1 FROM execution_secret_value secret
+                    WHERE secret.entity_type='execution_config' AND secret.entity_id=child.id
+               )
+             FOR SHARE OF batch, child",
+        )
+        .bind(iteration)
+        .bind(generation)
+        .bind(ordinals)
+        .bind(admitted)
+        .fetch_all(conn)
+        .await?;
+        Ok(batches.into_iter().collect())
+    }
+
     /// Finds terminal synthetic children whose completion message has not yet
     /// been reflected in the owning workflow's terminal task state.
     pub async fn find_stale_synthetic_completions(
@@ -305,6 +340,195 @@ impl WorkflowCacheIterationRepository {
             .fetch_optional(executor)
             .await
             .map_err(Into::into)
+    }
+
+    /// Bind the result that drove the successful transition in its own transaction.
+    pub async fn record_recovery_transition_attempt(
+        conn: &mut sqlx::PgConnection,
+        iteration: Id,
+        attempt: Id,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE workflow_cache_iteration SET transition_attempt=$2
+                     WHERE id=$1 AND state='completed' AND transition_attempt IS NULL",
+        )
+        .bind(iteration)
+        .bind(attempt)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Retain evidence of an exhaustive, completed scan without
+    /// acquiring a scan pin. The iteration's generation FK keeps this metadata
+    /// tied to the same sealed snapshot until the proof transaction ends.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn completed_scan(
+        conn: &mut sqlx::PgConnection,
+        workflow: Id,
+        task: &str,
+        attempts: &[Id],
+        counts: &[i32],
+        records: i64,
+        largest_batch: i32,
+        base_ordinal: i64,
+        start_after: Option<&str>,
+    ) -> Result<Option<(Id, Id, Option<Id>)>> {
+        Ok(sqlx::query_as(
+            "SELECT iteration.id, iteration.generation, iteration.transition_attempt
+             FROM workflow_cache_iteration iteration
+             JOIN cache_generation generation ON generation.id=iteration.generation
+               AND generation.namespace=iteration.namespace
+             CROSS JOIN LATERAL (SELECT count(*) AS retained
+                 FROM workflow_cache_batch_witness stored WHERE stored.iteration=iteration.id) witnesses
+             WHERE iteration.workflow_execution=$1 AND iteration.task_name=$2
+               AND iteration.state='completed' AND iteration.dispatched_count=$8+$3::BIGINT
+               AND iteration.next_batch_index=iteration.dispatched_count AND iteration.last_external_id IS NOT NULL
+               AND iteration.scanned_count=$4 AND iteration.batch_size >= $5::BIGINT
+               AND generation.state IN ('active','retired') AND generation.sealed IS NOT NULL
+               AND generation.record_count=iteration.scanned_count
+               AND (($3=1 AND $8=0 AND witnesses.retained=0 AND iteration.transition_attempt IS NULL)
+                    OR (witnesses.retained=$3 AND NOT EXISTS (
+                   SELECT FROM unnest($6::BIGINT[], $7::INTEGER[]) WITH ORDINALITY expected(execution, records, ordinal)
+                   LEFT JOIN workflow_cache_batch_witness batch
+                     ON batch.iteration=iteration.id AND batch.ordinal=$8+expected.ordinal-1
+                   LEFT JOIN workflow_cache_batch_witness predecessor
+                     ON predecessor.iteration=iteration.id AND predecessor.ordinal=batch.ordinal-1
+                   WHERE batch.execution IS DISTINCT FROM expected.execution
+                      OR batch.record_count IS DISTINCT FROM expected.records
+                      OR batch.start_after IS DISTINCT FROM CASE WHEN expected.ordinal=1 THEN $9 ELSE predecessor.end_at END
+                      OR (expected.ordinal=$3 AND batch.end_at IS DISTINCT FROM iteration.last_external_id)
+               )))
+             FOR SHARE OF iteration",
+        )
+        .bind(workflow)
+        .bind(task)
+        .bind(attempts.len() as i64)
+        .bind(records)
+        .bind(largest_batch)
+        .bind(attempts)
+        .bind(counts)
+        .bind(base_ordinal)
+        .bind(start_after)
+        .fetch_optional(conn)
+        .await?)
+    }
+
+    /// Install the normal scan pin from an already admitted frontier. The
+    /// scheduler owns the root claim and cache mutation fence through commit.
+    pub async fn resume_admitted_scan(
+        conn: &mut sqlx::PgConnection,
+        input: CreateWorkflowCacheIterationInput,
+        start: &super::workflow_recovery::RecoveryCacheStart,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO workflow_cache_iteration (workflow_execution, task_name, namespace, generation,
+                page_size, batch_size, concurrency, last_external_id, next_batch_index, scanned_count, dispatched_count)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$9)",
+        )
+        .bind(input.workflow_execution).bind(input.task_name).bind(start.namespace).bind(start.generation)
+        .bind(input.page_size).bind(input.batch_size).bind(input.concurrency)
+        .bind(&start.last_external_id).bind(start.next_batch_index).bind(start.scanned_count)
+        .execute(conn).await?;
+        Ok(())
+    }
+
+    /// Match every original dispatch, and when taking a fresh pin reconstruct
+    /// its ordered membership from the same sealed generation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn recovery_batches_match(
+        conn: &mut sqlx::PgConnection,
+        iteration: Id,
+        generation: Id,
+        base_ordinal: i64,
+        start_after: Option<&str>,
+        last_external_id: &str,
+        attempts: &[Id],
+        counts: &[i32],
+        verify_entries: bool,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM workflow_cache_batch_witness WHERE iteration=$1)=cardinality($6)
+              AND NOT EXISTS (
+               SELECT FROM unnest($6::BIGINT[], $7::INTEGER[]) WITH ORDINALITY expected(execution, records, ordinal)
+               LEFT JOIN workflow_cache_batch_witness batch
+                 ON batch.iteration=$1 AND batch.ordinal=$3+expected.ordinal-1
+               LEFT JOIN workflow_cache_batch_witness predecessor
+                 ON predecessor.iteration=$1 AND predecessor.ordinal=batch.ordinal-1
+               LEFT JOIN LATERAL (
+                 SELECT count(*) AS records, max(entry.external_id) AS end_at,
+                        encode(sha256(string_agg(int8send(entry.id), ''::BYTEA ORDER BY entry.external_id)), 'hex') AS digest
+                 FROM (
+                   SELECT id, external_id FROM cache_entry WHERE $8 AND generation=$2
+                     AND external_id > COALESCE(batch.start_after, '') COLLATE \"C\"
+                   ORDER BY external_id LIMIT expected.records
+                 ) entry
+               ) actual ON $8
+               WHERE batch.execution IS DISTINCT FROM expected.execution
+                  OR batch.record_count IS DISTINCT FROM expected.records
+                  OR batch.start_after IS DISTINCT FROM CASE WHEN expected.ordinal=1 THEN $4 ELSE predecessor.end_at END
+                  OR (expected.ordinal=cardinality($6) AND batch.end_at IS DISTINCT FROM $5)
+                  OR ($8 AND (actual.records IS DISTINCT FROM expected.records
+                          OR actual.end_at IS DISTINCT FROM batch.end_at
+                          OR actual.digest IS DISTINCT FROM batch.membership_digest))
+              )",
+        )
+        .bind(iteration).bind(generation).bind(base_ordinal).bind(start_after).bind(last_external_id)
+        .bind(attempts).bind(counts).bind(verify_entries).fetch_one(conn).await?)
+    }
+
+    /// Commit the native batch membership and advance the scan together.
+    pub async fn advance_admitted_batch(
+        conn: &mut sqlx::PgConnection,
+        iteration: &WorkflowCacheIteration,
+        execution: Id,
+        end_at: &str,
+        entries: &[Id],
+    ) -> Result<Option<WorkflowCacheIteration>> {
+        let count = i32::try_from(entries.len())
+            .map_err(|_| Error::validation("Invalid cache batch size"))?;
+        let mut digest = Sha256::new();
+        for entry in entries {
+            digest.update(entry.to_be_bytes());
+        }
+        let digest: String = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let query = format!(
+            "WITH owner AS (
+                SELECT dispatch.id FROM workflow_cache_iteration iteration
+                JOIN workflow_task_dispatch dispatch ON dispatch.workflow_execution=iteration.workflow_execution
+                   AND dispatch.task_name=iteration.task_name
+                WHERE iteration.id=$1 AND dispatch.task_index=$4 AND dispatch.execution_id=$6
+             ), frontier AS (
+                UPDATE workflow_cache_iteration SET last_external_id=$2,
+                    next_batch_index=next_batch_index+1, dispatched_count=dispatched_count+1,
+                    scanned_count=scanned_count+$3
+                WHERE id=$1 AND state='scanning' AND next_batch_index=$4
+                  AND last_external_id IS NOT DISTINCT FROM $5
+                  AND ($5 IS NULL OR $5 COLLATE \"C\" < $2 COLLATE \"C\")
+                  AND EXISTS (SELECT FROM owner)
+                RETURNING {WORKFLOW_CACHE_ITERATION_SELECT_COLUMNS}
+             ), witness AS (
+                INSERT INTO workflow_cache_batch_witness
+                    (iteration, ordinal, execution, dispatch, start_after, end_at, record_count, membership_digest)
+                SELECT frontier.id, $4, $6, owner.id, $5, $2, $3, $7
+                FROM frontier CROSS JOIN owner WHERE $4 < $8
+             ) SELECT {WORKFLOW_CACHE_ITERATION_SELECT_COLUMNS} FROM frontier"
+        );
+        Ok(sqlx::query_as(&query)
+            .bind(iteration.id)
+            .bind(end_at)
+            .bind(count)
+            .bind(iteration.next_batch_index)
+            .bind(iteration.last_external_id.as_deref())
+            .bind(execution)
+            .bind(digest)
+            .bind(super::workflow_recovery::MAX_ATTEMPTS as i64)
+            .fetch_optional(conn)
+            .await?)
     }
 
     /// Advances a scan monotonically. A stale retry or terminal iteration is not updated.

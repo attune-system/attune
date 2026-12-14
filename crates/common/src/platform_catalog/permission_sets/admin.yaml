@@ -9,7 +9,7 @@ grants:
   - {resource: queue_items, actions: [read, create, update, delete, decrypt]}
   - {resource: rules, actions: [read, create, update, delete, decrypt]}
   - {resource: triggers, actions: [read, create, update, delete, decrypt]}
-  - {resource: executions, actions: [read, update, cancel, decrypt]}
+  - {resource: executions, actions: [read, update, cancel, recover, decrypt]}
   - {resource: events, actions: [read, create, decrypt]}
   - {resource: enforcements, actions: [read, decrypt]}
   - {resource: inquiries, actions: [read, create, update, delete, respond, decrypt]}

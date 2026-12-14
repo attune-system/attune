@@ -7,9 +7,16 @@ import type { ExecutionResponse } from "../models/ExecutionResponse";
 import type { ExecutionStatus } from "../models/ExecutionStatus";
 import type { LogAvailability } from "../models/LogAvailability";
 import type { PaginatedResponse_ExecutionSummary } from "../models/PaginatedResponse_ExecutionSummary";
+import type { PinnedWorkflowTask } from "../models/PinnedWorkflowTask";
+import type { ReconciliationChallenge } from "../models/ReconciliationChallenge";
+import type { RecoveryAttempt } from "../models/RecoveryAttempt";
+import type { RecoveryTask } from "../models/RecoveryTask";
+import type { RecoveryUnavailable } from "../models/RecoveryUnavailable";
 import type { RetentionPolicyType } from "../models/RetentionPolicyType";
 import type { Value } from "../models/Value";
 import type { WorkflowCacheIterationState } from "../models/WorkflowCacheIterationState";
+import type { WorkflowRecoveryConfirmRequest } from "../models/WorkflowRecoveryConfirmRequest";
+import type { WorkflowRecoveryPreviewRequest } from "../models/WorkflowRecoveryPreviewRequest";
 import type { WorkflowTaskWaitKind } from "../models/WorkflowTaskWaitKind";
 import type { WorkflowTaskWaitState } from "../models/WorkflowTaskWaitState";
 import type { CancelablePromise } from "../core/CancelablePromise";
@@ -700,6 +707,126 @@ export class ExecutionsService {
       errors: {
         401: `Unauthorized`,
         403: `Execution is not visible to the caller`,
+        404: `Execution not found`,
+      },
+    });
+  }
+  /**
+   * @returns any Pinned task topology and visible recovery lineage
+   * @throws ApiError
+   */
+  public static getWorkflowRecoveryLineage({
+    id,
+  }: {
+    /**
+     * Workflow execution
+     */
+    id: number;
+  }): CancelablePromise<{
+    data: {
+      recovered_by?: number | null;
+      recovered_from?: number | null;
+      reused_tasks: Array<string>;
+      selected_task?: string | null;
+      tasks?: Array<PinnedWorkflowTask> | null;
+    };
+    /**
+     * Optional message
+     */
+    message?: string | null;
+  }> {
+    return __request(OpenAPI, {
+      method: "GET",
+      url: "/api/v1/executions/{id}/workflow-recovery",
+      path: {
+        id: id,
+      },
+      errors: {
+        403: `Workflow is unavailable to this identity`,
+        404: `Execution not found`,
+      },
+    });
+  }
+  /**
+   * @returns any Previously admitted recovery
+   * @throws ApiError
+   */
+  public static confirmWorkflowRecovery({
+    id,
+    requestBody,
+  }: {
+    /**
+     * Source workflow execution
+     */
+    id: number;
+    requestBody: WorkflowRecoveryConfirmRequest;
+  }): CancelablePromise<{
+    data: {
+      execution_id: number;
+    };
+    /**
+     * Optional message
+     */
+    message?: string | null;
+  }> {
+    return __request(OpenAPI, {
+      method: "POST",
+      url: "/api/v1/executions/{id}/workflow-recovery",
+      path: {
+        id: id,
+      },
+      body: requestBody,
+      mediaType: "application/json",
+      errors: {
+        403: `Recovery authority is unavailable`,
+        409: `Preview is stale, or source already has a recovery`,
+      },
+    });
+  }
+  /**
+   * @returns any Recovery preview
+   * @throws ApiError
+   */
+  public static previewWorkflowRecovery({
+    id,
+    requestBody,
+  }: {
+    /**
+     * Source workflow execution
+     */
+    id: number;
+    requestBody: WorkflowRecoveryPreviewRequest;
+  }): CancelablePromise<{
+    data: {
+      active_release_id?: number | null;
+      idempotency_key?: string | null;
+      preview_token?: string | null;
+      queue_lease_expires_at?: string | null;
+      reconciliation_challenges: Array<ReconciliationChallenge>;
+      retry_count?: number | null;
+      reused_input_paths: Array<string>;
+      selected_task?: string | null;
+      tasks: Array<RecoveryTask>;
+      unavailable_reason?: null | RecoveryUnavailable;
+      uncertain_attempts: Array<RecoveryAttempt>;
+      workflow_release_digest?: string | null;
+      workflow_release_id?: number | null;
+    };
+    /**
+     * Optional message
+     */
+    message?: string | null;
+  }> {
+    return __request(OpenAPI, {
+      method: "POST",
+      url: "/api/v1/executions/{id}/workflow-recovery/preview",
+      path: {
+        id: id,
+      },
+      body: requestBody,
+      mediaType: "application/json",
+      errors: {
+        403: `Source workflow is unavailable to this identity`,
         404: `Execution not found`,
       },
     });

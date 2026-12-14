@@ -46,6 +46,7 @@ interface WorkflowDetailsPanelProps {
   parentExecution: ParentExecutionInfo;
   /** The action_ref of the parent execution (used to fetch workflow def) */
   actionRef: string;
+  pinnedDefinition?: WorkflowDefinition;
   /** Whether the panel starts collapsed (default: false) */
   defaultCollapsed?: boolean;
   /** Which tab to show initially (default: "timeline") */
@@ -140,6 +141,7 @@ function getStatusBadgeClasses(status: string): string {
 export default function WorkflowDetailsPanel({
   parentExecution,
   actionRef,
+  pinnedDefinition,
   defaultCollapsed = false,
   defaultTab = "timeline",
   title = "Workflow Details",
@@ -162,7 +164,7 @@ export default function WorkflowDetailsPanel({
     isLoading: waitsLoading,
     error: waitsError,
   } = useWorkflowTaskWaits(parentExecution.id, parentExecution.status);
-  const { data: workflowData } = useWorkflow(actionRef);
+  const { data: workflowData } = useWorkflow(pinnedDefinition ? "" : actionRef);
 
   // Subscribe to unfiltered execution stream so child execution WebSocket
   // notifications update the query cache in real-time.
@@ -173,7 +175,7 @@ export default function WorkflowDetailsPanel({
   const cacheIterationsUnsupported = cacheIterationData?.unsupported ?? false;
   const waits = useMemo(() => waitData?.data ?? [], [waitData]);
   const workflowDef: WorkflowDefinition | null =
-    workflowData?.data?.definition ?? null;
+    pinnedDefinition ?? workflowData?.data?.definition ?? null;
   const syntheticWaitTasks = useMemo(
     () =>
       buildSyntheticWaitTasks({
@@ -346,6 +348,7 @@ export default function WorkflowDetailsPanel({
             <WorkflowTimelineDAG
               parentExecution={parentExecution}
               actionRef={actionRef}
+              pinnedDefinition={pinnedDefinition}
               embedded
             />
           </div>

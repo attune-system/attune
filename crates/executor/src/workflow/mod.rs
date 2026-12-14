@@ -9,6 +9,6 @@
 //! - `graph`: Build executable task graphs from workflow definitions
 
 pub mod context;
-pub mod graph;
+pub use attune_common::workflow::graph;
 pub mod log;
 pub mod task_wait;

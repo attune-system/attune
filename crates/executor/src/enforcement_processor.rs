@@ -489,6 +489,9 @@ impl EnforcementProcessor {
             }
             if admission.is_none() {
                 attune_common::repositories::delegated_execution::DelegatedExecutionRepository::select(&mut tx,execution.id,None).await?;
+                attune_common::repositories::workflow_recovery::WorkflowRecoveryRepository::record_delegated_rule_source(
+                    &mut tx, &execution, enforcement, &rule,
+                ).await?;
             }
             ExecutionSecretValueRepository::copy_entity(
                 &mut *tx,

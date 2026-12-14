@@ -63,6 +63,7 @@ export interface WorkflowTask {
   authoredKey?: string;
   /** Original task fields not owned by this inspector survive editing. */
   sourceTask?: WorkflowYamlTask;
+  recoveryPolicy?: ExternalRecoveryPolicy;
   /** Input parameters (template strings or values) */
   input: Record<string, unknown>;
   /** Permission set refs for this task's execution token; may be a template */
@@ -89,6 +90,12 @@ export interface WorkflowTask {
   wait_for?: TaskWaitFor;
   /** Visual position on canvas */
   position: NodePosition;
+}
+
+interface ExternalRecoveryPolicy {
+  account: string;
+  operation_input: string;
+  public_key: string;
 }
 
 type TaskWaitTarget = number | string;
@@ -331,6 +338,7 @@ export interface WorkflowYamlDefinition {
   output_map?: Record<string, string>;
   tags?: string[];
   cancellation_policy?: CancellationPolicy;
+  recovery_policies?: Record<string, ExternalRecoveryPolicy>;
 }
 
 /**
@@ -347,6 +355,7 @@ export interface WorkflowGraphDefinition {
   [key: string]: unknown;
   output_map?: Record<string, string>;
   cancellation_policy?: CancellationPolicy;
+  recovery_policies?: Record<string, ExternalRecoveryPolicy>;
 }
 
 /**
@@ -752,6 +761,7 @@ export function builderStateToGraph(
     "vars",
     "output_map",
     "cancellation_policy",
+    "recovery_policies",
     "tasks",
   ])
     delete extras[field];
@@ -765,6 +775,15 @@ export function builderStateToGraph(
       actionSchemas,
     ),
   };
+
+  const recoveryPolicies = Object.fromEntries(
+    state.tasks.flatMap(({ name, recoveryPolicy }) =>
+      recoveryPolicy ? [[name, recoveryPolicy] as const] : [],
+    ),
+  );
+  if (Object.keys(recoveryPolicies).length > 0) {
+    graph.recovery_policies = recoveryPolicies;
+  }
 
   if (Object.keys(state.vars).length > 0) {
     graph.vars = state.vars;
@@ -1172,7 +1191,10 @@ export function definitionToBuilderState(
   packRef: string,
   name: string,
 ): WorkflowBuilderState {
-  const tasks = yamlTasksToBuilder(definition.tasks || []);
+  const tasks = yamlTasksToBuilder(definition.tasks || []).map((task) => {
+    const recoveryPolicy = definition.recovery_policies?.[task.name];
+    return recoveryPolicy ? { ...task, recoveryPolicy } : task;
+  });
 
   return {
     sourceDefinition: definition,

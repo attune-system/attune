@@ -294,6 +294,9 @@ use attune_common::audit::{AuditCategory, AuditOutcome};
         crate::routes::executions::get_execution_stats,
         crate::routes::executions::cancel_execution,
         crate::routes::executions::reschedule_execution,
+        crate::routes::executions::recovery::preview,
+        crate::routes::executions::recovery::confirm,
+        crate::routes::executions::recovery::lineage,
         crate::routes::executions::stream_execution_updates,
         crate::routes::executions::stream_execution_log,
 

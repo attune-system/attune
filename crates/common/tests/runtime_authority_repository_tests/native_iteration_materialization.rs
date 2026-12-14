@@ -21,6 +21,7 @@ use attune_common::{
         FindById,
     },
     secret_values::{ENTITY_EXECUTION_CONFIG, ENTITY_WORKFLOW_VARIABLES},
+    workflow::graph::TaskGraph,
 };
 use serde_json::Value;
 
@@ -29,15 +30,10 @@ const LITERAL: &str = "{{ keystore['system.must_not_be_reparsed'] }}";
 #[path = "native_iteration_materialization/empty_ordinary_cases.rs"]
 mod empty_ordinary_cases;
 
-// Use the owning production parser/builder for I's persisted graph contract,
-// rather than fabricating a nodes/retry table in a repository fixture.
 #[path = "native_iteration_materialization/empty_root_budget_cases.rs"]
 mod empty_root_budget_cases;
 #[path = "native_iteration_materialization/empty_root_custody.rs"]
 mod empty_root_custody;
-#[path = "../../../executor/src/workflow/graph.rs"]
-#[allow(dead_code)] // Graph inspection helpers are not all needed by this fixture.
-mod executor_task_graph;
 
 async fn setup(
     items: Value,
@@ -597,10 +593,7 @@ async fn setup_graph_contract(
             task_graph: if group.is_some() {
                 let parsed: attune_common::workflow::WorkflowDefinition =
                     serde_json::from_value(definition.clone()).unwrap();
-                serde_json::to_value(
-                    executor_task_graph::TaskGraph::from_workflow(&parsed).unwrap(),
-                )
-                .unwrap()
+                serde_json::to_value(TaskGraph::from_workflow(&parsed).unwrap()).unwrap()
             } else {
                 definition
             },

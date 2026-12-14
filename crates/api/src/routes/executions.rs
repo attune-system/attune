@@ -1,5 +1,6 @@
 //! Execution management API routes
 mod recorded;
+pub(crate) mod recovery;
 
 use axum::{
     extract::{Path, Query, State},
@@ -123,7 +124,24 @@ pub(super) struct DashboardLaunchAdmission {
     pub launcher: DashboardLauncher,
 }
 
-pub(super) async fn admit_execution(
+pub(super) fn admit_execution(
+    state: Arc<AppState>,
+    user: AuthenticatedUser,
+    request: CreateExecutionRequest,
+    dashboard_launch: Option<DashboardLaunchAdmission>,
+) -> futures::future::BoxFuture<
+    'static,
+    ApiResult<(StatusCode, Json<ApiResponse<ExecutionResponse>>)>,
+> {
+    Box::pin(admit_execution_inner(
+        state,
+        user,
+        request,
+        dashboard_launch,
+    ))
+}
+
+async fn admit_execution_inner(
     state: Arc<AppState>,
     user: AuthenticatedUser,
     request: CreateExecutionRequest,
@@ -202,7 +220,9 @@ pub(super) async fn admit_execution(
     // Selection is server-owned. Keep code, contracts, parameters, and encrypted
     // values in one creation transaction; requests have no revision selector.
     let trace = SharedGraphTransactionTrace::new("api.execution_create");
-    let operation = async {
+    // The traced admission carries several repository futures. Keep its state
+    // out of the caller's polling frame on the default service stack.
+    let operation = Box::pin(async {
         let mut tx = state.db.begin().await?;
         trace.begun();
         trace.stage("selection_admission");
@@ -667,6 +687,35 @@ pub(super) async fn admit_execution(
             }
             AuditRepository::insert(&mut *tx, event.build()).await?;
         }
+        use attune_common::audit::{
+            event_type::execution::REQUESTED, AuditCategory, AuditEventBuilder, AuditOutcome,
+            AuditRepository,
+        };
+        let mut request_audit =
+            AuditEventBuilder::new(AuditCategory::Execution, REQUESTED, AuditOutcome::Success)
+                .resource("executions")
+                .resource_id(created_execution.id)
+                .resource_ref(created_execution.action_ref.clone())
+                .actor_login(user.login())
+                .actor_token_type(format!("{:?}", user.claims.token_type).to_lowercase())
+                .with_details(serde_json::json!({
+                    "action_ref": created_execution.action_ref,
+                    "action_id": action.id,
+                    "parent_execution_id": parent_from_token,
+                    "executor_identity": executor_identity,
+                }));
+        if let Ok(id) = user.identity_id() {
+            request_audit = request_audit.actor_identity(id);
+        }
+        // Manual workflow roots can later prove their source even if a queue
+        // dispatch record has aged out independently of its own execution.
+        let request_audit =
+            if action.workflow_def.is_some() && user.claims.token_type == TokenType::Access {
+                AuditRepository::insert(&mut *tx, request_audit.build()).await?;
+                None
+            } else {
+                Some(request_audit.build())
+            };
         trace.stage("commit");
         tx.commit().await?;
         trace.committed();
@@ -720,33 +769,8 @@ pub(super) async fn admit_execution(
             serde_json::json!({"input_digest":binding.input.semantic_digest().map_err(|_| ApiError::InternalServerError("Invalid execution rendering contract".into()))?,"input":binding.input,"output":binding.output,"output_policy":binding.output_policy,"output_format":binding.output_format}),
         );
 
-        // Audit: explicit semantic event for manual execution requests so the
-        // audit log shows *what* action was kicked off, not just "POST /api/v1/
-        // executions/execute".
-        {
-            use attune_common::audit::{AuditCategory, AuditEventBuilder, AuditOutcome};
-            let mut builder = AuditEventBuilder::new(
-                AuditCategory::Execution,
-                "execution.requested",
-                AuditOutcome::Success,
-            )
-            .resource("executions")
-            .resource_id(response.id)
-            .resource_ref(response.action_ref.clone());
-            if let Ok(id) = user.identity_id() {
-                builder = builder.actor_identity(id);
-            }
-            builder = builder.actor_login(user.login().to_string());
-            builder =
-                builder.actor_token_type(format!("{:?}", user.claims.token_type).to_lowercase());
-            let details = serde_json::json!({
-                "action_ref": response.action_ref,
-                "action_id": action.id,
-                "parent_execution_id": parent_from_token,
-                "executor_identity": executor_identity,
-            });
-            builder = builder.with_details(details);
-            state.audit_emitter.emit(builder.build());
+        if let Some(event) = request_audit {
+            state.audit_emitter.emit(event);
         }
 
         for receipt in &input_receipts {
@@ -767,7 +791,7 @@ pub(super) async fn admit_execution(
             ApiResponse::new(response)
         };
         Ok((StatusCode::CREATED, Json(response)))
-    };
+    });
     let result: ApiResult<_> = trace.observe(operation).await;
     trace.operation_result(match &result {
         Ok(_) => "success",
@@ -913,6 +937,7 @@ async fn authorize_execution_collection_access(
             Action::Delete => "delete",
             Action::Execute => "execute",
             Action::Cancel => "cancel",
+            Action::Recover => "recover",
             Action::Respond => "respond",
             Action::Manage => "manage",
             Action::Decrypt => "decrypt",
@@ -2464,6 +2489,9 @@ async fn resolve_cancellation_policy(
     db: &sqlx::PgPool,
     parent_execution_id: i64,
 ) -> CancellationPolicy {
+    if let Ok(Some(policy)) = recovery::pinned_cancellation_policy(db, parent_execution_id).await {
+        return policy;
+    }
     let wf_exec =
         match WorkflowExecutionRepository::find_by_execution(db, parent_execution_id).await {
             Ok(Some(wf)) => wf,
@@ -4348,6 +4376,14 @@ pub fn routes() -> Router<Arc<AppState>> {
             get(list_workflow_task_waits).layer(axum::Extension(
                 crate::auth::middleware::RecordedRuntimeConsumer::ExecutionMetadata,
             )),
+        )
+        .route(
+            "/executions/{id}/workflow-recovery/preview",
+            axum::routing::post(recovery::preview),
+        )
+        .route(
+            "/executions/{id}/workflow-recovery",
+            get(recovery::lineage).post(recovery::confirm),
         )
         .route(
             "/executions/{id}/cancel",

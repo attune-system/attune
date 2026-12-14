@@ -154,6 +154,7 @@ pub mod workflow;
 pub mod workflow_cache_iteration;
 pub mod workflow_log_outbox;
 pub mod workflow_policy;
+pub mod workflow_recovery;
 pub mod workflow_task_wait;
 
 pub(crate) fn ref_filter_like_pattern(filter: &str) -> Option<String> {

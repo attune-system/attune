@@ -22,6 +22,13 @@ use std::{
 pub(crate) type SharedHumanReceiptGuard = Arc<tokio::sync::Mutex<HumanReceiptGuard>>;
 mod iam;
 
+pub(crate) async fn retain_access_iam_on(
+    connection: &mut sqlx::PgConnection,
+    identity: i64,
+) -> ApiResult<crate::authz::AuthorizationSnapshot> {
+    Ok(iam::HeldIam::retain(connection, identity).await?.snapshot())
+}
+
 pub(crate) struct HumanReceiptGuard {
     transaction: sqlx::Transaction<'static, sqlx::Postgres>,
     frontier: InputReceiptFrontier,

@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   builderStateToGraph,
   builderStateToActionYaml,
+  builderStateToDefinition,
   definitionToBuilderState,
+  updateWorkflowTask,
   validateWorkflow,
   type WorkflowBuilderState,
   type WorkflowTask,
@@ -38,6 +40,40 @@ function state(workflowTask: WorkflowTask): WorkflowBuilderState {
     cancellationPolicy: "allow_finish",
   };
 }
+
+it("preserves a pinned external recovery policy when saving a workflow", () => {
+  const recoveryPolicies = {
+    process_cache: {
+      account: "production",
+      operation_input: "/operation_id",
+      public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    },
+  };
+  const workflow = definitionToBuilderState(
+    {
+      ref: "core.cache_workflow",
+      label: "Cache workflow",
+      version: "1.0.0",
+      tasks: [{ name: "process_cache", action: "core.echo" }],
+      recovery_policies: recoveryPolicies,
+    },
+    "core",
+    "cache_workflow",
+  );
+
+  expect(builderStateToDefinition(workflow).recovery_policies).toEqual(
+    recoveryPolicies,
+  );
+  const renamed = updateWorkflowTask(workflow.tasks, workflow.tasks[0].id, {
+    name: "process_records",
+  });
+  expect(
+    builderStateToDefinition({ ...workflow, tasks: renamed }).recovery_policies,
+  ).toEqual({ process_records: recoveryPolicies.process_cache });
+  expect(
+    builderStateToDefinition({ ...workflow, tasks: [] }).recovery_policies,
+  ).toBeUndefined();
+});
 
 describe("iterate_cache workflow authoring", () => {
   it("round-trips the typed cache iteration block", () => {

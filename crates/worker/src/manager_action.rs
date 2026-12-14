@@ -211,6 +211,7 @@ pub async fn execute(
     let context = ExecutionContext {
         native_invocation,
         installed_preparation: launch.prepared,
+        observe_recovery_exit: false,
         execution_id: launch.execution,
         action_ref: launch.action.r#ref,
         parameters: launch.parameters.into_iter().collect(),

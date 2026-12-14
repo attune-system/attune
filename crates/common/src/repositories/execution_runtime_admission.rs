@@ -40,12 +40,39 @@ impl ExecutionAdmission {
         connection: &mut PgConnection,
         owner: RuntimeOwner,
     ) -> Result<RuntimeAdmissionRecord> {
+        self.attach_with_queue_dispatch(connection, owner, None)
+            .await
+    }
+
+    pub(super) async fn attach_with_queue_dispatch(
+        &self,
+        connection: &mut PgConnection,
+        owner: RuntimeOwner,
+        queue_dispatch: Option<super::accepted_batch_dependency::QueueDispatchRebinding<'_>>,
+    ) -> Result<RuntimeAdmissionRecord> {
+        if queue_dispatch.is_some() && self.inherited_source.is_none() {
+            return Err(Error::PermissionDenied(
+                "Queue recovery requires its retained source admission".into(),
+            ));
+        }
         let record =
             RuntimeAuthorityRepository::record_admission(connection, owner, &self.authority)
                 .await?;
         if let Some((source, original)) = self.inherited_source {
-            RuntimeAuthorityRepository::retain_inherited_admission(connection, source, record.id)
+            if queue_dispatch.is_some() {
+                RuntimeAuthorityRepository::retain_inherited_admission_with_queue_dispatch(
+                    connection,
+                    source,
+                    record.id,
+                    queue_dispatch,
+                )
                 .await?;
+            } else {
+                RuntimeAuthorityRepository::retain_inherited_admission(
+                    connection, source, record.id,
+                )
+                .await?;
+            }
             if let (RuntimeOwner::Execution(source), RuntimeOwner::Execution(destination)) =
                 (original, owner)
             {
@@ -1204,9 +1231,6 @@ impl ExecutionAdmissionRepository {
         source: RuntimeOwner,
         snapshot: &ExecutionExecutableSnapshot,
     ) -> Result<ExecutionAdmission> {
-        let record = Self::require(connection, source).await?;
-        let retained_fence =
-            RuntimeAuthorityRepository::retained_admission_fence(connection, record.id).await?;
         if let RuntimeOwner::Execution(id) = source {
             let execution = super::execution::ExecutionRepository::find_by_id(&mut *connection, id)
                 .await?
@@ -1222,6 +1246,94 @@ impl ExecutionAdmissionRepository {
                 ));
             }
         }
+        Self::inherit_selected_authority(connection, source, snapshot).await
+    }
+
+    /// Revalidate the original invocation selected for an unlaunched entry.
+    pub(super) async fn validate_recorded_recovery_entry(
+        connection: &mut PgConnection,
+        parent: Id,
+        child: &crate::models::Execution,
+        task: &str,
+        snapshot: &ExecutionExecutableSnapshot,
+    ) -> Result<()> {
+        let retained = Self::require(connection, RuntimeOwner::Execution(child.id)).await?;
+        let (policy, binding) =
+            Self::workflow_invocation(connection, parent, task, &child.action_ref).await?;
+        let mut expected = policy.policy.select(
+            policy.id,
+            &binding,
+            &child.permission_set_refs,
+            RequestAttribution::ParentExecution {
+                execution_id: parent,
+            },
+        )?;
+        expected.attempt = retained.authority.attempt;
+        if expected != retained.authority.0 {
+            return Err(Error::PermissionDenied(
+                "Recorded recovery entry authority differs from its parent".into(),
+            ));
+        }
+        Self::check_policy_snapshot(connection, &retained.authority, snapshot).await?;
+        RuntimeAuthorityRepository::retained_admission_fence(connection, retained.id)
+            .await?
+            .ensure_fresh_on(connection)
+            .await
+    }
+
+    /// The recovery proof owns the terminal lifecycle, accepted inputs and
+    /// original source checks. Only its new root may use this handoff.
+    pub(super) async fn inherit_for_entry_recovery(
+        connection: &mut PgConnection,
+        execution: &crate::models::Execution,
+        snapshot: &ExecutionExecutableSnapshot,
+        cancelled_entry_attempt: Option<Id>,
+    ) -> Result<ExecutionAdmission> {
+        use crate::models::ExecutionStatus;
+        if execution.parent.is_some()
+            || (execution.started_at.is_some() && cancelled_entry_attempt.is_none())
+            || !matches!(
+                execution.status,
+                ExecutionStatus::Failed | ExecutionStatus::Cancelled
+            )
+            || snapshot.executable.workflow_definition.is_none()
+        {
+            return Err(Error::PermissionDenied(
+                "Recorded recovery requires a clean workflow entry boundary".into(),
+            ));
+        }
+        if let Some(attempt) = cancelled_entry_attempt {
+            let child =
+                super::execution::ExecutionRepository::find_by_id_for_update(connection, attempt)
+                    .await?;
+            if execution.status != ExecutionStatus::Cancelled
+                || !child.is_some_and(|child| {
+                    child.parent == Some(execution.id)
+                        && child.status == ExecutionStatus::Cancelled
+                        && child.started_at.is_none()
+                })
+            {
+                return Err(Error::PermissionDenied(
+                    "Recorded recovery entry attempt is unavailable".into(),
+                ));
+            }
+        }
+        Self::inherit_selected_authority(
+            connection,
+            RuntimeOwner::Execution(execution.id),
+            snapshot,
+        )
+        .await
+    }
+
+    async fn inherit_selected_authority(
+        connection: &mut PgConnection,
+        source: RuntimeOwner,
+        snapshot: &ExecutionExecutableSnapshot,
+    ) -> Result<ExecutionAdmission> {
+        let record = Self::require(connection, source).await?;
+        let retained_fence =
+            RuntimeAuthorityRepository::retained_admission_fence(connection, record.id).await?;
         let mut authority = record.authority.0;
         Self::check_policy_snapshot(connection, &authority, snapshot).await?;
         authority.attempt = Uuid::new_v4();

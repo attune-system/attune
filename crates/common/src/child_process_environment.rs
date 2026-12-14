@@ -286,6 +286,27 @@ impl ChildProcessEnvironment {
         )
     }
 
+    pub fn sandbox_workload_observed(
+        &self,
+        command: Command,
+        read_paths: &[&std::path::Path],
+        invocation_name: Option<&str>,
+        observe: bool,
+    ) -> std::io::Result<(Command, Option<crate::workload_sandbox::WorkloadExit>)> {
+        if observe {
+            self.workload_sandbox.wrap_observed(
+                command,
+                read_paths,
+                invocation_name.map(std::ffi::OsStr::new),
+            )
+        } else {
+            Ok((
+                self.sandbox_workload_with_invocation_name(command, read_paths, invocation_name)?,
+                None,
+            ))
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<&OsStr> {
         #[cfg(windows)]
         {

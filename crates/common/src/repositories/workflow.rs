@@ -791,6 +791,35 @@ impl WorkflowExecutionRepository {
         .map_err(Into::into)
     }
 
+    /// Read the aggregate for an ordinary `with_items` task without a recovery
+    /// journal. Each ordinal contributes only its latest attempt.
+    pub async fn settled_item_status(
+        conn: &mut PgConnection,
+        workflow: Id,
+        task: &str,
+    ) -> Result<Option<ExecutionStatus>> {
+        Ok(sqlx::query_scalar(
+            "SELECT CASE
+                 WHEN count(*)=0 OR bool_or(status NOT IN ('completed','failed','timeout','cancelled','abandoned')
+                    OR (status IN ('failed','timeout') AND retry_count < max_retries)) THEN NULL
+                 WHEN bool_and(status='completed') THEN 'completed'
+                 WHEN bool_and(status IN ('completed','timeout')) THEN 'timeout'
+                 ELSE 'failed' END::execution_status_enum
+             FROM (
+                 SELECT DISTINCT ON (workflow_task->>'task_index')
+                     status, retry_count, (workflow_task->>'max_retries')::INT AS max_retries
+                 FROM execution
+                 WHERE workflow_task->>'workflow_execution'=$1
+                   AND workflow_task->>'task_name'=$2 AND workflow_task->>'task_index' IS NOT NULL
+                 ORDER BY workflow_task->>'task_index', retry_count DESC, id DESC
+             ) latest",
+        )
+        .bind(workflow.to_string())
+        .bind(task)
+        .fetch_one(conn)
+        .await?)
+    }
+
     pub async fn create_or_get_by_execution<'e, E>(
         executor: E,
         input: CreateWorkflowExecutionInput,

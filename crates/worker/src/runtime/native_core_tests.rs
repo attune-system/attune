@@ -7,7 +7,7 @@ async fn native_directory_errors_happen_before_spawn() {
     let mut context = ExecutionContext::test_context("test.directory".into(), None);
     context.code_path = Some(root.path().to_owned());
     let error = NativeRuntime::new().execute(context).await.unwrap_err();
-    assert!(matches!(error, RuntimeError::InvalidAction(_)));
+    assert!(matches!(error, RuntimeError::BeforeLaunch(_)));
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

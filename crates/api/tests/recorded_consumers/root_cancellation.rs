@@ -287,6 +287,263 @@ async fn fixture_and_tree(count: usize, chain: bool) -> Result<(Fixture, Tree)> 
     ))
 }
 
+#[tokio::test]
+async fn workflow_recovery_preserves_an_unstarted_recorded_admission() -> Result<()> {
+    exercise_recorded_workflow_recovery(false, false).await
+}
+
+#[tokio::test]
+async fn workflow_recovery_requires_a_recorded_entry_child_to_be_unclaimed() -> Result<()> {
+    exercise_recorded_workflow_recovery(true, false).await?;
+    exercise_recorded_workflow_recovery(true, true).await
+}
+
+async fn exercise_recorded_workflow_recovery(initialized: bool, child_claimed: bool) -> Result<()> {
+    use attune_common::{
+        audit::{
+            event_type::execution::REQUESTED, AuditCategory, AuditEventBuilder, AuditOutcome,
+            AuditRepository,
+        },
+        repositories::{
+            accepted_input::AcceptedInputRepository,
+            declared_input_materialization::DeclaredInputMaterializationRepository as Inputs,
+            execution_admission::ExecutionAdmissionRepository as Admissions,
+            identity::{
+                CreatePermissionAssignmentInput, CreatePermissionSetInput,
+                PermissionAssignmentRepository, PermissionSetRepository,
+            },
+            recorded_input_authority::RecordedInputAuthorityRepository,
+        },
+    };
+    let (fixture, _) = fixture_and_tree(1, false).await?;
+    let pool = &fixture.ctx.pool;
+    let key = fixture
+        .ctx
+        .state
+        .config
+        .security
+        .encryption_key
+        .as_deref()
+        .unwrap();
+    let mut tx = pool.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    let snapshot =
+        ExecutableSnapshotRepository::resolve_for_action_ref(&mut *tx, ROOT_ACTION).await?;
+    let policy = RuntimeAuthorityRepository::find_policy(&mut tx, fixture.policy_id)
+        .await?
+        .unwrap();
+    let selected = policy.policy.select(
+        policy.id,
+        &InvocationBinding::Action {
+            action_ref: ROOT_ACTION.into(),
+        },
+        &[],
+        RequestAttribution::Human {
+            actor: HumanAttribution {
+                identity_id: fixture.requester,
+                login: fixture.ctx.user.as_ref().unwrap().login.clone(),
+            },
+        },
+    )?;
+    let source = ExecutionRepository::create_pinned(
+        &mut *tx,
+        CreateExecutionInput {
+            action: Some(snapshot.executable.action.id),
+            action_ref: ROOT_ACTION.into(),
+            executor: Some(fixture.requester),
+            config: Some(json!({})),
+            ..Default::default()
+        },
+        &snapshot,
+    )
+    .await?;
+    let schema = SchemaContractRepository::materialize_action(&mut tx, &snapshot).await?;
+    SchemaContractRepository::attach(&mut tx, BindingOwner::Execution, source.id, &schema).await?;
+    RuntimeAuthorityRepository::record_admission(
+        &mut tx,
+        RuntimeOwner::Execution(source.id),
+        &selected,
+    )
+    .await?;
+    RecordedInputAuthorityRepository::capture_human(
+        &mut tx,
+        "execution",
+        source.id,
+        fixture.requester,
+    )
+    .await?;
+    Inputs::seal_execution_inputs(&mut tx, source.id, key).await?;
+    AuditRepository::insert(
+        &mut *tx,
+        AuditEventBuilder::new(AuditCategory::Execution, REQUESTED, AuditOutcome::Success)
+            .resource("executions")
+            .resource_id(source.id)
+            .actor_identity(fixture.requester)
+            .actor_token_type("access")
+            .build(),
+    )
+    .await?;
+    let mut visible_ids = vec![source.id];
+    if initialized {
+        use attune_common::workflow::{graph::TaskGraph, WorkflowDefinition};
+        ExecutionRepository::update(
+            &mut *tx,
+            source.id,
+            UpdateExecutionInput {
+                status: Some(ExecutionStatus::Running),
+                started_at: Some(chrono::Utc::now()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let definition = snapshot.executable.workflow_definition.as_ref().unwrap();
+        let authored: WorkflowDefinition = serde_json::from_value(definition.definition.clone())?;
+        let graph = TaskGraph::from_workflow(&authored)?;
+        let workflow = WorkflowExecutionRepository::create(
+            &mut *tx,
+            CreateWorkflowExecutionInput {
+                execution: source.id,
+                workflow_def: definition.id,
+                task_graph: serde_json::to_value(graph)?,
+                variables: json!({}),
+                status: ExecutionStatus::Running,
+            },
+        )
+        .await?;
+        let target = "recorded_emitter.emit";
+        let child_snapshot =
+            serde_json::from_value(schema.static_actions[target].executable_snapshot.clone())?;
+        let child_binding =
+            Admissions::workflow_schema(&mut tx, source.id, &child_snapshot).await?;
+        let child = Admissions::create_workflow_task_if_absent_pinned_with_conn(
+            &mut tx,
+            CreateExecutionInput {
+                action: Some(child_snapshot.executable.action.id),
+                action_ref: target.into(),
+                executor: Some(fixture.requester),
+                parent: Some(source.id),
+                workflow_task: Some(serde_json::from_value(json!({
+                    "workflow_execution":workflow.id,"task_name":"emit",
+                    "retry_count":0,"max_retries":0,"timed_out":false,
+                }))?),
+                ..Default::default()
+            },
+            &child_snapshot,
+            workflow.id,
+            "emit",
+            None,
+        )
+        .await?
+        .execution;
+        SchemaContractRepository::attach(
+            &mut tx,
+            BindingOwner::Execution,
+            child.id,
+            &child_binding,
+        )
+        .await?;
+        visible_ids.push(child.id);
+        if child_claimed {
+            ExecutionRepository::update(
+                &mut *tx,
+                child.id,
+                UpdateExecutionInput {
+                    status: Some(ExecutionStatus::Running),
+                    started_at: Some(chrono::Utc::now()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        WorkflowExecutionRepository::cancel_with_prerequisites_with_conn(
+            &mut tx,
+            workflow.id,
+            "operator cancelled",
+            Some((ExecutionStatus::Cancelled, None)),
+        )
+        .await?;
+        ExecutionRepository::update(
+            &mut *tx,
+            child.id,
+            UpdateExecutionInput {
+                status: Some(ExecutionStatus::Cancelled),
+                ..Default::default()
+            },
+        )
+        .await?;
+    } else {
+        ExecutionRepository::update(
+            &mut *tx,
+            source.id,
+            UpdateExecutionInput {
+                status: Some(ExecutionStatus::Cancelled),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+
+    let grant = PermissionSetRepository::create(pool, CreatePermissionSetInput {
+        r#ref: "fixture.recorded_recovery".into(), pack: None, pack_ref: None, label: None, description: None,
+        grants: json!([{"resource":"executions","actions":["read","recover"],"constraints":{"ids":visible_ids}}]),
+    }).await?;
+    PermissionAssignmentRepository::create(
+        pool,
+        CreatePermissionAssignmentInput {
+            identity: fixture.requester,
+            permset: grant.id,
+        },
+    )
+    .await?;
+    let path = format!("/api/v1/executions/{}/workflow-recovery", source.id);
+    let token = fixture.ctx.token();
+    let response = fixture
+        .ctx
+        .post(&format!("{path}/preview"), json!({}), token)
+        .await?;
+    let preview: Value = response.json().await?;
+    if child_claimed {
+        assert_eq!(
+            preview["data"]["unavailable_reason"], "cancellation_boundary_unproven",
+            "{preview}"
+        );
+        fixture.ctx.cleanup().await?;
+        return Ok(());
+    }
+    assert_eq!(preview["data"]["selected_task"], "emit", "{preview}");
+    let response = fixture
+        .ctx
+        .post(
+            &path,
+            json!({
+                "task":"emit", "preview_token":preview["data"]["preview_token"],
+                "idempotency_key":preview["data"]["idempotency_key"], "acknowledged_attempts":[],
+            }),
+            token,
+        )
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let linked = body["data"]["execution_id"].as_i64().unwrap();
+    let mut conn = pool.acquire().await?;
+    let recovered = Admissions::require(&mut conn, RuntimeOwner::Execution(linked)).await?;
+    assert_ne!(selected.attempt, recovered.authority.attempt);
+    let mut expected = selected;
+    expected.attempt = recovered.authority.attempt;
+    assert_eq!(expected, recovered.authority.0);
+    AcceptedInputRepository::revalidate_execution(&mut conn, linked, key).await?;
+    assert!(
+        WorkflowExecutionRepository::find_by_execution(&mut *conn, linked)
+            .await?
+            .is_none()
+    );
+    drop(conn);
+    fixture.ctx.cleanup().await?;
+    Ok(())
+}
+
 async fn child(
     fixture: &Fixture,
     conn: &mut sqlx::PgConnection,

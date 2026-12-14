@@ -1,7 +1,7 @@
 //! Read-side queries for audit events.
 
 use chrono::{DateTime, Utc};
-use sqlx::{Executor, PgPool, Postgres, QueryBuilder};
+use sqlx::{Executor, PgConnection, PgPool, Postgres, QueryBuilder};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -53,6 +53,29 @@ const SELECT_COLUMNS: &str = "id, created, category, event_type, outcome, \
     details, correlation_chain";
 
 impl AuditRepository {
+    /// Keep the original Access request visible until recovery admission commits.
+    pub async fn retain_manual_execution_request(
+        conn: &mut PgConnection,
+        execution: Id,
+        owner: Id,
+        created: DateTime<Utc>,
+    ) -> Result<bool> {
+        let witness: Option<Id> = sqlx::query_scalar(
+            "SELECT id FROM audit_event
+             WHERE resource_type='executions' AND resource_id=$1 AND created >= $2
+               AND category='execution' AND outcome='success' AND actor_token_type='access'
+               AND actor_identity=$3 AND event_type=$4
+             ORDER BY created, id LIMIT 1 FOR SHARE",
+        )
+        .bind(execution)
+        .bind(created)
+        .bind(owner)
+        .bind(super::event_type::execution::REQUESTED)
+        .fetch_optional(conn)
+        .await?;
+        Ok(witness.is_some())
+    }
+
     /// Positive provenance for a visible execution. The caller supplies only
     /// execution IDs that it may disclose; no audit record or actor data is returned.
     pub async fn has_manual_execution_request(

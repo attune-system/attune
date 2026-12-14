@@ -845,3 +845,61 @@ mod tests {
             .is_none());
     }
 }
+
+/// A read-only workflow recovery preview, optionally scoped to a proposed task.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct WorkflowRecoveryPreviewRequest {
+    pub task: Option<String>,
+    #[serde(default)]
+    pub reconciliation: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkflowRecoveryPreview {
+    pub unavailable_reason:
+        Option<attune_common::repositories::workflow_recovery::RecoveryUnavailable>,
+    pub preview_token: Option<String>,
+    pub idempotency_key: Option<uuid::Uuid>,
+    pub selected_task: Option<String>,
+    pub workflow_release_id: Option<i64>,
+    pub workflow_release_digest: Option<String>,
+    pub active_release_id: Option<i64>,
+    pub queue_lease_expires_at: Option<DateTime<Utc>>,
+    pub reused_input_paths: Vec<String>,
+    pub tasks: Vec<attune_common::repositories::workflow_recovery::RecoveryTask>,
+    pub retry_count: Option<u32>,
+    pub uncertain_attempts: Vec<attune_common::repositories::workflow_recovery::RecoveryAttempt>,
+    pub reconciliation_challenges:
+        Vec<attune_common::repositories::workflow_recovery::ReconciliationChallenge>,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct WorkflowRecoveryConfirmRequest {
+    pub task: String,
+    pub preview_token: String,
+    pub idempotency_key: uuid::Uuid,
+    pub acknowledged_attempts: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reconciliation: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkflowRecoveryResponse {
+    pub execution_id: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PinnedWorkflowTask {
+    pub name: String,
+    pub action: Option<String>,
+    pub successors: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkflowRecoveryLineage {
+    pub tasks: Option<Vec<PinnedWorkflowTask>>,
+    pub recovered_from: Option<i64>,
+    pub recovered_by: Option<i64>,
+    pub selected_task: Option<String>,
+    pub reused_tasks: Vec<String>,
+}

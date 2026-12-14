@@ -10,6 +10,7 @@ fn context(action_ref: String, code: Option<String>) -> ExecutionContext {
     ExecutionContext {
         native_invocation: None,
         installed_preparation: None,
+        observe_recovery_exit: false,
         execution_id: 1,
         action_ref,
         parameters: HashMap::new(),

@@ -1755,11 +1755,19 @@ impl Runtime for ProcessRuntime {
         if let Some(path) = temp_inline_file.as_deref() {
             sandbox_paths.push(path);
         }
-        let cmd = match self
-            .child_environment
-            .sandbox_workload(cmd.into_std(), &sandbox_paths)
-        {
-            Ok(command) => Command::from(command),
+        let (cmd, sandbox_exit) = match self.child_environment.sandbox_workload_observed(
+            cmd.into_std(),
+            &sandbox_paths,
+            None,
+            context.observe_recovery_exit
+                && effective_config.environment.is_none()
+                && self.config.environment.is_none()
+                && context
+                    .runtime_config_override
+                    .as_ref()
+                    .is_none_or(|config| config.environment.is_none()),
+        ) {
+            Ok((command, sandbox_exit)) => (Command::from(command), sandbox_exit),
             Err(error) => {
                 if let Some(path) = temp_inline_file {
                     tokio::fs::remove_file(path).await?;
@@ -1813,6 +1821,7 @@ impl Runtime for ProcessRuntime {
             context.stdout_log_writer,
             context.stderr_log_writer,
             false,
+            sandbox_exit,
             environment_reader,
             deadline,
         )
@@ -3368,6 +3377,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 1,
             action_ref: "mypack.hello".to_string(),
             parameters: HashMap::new(),
@@ -3412,6 +3422,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 1,
             action_ref: "mypack.hello".to_string(),
             parameters: HashMap::new(),
@@ -3456,6 +3467,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 1,
             action_ref: "mypack.hello".to_string(),
             parameters: HashMap::new(),
@@ -3556,6 +3568,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 1,
             action_ref: "testpack.hello".to_string(),
             parameters: HashMap::new(),
@@ -3625,6 +3638,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 2,
             action_ref: "testpack.hello".to_string(),
             parameters: HashMap::new(),
@@ -3716,6 +3730,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 22,
             action_ref: "testpack.hello".to_string(),
             parameters: HashMap::new(),
@@ -3805,6 +3820,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 3,
             action_ref: "testpack.hello".to_string(),
             parameters: HashMap::new(),
@@ -3856,6 +3872,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 3,
             action_ref: "adhoc.test".to_string(),
             parameters: HashMap::new(),
@@ -3904,6 +3921,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 30,
             action_ref: "adhoc.test_inputs".to_string(),
             parameters: {
@@ -3981,6 +3999,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 4,
             action_ref: "testpack.greet".to_string(),
             parameters: HashMap::new(),
@@ -4352,6 +4371,7 @@ printf done
         let context = |code: &str| ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 42,
             action_ref: "adhoc.equal_id".to_string(),
             parameters: HashMap::new(),
@@ -4413,6 +4433,7 @@ printf done
         let context = ExecutionContext {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 5,
             action_ref: "testpack.pwd".to_string(),
             parameters: HashMap::new(),

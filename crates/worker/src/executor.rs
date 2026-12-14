@@ -683,6 +683,8 @@ impl ActionExecutor {
         let action = match self.load_action(&execution).await {
             Ok(action) => action,
             Err(error) => {
+                self.record_recovery_settlement(&execution, claim.delegated_attempt)
+                    .await;
                 let transition = self
                     .fail_before_preparation(execution_id, "Failed to load pinned action")
                     .await?;
@@ -698,6 +700,8 @@ impl ActionExecutor {
             binding: match self.schema_binding(execution_id).await {
                 Ok(binding) => binding,
                 Err(error) => {
+                    self.record_recovery_settlement(&execution, claim.delegated_attempt)
+                        .await;
                     let transition = self
                         .fail_before_preparation(
                             execution_id,
@@ -724,6 +728,10 @@ impl ActionExecutor {
             Ok(ctx) => ctx,
             Err(e) => {
                 error!("Failed to prepare execution context: {}", e);
+                // Context preparation reads and stages inputs and releases. Pack
+                // code is first launched by the runtime after it returns.
+                self.record_recovery_settlement(&execution, preparation.delegated_attempt)
+                    .await;
                 let transition = self
                     .handle_execution_failure(
                         execution_id,
@@ -756,6 +764,10 @@ impl ActionExecutor {
         let mut result = match self.execute_action(context).await {
             Ok(result) => result,
             Err(e) => {
+                if matches!(e, crate::runtime::RuntimeError::BeforeLaunch(_)) {
+                    self.record_recovery_settlement(&execution, preparation.delegated_attempt)
+                        .await;
+                }
                 error!("Action execution failed catastrophically: {}", e);
                 if let Err(finalize_err) = self.finalize_file_artifacts(execution_id).await {
                     warn!(
@@ -775,10 +787,15 @@ impl ActionExecutor {
                     .await?;
                 return Ok(ExecutionOutcome {
                     transition,
-                    result: Err(e),
+                    result: Err(Error::Internal(e.to_string())),
                 });
             }
         };
+
+        if result.contained_process_stopped {
+            self.record_recovery_settlement(&execution, preparation.delegated_attempt)
+                .await;
+        }
 
         debug!(
             phase = "process_and_capture",
@@ -875,6 +892,28 @@ impl ActionExecutor {
             transition,
             result: Ok(result),
         })
+    }
+
+    async fn record_recovery_settlement(&self, execution: &Execution, attempt: Option<uuid::Uuid>) {
+        let (Some(worker), Some(attempt), Some(_)) =
+            (execution.worker, attempt, &execution.workflow_task)
+        else {
+            return;
+        };
+        let result = async {
+            let mut conn = self.pool.acquire().await?;
+            attune_common::repositories::delegated_execution::DelegatedExecutionRepository::record_worker_settlement(
+                &mut conn, execution.id, worker, attempt,
+            )
+            .await
+        }
+        .await;
+        if !matches!(result, Ok(true)) {
+            warn!(
+                execution_id = execution.id,
+                "Workflow recovery settlement could not be persisted"
+            );
+        }
     }
 
     /// No parameters were restored and no code was launched at this point.
@@ -1678,6 +1717,8 @@ impl ActionExecutor {
         let context = ExecutionContext {
             native_invocation,
             installed_preparation,
+            observe_recovery_exit: execution.workflow_task.is_some()
+                && preparation.delegated_attempt.is_some(),
             execution_id: execution.id,
             action_ref: execution.action_ref.clone(),
             parameters,
@@ -1987,20 +2028,17 @@ impl ActionExecutor {
     }
 
     /// Execute the action using the runtime registry
-    async fn execute_action(&self, context: ExecutionContext) -> Result<ExecutionResult> {
+    async fn execute_action(
+        &self,
+        context: ExecutionContext,
+    ) -> crate::runtime::RuntimeResult<ExecutionResult> {
         debug!("Executing action: {}", context.action_ref);
 
         let runtime = self
             .runtime_registry
             .get_runtime(&context)
-            .map_err(|e| Error::Internal(e.to_string()))?;
-
-        let result = runtime
-            .execute(context)
-            .await
-            .map_err(|e| Error::Internal(e.to_string()))?;
-
-        Ok(result)
+            .map_err(|e| crate::runtime::RuntimeError::BeforeLaunch(e.to_string()))?;
+        runtime.execute(context).await
     }
 
     /// Store only the classified public result; raw output is a protected channel.

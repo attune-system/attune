@@ -10,9 +10,7 @@
 //!   - `publish` — variables to publish into the workflow context
 //!   - `do` — next tasks to invoke when the condition is met
 
-use attune_common::workflow::{
-    IterateCacheConfig, Task, TaskType, TaskWaitFor, WorkflowDefinition,
-};
+use crate::workflow::{IterateCacheConfig, Task, TaskType, TaskWaitFor, WorkflowDefinition};
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +25,7 @@ pub enum GraphError {
 }
 
 /// Executable task graph
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TaskGraph {
     /// All nodes in the graph
     pub nodes: HashMap<String, TaskNode>,
@@ -43,7 +41,7 @@ pub struct TaskGraph {
 }
 
 /// A node in the task graph
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TaskNode {
     /// Task name
     pub name: String,
@@ -116,7 +114,7 @@ pub struct TaskNode {
 ///
 /// Transitions are evaluated in order after a task completes. When `when` is
 /// `None` the transition is unconditional.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GraphTransition {
     /// Condition expression (e.g., "{{ succeeded() }}", "{{ failed() }}")
     pub when: Option<String>,
@@ -136,7 +134,7 @@ pub struct GraphTransition {
 /// method handles all of these: strings are template-rendered (with type
 /// preservation for pure expressions), while non-string values pass through
 /// unchanged.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PublishVar {
     pub name: String,
     /// The publish value — may be a template string, literal boolean, number,
@@ -148,7 +146,7 @@ pub struct PublishVar {
 }
 
 /// Retry configuration
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RetryConfig {
     pub count: u32,
     pub delay: u32,
@@ -211,7 +209,7 @@ impl TaskGraph {
     ///
     /// The workflow's tasks should already have their transitions normalized
     /// (legacy `on_success`/`on_failure` fields merged into `next`) — this is
-    /// done automatically by [`attune_common::workflow::parse_workflow_yaml`].
+    /// done automatically by [`crate::workflow::parse_workflow_yaml`].
     pub fn from_workflow(workflow: &WorkflowDefinition) -> GraphResult<Self> {
         let mut builder = GraphBuilder::new();
 
@@ -354,11 +352,9 @@ impl GraphBuilder {
             count: r.count,
             delay: r.delay,
             backoff: match r.backoff {
-                attune_common::workflow::BackoffStrategy::Constant => BackoffStrategy::Constant,
-                attune_common::workflow::BackoffStrategy::Linear => BackoffStrategy::Linear,
-                attune_common::workflow::BackoffStrategy::Exponential => {
-                    BackoffStrategy::Exponential
-                }
+                crate::workflow::BackoffStrategy::Constant => BackoffStrategy::Constant,
+                crate::workflow::BackoffStrategy::Linear => BackoffStrategy::Linear,
+                crate::workflow::BackoffStrategy::Exponential => BackoffStrategy::Exponential,
             },
             max_delay: r.max_delay,
             on_error: r.on_error.clone(),
@@ -496,8 +492,8 @@ impl From<GraphBuilder> for TaskGraph {
 // ---------------------------------------------------------------------------
 
 /// Extract publish variable names and expressions from parser publish directives.
-fn extract_publish_vars(publish: &[attune_common::workflow::PublishDirective]) -> Vec<PublishVar> {
-    use attune_common::workflow::PublishDirective;
+fn extract_publish_vars(publish: &[crate::workflow::PublishDirective]) -> Vec<PublishVar> {
+    use crate::workflow::PublishDirective;
 
     let mut vars = Vec::new();
     for directive in publish {
@@ -528,7 +524,7 @@ fn extract_publish_vars(publish: &[attune_common::workflow::PublishDirective]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use attune_common::workflow;
+    use crate::workflow;
 
     #[test]
     fn test_simple_sequential_graph() {

@@ -1,7 +1,4 @@
 //! Minimal owning empty-root fixture shared with protected human route tests.
-#[path = "../../../executor/src/workflow/graph.rs"]
-#[allow(dead_code)] // The fixture uses the production builder, not its inspectors.
-mod executor_task_graph;
 use crate::helpers;
 use attune_common::{
     models::{Execution, ExecutionStatus, Id, WorkflowExecution},
@@ -295,7 +292,7 @@ pub(crate) async fn completed_empty_root(
             execution: root.id,
             workflow_def: graph.id,
             task_graph: serde_json::to_value(
-                executor_task_graph::TaskGraph::from_workflow(&parsed).unwrap(),
+                attune_common::workflow::graph::TaskGraph::from_workflow(&parsed).unwrap(),
             )
             .unwrap(),
             variables: variables.variables().clone(),

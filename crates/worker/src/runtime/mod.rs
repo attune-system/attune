@@ -61,6 +61,9 @@ pub type RuntimeResult<T> = std::result::Result<T, RuntimeError>;
 /// Runtime execution errors
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("Action did not launch: {0}")]
+    BeforeLaunch(String),
+
     #[error("Execution failed: {0}")]
     ExecutionFailed(String),
 
@@ -99,6 +102,7 @@ pub struct ExecutionContext {
     /// Prepared only from the immutable admitted launch/schema and protected origins.
     pub native_invocation: Option<NativeInvocation>,
     pub installed_preparation: Option<attune_common::runtime_lifecycle::InstalledPreparation>,
+    pub observe_recovery_exit: bool,
     /// Execution ID
     pub execution_id: i64,
 
@@ -220,6 +224,7 @@ impl ExecutionContext {
         Self {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 1,
             action_ref,
             parameters: HashMap::new(),
@@ -302,6 +307,9 @@ pub struct ExecutionResult {
     pub log_capture_incomplete: Option<(bool, bool)>,
     #[serde(default)]
     pub stdout_inline: bool,
+    /// The kernel reported the exit of the workload's isolated PID namespace init.
+    #[serde(skip)]
+    pub(crate) contained_process_stopped: bool,
 }
 
 impl ExecutionResult {
@@ -336,6 +344,7 @@ impl ExecutionResult {
             logs_incomplete: false,
             log_capture_incomplete: None,
             stdout_inline: false,
+            contained_process_stopped: false,
         }
     }
 
@@ -356,6 +365,7 @@ impl ExecutionResult {
             logs_incomplete: false,
             log_capture_incomplete: None,
             stdout_inline: false,
+            contained_process_stopped: false,
         }
     }
 }

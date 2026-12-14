@@ -102,6 +102,7 @@ fn make_context(action_ref: &str, entry_point: &str, runtime_name: &str) -> Exec
     ExecutionContext {
         native_invocation: None,
         installed_preparation: None,
+        observe_recovery_exit: false,
         execution_id: 1,
         action_ref: action_ref.to_string(),
         parameters: HashMap::new(),

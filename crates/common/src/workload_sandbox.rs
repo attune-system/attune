@@ -3,8 +3,10 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+mod exit_observation;
 #[cfg(target_os = "linux")]
 mod reaper;
+pub use exit_observation::WorkloadExit;
 
 /// Let a PID namespace init reap orphaned workload children while the service
 /// retains ownership of its directly spawned workloads. Call at startup, before
@@ -74,7 +76,36 @@ impl WorkloadSandbox {
         read_paths: &[&Path],
         invocation_name: Option<&std::ffi::OsStr>,
     ) -> io::Result<Command> {
-        self.wrap_command(command, read_paths, &[], &[], invocation_name, false, false)
+        self.wrap_command(
+            command,
+            read_paths,
+            &[],
+            &[],
+            invocation_name,
+            false,
+            false,
+            None,
+        )
+    }
+
+    pub fn wrap_observed(
+        self,
+        command: Command,
+        read_paths: &[&Path],
+        invocation_name: Option<&std::ffi::OsStr>,
+    ) -> io::Result<(Command, Option<WorkloadExit>)> {
+        let mut exit = None;
+        let command = self.wrap_command(
+            command,
+            read_paths,
+            &[],
+            &[],
+            invocation_name,
+            false,
+            false,
+            Some(&mut exit),
+        )?;
+        Ok((command, exit))
     }
 
     /// Expose only the selected read-only inputs and caller-owned writable
@@ -87,7 +118,16 @@ impl WorkloadSandbox {
         tools: &[(&Path, &Path)],
         offline: bool,
     ) -> io::Result<Command> {
-        self.wrap_command(command, read_paths, write_paths, tools, None, true, offline)
+        self.wrap_command(
+            command,
+            read_paths,
+            write_paths,
+            tools,
+            None,
+            true,
+            offline,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -100,6 +140,7 @@ impl WorkloadSandbox {
         invocation_name: Option<&std::ffi::OsStr>,
         preserve_writable_paths: bool,
         offline: bool,
+        exit: Option<&mut Option<WorkloadExit>>,
     ) -> io::Result<Command> {
         #[cfg(unix)]
         let command = {
@@ -192,7 +233,7 @@ impl WorkloadSandbox {
         sandbox
             .arg("--chdir")
             .arg(command.get_current_dir().unwrap_or(Path::new("/tmp")));
-        install_workload_environment(&mut sandbox, &command, preserve_writable_paths)?;
+        install_workload_environment(&mut sandbox, &command, preserve_writable_paths, exit)?;
         Ok(sandbox)
     }
 }
@@ -241,6 +282,7 @@ fn install_workload_environment(
     sandbox: &mut Command,
     command: &Command,
     preserve_writable_paths: bool,
+    exit: Option<&mut Option<WorkloadExit>>,
 ) -> io::Result<()> {
     use std::io::{Seek, Write};
     use std::os::fd::AsRawFd;
@@ -288,6 +330,20 @@ fn install_workload_environment(
     }
     arguments.rewind()?;
     let fd = arguments.as_raw_fd();
+    let observation_fds = if let Some(watch) = exit {
+        match WorkloadExit::prepare(sandbox) {
+            Ok((exit, fds)) => {
+                *watch = Some(exit);
+                Some(fds)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Workload exit observation unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
     sandbox.env_clear().env("PATH", "/usr/bin:/bin");
     sandbox
         .arg("--args")
@@ -311,6 +367,13 @@ fn install_workload_environment(
             {
                 return Err(io::Error::last_os_error());
             }
+            if let Some(fds) = &observation_fds {
+                for fd in fds {
+                    if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            }
             Ok(())
         });
     }
@@ -318,7 +381,12 @@ fn install_workload_environment(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn install_workload_environment(_: &mut Command, _: &Command, _: bool) -> io::Result<()> {
+fn install_workload_environment(
+    _: &mut Command,
+    _: &Command,
+    _: bool,
+    _: Option<&mut Option<WorkloadExit>>,
+) -> io::Result<()> {
     Err(io::Error::other("bubblewrap workloads require Linux"))
 }
 
