@@ -174,6 +174,14 @@ enrollments, application operations, and background jobs enabled in your
 deployment, including the non-reporting sensor and supervisor. Review the
 [runtime grant inventory](../../deployment/rollout-admin/runtime-grants.md)
 for supervisor maintenance requirements.
+
+For claimed queue recovery, action workers record claims and launch or stop
+observations in `workflow_recovery_recorded_claim`. The API can acquire its
+shared row lock with `SELECT` on the table and `UPDATE` on the immutable
+`execution` column. When the supervisor reconciles a cancelling queue child,
+give it `SELECT` on the claim table and `SELECT`, `INSERT`, and `UPDATE` on
+`execution_runtime_read_fence` so it can close the recorded read fence.
+
 Exercise the enabled paths with the published images and actual logins on an
 owned environment before starting the cohort. Avoid fixture-wide table grants.
 

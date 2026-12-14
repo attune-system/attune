@@ -239,6 +239,7 @@ fn interrupted_legacy_execution(
     started: tokio::time::Instant,
     timeout: Option<u64>,
     timed_out: bool,
+    observe_prelaunch: bool,
 ) -> ExecutionResult {
     let message = match (timed_out, timeout) {
         (true, Some(seconds)) => {
@@ -253,6 +254,7 @@ fn interrupted_legacy_execution(
         started.elapsed().as_millis() as u64,
     );
     result.timed_out = timed_out;
+    result.workload_stop = observe_prelaunch.then_some(super::WorkloadStop::BeforeLaunch);
     result
 }
 
@@ -1555,6 +1557,14 @@ impl Runtime for ProcessRuntime {
             .working_dir
             .clone()
             .unwrap_or_else(|| self.packs_base_dir.join(pack_ref));
+        // Only configurations that cannot launch pack setup code can report
+        // an interruption during preparation as a definite prelaunch stop.
+        let observe_recovery_exit = context.observe_recovery_exit
+            && self.config.environment.is_none()
+            && context
+                .runtime_config_override
+                .as_ref()
+                .is_none_or(|config| config.environment.is_none());
         let prepare = async {
             let config = context
                 .runtime_config_override
@@ -1591,10 +1601,10 @@ impl Runtime for ProcessRuntime {
         let (effective_config, selected_runtime_version, env_dir, interpreter, environment_reader) = tokio::select! {
             biased;
             _ = action_cancelled(context.cancel_token.as_ref()) => {
-                return Ok(interrupted_legacy_execution(started, context.timeout, false));
+                return Ok(interrupted_legacy_execution(started, context.timeout, false, observe_recovery_exit));
             }
             _ = action_deadline(deadline) => {
-                return Ok(interrupted_legacy_execution(started, context.timeout, true));
+                return Ok(interrupted_legacy_execution(started, context.timeout, true, observe_recovery_exit));
             }
             result = prepare => result?,
         };
@@ -1759,13 +1769,7 @@ impl Runtime for ProcessRuntime {
             cmd.into_std(),
             &sandbox_paths,
             None,
-            context.observe_recovery_exit
-                && effective_config.environment.is_none()
-                && self.config.environment.is_none()
-                && context
-                    .runtime_config_override
-                    .as_ref()
-                    .is_none_or(|config| config.environment.is_none()),
+            observe_recovery_exit,
         ) {
             Ok((command, sandbox_exit)) => (Command::from(command), sandbox_exit),
             Err(error) => {
@@ -1789,6 +1793,7 @@ impl Runtime for ProcessRuntime {
                 started,
                 context.timeout,
                 expired && !cancelled,
+                observe_recovery_exit,
             ));
         }
 
@@ -1821,6 +1826,7 @@ impl Runtime for ProcessRuntime {
             context.stdout_log_writer,
             context.stderr_log_writer,
             false,
+            observe_recovery_exit,
             sandbox_exit,
             environment_reader,
             deadline,
@@ -4409,6 +4415,33 @@ printf done
         assert_eq!(second.unwrap().stdout.trim(), "second");
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
         assert_eq!(std::fs::read_dir(inline_actions_dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_preparation_reports_a_stop_only_without_pack_setup() {
+        let temp = TempDir::new().unwrap();
+        for (config, expected) in [
+            (
+                make_shell_config(),
+                Some(super::super::WorkloadStop::BeforeLaunch),
+            ),
+            (make_atomic_test_config("exit 0"), None),
+        ] {
+            let runtime = ProcessRuntime::new(
+                "test".into(),
+                config,
+                temp.path().to_path_buf(),
+                temp.path().join("envs"),
+            );
+            let mut context = ExecutionContext::test_context("test.shell".into(), None);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            cancel.cancel();
+            context.cancel_token = Some(cancel);
+            context.observe_recovery_exit = true;
+            let result = runtime.execute(context).await.unwrap();
+            assert_eq!(result.workload_stop, expected);
+            assert!(result.stdout.is_empty());
+        }
     }
 
     #[tokio::test]

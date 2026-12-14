@@ -155,6 +155,7 @@ pub(super) async fn attach(
         source,
         &candidate.snapshot,
         candidate.selected_attempt,
+        candidate.queue_source.is_some(),
     )
     .await?;
     let (_, observed) = prepare_observation(conn, source, &candidate.binding, key).await?;

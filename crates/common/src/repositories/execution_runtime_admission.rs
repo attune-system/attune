@@ -1249,7 +1249,7 @@ impl ExecutionAdmissionRepository {
         Self::inherit_selected_authority(connection, source, snapshot).await
     }
 
-    /// Revalidate the original invocation selected for an unlaunched entry.
+    /// Revalidate the original invocation selected for the entry.
     pub(super) async fn validate_recorded_recovery_entry(
         connection: &mut PgConnection,
         parent: Id,
@@ -1288,6 +1288,7 @@ impl ExecutionAdmissionRepository {
         execution: &crate::models::Execution,
         snapshot: &ExecutionExecutableSnapshot,
         cancelled_entry_attempt: Option<Id>,
+        allow_settled_queue_entry: bool,
     ) -> Result<ExecutionAdmission> {
         use crate::models::ExecutionStatus;
         if execution.parent.is_some()
@@ -1306,16 +1307,24 @@ impl ExecutionAdmissionRepository {
             let child =
                 super::execution::ExecutionRepository::find_by_id_for_update(connection, attempt)
                     .await?;
-            if execution.status != ExecutionStatus::Cancelled
-                || !child.is_some_and(|child| {
-                    child.parent == Some(execution.id)
+            let unavailable =
+                || Error::PermissionDenied("Recorded recovery entry attempt is unavailable".into());
+            let child = child
+                .filter(|child| {
+                    execution.status == ExecutionStatus::Cancelled
+                        && child.parent == Some(execution.id)
                         && child.status == ExecutionStatus::Cancelled
-                        && child.started_at.is_none()
                 })
+                .ok_or_else(unavailable)?;
+            if child.started_at.is_some()
+                && (!allow_settled_queue_entry
+                    || super::worker_delivery::WorkerDeliveryRepository::retained_recovery_exit(
+                        connection, &child,
+                    )
+                    .await?
+                    .is_none())
             {
-                return Err(Error::PermissionDenied(
-                    "Recorded recovery entry attempt is unavailable".into(),
-                ));
+                return Err(unavailable());
             }
         }
         Self::inherit_selected_authority(

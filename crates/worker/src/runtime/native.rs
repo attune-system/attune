@@ -142,6 +142,7 @@ impl NativeRuntime {
             stdout_log_writer,
             stderr_log_writer,
             false,
+            observe_recovery_exit,
             sandbox_exit,
             None,
             None,
@@ -355,7 +356,7 @@ mod tests {
                     attune_common::workload_sandbox::WorkloadSandbox::Bubblewrap,
                 );
         let mut context = ExecutionContext::test_context("test.native".into(), None);
-        context.code_path = Some(script);
+        context.code_path = Some(script.clone());
         context.observe_recovery_exit = true;
         context
             .env
@@ -363,18 +364,31 @@ mod tests {
         context
             .parameters
             .insert("message".into(), serde_json::json!("allowed"));
-        let result = NativeRuntime::new()
-            .with_child_environment(environment)
-            .execute(context)
-            .await
-            .unwrap();
+        let runtime = NativeRuntime::new().with_child_environment(environment);
+        let result = runtime.execute(context).await.unwrap();
         assert!(result.is_success(), "{}", result.stderr);
-        assert!(result.contained_process_stopped);
+        assert_eq!(
+            result.workload_stop,
+            Some(super::super::WorkloadStop::ContainedExit)
+        );
         assert_eq!(result.stdout.trim(), "native-ok");
         assert_eq!(
             std::fs::read_to_string(hidden).unwrap(),
             "owned-dummy-secret"
         );
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut context = ExecutionContext::test_context("test.native".into(), None);
+        context.code_path = Some(script);
+        context.cancel_token = Some(cancel);
+        context.observe_recovery_exit = true;
+        let result = NativeRuntime::new().execute(context).await.unwrap();
+        assert_eq!(
+            result.workload_stop,
+            Some(super::super::WorkloadStop::BeforeLaunch)
+        );
+        assert!(result.stdout.is_empty());
     }
 
     #[cfg(unix)]

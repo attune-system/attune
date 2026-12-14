@@ -195,10 +195,11 @@ pub struct ExecutionTransition {
     pub previous_status: ExecutionStatus,
 }
 
-/// A worker claim and the delegated attempt established in that transaction.
+/// A worker claim and its recovery fences established in the same transaction.
 pub struct WorkerExecutionClaim {
     pub transition: ExecutionTransition,
     pub delegated_attempt: Option<uuid::Uuid>,
+    pub recorded_queue_claim: bool,
 }
 
 pub struct ExecutionRepository;
@@ -277,14 +278,35 @@ impl ExecutionRepository {
         worker: Id,
         assignment: Option<&WorkerExecutionAssignment>,
     ) -> Result<ExecutionTransition> {
-        Ok(
-            Self::claim_worker_execution_with_attempt(tx, id, worker, assignment)
-                .await?
-                .transition,
-        )
+        Ok(Self::claim_worker(tx, id, worker, assignment)
+            .await?
+            .transition)
     }
 
+    /// Claim from a direct worker that consumes the returned launch fence.
     pub async fn claim_worker_execution_with_attempt(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        id: Id,
+        worker: Id,
+        assignment: Option<&WorkerExecutionAssignment>,
+    ) -> Result<WorkerExecutionClaim> {
+        let mut claim = Self::claim_worker(tx, id, worker, assignment).await?;
+        // Only a direct worker consumes this flag and opens the launch gate.
+        // API-managed assignments use their own process launch protocol.
+        if let Some(assignment) = assignment.filter(|assignment| assignment.recorded) {
+            claim.recorded_queue_claim =
+                super::worker_delivery::WorkerDeliveryRepository::record_queue_recovery_claim(
+                    tx,
+                    &claim.transition.execution,
+                    worker,
+                    assignment.instance,
+                )
+                .await?;
+        }
+        Ok(claim)
+    }
+
+    async fn claim_worker(
         tx: &mut sqlx::Transaction<'_, Postgres>,
         id: Id,
         worker: Id,
@@ -349,6 +371,7 @@ impl ExecutionRepository {
         Ok(WorkerExecutionClaim {
             transition,
             delegated_attempt,
+            recorded_queue_claim: false,
         })
     }
 
@@ -1925,6 +1948,14 @@ impl ExecutionRepository {
         } else {
             None
         };
+        if result.as_ref().is_some_and(|execution| {
+            execution.status == ExecutionStatus::Cancelled && execution.workflow_task.is_some()
+        }) {
+            super::worker_delivery::WorkerDeliveryRepository::close_reconciled_queue_claim(
+                &mut tx, id,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(result)
     }

@@ -64,6 +64,10 @@ pub enum RuntimeError {
     #[error("Action did not launch: {0}")]
     BeforeLaunch(String),
 
+    /// A subsequent runtime error occurred after the kernel confirmed shutdown.
+    #[error(transparent)]
+    AfterContainedExit(Box<RuntimeError>),
+
     #[error("Execution failed: {0}")]
     ExecutionFailed(String),
 
@@ -258,6 +262,13 @@ impl ExecutionContext {
     }
 }
 
+/// Local evidence that an action can no longer run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkloadStop {
+    BeforeLaunch,
+    ContainedExit,
+}
+
 /// Action execution result
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionResult {
@@ -307,9 +318,9 @@ pub struct ExecutionResult {
     pub log_capture_incomplete: Option<(bool, bool)>,
     #[serde(default)]
     pub stdout_inline: bool,
-    /// The kernel reported the exit of the workload's isolated PID namespace init.
+    /// A proven skipped launch or an observed exit of the isolated PID namespace init.
     #[serde(skip)]
-    pub(crate) contained_process_stopped: bool,
+    pub(crate) workload_stop: Option<WorkloadStop>,
 }
 
 impl ExecutionResult {
@@ -344,7 +355,7 @@ impl ExecutionResult {
             logs_incomplete: false,
             log_capture_incomplete: None,
             stdout_inline: false,
-            contained_process_stopped: false,
+            workload_stop: None,
         }
     }
 
@@ -365,7 +376,7 @@ impl ExecutionResult {
             logs_incomplete: false,
             log_capture_incomplete: None,
             stdout_inline: false,
-            contained_process_stopped: false,
+            workload_stop: None,
         }
     }
 }

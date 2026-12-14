@@ -360,8 +360,9 @@ still require acknowledgement before retry.
 A failed workflow can recover from its first unsuccessful task. A settled cancelled
 workflow can continue from a provably unlaunched task. If a child finishes during
 cancellation, recovery can reuse its validated result when its successor never
-dispatched. An interrupted task with a single execution needs shutdown evidence
-and a pinned external reconciliation policy to continue after a worker claim.
+dispatched. In a delegated run, an interrupted task with a single execution
+needs shutdown evidence and a pinned external reconciliation policy to continue
+after a worker claim.
 If cancellation stops an unclaimed retry during backoff, Attune can continue
 at that task once earlier attempts have settled and their uncertain effects
 have been acknowledged.
@@ -401,8 +402,14 @@ by a worker. The linked run retains the original policy and accepted inputs.
 Recorded tasks with external named-type dependencies require retained type pins
 and are currently ineligible.
 A managed queue workflow with one static entry can recover while all of its
-original items are leased. The source must have stopped before initialization
-or cancelled after dispatching its sole entry child before any worker claim.
+original items are leased. The source can stop before initialization or cancel
+after admitting its sole entry child. For a claimed child, Attune checks the
+recorded launch decision and a closed runtime-read fence. If launch was
+authorized, it also requires a stop observation from the exact worker attempt.
+Claimed entries require the direct worker launch protocol.
+If the action may have run, confirmation requires an
+acknowledgement of its possible effects. A claimed task that may have run under
+a signed reconciliation policy remains ineligible for this queue handoff.
 Confirmation transfers the single
 item or the whole batch to the linked execution with a new acknowledgement token
 and preserves the original deadline and each attempt count. A batch gets a

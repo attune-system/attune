@@ -7,6 +7,7 @@ use super::{
     schema_contract::{
         ActionSchemaBinding, BindingOwner, SchemaContractRepository, StaticActionSchemaBinding,
     },
+    worker_delivery::WorkerDeliveryRepository,
     workflow::WorkflowExecutionRepository,
     FindById,
 };
@@ -1566,10 +1567,6 @@ impl WorkflowRecoveryRepository {
                     || metadata.task_index.is_some()
                     || metadata.max_retries != retry_count as i32
                     || child.status != ExecutionStatus::Cancelled
-                    || child.started_at.is_some()
-                    || history
-                        .iter()
-                        .any(|(id, _, _, _, _, launched)| *id == child.id && *launched)
                     || child.action != Some(pinned.executable.action.id)
                     || child.action_ref != task.action_ref
                     || child.pack_release != Some(pinned.release.id)
@@ -1578,6 +1575,29 @@ impl WorkflowRecoveryRepository {
                         != bound.executable_snapshot
                 {
                     return Err(CancellationBoundaryUnproven.into());
+                }
+                let claimed = child.started_at.is_some()
+                    || history
+                        .iter()
+                        .any(|(id, _, _, _, _, launched)| *id == child.id && *launched);
+                if claimed {
+                    if queue_source.is_none()
+                        || !ran.contains(&child.id)
+                        || child.started_at.is_none()
+                    {
+                        return Err(CancellationBoundaryUnproven.into());
+                    }
+                    let could_have_acted =
+                        WorkerDeliveryRepository::retained_recovery_exit(conn, child)
+                            .await?
+                            .ok_or(AttemptStillUnsettled)?;
+                    if could_have_acted {
+                        if definition.recovery_policies.contains_key(*name) {
+                            // Recorded operation evidence needs its own verifier.
+                            return Err(UnsupportedSource.into());
+                        }
+                        uncertain.push(RecoveryAttempt::uncertain_effect(child, name, None));
+                    }
                 }
                 ExecutionAdmissionRepository::validate_recorded_recovery_entry(
                     conn, source.id, child, name, pinned,

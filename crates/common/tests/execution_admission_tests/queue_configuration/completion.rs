@@ -2,14 +2,14 @@ use super::*;
 use attune_common::{
     models::{
         enums::{WorkerStatus, WorkerType},
-        WorkQueueBatchMode, WorkQueueDispatchStatus, WorkQueueItemStatus,
+        Execution, WorkQueueBatchMode, WorkQueueDispatchStatus, WorkQueueItemStatus,
     },
     repositories::{
         accepted_batch_dependency::AcceptedBatchDependencyRepository as Batch,
         accepted_input::AcceptedInputRepository as Accepted,
         declared_input_materialization::DeclaredInputMaterializationRepository as Inputs,
         delegated_execution::ProtectedQueueAck,
-        execution::UpdateExecutionInput,
+        execution::{UpdateExecutionInput, WorkerExecutionAssignment},
         maintenance::MaintenanceRepository,
         recorded_input_authority::RecordedInputAuthorityRepository as Contributors,
         runtime::{CreateWorkerInput, WorkerRepository},
@@ -19,7 +19,7 @@ use attune_common::{
             WorkQueueDispatchRepository as Dispatch, WorkQueueItemRepository,
         },
         work_queue_output::WorkQueueOutputRepository as Output,
-        worker_delivery::WorkerDeliveryRepository as Delivery,
+        worker_delivery::{DeliveryContext, WorkerDeliveryRepository as Delivery},
         workflow_recovery::{
             RecoveryProofError, RecoveryUnavailable, WorkflowRecoveryRepository as Recovery,
         },
@@ -35,7 +35,7 @@ async fn managed_queue_recovery_hands_off_only_the_current_lease() {
     Box::pin(exercise_managed_queue_handoff(
         WorkQueueBatchMode::Single,
         1,
-        false,
+        QueueEntry::Unstarted,
     ))
     .await;
 }
@@ -45,7 +45,7 @@ async fn managed_queue_recovery_rebinds_an_entire_batch() {
     Box::pin(exercise_managed_queue_handoff(
         WorkQueueBatchMode::Batch,
         2,
-        false,
+        QueueEntry::Unstarted,
     ))
     .await;
 }
@@ -55,16 +55,49 @@ async fn managed_queue_recovery_restarts_a_cancelled_unclaimed_entry() {
     Box::pin(exercise_managed_queue_handoff(
         WorkQueueBatchMode::Batch,
         2,
-        true,
+        QueueEntry::Unclaimed,
     ))
     .await;
 }
 
-async fn cancel_before_queue_entry_claim(
-    conn: &mut sqlx::PgConnection,
+#[tokio::test]
+async fn managed_queue_recovery_waits_for_the_exact_claimed_entry_to_stop() {
+    for boundary in [
+        QueueEntry::ClaimedBeforeDelivery,
+        QueueEntry::Prepared,
+        QueueEntry::Claimed {
+            could_have_acted: false,
+        },
+        QueueEntry::Claimed {
+            could_have_acted: true,
+        },
+        QueueEntry::ManagerClaim,
+    ] {
+        Box::pin(exercise_managed_queue_handoff(
+            WorkQueueBatchMode::Batch,
+            2,
+            boundary,
+        ))
+        .await;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum QueueEntry {
+    Unstarted,
+    Unclaimed,
+    ClaimedBeforeDelivery,
+    Prepared,
+    Claimed { could_have_acted: bool },
+    ManagerClaim,
+}
+
+async fn cancel_queue_entry(
+    conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     source: i64,
     snapshot: &ExecutionExecutableSnapshot,
-) -> i64 {
+    boundary: QueueEntry,
+) -> (Execution, Option<DeliveryContext>) {
     use attune_common::{
         models::execution::WorkflowTaskMetadata,
         repositories::{
@@ -79,7 +112,7 @@ async fn cancel_before_queue_entry_claim(
     )
     .unwrap();
     let workflow = WorkflowExecutionRepository::create(
-        &mut *conn,
+        &mut **conn,
         CreateWorkflowExecutionInput {
             execution: source,
             workflow_def: definition.id,
@@ -91,7 +124,7 @@ async fn cancel_before_queue_entry_claim(
     .await
     .unwrap();
     ExecutionRepository::update(
-        &mut *conn,
+        &mut **conn,
         source,
         UpdateExecutionInput {
             status: Some(ExecutionStatus::Running),
@@ -144,34 +177,131 @@ async fn cancel_before_queue_entry_claim(
     SchemaContractRepository::attach(conn, BindingOwner::Execution, child.id, &binding)
         .await
         .unwrap();
-    ExecutionRepository::update(
-        &mut *conn,
+    let delivery = if matches!(
+        boundary,
+        QueueEntry::ClaimedBeforeDelivery
+            | QueueEntry::Prepared
+            | QueueEntry::Claimed { .. }
+            | QueueEntry::ManagerClaim
+    ) {
+        let instance = Uuid::new_v4();
+        let worker = WorkerRepository::create(
+            &mut **conn,
+            CreateWorkerInput {
+                name: "recorded-queue-recovery".into(),
+                worker_type: WorkerType::Local,
+                runtime: None,
+                host: None,
+                port: None,
+                status: Some(WorkerStatus::Active),
+                capabilities: None,
+                meta: Some(json!({"registration_incarnation":instance})),
+            },
+        )
+        .await
+        .unwrap();
+        let scheduled = ExecutionRepository::update(
+            &mut **conn,
+            child.id,
+            UpdateExecutionInput {
+                status: Some(ExecutionStatus::Scheduled),
+                worker: Some(worker.id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let assignment = WorkerExecutionAssignment {
+            instance,
+            scheduled_at: scheduled.updated,
+            pack_release: scheduled.pack_release,
+            pack_release_digest: scheduled.pack_release_digest,
+            recorded: true,
+        };
+        if matches!(boundary, QueueEntry::ManagerClaim) {
+            ExecutionRepository::claim_worker_execution(
+                conn,
+                child.id,
+                worker.id,
+                Some(&assignment),
+            )
+            .await
+            .unwrap();
+        } else {
+            let claimed = ExecutionRepository::claim_worker_execution_with_attempt(
+                conn,
+                child.id,
+                worker.id,
+                Some(&assignment),
+            )
+            .await
+            .unwrap();
+            assert!(claimed.recorded_queue_claim);
+        }
+        if matches!(boundary, QueueEntry::Prepared | QueueEntry::Claimed { .. }) {
+            let delivery = Delivery::register(
+                conn,
+                child.id,
+                worker.id,
+                instance,
+                Utc::now() + Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+            if matches!(boundary, QueueEntry::Claimed { .. }) {
+                assert!(Delivery::authorize_queue_recovery_launch(conn, &delivery)
+                    .await
+                    .unwrap());
+                assert!(!Delivery::authorize_queue_recovery_launch(conn, &delivery)
+                    .await
+                    .unwrap());
+            }
+            Some(delivery)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let launched = matches!(boundary, QueueEntry::Claimed { .. });
+    let child = ExecutionRepository::update(
+        &mut **conn,
         child.id,
         UpdateExecutionInput {
-            status: Some(ExecutionStatus::Cancelled),
+            status: Some(if launched {
+                ExecutionStatus::Canceling
+            } else {
+                ExecutionStatus::Cancelled
+            }),
             ..Default::default()
         },
     )
     .await
     .unwrap();
-    RuntimeReadRepository::close_execution(conn, child.id)
-        .await
-        .unwrap();
+    if !launched {
+        RuntimeReadRepository::close_execution(conn, child.id)
+            .await
+            .unwrap();
+    }
     RuntimeReadRepository::close_execution(conn, source)
         .await
         .unwrap();
     WorkflowExecutionRepository::cancel_with_prerequisites_with_conn(
         conn,
         workflow.id,
-        "cancel before entry claim",
+        "operator cancelled the queue workflow",
         Some((ExecutionStatus::Cancelled, None)),
     )
     .await
     .unwrap();
-    child.id
+    (child, delivery)
 }
 
-async fn exercise_managed_queue_handoff(mode: WorkQueueBatchMode, count: usize, initialized: bool) {
+async fn exercise_managed_queue_handoff(
+    mode: WorkQueueBatchMode,
+    count: usize,
+    boundary: QueueEntry,
+) {
     let db = create_test_pool().await.unwrap();
     let (db, snapshot, policy, human) =
         fixture_with_queue_shape(db, false, false, None, false, false, None).await;
@@ -240,8 +370,10 @@ async fn exercise_managed_queue_handoff(mode: WorkQueueBatchMode, count: usize, 
     )
     .await
     .unwrap();
-    let entry = if initialized {
-        Some(cancel_before_queue_entry_claim(&mut setup, source.id, &snapshot).await)
+    let (child, delivery) = if !matches!(boundary, QueueEntry::Unstarted) {
+        let (entry, delivery) =
+            cancel_queue_entry(&mut setup, source.id, &snapshot, boundary).await;
+        (Some(entry), delivery)
     } else {
         ExecutionRepository::update(
             &mut *setup,
@@ -253,9 +385,53 @@ async fn exercise_managed_queue_handoff(mode: WorkQueueBatchMode, count: usize, 
         )
         .await
         .unwrap();
-        None
+        (None, None)
     };
     setup.commit().await.unwrap();
+    if matches!(boundary, QueueEntry::ManagerClaim) {
+        let mut tx = db.begin().await.unwrap();
+        let source = Recovery::find_source_for_update(&mut tx, source.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let evidence = Recovery::evidence(&mut tx, &source).await.unwrap();
+        assert!(matches!(
+            Recovery::prove_with_input_key(
+                &mut tx,
+                source,
+                evidence,
+                Some("next"),
+                &[],
+                Some(QUEUE_KEY)
+            )
+            .await,
+            Err(RecoveryProofError::Unavailable(
+                RecoveryUnavailable::AttemptStillUnsettled
+            ))
+        ));
+        tx.rollback().await.unwrap();
+        db.cleanup().await.unwrap();
+        return;
+    }
+    if let Some(child) = child
+        .as_ref()
+        .filter(|child| child.status == ExecutionStatus::Canceling)
+    {
+        ExecutionRepository::reconcile_legacy_execution(
+            db.pool(),
+            child.id,
+            ExecutionStatus::Canceling,
+            child.updated,
+            UpdateExecutionInput {
+                status: Some(ExecutionStatus::Cancelled),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let entry = child.map(|child| child.id);
 
     let mut confirm = db.begin().await.unwrap();
     WorkQueueRepository::find_by_id_for_share(&mut confirm, queue.id)
@@ -297,6 +473,42 @@ async fn exercise_managed_queue_handoff(mode: WorkQueueBatchMode, count: usize, 
         .await
         .unwrap()
         .unwrap();
+    if let Some(delivery) = delivery {
+        assert!(
+            !Delivery::authorize_queue_recovery_launch(&mut confirm, &delivery)
+                .await
+                .unwrap()
+        );
+        if let QueueEntry::Claimed { could_have_acted } = boundary {
+            let mut stale = delivery.clone();
+            stale.worker_instance = Uuid::new_v4();
+            assert!(
+                !Delivery::record_recovery_exit(&mut confirm, &stale, could_have_acted)
+                    .await
+                    .unwrap()
+            );
+            let evidence = Recovery::evidence(&mut confirm, &source).await.unwrap();
+            assert!(matches!(
+                Recovery::prove_with_input_key(
+                    &mut confirm,
+                    source.clone(),
+                    evidence,
+                    Some("next"),
+                    &[],
+                    Some(QUEUE_KEY)
+                )
+                .await,
+                Err(RecoveryProofError::Unavailable(
+                    RecoveryUnavailable::AttemptStillUnsettled
+                ))
+            ));
+            assert!(
+                Delivery::record_recovery_exit(&mut confirm, &delivery, could_have_acted)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
     let evidence = Recovery::evidence(&mut confirm, &source).await.unwrap();
     let candidate = Recovery::prove_with_input_key(
         &mut confirm,
@@ -309,13 +521,35 @@ async fn exercise_managed_queue_handoff(mode: WorkQueueBatchMode, count: usize, 
     .await
     .unwrap();
     assert_eq!(candidate.selected_attempt, entry);
+    let acknowledgements = candidate.required_acknowledgements();
+    if matches!(
+        boundary,
+        QueueEntry::Claimed {
+            could_have_acted: true
+        }
+    ) {
+        assert_eq!(acknowledgements, vec![entry.unwrap()]);
+        assert!(Recovery::admit_with_input_key(
+            &mut confirm,
+            &candidate,
+            human,
+            Uuid::new_v4(),
+            "missing acknowledgement",
+            &[],
+            Some(QUEUE_KEY),
+        )
+        .await
+        .is_err());
+    } else {
+        assert!(acknowledgements.is_empty());
+    }
     let replacement = Recovery::admit_with_input_key(
         &mut confirm,
         &candidate,
         human,
         Uuid::new_v4(),
         "handoff",
-        &[],
+        &acknowledgements,
         Some(QUEUE_KEY),
     )
     .await
@@ -532,7 +766,7 @@ async fn repeat_managed_queue_handoff(
         human,
         Uuid::new_v4(),
         "second-handoff",
-        &[],
+        &candidate.required_acknowledgements(),
         Some(QUEUE_KEY),
     )
     .await

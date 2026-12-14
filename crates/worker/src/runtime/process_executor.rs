@@ -601,6 +601,7 @@ pub async fn execute_streaming_cancellable(
         stdout_log_writer,
         stderr_log_writer,
         false,
+        false,
         None,
         None,
         None,
@@ -648,6 +649,7 @@ pub async fn execute_streaming_recipe(
         stdout_log_writer,
         stderr_log_writer,
         true,
+        false,
         None,
         None,
         Some(deadline),
@@ -672,6 +674,7 @@ pub(super) async fn execute_streaming_with_ownership(
     stdout_log_writer: Option<BoundedLogFileWriter>,
     stderr_log_writer: Option<BoundedLogFileWriter>,
     require_group_exit: bool,
+    observe_prelaunch: bool,
     mut sandbox_exit: Option<attune_common::workload_sandbox::WorkloadExit>,
     environment_reader: Option<RuntimeEnvironmentReader>,
     deadline_override: Option<TokioInstant>,
@@ -736,6 +739,7 @@ pub(super) async fn execute_streaming_with_ownership(
             start.elapsed().as_millis() as u64,
         );
         result.timed_out = timed_out;
+        result.workload_stop = observe_prelaunch.then_some(super::WorkloadStop::BeforeLaunch);
         result
     };
     let mut attempt = 0;
@@ -1039,7 +1043,18 @@ pub(super) async fn execute_streaming_with_ownership(
     let (wait_result, (outputs, finalization_elapsed)) = settlement
         .finish_with_logs(Some(report_exit), finalize_logs)
         .await;
-    let (stdout_output, stderr_output) = outputs?;
+    let contained_process_stopped = match exit_confirmation {
+        Some(confirmation) => confirmation.await.unwrap_or(false),
+        None => false,
+    };
+    let workload_stop = contained_process_stopped.then_some(super::WorkloadStop::ContainedExit);
+    let (stdout_output, stderr_output) = outputs.map_err(|error| {
+        if contained_process_stopped {
+            RuntimeError::AfterContainedExit(Box::new(error))
+        } else {
+            error
+        }
+    })?;
     info!(
         elapsed_ms = finalization_elapsed.as_millis() as u64,
         budget_ms = log_finalization_timeout_ms,
@@ -1111,10 +1126,6 @@ pub(super) async fn execute_streaming_with_ownership(
         "Worker lifecycle phase"
     );
     let outcome = ProcessOutcome::from_status(&wait_result);
-    let contained_process_stopped = match exit_confirmation {
-        Some(confirmation) => confirmation.await.unwrap_or(false),
-        None => false,
-    };
     let exit_code = outcome.exit_code;
     if let Some(error) = &outcome.wait_error {
         warn!(%error, "Process wait failed but captured output");
@@ -1162,7 +1173,7 @@ pub(super) async fn execute_streaming_with_ownership(
             logs_incomplete,
             log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
             stdout_inline: false,
-            contained_process_stopped,
+            workload_stop,
         });
     }
 
@@ -1183,7 +1194,7 @@ pub(super) async fn execute_streaming_with_ownership(
             logs_incomplete,
             log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
             stdout_inline: false,
-            contained_process_stopped,
+            workload_stop,
         });
     }
 
@@ -1216,7 +1227,7 @@ pub(super) async fn execute_streaming_with_ownership(
         logs_incomplete,
         log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
         stdout_inline: stdout_output.inline,
-        contained_process_stopped,
+        workload_stop,
     })
 }
 
