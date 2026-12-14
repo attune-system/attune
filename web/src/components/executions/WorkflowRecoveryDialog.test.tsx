@@ -177,6 +177,35 @@ describe("workflow recovery preview", () => {
     ).toBeNull();
   });
 
+  it("links verified cache results to their distinct source attempts", async () => {
+    services.previewWorkflowRecovery.mockResolvedValue({
+      data: {
+        selected_task: "report",
+        reused_input_paths: [],
+        uncertain_attempts: [],
+        tasks: [
+          {
+            task: "cached",
+            action_ref: "test.cached",
+            release_id: 10,
+            externally_verified: true,
+            reused_execution_id: 44,
+            output_paths: ["/receipt"],
+            transition_execution_id: 43,
+            transition_output_paths: ["/confirmation"],
+          },
+        ],
+      },
+    });
+    renderDialog();
+    expect(
+      await screen.findByRole("link", { name: "View transition attempt #43" }),
+    ).toHaveAttribute("href", "/executions/43");
+    expect(
+      screen.getByRole("link", { name: "View attempt #44" }),
+    ).toHaveAttribute("href", "/executions/44");
+  });
+
   it("blocks confirmation while an earlier attempt has no shutdown evidence", async () => {
     services.previewWorkflowRecovery.mockResolvedValue({
       data: {

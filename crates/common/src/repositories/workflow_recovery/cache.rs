@@ -279,6 +279,8 @@ pub struct RecoveryCacheStart {
     pub(super) replay_batches: BTreeMap<i32, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     reused_batches: BTreeMap<i32, ReusedCacheBatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completion_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +293,31 @@ impl RecoveryCacheStart {
     pub(super) fn source_iteration(&self) -> Id {
         self.source_iteration
     }
+
+    pub(super) fn is_completion(&self) -> bool {
+        self.completion_only == Some(true)
+    }
+
+    pub(super) fn mark_complete(&mut self) {
+        self.completion_only = Some(true);
+    }
+
+    pub(super) fn exhaustion_witness(
+        &self,
+        workflow: Id,
+        transition_attempt: Id,
+    ) -> CacheExhaustionWitness {
+        CacheExhaustionWitness {
+            workflow,
+            iteration: self.source_iteration,
+            generation: self.generation,
+            attempts: self.attempts.clone(),
+            batch_sizes: self.batch_sizes.clone(),
+            transition_attempt,
+            records: self.sealed_record_count,
+            named_result_on_successor: Some(true),
+        }
+    }
     pub fn reused_membership(&self, ordinal: i32) -> Option<&CacheBatchMembership> {
         self.reused_batches
             .get(&ordinal)
@@ -301,6 +328,10 @@ impl RecoveryCacheStart {
         self.reused_batches
             .last_key_value()
             .map(|(&index, batch)| (index, &batch.result))
+    }
+
+    pub(super) fn reused_result(&self, ordinal: i32) -> Option<&RecoveryItemResult> {
+        self.reused_batches.get(&ordinal).map(|batch| &batch.result)
     }
 
     pub(super) fn reuses_batch(&self, ordinal: i32) -> bool {
@@ -657,6 +688,7 @@ pub(super) async fn prove(
             batch_sizes: counts,
             replay_batches: BTreeMap::new(),
             reused_batches: BTreeMap::new(),
+            completion_only: None,
         }
     };
     if admitted.is_none() && !start.require_readable(conn).await? {

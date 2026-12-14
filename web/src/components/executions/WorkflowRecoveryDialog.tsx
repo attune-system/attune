@@ -439,7 +439,10 @@ function RecoveryConfirmation({
                       to={`/executions/${task.transition_execution_id}`}
                       className="text-blue-700 underline"
                     >
-                      View transition result #{task.transition_execution_id}
+                      {task.externally_verified
+                        ? "View transition attempt"
+                        : "View transition result"}{" "}
+                      #{task.transition_execution_id}
                     </Link>
                     {!!task.transition_output_paths?.length && (
                       <>

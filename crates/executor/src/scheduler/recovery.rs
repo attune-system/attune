@@ -540,7 +540,8 @@ impl ExecutionScheduler {
             .ok_or_else(|| anyhow::anyhow!("Recovery lost its scheduling claim"))?;
 
             if completes_workflow {
-                WorkflowLogger::new(workflow, log_segment_bytes)
+                let logger = WorkflowLogger::new(workflow, log_segment_bytes);
+                logger
                     .log_with_conn(
                         conn,
                         LogLevel::Info,
@@ -555,6 +556,7 @@ impl ExecutionScheduler {
                     encryption_key,
                 )
                 .await?;
+                logger.seal_with_conn(conn).await?;
                 return Ok(Some(WorkflowAdvanceOutcome {
                     completed_execution: Self::workflow_completion_publication(conn, &completed)
                         .await?,

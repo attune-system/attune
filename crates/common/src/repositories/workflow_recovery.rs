@@ -562,8 +562,11 @@ impl WorkflowRecoveryRepository {
     ) -> Result<Option<RecoveryContext>> {
         Ok(sqlx::query_as(
             "SELECT selected_task, reused_tasks, prefix_results, prefix_transition_results, prefix_variables, prefix_inquiry, startup_predecessor,
-                    verified_startup_task, additional_start_tasks, startup_items, reused_items, cache_start,
-                    reused_attempts[array_position(reused_tasks, verified_startup_task)] AS verified_startup_attempt,
+                    verified_startup_task, additional_start_tasks, startup_items, reused_items,
+                    CASE WHEN cache_start->>'completion_only' IS DISTINCT FROM 'true'
+                         THEN cache_start END AS cache_start,
+                    COALESCE((cache_witnesses->verified_startup_task->>'transition_attempt')::BIGINT,
+                             reused_attempts[array_position(reused_tasks, verified_startup_task)]) AS verified_startup_attempt,
                     queue_lease IS NOT NULL AS queue_handoff,
                     ARRAY(SELECT key FROM jsonb_each(cache_witnesses)
                           WHERE value->>'named_result_on_successor'='true' ORDER BY key) AS cache_named_predecessors
@@ -783,7 +786,8 @@ impl WorkflowRecoveryRepository {
                ) OR EXISTS (
                     SELECT 1 FROM workflow_recovery r WHERE r.execution=w.execution
                       AND r.recovery_retained AND r.verified_startup_task=$7
-                      AND r.reused_attempts[array_position(r.reused_tasks, $7)]=$1
+                      AND COALESCE((r.cache_witnesses->$7->>'transition_attempt')::BIGINT,
+                                   r.reused_attempts[array_position(r.reused_tasks, $7)])=$1
                ))
              ON CONFLICT (successor_dispatch) DO NOTHING",
         )
@@ -1497,7 +1501,8 @@ impl WorkflowRecoveryRepository {
                         publishing_transition(&graph.nodes[*name].transitions),
                     ) {
                         let attempt = previous.tasks[position]
-                            .reused_execution_id
+                            .transition_execution_id
+                            .or(previous.tasks[position].reused_execution_id)
                             .ok_or(IncompleteAttempts)?;
                         let successor = dispatches_by_task
                             .get(&edge.do_tasks[0])
@@ -1589,7 +1594,8 @@ impl WorkflowRecoveryRepository {
                 let complete = completed_tasks.iter().any(|task| task == name);
                 let prior_start = previous
                     .filter(|prior| prior.selected == *name)
-                    .and_then(|prior| prior.cache_start.as_ref());
+                    .and_then(|prior| prior.cache_start.as_ref())
+                    .filter(|start| !start.is_completion());
                 if fork
                     || original.is_some()
                     || unapplied_success
@@ -1597,6 +1603,7 @@ impl WorkflowRecoveryRepository {
                         && !from_cancellation
                         && !failed_tasks.iter().any(|task| task == name))
                     || (node.transitions.iter().any(|edge| !edge.publish.is_empty())
+                        && Self::terminal_publish_edge(&node.transitions).is_none()
                         && publishing_transition(&node.transitions).is_none_or(|edge| {
                             !graph.get_task(&edge.do_tasks[0]).is_some_and(static_action)
                         }))
@@ -1647,6 +1654,7 @@ impl WorkflowRecoveryRepository {
                 let records = prior_start.map_or(0, |start| start.scanned_count)
                     + batch_sizes.iter().map(|&size| i64::from(size)).sum::<i64>();
                 let frontier = base_ordinal + attempt_ids.len() as i64;
+                let mut last_verified_batch = None;
                 let ordinals = history
                     .uncertain
                     .iter()
@@ -1775,6 +1783,7 @@ impl WorkflowRecoveryRepository {
                                         value,
                                     },
                                 );
+                                last_verified_batch = Some(ordinal);
                             }
                             reconciliation_expires_at = Some(
                                 reconciliation_expires_at.map_or(verified.expires_at, |earliest| {
@@ -1793,17 +1802,60 @@ impl WorkflowRecoveryRepository {
                             admitted_cache_start.is_some(),
                         )
                         .await?;
-                    if !start.has_pending_batch(records, frontier) {
-                        // The resumed scan needs a real completion to drive its
-                        // aggregate result and outgoing transition.
-                        return Err(InvalidReconciliation.into());
-                    }
                     let mut replay_batches = fingerprints;
                     replay_batches.retain(|ordinal, _| !start.reuses_batch(*ordinal));
                     if admitted_cache_start.is_some() && start.replay_batches != replay_batches {
                         return Err(IncompleteAttempts.into());
                     }
                     start.replay_batches = replay_batches;
+                    let completes_scan = !start.has_pending_batch(records, frontier);
+                    if admitted_cache_start
+                        .is_some_and(|admitted| admitted.is_completion() != completes_scan)
+                    {
+                        return Err(IncompleteAttempts.into());
+                    }
+                    if completes_scan {
+                        let transition = last_verified_batch
+                            .and_then(|ordinal| start.reused_result(ordinal))
+                            .ok_or(InvalidReconciliation)?;
+                        let (_, named) = start.last_reused_result().ok_or(IncompleteAttempts)?;
+                        let terminal = node.transitions.is_empty()
+                            || Self::terminal_publish_edge(&node.transitions).is_some();
+                        if !terminal
+                            && !matches!(node.transitions.as_slice(), [edge]
+                            if edge.kind() == TransitionKind::Succeeded
+                                && matches!(edge.do_tasks.as_slice(), [successor]
+                                    if graph.get_task(successor).is_some_and(static_action)))
+                        {
+                            return Err(UnsupportedGraph.into());
+                        }
+                        if terminal || publishing_transition(&node.transitions).is_some() {
+                            verified_startup_task = Some(task.task.clone());
+                        }
+                        if terminal {
+                            selected = Some((task.task.clone(), None, 0));
+                        }
+                        imported_failure = Some(task.task.clone());
+                        task.reused_execution_id = Some(named.execution_id);
+                        task.reused_batch_count = Some(start.reused_batch_count());
+                        task.externally_verified = true;
+                        task.output_paths = output_paths(&named.value);
+                        prefix_results.insert(task.task.clone(), named.value.clone());
+                        if transition.execution_id != named.execution_id {
+                            task.transition_execution_id = Some(transition.execution_id);
+                            task.transition_output_paths = output_paths(&transition.value);
+                            prefix_transition_results
+                                .insert(task.task.clone(), transition.value.clone());
+                        }
+                        cache_witnesses.insert(
+                            task.task.clone(),
+                            start.exhaustion_witness(workflow, transition.execution_id),
+                        );
+                        start.mark_complete();
+                        cache_start = Some(start);
+                        tasks.push(task);
+                        continue;
+                    }
                     selected = Some((task.task.clone(), None, retry_count));
                     task.startup_retry_count = Some(retry_count);
                     task.reused_batch_count = Some(start.reused_batch_count());

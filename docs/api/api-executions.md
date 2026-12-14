@@ -450,21 +450,22 @@ named task result, and the completion that advances the scan supplies `result()`
 The platform verifies every attempt from the
 initial dispatch through the terminal retry. A claimed unsuccessful attempt
 requires proven settlement and signed evidence under the pinned task policy.
-A verified success can supply a whole batch's schema-bound public result when
-the scan has at least one batch left to execute. Replay and earlier failures
-of reused batches require a signed `not_applied` outcome.
-Startup verifies the original batch membership and admitted public inputs before
-dispatch and fails recovery if either changed. Without a successful prefix, the
-scan starts at the beginning of the original generation.
-This supports a linear delegated workflow with a literal workflow-pack
-cache namespace and the `standard` permission set. It requires batch inputs and
-dispatch settings that are independent of the completion callback. Confirmation
-pins the exact generation. Startup rechecks cache access and continues at the
-next batch index. If a different generation becomes active, the linked run
-continues on the admitted snapshot. The original freshness requirement applies
-when the original scan selects its generation. Subsequent recovery requires that
-the same generation is still readable when confirmation acquires a new pin.
-Startup also requires an available scan slot on that generation.
+A verified success can supply a whole batch's schema-bound public result.
+Replay and earlier failures of reused batches require a signed `not_applied`
+outcome. If the signed successes and retained results cover the entire sealed
+snapshot, the linked run starts at the ordinary successor or completes if the
+scan is final. The highest newly verified ordinal supplies `result()`, and the
+last ordinal overall supplies the named result. Confirmation saves those
+views, so startup can apply the transition after the snapshot is reclaimed.
+
+This supports a linear delegated workflow with a literal workflow-pack cache
+namespace and the `standard` permission set. Batch inputs and dispatch settings
+must be independent of the completion callback. When the linked run has batches
+left to dispatch, confirmation pins the exact generation. Startup rechecks
+cache access, membership, and admitted public inputs and requires an available
+scan slot. It continues on the admitted snapshot if a different generation
+becomes active. A later confirmation that needs to resume scanning requires the
+same generation to be readable when it acquires its new pin.
 
 For an eligible closed inquiry wait, the preview lists the original inquiry
 creator with the `approval_request_reissued` acknowledgement reason. Recovery
