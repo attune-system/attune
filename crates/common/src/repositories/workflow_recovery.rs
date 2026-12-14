@@ -229,6 +229,16 @@ pub struct RecoveryCandidate {
 }
 
 impl RecoveryCandidate {
+    fn reused_transition_attempts(&self) -> BTreeMap<&str, Id> {
+        self.tasks
+            .iter()
+            .filter_map(|task| {
+                task.transition_execution_id
+                    .map(|id| (task.task.as_str(), id))
+            })
+            .collect()
+    }
+
     fn owner(&self) -> Option<Id> {
         self.source.executor.or_else(|| self.recorded_sponsor())
     }
@@ -381,6 +391,8 @@ struct RecoveryEdge {
     selected_attempt: Option<Id>,
     reused_tasks: Vec<String>,
     reused_attempts: Vec<Id>,
+    #[sqlx(json(nullable))]
+    reused_transition_attempts: Option<BTreeMap<String, Id>>,
     acknowledged_attempts: Vec<Id>,
     prefix_results: Option<sqlx::types::Json<BTreeMap<String, Value>>>,
     #[sqlx(json)]
@@ -407,10 +419,20 @@ struct RecoveryEdge {
 
 impl RecoveryEdge {
     fn verify(&self, proof: &RecoveryCandidate) -> std::result::Result<(), RecoveryProofError> {
-        let reused = proof
-            .tasks
-            .iter()
-            .filter_map(|task| task.reused_execution_id.map(|id| (task.task.as_str(), id)));
+        let reused = proof.tasks.iter().filter_map(|task| {
+            // Before transition IDs were retained independently, verified
+            // item completions saved their transition producer in this array.
+            let attempt = if self.reused_transition_attempts.is_none()
+                && task.externally_verified
+                && task.reused_batch_count.is_some()
+                && !proof.cache_witnesses.contains_key(&task.task)
+            {
+                task.transition_execution_id.or(task.reused_execution_id)
+            } else {
+                task.reused_execution_id
+            };
+            attempt.map(|id| (task.task.as_str(), id))
+        });
         if !proof.required_reconciliation.is_empty()
             || proof.owner() != Some(self.owner)
             || proof.workflow != self.source_workflow
@@ -421,6 +443,15 @@ impl RecoveryEdge {
                 .iter()
                 .map(String::as_str)
                 .zip(self.reused_attempts.iter().copied()))
+            || self
+                .reused_transition_attempts
+                .as_ref()
+                .is_some_and(|stored| {
+                    proof
+                        .reused_transition_attempts()
+                        .into_iter()
+                        .ne(stored.iter().map(|(task, &id)| (task.as_str(), id)))
+                })
             || proof.required_acknowledgements() != self.acknowledged_attempts
             || self.prefix_results.as_ref().map(|value| &value.0) != Some(&proof.prefix_results)
             || self.prefix_transition_results != proof.prefix_transition_results
@@ -566,7 +597,8 @@ impl WorkflowRecoveryRepository {
                     verified_startup_task, additional_start_tasks, startup_items, reused_items,
                     CASE WHEN cache_start->>'completion_only' IS DISTINCT FROM 'true'
                          THEN cache_start END AS cache_start,
-                    COALESCE((cache_witnesses->verified_startup_task->>'transition_attempt')::BIGINT,
+                    COALESCE((reused_transition_attempts->>verified_startup_task)::BIGINT,
+                             (cache_witnesses->verified_startup_task->>'transition_attempt')::BIGINT,
                              reused_attempts[array_position(reused_tasks, verified_startup_task)]) AS verified_startup_attempt,
                     queue_lease IS NOT NULL AS queue_handoff,
                     ARRAY(SELECT key FROM jsonb_each(cache_witnesses)
@@ -787,7 +819,8 @@ impl WorkflowRecoveryRepository {
                ) OR EXISTS (
                     SELECT 1 FROM workflow_recovery r WHERE r.execution=w.execution
                       AND r.recovery_retained AND r.verified_startup_task=$7
-                      AND COALESCE((r.cache_witnesses->$7->>'transition_attempt')::BIGINT,
+                      AND COALESCE((r.reused_transition_attempts->>$7)::BIGINT,
+                                   (r.cache_witnesses->$7->>'transition_attempt')::BIGINT,
                                    r.reused_attempts[array_position(r.reused_tasks, $7)])=$1
                ))
              ON CONFLICT (successor_dispatch) DO NOTHING",
@@ -862,7 +895,7 @@ impl WorkflowRecoveryRepository {
         let mut current = tip.id;
         while let Some(admission) = sqlx::query_as::<_, RecoveryEdge>(
             "SELECT source_execution, source_workflow, owner, selected_task, selected_attempt,
-                    reused_tasks, reused_attempts, acknowledged_attempts, prefix_results, prefix_transition_results, prefix_variables, prefix_inquiry,
+                    reused_tasks, reused_attempts, reused_transition_attempts, acknowledged_attempts, prefix_results, prefix_transition_results, prefix_variables, prefix_inquiry,
                     reconciliation, reconciliation_verified_at, startup_predecessor, verified_startup_task,
                     additional_start_tasks, startup_items, reused_items, cache_witnesses, cache_start, queue_source
              FROM workflow_recovery WHERE execution=$1",
@@ -1106,6 +1139,18 @@ impl WorkflowRecoveryRepository {
         if !recoverable_definition(&definition, &graph) {
             return Err(UnsupportedGraph.into());
         }
+        let graph = if let Some(workflow) = &workflow {
+            let retained: TaskGraph = serde_json::from_value(workflow.task_graph.clone())
+                .map_err(|_| UnavailableBinding)?;
+            if !matches_retained_graph(&graph, &retained) {
+                return Err(UnavailableBinding.into());
+            }
+            // Historical checkpoints were hashed using the graph applied by
+            // the source workflow. Keep its original edge order for lookup.
+            retained
+        } else {
+            graph
+        };
         let (ordered, fork, conditional) =
             if let Some(ordered) = linear_graph_tasks_with_initial_dispatch(&graph, is_recorded) {
                 (ordered, false, false)
@@ -1135,14 +1180,6 @@ impl WorkflowRecoveryRepository {
         }) {
             return Err(UnsupportedGraph.into());
         }
-        if let Some(workflow) = &workflow {
-            let actual: TaskGraph = serde_json::from_value(workflow.task_graph.clone())
-                .map_err(|_| UnavailableBinding)?;
-            if graph != actual {
-                return Err(UnavailableBinding.into());
-            }
-        }
-
         let binding = SchemaContractRepository::find(conn, BindingOwner::Execution, source.id)
             .await?
             .ok_or(UnavailableBinding)?;
@@ -2050,6 +2087,10 @@ impl WorkflowRecoveryRepository {
                         task.reused_batch_count = Some(proof.reused.len() as u32);
                         task.output_paths = output_paths(&named.value);
                         prefix_results.insert(task.task.clone(), named.value.clone());
+                        if transition.execution_id != named.execution_id {
+                            task.transition_execution_id = Some(transition.execution_id);
+                            task.transition_output_paths = output_paths(&transition.value);
+                        }
                         if transition.value != named.value {
                             prefix_transition_results
                                 .insert(task.task.clone(), transition.value.clone());
@@ -2099,11 +2140,15 @@ impl WorkflowRecoveryRepository {
                             selected = Some((task.task.clone(), None, 0));
                         }
                         imported_failure = Some(task.task.clone());
-                        task.reused_execution_id = Some(transition.execution_id);
+                        task.reused_execution_id = Some(named.execution_id);
                         task.reused_batch_count = Some(batch_count as u32);
                         task.externally_verified = true;
                         task.output_paths = output_paths(&named.value);
                         prefix_results.insert(task.task.clone(), named.value.clone());
+                        if transition.execution_id != named.execution_id {
+                            task.transition_execution_id = Some(transition.execution_id);
+                            task.transition_output_paths = output_paths(&transition.value);
+                        }
                         if transition.value != named.value {
                             prefix_transition_results
                                 .insert(task.task.clone(), transition.value.clone());
@@ -2883,8 +2928,8 @@ impl WorkflowRecoveryRepository {
             "INSERT INTO workflow_recovery
              (source_execution, source_workflow, execution, actor, owner, idempotency_key, request_digest,
               selected_task, selected_attempt, reused_tasks, reused_attempts, acknowledged_attempts, prefix_results, prefix_variables,
-              reconciliation, reconciliation_verified_at, startup_predecessor, verified_startup_task, additional_start_tasks, startup_items, prefix_inquiry, reused_items, prefix_transition_results, cache_witnesses, cache_start, queue_source, queue_lease)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)",
+              reconciliation, reconciliation_verified_at, startup_predecessor, verified_startup_task, additional_start_tasks, startup_items, prefix_inquiry, reused_items, prefix_transition_results, cache_witnesses, cache_start, queue_source, queue_lease, reused_transition_attempts)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)",
         )
         .bind(source.id).bind(candidate.workflow).bind(execution.id).bind(actor).bind(owner).bind(key)
         .bind(request_digest).bind(&candidate.selected).bind(candidate.selected_attempt)
@@ -2904,6 +2949,7 @@ impl WorkflowRecoveryRepository {
         .bind(candidate.cache_start.as_ref().map(sqlx::types::Json))
         .bind(candidate.queue_source.as_ref().map(sqlx::types::Json))
         .bind(queue_lease)
+        .bind(sqlx::types::Json(candidate.reused_transition_attempts()))
         .execute(conn).await?;
         Ok(execution)
     }
@@ -2987,6 +3033,27 @@ fn recoverable_definition(definition: &WorkflowDefinition, graph: &TaskGraph) ->
         && definition.vars.values().all(|value| {
             !has_template(value) && !has_artifact_handle(value) && redacted_paths(value).is_empty()
         })
+}
+
+fn matches_retained_graph(definition: &TaskGraph, retained: &TaskGraph) -> bool {
+    if definition == retained {
+        return true;
+    }
+    let ordered = |graph: &TaskGraph| {
+        let mut graph = graph.clone();
+        for edge in graph
+            .nodes
+            .values_mut()
+            .flat_map(|node| &mut node.transitions)
+        {
+            // The old parser's maps did not order distinct keys. Keep the
+            // relative order of repeated assignments from separate directives.
+            edge.publish
+                .sort_by(|left, right| left.name.cmp(&right.name));
+        }
+        graph
+    };
+    ordered(definition) == ordered(retained)
 }
 
 fn static_action(node: &crate::workflow::graph::TaskNode) -> bool {

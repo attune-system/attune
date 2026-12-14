@@ -543,7 +543,7 @@ tasks:
       - when: "{{ succeeded() }}"
         publish:
           - start_time: "{{ result().timestamp }}"
-          - label: "{{ config.label }}"
+            label: "{{ config.label }}"
         do: [middle]
   - name: middle
     action: adhoc_workflow_delegation_it.consume
@@ -569,6 +569,14 @@ output_map:
     let pool = fixture.database.pool();
     let counter = AtomicUsize::new(0);
     let key = "ab".repeat(32);
+    // Emulate a retained graph written before publish mappings were ordered.
+    // Ordinary advancement hashes this original edge into the checkpoint.
+    let mut retained = fixture.graph.clone();
+    retained.nodes.get_mut("first").unwrap().transitions[0].publish.reverse();
+    sqlx::query("UPDATE workflow_execution SET task_graph=$1 WHERE id=$2")
+        .bind(serde_json::to_value(retained)?)
+        .bind(fixture.workflow_execution_id)
+        .execute(pool).await?;
     write_publish_fixture_config(&fixture, "original", false, &key).await?;
     let (worker, first) = start_publish_fixture(&fixture, &counter, &key).await?;
     let succeeded = finish_recovery_fixture_child(
@@ -1734,7 +1742,7 @@ tasks:
         ))
     };
 
-    for replay_north in [false, true] {
+    for (replay_north, earlier_admission) in [(false, false), (false, true), (true, false)] {
         let fixture = Box::pin(WorkflowDelegationFixture::create_with_source(
             false, false, &yaml,
         ))
@@ -1855,6 +1863,13 @@ tasks:
         );
         assert_eq!(proof.reconciled.len(), 2);
         assert!(proof.uncertain.is_empty());
+        if !replay_north {
+            let task = proof.tasks.iter().find(|task| task.task == "iterate").unwrap();
+            assert_eq!(task.reused_execution_id, Some(west.id));
+            assert_eq!(task.transition_execution_id, Some(north.id));
+            assert!(task.output_paths.iter().any(|path| path.ends_with("confirmation")));
+            assert!(task.transition_output_paths.iter().any(|path| path.ends_with("confirmation")));
+        }
         let recovery = WorkflowRecoveryRepository::admit(
             &mut tx,
             &proof,
@@ -1864,9 +1879,18 @@ tasks:
             &[],
         )
         .await?;
+        if !replay_north {
+            let context = WorkflowRecoveryRepository::context(&mut tx, recovery.id).await?.unwrap();
+            assert_eq!(context.verified_startup_attempt, Some(north.id));
+        }
+        if earlier_admission {
+            sqlx::query("UPDATE workflow_recovery SET reused_transition_attempts=NULL,
+                    reused_attempts[array_position(reused_tasks,'iterate')]=$2 WHERE execution=$1")
+                .bind(recovery.id).bind(north.id).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
 
-        let prefix = if replay_north {
+        let (prefix, transition_attempt) = if replay_north {
             let replay = start_recovery_fixture_suffix(
                 &fixture,
                 &recovery,
@@ -1904,11 +1928,11 @@ tasks:
                     serde_json::json!({"named":"west-worker", "previous":"north-worker", "published":"north-worker"})
                 )
             );
-            report.id
+            (report.id, replay)
         } else {
-            start_recovery_fixture_suffix(&fixture, &recovery, &counter, &key, "report",
+            (start_recovery_fixture_suffix(&fixture, &recovery, &counter, &key, "report",
                 serde_json::json!({"named":"west-worker", "previous":"north-provider", "published":"north-provider"}),
-            ).await?
+            ).await?, north.id)
         };
         advance_recovery_fixture_child(
             pool,
@@ -1921,6 +1945,12 @@ tasks:
         )
         .await?;
         let repeated = admit_recovery_fixture(pool, recovery.id, "report").await?;
+        let producers: (i64, i64) = sqlx::query_as(
+            "SELECT reused_attempts[array_position(reused_tasks,'iterate')],
+                    (reused_transition_attempts->>'iterate')::BIGINT
+             FROM workflow_recovery WHERE execution=$1",
+        ).bind(repeated.id).fetch_one(pool).await?;
+        assert_eq!(producers, (west.id, transition_attempt));
         let confirmation = if replay_north {
             "north-worker"
         } else {

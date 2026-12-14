@@ -499,7 +499,9 @@ fn extract_publish_vars(publish: &[crate::workflow::PublishDirective]) -> Vec<Pu
     for directive in publish {
         match directive {
             PublishDirective::Simple(map) => {
-                for (key, value) in map {
+                let mut entries = map.iter().collect::<Vec<_>>();
+                entries.sort_unstable_by_key(|(key, _)| *key);
+                for (key, value) in entries {
                     vars.push(PublishVar {
                         name: key.clone(),
                         value: value.clone(),
@@ -575,6 +577,34 @@ tasks:
         let next = graph.next_tasks("task2", true);
         assert_eq!(next.len(), 1);
         assert_eq!(next[0], "task3");
+    }
+
+    #[test]
+    fn publish_mapping_order_is_stable_across_graph_builds() {
+        let yaml = r#"
+version: 1.0.0
+tasks:
+  - name: publish
+    action: core.echo
+    next:
+      - when: "{{ succeeded() }}"
+        publish:
+          - { zeta: 1, alpha: 2, beta: 3 }
+          - { alpha: 4 }
+"#;
+        for _ in 0..16 {
+            let workflow = workflow::parse_workflow_yaml(yaml).unwrap();
+            let graph = TaskGraph::from_workflow(&workflow).unwrap();
+            let fields = graph.nodes["publish"].transitions[0]
+                .publish
+                .iter()
+                .map(|field| (field.name.as_str(), field.value.as_i64().unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fields,
+                [("alpha", 2), ("beta", 3), ("zeta", 1), ("alpha", 4)]
+            );
+        }
     }
 
     #[test]

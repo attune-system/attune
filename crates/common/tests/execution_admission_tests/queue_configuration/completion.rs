@@ -185,6 +185,7 @@ async fn cancel_queue_entry(
             | QueueEntry::ManagerClaim
     ) {
         let instance = Uuid::new_v4();
+        let delivery_instance = Uuid::new_v4();
         let worker = WorkerRepository::create(
             &mut **conn,
             CreateWorkerInput {
@@ -194,7 +195,7 @@ async fn cancel_queue_entry(
                 host: None,
                 port: None,
                 status: Some(WorkerStatus::Active),
-                capabilities: None,
+                capabilities: Some(json!({"log_delivery_instance":delivery_instance})),
                 meta: Some(json!({"registration_incarnation":instance})),
             },
         )
@@ -243,7 +244,7 @@ async fn cancel_queue_entry(
                 conn,
                 child.id,
                 worker.id,
-                instance,
+                delivery_instance,
                 Utc::now() + Duration::minutes(5),
             )
             .await

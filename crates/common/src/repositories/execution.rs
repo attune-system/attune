@@ -278,7 +278,7 @@ impl ExecutionRepository {
         worker: Id,
         assignment: Option<&WorkerExecutionAssignment>,
     ) -> Result<ExecutionTransition> {
-        Ok(Self::claim_worker(tx, id, worker, assignment)
+        Ok(Self::claim_worker(tx, id, worker, assignment, false)
             .await?
             .transition)
     }
@@ -290,20 +290,7 @@ impl ExecutionRepository {
         worker: Id,
         assignment: Option<&WorkerExecutionAssignment>,
     ) -> Result<WorkerExecutionClaim> {
-        let mut claim = Self::claim_worker(tx, id, worker, assignment).await?;
-        // Only a direct worker consumes this flag and opens the launch gate.
-        // API-managed assignments use their own process launch protocol.
-        if let Some(assignment) = assignment.filter(|assignment| assignment.recorded) {
-            claim.recorded_queue_claim =
-                super::worker_delivery::WorkerDeliveryRepository::record_queue_recovery_claim(
-                    tx,
-                    &claim.transition.execution,
-                    worker,
-                    assignment.instance,
-                )
-                .await?;
-        }
-        Ok(claim)
+        Self::claim_worker(tx, id, worker, assignment, true).await
     }
 
     async fn claim_worker(
@@ -311,6 +298,7 @@ impl ExecutionRepository {
         id: Id,
         worker: Id,
         assignment: Option<&WorkerExecutionAssignment>,
+        direct_worker: bool,
     ) -> Result<WorkerExecutionClaim> {
         use super::execution_runtime_admission::{
             ExecutionAdmissionRepository, ExistingExecutionAuthority,
@@ -327,7 +315,7 @@ impl ExecutionRepository {
         let execution = Self::find_by_id_for_update(tx, id)
             .await?
             .ok_or_else(stale)?;
-        if let Some(assignment) = assignment {
+        let delivery_instance = if let Some(assignment) = assignment {
             if execution.worker != Some(worker)
                 || execution.status != ExecutionStatus::Scheduled
                 || execution.updated != assignment.scheduled_at
@@ -339,19 +327,30 @@ impl ExecutionRepository {
             let instance = assignment.instance.to_string();
             let registration =
                 super::runtime::WorkerRepository::find_registration_for_share(tx, worker).await?;
-            if !registration.is_some_and(|worker| {
-                worker.worker_role == crate::models::WorkerRole::Action
-                    && worker.status == Some(crate::models::WorkerStatus::Active)
-                    && (!recorded || !worker.cordoned)
-                    && worker
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta["registration_incarnation"].as_str())
-                        == Some(instance.as_str())
-            }) {
-                return Err(stale());
-            }
-        }
+            let registration = registration
+                .filter(|worker| {
+                    worker.worker_role == crate::models::WorkerRole::Action
+                        && worker.status == Some(crate::models::WorkerStatus::Active)
+                        && (!recorded || !worker.cordoned)
+                        && worker
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta["registration_incarnation"].as_str())
+                            == Some(instance.as_str())
+                })
+                .ok_or_else(stale)?;
+            // The registration boot guards the assignment. The delivery
+            // instance is a separate identity advertised by direct workers.
+            registration
+                .capabilities
+                .as_ref()
+                .and_then(|capabilities| capabilities.get("log_delivery_instance"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                .filter(|instance| direct_worker && recorded && !instance.is_nil())
+        } else {
+            None
+        };
         let delegated_attempt = if recorded {
             None
         } else {
@@ -368,10 +367,21 @@ impl ExecutionRepository {
             None,
         )
         .await?;
+        let recorded_queue_claim = if let Some(instance) = delivery_instance {
+            super::worker_delivery::WorkerDeliveryRepository::record_queue_recovery_claim(
+                tx,
+                &transition.execution,
+                worker,
+                instance,
+            )
+            .await?
+        } else {
+            false
+        };
         Ok(WorkerExecutionClaim {
             transition,
             delegated_attempt,
-            recorded_queue_claim: false,
+            recorded_queue_claim,
         })
     }
 
