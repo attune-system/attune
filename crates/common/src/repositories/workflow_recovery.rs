@@ -1642,14 +1642,18 @@ impl WorkflowRecoveryRepository {
                 let attempt_ids = history.dispatches;
                 let batch_sizes = history.sizes;
                 let batches = history.latest;
+                let mut preserved_batch_results = history.later_successes;
                 let workflow = workflow_id.ok_or(IncompleteAttempts)?;
+                let records = prior_start.map_or(0, |start| start.scanned_count)
+                    + batch_sizes.iter().map(|&size| i64::from(size)).sum::<i64>();
+                let frontier = base_ordinal + attempt_ids.len() as i64;
                 let ordinals = history
                     .uncertain
                     .iter()
                     .map(|attempt| attempt.item_index.ok_or(IncompleteAttempts))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let (start, witness, fingerprints) = if !complete {
-                    let mut start = cache::prove(
+                    let start = cache::prove(
                         conn,
                         workflow,
                         node,
@@ -1669,13 +1673,6 @@ impl WorkflowRecoveryRepository {
                             .verify_reused_membership(conn, start.source_iteration())
                             .await?;
                     }
-                    start
-                        .retain_successes(
-                            conn,
-                            history.later_successes,
-                            admitted_cache_start.is_some(),
-                        )
-                        .await?;
                     let fingerprints = start
                         .replay_fingerprints(
                             conn,
@@ -1686,8 +1683,6 @@ impl WorkflowRecoveryRepository {
                         .await?;
                     (Some(start), None, fingerprints)
                 } else {
-                    let records = prior_start.map_or(0, |start| start.scanned_count)
-                        + batch_sizes.iter().map(|&size| i64::from(size)).sum::<i64>();
                     let largest_batch = batch_sizes
                         .iter()
                         .copied()
@@ -1763,6 +1758,24 @@ impl WorkflowRecoveryRepository {
                             uncertain.extend(history.uncertain);
                         }
                         cache::Reconciliation::Verified(verified) => {
+                            for (index, (execution_id, value)) in verified.successes {
+                                let ordinal = index.ok_or(InvalidReconciliation)?;
+                                let start = start.as_ref().ok_or(InvalidReconciliation)?;
+                                if i64::from(ordinal) < start.next_batch_index
+                                    || preserved_batch_results.contains_key(&ordinal)
+                                {
+                                    // A second successful disposition for a retained batch
+                                    // cannot establish a unique result for that ordinal.
+                                    return Err(InvalidReconciliation.into());
+                                }
+                                preserved_batch_results.insert(
+                                    ordinal,
+                                    RecoveryItemResult {
+                                        execution_id,
+                                        value,
+                                    },
+                                );
+                            }
                             reconciliation_expires_at = Some(
                                 reconciliation_expires_at.map_or(verified.expires_at, |earliest| {
                                     earliest.min(verified.expires_at)
@@ -1773,6 +1786,18 @@ impl WorkflowRecoveryRepository {
                     }
                 }
                 if let Some(mut start) = start {
+                    start
+                        .retain_successes(
+                            conn,
+                            preserved_batch_results,
+                            admitted_cache_start.is_some(),
+                        )
+                        .await?;
+                    if !start.has_pending_batch(records, frontier) {
+                        // The resumed scan needs a real completion to drive its
+                        // aggregate result and outgoing transition.
+                        return Err(InvalidReconciliation.into());
+                    }
                     let mut replay_batches = fingerprints;
                     replay_batches.retain(|ordinal, _| !start.reuses_batch(*ordinal));
                     if admitted_cache_start.is_some() && start.replay_batches != replay_batches {

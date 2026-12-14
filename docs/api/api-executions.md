@@ -449,8 +449,10 @@ their membership is checked. For such a scan, the highest ordinal supplies the
 named task result, and the completion that advances the scan supplies `result()`.
 The platform verifies every attempt from the
 initial dispatch through the terminal retry. A claimed unsuccessful attempt
-requires proven settlement and a signed `not_applied` outcome under the pinned
-task policy, including an earlier failure of a batch that later succeeded.
+requires proven settlement and signed evidence under the pinned task policy.
+A verified success can supply a whole batch's schema-bound public result when
+the scan has at least one batch left to execute. Replay and earlier failures
+of reused batches require a signed `not_applied` outcome.
 Startup verifies the original batch membership and admitted public inputs before
 dispatch and fails recovery if either changed. Without a successful prefix, the
 scan starts at the beginning of the original generation.

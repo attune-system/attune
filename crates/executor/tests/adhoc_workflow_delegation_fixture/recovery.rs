@@ -1986,6 +1986,8 @@ enum ClaimedCacheBatch {
     SuccessfulRetry,
     LaterSuccess,
     LaterSuccessDirect,
+    ImportedSuccess,
+    ImportedLaterSuccess,
 }
 
 #[tokio::test]
@@ -1994,6 +1996,16 @@ async fn recovery_preserves_a_successful_cache_batch_after_a_gap() -> Result<()>
         Box::pin(exercise_completed_cache_recovery(4, true, Some(case))).await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn recovery_imports_a_verified_cache_batch_and_finishes_unread_records() -> Result<()> {
+    Box::pin(exercise_completed_cache_recovery(5, true, Some(ClaimedCacheBatch::ImportedSuccess))).await
+}
+
+#[tokio::test]
+async fn recovery_imports_the_later_cache_batch_while_replaying_the_gap() -> Result<()> {
+    Box::pin(exercise_completed_cache_recovery(4, true, Some(ClaimedCacheBatch::ImportedLaterSuccess))).await
 }
 
 struct CacheAttemptClaim {
@@ -2024,6 +2036,7 @@ async fn admit_claimed_cache_batch(
     claims: &[CacheAttemptClaim],
     task: &str,
     signer: &ring::signature::Ed25519KeyPair,
+    imported_attempt: Option<i64>,
 ) -> Result<Execution> {
     use attune_common::repositories::{
         delegated_execution::DelegatedExecutionRepository,
@@ -2097,13 +2110,19 @@ async fn admit_claimed_cache_batch(
         Ok(format!("{}.{}", URL_SAFE_NO_PAD.encode(statement), URL_SAFE_NO_PAD.encode(signer.sign(&message).as_ref())))
     };
     let mut statements = preview.required_reconciliation.iter().map(|challenge| {
-        sign(challenge, &challenge.operation, serde_json::json!({"status":"not_applied"}))
+        let outcome = if imported_attempt == Some(challenge.execution_id) {
+            serde_json::json!({"status":"succeeded", "data":{"confirmation":"verified-batch"}})
+        } else {
+            serde_json::json!({"status":"not_applied"})
+        };
+        sign(challenge, &challenge.operation, outcome)
     }).collect::<Result<Vec<_>>>()?;
     let first = &preview.required_reconciliation[0];
-    for statement in [
-        sign(first, "sample-other", serde_json::json!({"status":"not_applied"}))?,
-        sign(first, &first.operation, serde_json::json!({"status":"succeeded", "data":{"receipt":"already applied"}}))?,
-    ] {
+    let mut invalid_statements = vec![sign(first, "sample-other", serde_json::json!({"status":"not_applied"}))?];
+    if imported_attempt.is_none() {
+        invalid_statements.push(sign(first, &first.operation, serde_json::json!({"status":"succeeded", "data":{"confirmation":"already applied"}}))?);
+    }
+    for statement in invalid_statements {
         let mut invalid = statements.clone();
         invalid[0] = statement;
         let evidence = WorkflowRecoveryRepository::evidence(&mut tx, &source).await
@@ -2126,6 +2145,10 @@ async fn admit_claimed_cache_batch(
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let proof = WorkflowRecoveryRepository::prove_reconciled(&mut tx, source, evidence, Some(task), &statements).await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    if let Some(imported) = imported_attempt {
+        assert!(proof.reconciled.iter().any(|fact| fact.execution_id == imported && fact.outcome == "succeeded"));
+        assert_eq!(proof.reused_item_attempts(), vec![imported]);
+    }
     let acknowledgements = proof.required_acknowledgements();
     let expected_acknowledgements = preview.uncertain.iter()
         .filter(|attempt| attempt.will_retry_task && attempt.task != "cached")
@@ -2184,13 +2207,15 @@ tasks:
 "#;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    let preserves_later_batch = matches!(replay_claimed, Some(
+    let imports_later_batch = replay_claimed == Some(ClaimedCacheBatch::ImportedLaterSuccess);
+    let preserves_later_batch = imports_later_batch || matches!(replay_claimed, Some(
         ClaimedCacheBatch::LaterSuccess | ClaimedCacheBatch::LaterSuccessDirect,
     ));
-    let signer = replay_claimed.filter(|_| !preserves_later_batch)
+    let signer = replay_claimed.filter(|_| !preserves_later_batch || imports_later_batch)
         .map(|_| Ed25519KeyPair::from_seed_unchecked(&[63; 32]).unwrap());
     let fail_materialization = interrupted && record_count == 6;
-    let replay_dispatched = interrupted && (record_count == 4 || fail_materialization);
+    let imports_success = replay_claimed == Some(ClaimedCacheBatch::ImportedSuccess);
+    let replay_dispatched = interrupted && (record_count == 4 || fail_materialization || imports_success);
     let exhaust_retries = replay_claimed == Some(ClaimedCacheBatch::ExhaustedRetries);
     let publishes = (!interrupted && record_count == 3) || exhaust_retries;
     let successful_retry = (!interrupted && record_count == 2) || exhaust_retries;
@@ -2214,6 +2239,9 @@ tasks:
     }
     if preserves_later_batch {
         yaml = yaml.replace("      previous:", "      named_at_dispatch: \"{{ task.cached.receipt }}\"\n      previous:");
+    }
+    if imports_later_batch {
+        yaml = yaml.replace("task.cached.receipt", "task.cached.confirmation");
     }
     if replay_claimed == Some(ClaimedCacheBatch::ChangedInput) {
         yaml = yaml.replace("entry: \"{{ item[0].external_id }}\"", "entry: \"{{ item[0].external_id }}\"\n      marker: \"{{ config.marker }}\"");
@@ -2422,12 +2450,34 @@ tasks:
         return fixture.cleanup().await;
     }
     if preserves_later_batch {
-        let later = finish_recovery_fixture_child(
-            pool, worker, scan.execution_requests[1].execution_id, ExecutionStatus::Completed,
-            serde_json::json!({"receipt":"retained-later-batch"}),
-        ).await?;
+        let later = scan.execution_requests[1].execution_id;
+        let retained_name = if imports_later_batch { "verified-batch" } else { "retained-later-batch" };
+        if !imports_later_batch {
+            finish_recovery_fixture_child(
+                pool, worker, later, ExecutionStatus::Completed,
+                serde_json::json!({"receipt":retained_name}),
+            ).await?;
+        }
         let mut tx = pool.begin().await?;
         CacheEntryRepository::protect_recovery_pin(&mut tx).await?;
+        let claim = if imports_later_batch {
+            ExecutionRepository::update(&mut *tx, later, UpdateExecutionInput {
+                status: Some(ExecutionStatus::Scheduled), worker: Some(worker), ..Default::default()
+            }).await?;
+            let claim = ExecutionRepository::claim_worker_execution_with_attempt(&mut tx, later, worker, None).await?;
+            ExecutionRepository::update(&mut *tx, later, UpdateExecutionInput {
+                status: Some(ExecutionStatus::Cancelled), ..Default::default()
+            }).await?;
+            Some(CacheAttemptClaim {
+                execution_id: later,
+                attempt: claim.delegated_attempt.unwrap(),
+                ordinal: 1,
+                operation: "sample-2",
+                will_replay: true,
+            })
+        } else {
+            None
+        };
         WorkflowExecutionRepository::cancel_with_prerequisites_with_conn(
             &mut tx, fixture.workflow_execution_id, "cancel with first batch unclaimed",
             Some((ExecutionStatus::Cancelled, None)),
@@ -2437,17 +2487,20 @@ tasks:
         }).await?;
         tx.commit().await?;
 
-        let mut preview = pool.begin().await?;
-        CacheEntryRepository::protect_recovery_pin(&mut preview).await?;
-        let source = ExecutionRepository::find_by_id_for_update(&mut preview, fixture.parent.id).await?.unwrap();
-        let evidence = WorkflowRecoveryRepository::evidence(&mut preview, &source).await
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let proof = WorkflowRecoveryRepository::prove(&mut preview, source, evidence, Some("cached")).await
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        assert_eq!(proof.reused_item_attempts(), vec![later.id]);
-        preview.rollback().await?;
-
-        let mut recovery = admit_recovery_fixture(pool, fixture.parent.id, "cached").await?;
+        let mut recovery = if let Some(claim) = claim {
+            admit_claimed_cache_batch(pool, fixture.parent.id, worker, &[claim], "cached", signer.as_ref().unwrap(), Some(later)).await?
+        } else {
+            let mut preview = pool.begin().await?;
+            CacheEntryRepository::protect_recovery_pin(&mut preview).await?;
+            let source = ExecutionRepository::find_by_id_for_update(&mut preview, fixture.parent.id).await?.unwrap();
+            let evidence = WorkflowRecoveryRepository::evidence(&mut preview, &source).await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let proof = WorkflowRecoveryRepository::prove(&mut preview, source, evidence, Some("cached")).await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            assert_eq!(proof.reused_item_attempts(), vec![later]);
+            preview.rollback().await?;
+            admit_recovery_fixture(pool, fixture.parent.id, "cached").await?
+        };
         let pending = start_recovery_fixture_suffix(
             &fixture, &recovery, &counter, &key, "cached", serde_json::json!({"entry":"sample-0"}),
         ).await?;
@@ -2478,7 +2531,7 @@ tasks:
         let witness: (i64, i64, Option<i64>) = sqlx::query_as(
             "SELECT ordinal, execution, dispatch FROM workflow_cache_batch_witness WHERE recovery=$1",
         ).bind(recovery.id).fetch_one(pool).await?;
-        assert_eq!(witness, (1, later.id, None));
+        assert_eq!(witness, (1, later, None));
 
         advance_recovery_fixture_child(
             pool, worker, replayed, &counter, &key, ExecutionStatus::Completed,
@@ -2487,7 +2540,7 @@ tasks:
         let children = ExecutionRepository::find_by_parent(pool, recovery.id).await?;
         let report = children.iter().find(|child| child.workflow_task.as_ref().unwrap().task_name == "report").unwrap();
         let report_inputs = serde_json::json!({
-            "previous":"from-replayed-gap", "named_at_dispatch":"retained-later-batch"
+            "previous":"from-replayed-gap", "named_at_dispatch":retained_name
         });
         assert_eq!(report.config.as_ref(), Some(&report_inputs));
         if replay_claimed == Some(ClaimedCacheBatch::LaterSuccessDirect) {
@@ -2496,7 +2549,7 @@ tasks:
             ).await?;
             let children = ExecutionRepository::find_by_parent(pool, recovery.id).await?;
             let notify = children.iter().find(|child| child.workflow_task.as_ref().unwrap().task_name == "notify").unwrap();
-            assert_eq!(notify.config, Some(serde_json::json!({"named":"retained-later-batch"})));
+            assert_eq!(notify.config, Some(serde_json::json!({"named":retained_name})));
             return fixture.cleanup().await;
         }
         advance_recovery_fixture_child(
@@ -2516,13 +2569,13 @@ tasks:
         ).await?;
         let children = ExecutionRepository::find_by_parent(pool, downstream.id).await?;
         let notify = children.iter().find(|child| child.workflow_task.as_ref().unwrap().task_name == "notify").unwrap();
-        assert_eq!(notify.config, Some(serde_json::json!({"named":"retained-later-batch"})));
+        assert_eq!(notify.config, Some(serde_json::json!({"named":retained_name})));
         advance_recovery_fixture_child(
             pool, worker, notify.id, &counter, &key, ExecutionStatus::Failed, serde_json::json!({}),
         ).await?;
         let last = admit_recovery_fixture(pool, downstream.id, "notify").await?;
         start_recovery_fixture_suffix(
-            &fixture, &last, &counter, &key, "notify", serde_json::json!({"named":"retained-later-batch"}),
+            &fixture, &last, &counter, &key, "notify", serde_json::json!({"named":retained_name}),
         ).await?;
         return fixture.cleanup().await;
     }
@@ -2582,7 +2635,7 @@ tasks:
     )
     .await?;
     if interrupted {
-        let status = if exhaust_retries || matches!(replay_claimed, Some(ClaimedCacheBatch::Failed | ClaimedCacheBatch::ChangedInput)) {
+        let status = if exhaust_retries || imports_success || matches!(replay_claimed, Some(ClaimedCacheBatch::Failed | ClaimedCacheBatch::ChangedInput)) {
             ExecutionStatus::Failed
         } else {
             ExecutionStatus::Cancelled
@@ -2590,7 +2643,7 @@ tasks:
         let mut tx = pool.begin().await?;
         CacheEntryRepository::protect_transaction(&mut tx, CacheTransactionMode::PinMutation).await?;
         let mut claims: Vec<_> = reused_claim.into_iter().collect();
-        let failed_source = exhaust_retries || replay_claimed == Some(ClaimedCacheBatch::Failed);
+        let failed_source = exhaust_retries || imports_success || replay_claimed == Some(ClaimedCacheBatch::Failed);
         if replay_dispatched {
             let child = scan.execution_requests[1].execution_id;
             if replay_claimed.is_some() {
@@ -2660,7 +2713,10 @@ tasks:
         let mut recovery = if claims.is_empty() {
             admit_recovery_fixture(pool, fixture.parent.id, "cached").await?
         } else {
-            admit_claimed_cache_batch(pool, fixture.parent.id, worker, &claims, "cached", signer.as_ref().unwrap()).await?
+            admit_claimed_cache_batch(
+                pool, fixture.parent.id, worker, &claims, "cached", signer.as_ref().unwrap(),
+                imports_success.then(|| claims[0].execution_id),
+            ).await?
         };
         if replay_claimed == Some(ClaimedCacheBatch::ChangedInput) {
             let unclaimed = start_recovery_fixture_suffix(
@@ -2683,7 +2739,7 @@ tasks:
             assert_cache_recovery_start_failed(&fixture, &recovery, &counter, &key, generation.id).await?;
             return fixture.cleanup().await;
         }
-        if record_count == 5 {
+        if record_count == 5 && !imports_success {
             let mut tx = pool.begin().await?;
             ExecutionRepository::update(&mut *tx, recovery.id, UpdateExecutionInput {
                 status: Some(ExecutionStatus::Cancelled),
@@ -2726,6 +2782,14 @@ tasks:
         let tail = ExecutionRepository::find_by_id(pool, tail).await?.unwrap();
         let metadata = tail.workflow_task.as_ref().unwrap();
         assert_eq!(metadata.task_index, Some(next_index));
+        if imports_success {
+            let mut inspect = pool.begin().await?;
+            let context = WorkflowRecoveryRepository::context(&mut inspect, recovery.id).await?.unwrap();
+            let (ordinal, retained) = context.cache_start.as_ref().unwrap().last_reused_result().unwrap();
+            assert_eq!(ordinal, 1);
+            assert_eq!(retained.value["confirmation"], "verified-batch");
+            inspect.rollback().await?;
+        }
         if exhaust_retries {
             assert_eq!(metadata.max_retries, 1);
             assert_eq!(tail.retry_count, 0);
@@ -2772,7 +2836,7 @@ tasks:
             &fixture, &repeated, &counter, &key, "report",
             report_inputs("changed"),
         ).await?;
-        if exhaust_retries {
+        if exhaust_retries || imports_success {
             advance_recovery_fixture_child(
                 pool, worker, repeated_report, &counter, &key,
                 ExecutionStatus::Failed, serde_json::json!({}),
@@ -2929,7 +2993,7 @@ tasks:
         tx.rollback().await?;
     }
     let recovery = if let Some(claim) = reused_claim {
-        admit_claimed_cache_batch(pool, fixture.parent.id, worker, &[claim], "report", signer.as_ref().unwrap()).await?
+        admit_claimed_cache_batch(pool, fixture.parent.id, worker, &[claim], "report", signer.as_ref().unwrap(), None).await?
     } else {
         admit_recovery_fixture(pool, fixture.parent.id, "report").await?
     };

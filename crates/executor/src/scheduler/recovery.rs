@@ -202,57 +202,6 @@ pub(super) fn restore_inquiry(recovery: &RecoveryContext, context: &mut Workflow
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recovery_keeps_the_highest_ordinal_when_all_items_replay() {
-        let context = RecoveryContext {
-            selected_task: "iterate".into(),
-            reused_tasks: Vec::new(),
-            prefix_results: Default::default(),
-            prefix_transition_results: Default::default(),
-            prefix_variables: None,
-            prefix_inquiry: None,
-            startup_predecessor: None,
-            verified_startup_task: None,
-            verified_startup_attempt: None,
-            additional_start_tasks: Vec::new(),
-            startup_items: Some(serde_json::json!(["east", "west"])),
-            reused_items: Default::default(),
-            cache_start: None,
-            cache_named_predecessors: Vec::new(),
-            queue_handoff: false,
-        };
-        let mut views = TaskResultViews::new(Some(&context));
-        let mut task = WorkflowTaskMetadata {
-            workflow_execution: 7,
-            task_name: "iterate".into(),
-            triggered_by: None,
-            task_index: Some(1),
-            task_batch: None,
-            retry_count: 1,
-            max_retries: 2,
-            next_retry_at: None,
-            timeout_seconds: None,
-            timed_out: false,
-            duration_ms: None,
-            started_at: None,
-            completed_at: None,
-        };
-        views.insert(&task, 11, serde_json::json!("west"));
-        task.retry_count = 0;
-        views.insert(&task, 9, serde_json::json!("superseded west"));
-        task.task_index = Some(0);
-        task.retry_count = 2;
-        views.insert(&task, 12, serde_json::json!("east"));
-        let (results, origin) = views.finish();
-        assert_eq!(results["iterate"], "west");
-        assert_eq!(origin, Some(("iterate", Some(11))));
-    }
-}
-
 impl ExecutionScheduler {
     pub(super) async fn set_recovered_cache_named_result(
         conn: &mut PgConnection,
@@ -823,5 +772,56 @@ impl ExecutionScheduler {
             encryption_key,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_keeps_the_highest_ordinal_when_all_items_replay() {
+        let context = RecoveryContext {
+            selected_task: "iterate".into(),
+            reused_tasks: Vec::new(),
+            prefix_results: Default::default(),
+            prefix_transition_results: Default::default(),
+            prefix_variables: None,
+            prefix_inquiry: None,
+            startup_predecessor: None,
+            verified_startup_task: None,
+            verified_startup_attempt: None,
+            additional_start_tasks: Vec::new(),
+            startup_items: Some(serde_json::json!(["east", "west"])),
+            reused_items: Default::default(),
+            cache_start: None,
+            cache_named_predecessors: Vec::new(),
+            queue_handoff: false,
+        };
+        let mut views = TaskResultViews::new(Some(&context));
+        let mut task = WorkflowTaskMetadata {
+            workflow_execution: 7,
+            task_name: "iterate".into(),
+            triggered_by: None,
+            task_index: Some(1),
+            task_batch: None,
+            retry_count: 1,
+            max_retries: 2,
+            next_retry_at: None,
+            timeout_seconds: None,
+            timed_out: false,
+            duration_ms: None,
+            started_at: None,
+            completed_at: None,
+        };
+        views.insert(&task, 11, serde_json::json!("west"));
+        task.retry_count = 0;
+        views.insert(&task, 9, serde_json::json!("superseded west"));
+        task.task_index = Some(0);
+        task.retry_count = 2;
+        views.insert(&task, 12, serde_json::json!("east"));
+        let (results, origin) = views.finish();
+        assert_eq!(results["iterate"], "west");
+        assert_eq!(origin, Some(("iterate", Some(11))));
     }
 }

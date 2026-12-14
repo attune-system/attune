@@ -225,7 +225,7 @@ pub(super) async fn reconciliation(
     submitted: &BTreeMap<String, &str>,
     verification_time: Option<i64>,
 ) -> std::result::Result<Reconciliation, RecoveryProofError> {
-    use RecoveryUnavailable::{IncompleteAttempts, InvalidReconciliation};
+    use RecoveryUnavailable::IncompleteAttempts;
     let mut requirements = Vec::with_capacity(history.len());
     let mut output_binding = None;
     for attempt in history {
@@ -260,9 +260,6 @@ pub(super) async fn reconciliation(
         now,
         &output_binding.ok_or(IncompleteAttempts)?,
     )?;
-    if !verified.successes.is_empty() {
-        return Err(InvalidReconciliation.into());
-    }
     Ok(Reconciliation::Verified(verified))
 }
 
@@ -312,6 +309,11 @@ impl RecoveryCacheStart {
 
     pub(super) fn reused_batch_count(&self) -> u32 {
         self.next_batch_index as u32 + self.reused_batches.len() as u32
+    }
+
+    pub(super) fn has_pending_batch(&self, records: i64, frontier: i64) -> bool {
+        records < self.sealed_record_count
+            || frontier - self.next_batch_index > self.reused_batches.len() as i64
     }
 
     pub(super) fn reused_attempts(&self) -> impl Iterator<Item = Id> + '_ {
