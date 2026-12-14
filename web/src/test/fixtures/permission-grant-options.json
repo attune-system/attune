@@ -6,7 +6,7 @@
   "dashboards": ["create", "delete", "read", "update"],
   "enforcements": ["decrypt", "read"],
   "events": ["create", "decrypt", "read"],
-  "executions": ["cancel", "decrypt", "read", "update"],
+  "executions": ["cancel", "decrypt", "read", "recover", "update"],
   "identities": ["create", "delete", "manage", "read", "update"],
   "inquiries": ["create", "decrypt", "delete", "read", "respond", "update"],
   "keys": ["create", "decrypt", "delete", "read", "update", "use"],

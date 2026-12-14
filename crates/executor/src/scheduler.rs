@@ -4487,6 +4487,7 @@ impl ExecutionScheduler {
                 pending_messages,
                 pending_completions,
                 input_plan,
+                None,
             );
         };
         Box::pin(async move {
@@ -4560,6 +4561,7 @@ impl ExecutionScheduler {
                             pending_messages,
                             pending_completions,
                             input_plan,
+                            None,
                         )
                         .await;
                     }
@@ -4627,6 +4629,7 @@ impl ExecutionScheduler {
                     pending_messages,
                     pending_completions,
                     input_plan,
+                    None,
                 )
                 .await;
             }
@@ -4662,6 +4665,7 @@ impl ExecutionScheduler {
                         pending_messages,
                         pending_completions,
                         input_plan,
+                        None,
                     )
                     .await?;
                     WorkflowTaskWaitRepository::transition_waiting(
@@ -5118,6 +5122,7 @@ impl ExecutionScheduler {
             pending_messages,
             pending_completions,
             None,
+            None,
         )
         .await
     }
@@ -5135,6 +5140,9 @@ impl ExecutionScheduler {
         pending_messages: &'a mut WorkflowPublications,
         pending_completions: &'a mut Vec<PendingExecutionCompleted>,
         input_plan: Option<&'a attune_common::repositories::native_transition_materialization::PreparedNativeTransitions>,
+        cache_recovery: Option<
+            &'a attune_common::repositories::workflow_recovery::RecoveryCacheStart,
+        >,
     ) -> futures::future::BoxFuture<'a, Result<()>> {
         // Keep dispatch state out of every activation branch's native poll frame.
         Box::pin(async move {
@@ -5172,6 +5180,7 @@ impl ExecutionScheduler {
                     triggered_by,
                     pending_messages,
                     pending_completions,
+                    cache_recovery,
                 )
                 .await;
             }
@@ -5436,6 +5445,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             triggered_by,
             &mut pending_messages,
             &mut pending_completions,
+            None,
         )
         .await;
         match result {
@@ -5482,6 +5492,9 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         triggered_by: Option<&'a str>,
         pending_messages: &'a mut WorkflowPublications,
         pending_completions: &'a mut Vec<PendingExecutionCompleted>,
+        cache_recovery: Option<
+            &'a attune_common::repositories::workflow_recovery::RecoveryCacheStart,
+        >,
     ) -> futures::future::BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let config = task_node.iterate_cache.as_ref().ok_or_else(|| {
@@ -5608,6 +5621,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 encryption_key,
                 triggered_by,
                 iteration,
+                cache_recovery,
                 pending_messages,
                 pending_completions,
             )
@@ -5906,6 +5920,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         encryption_key: Option<&str>,
         triggered_by: Option<&str>,
         mut iteration: attune_common::models::WorkflowCacheIteration,
+        recovery: Option<&attune_common::repositories::workflow_recovery::RecoveryCacheStart>,
         pending_messages: &mut WorkflowPublications,
         pending_completions: &mut Vec<PendingExecutionCompleted>,
     ) -> Result<()> {
@@ -5927,7 +5942,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         }
 
         let in_flight = usize::try_from(attempt_summary.in_flight)?;
-        let slots = usize::try_from(iteration.concurrency)?.saturating_sub(in_flight);
+        let mut slots = usize::try_from(iteration.concurrency)?.saturating_sub(in_flight);
         if let Some(fence) = effect_fence {
             fence.ensure_fresh_on(conn).await?;
         }
@@ -5943,7 +5958,25 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         .await?;
         let mut exhausted = false;
         let mut created_batches = 0usize;
-        for _ in 0..slots {
+        loop {
+            let batch_index = i32::try_from(iteration.next_batch_index)?;
+            if let Some(reused) = recovery.and_then(|start| start.reused_membership(batch_index)) {
+                iteration = WorkflowCacheIterationRepository::advance_reused_batch(
+                    conn,
+                    &iteration,
+                    parent_execution.id,
+                    reused,
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Reused cache batch cursor did not advance"))?;
+                if let Some(fence) = effect_fence {
+                    fence.ensure_fresh_on(conn).await?;
+                }
+                continue;
+            }
+            if slots == 0 {
+                break;
+            }
             let mut entries = Vec::new();
             let mut entry_ids = Vec::new();
             let mut cursor = iteration.last_external_id.clone();
@@ -6001,7 +6034,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 break;
             }
 
-            let batch_index = i32::try_from(iteration.next_batch_index)?;
+            slots -= 1;
             let item = if iteration.batch_size == 1 {
                 entries.remove(0)
             } else {
@@ -9451,6 +9484,9 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 ExecutionRepository::find_by_parent(&mut *conn, parent_execution.id).await?
             };
             let mut task_results = recovery::TaskResultViews::new(recovery.as_ref());
+            if is_cache_iteration {
+                task_results.hide_active_cache_result(task_name);
+            }
             for child in &child_executions {
                 if let Some(ref wt) = child.workflow_task {
                     if wt.workflow_execution == workflow_execution_id
@@ -9754,6 +9790,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                         workflow_task.triggered_by.as_deref(),
                         &mut pending_messages,
                         &mut pending_completed_children,
+                        None,
                     )
                     .await?;
                     iteration = WorkflowCacheIterationRepository::find_by_workflow_task_for_update(
@@ -9804,6 +9841,23 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                             {
                                 WorkflowCacheIterationRepository::record_recovery_transition_attempt(
                                     conn, iteration.id, execution.id,
+                                )
+                                .await?;
+                            }
+                            if let Some((ordinal, retained)) = recovery
+                                .as_ref()
+                                .filter(|context| context.selected_task == *task_name)
+                                .and_then(|context| context.cache_start.as_ref())
+                                .and_then(|start| start.last_reused_result())
+                            {
+                                Self::set_recovered_cache_named_result(
+                                    conn,
+                                    &mut wf_ctx,
+                                    &parent_execution,
+                                    workflow_execution_id,
+                                    task_name,
+                                    (ordinal, retained),
+                                    encryption_key,
                                 )
                                 .await?;
                             }

@@ -435,19 +435,22 @@ iteration also needs its public transition checkpoint. A completed cache scan
 can be reused when its settled batch successes account for the sealed snapshot.
 Any earlier claimed failure requires settlement and a signed `not_applied`
 outcome. Several batches or a successful retry require the recorded transition
-attempt. A
-publishing edge into an ordinary successor also requires its public checkpoint
+attempt. A publishing edge into an ordinary successor also requires its public checkpoint
 from that same attempt. Admission preserves the separate
 `result()` and named task values. When the attempts differ, preview exposes
 the first through `transition_execution_id` and `transition_output_paths`.
 The linked run and later recoveries can use those values after cache reclamation
 while the contributing execution evidence remains available.
 
-A failed or cancelled cache scan can continue from its last successful cursor while the
-original generation is readable. The platform verifies every attempt from the
-initial dispatch through the terminal retry. For each claimed attempt of a
-batch that will be replayed, the pinned task policy requires proven settlement
-and a signed `not_applied` outcome for the whole batch.
+A failed or cancelled cache scan can continue at its first unfinished batch while
+the original generation is readable. Earlier successes advance the starting
+cursor. Later successes retain their original ordinals and are skipped after
+their membership is checked. For such a scan, the highest ordinal supplies the
+named task result, and the completion that advances the scan supplies `result()`.
+The platform verifies every attempt from the
+initial dispatch through the terminal retry. A claimed unsuccessful attempt
+requires proven settlement and a signed `not_applied` outcome under the pinned
+task policy, including an earlier failure of a batch that later succeeded.
 Startup verifies the original batch membership and admitted public inputs before
 dispatch and fails recovery if either changed. Without a successful prefix, the
 scan starts at the beginning of the original generation.

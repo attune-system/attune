@@ -8,6 +8,7 @@ use crate::{
     Error, Result,
 };
 use chrono::{Duration, Utc};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use std::collections::BTreeMap;
@@ -15,6 +16,37 @@ use std::collections::BTreeMap;
 use super::{FindById, Repository};
 
 pub struct WorkflowCacheIterationRepository;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+pub struct CacheBatchMembership {
+    execution: Id,
+    start_after: Option<String>,
+    end_at: String,
+    record_count: i32,
+    membership_digest: String,
+}
+
+impl CacheBatchMembership {
+    pub(super) fn dispatch_execution(&self) -> Id {
+        self.execution
+    }
+
+    pub(super) fn record_count(&self) -> i32 {
+        self.record_count
+    }
+}
+
+fn membership_digest(entries: &[Id]) -> String {
+    let mut digest = Sha256::new();
+    for entry in entries {
+        digest.update(entry.to_be_bytes());
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 impl Repository for WorkflowCacheIterationRepository {
     type Entity = WorkflowCacheIteration;
@@ -487,15 +519,7 @@ impl WorkflowCacheIterationRepository {
     ) -> Result<Option<WorkflowCacheIteration>> {
         let count = i32::try_from(entries.len())
             .map_err(|_| Error::validation("Invalid cache batch size"))?;
-        let mut digest = Sha256::new();
-        for entry in entries {
-            digest.update(entry.to_be_bytes());
-        }
-        let digest: String = digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let digest = membership_digest(entries);
         let query = format!(
             "WITH owner AS (
                 SELECT dispatch.id FROM workflow_cache_iteration iteration
@@ -527,6 +551,77 @@ impl WorkflowCacheIterationRepository {
             .bind(execution)
             .bind(digest)
             .bind(super::workflow_recovery::MAX_ATTEMPTS as i64)
+            .fetch_optional(conn)
+            .await?)
+    }
+
+    pub(super) async fn recovery_batch_membership(
+        conn: &mut sqlx::PgConnection,
+        iteration: Id,
+        ordinal: i32,
+    ) -> Result<Option<CacheBatchMembership>> {
+        Ok(sqlx::query_as(
+            "SELECT execution, start_after, end_at, record_count, membership_digest
+             FROM workflow_cache_batch_witness WHERE iteration=$1 AND ordinal=$2 FOR SHARE",
+        )
+        .bind(iteration)
+        .bind(i64::from(ordinal))
+        .fetch_optional(conn)
+        .await?)
+    }
+
+    /// Consume an admitted, successful batch without creating another child.
+    /// The held scan must reproduce the exact original ordered membership.
+    pub async fn advance_reused_batch(
+        conn: &mut sqlx::PgConnection,
+        iteration: &WorkflowCacheIteration,
+        recovery: Id,
+        expected: &CacheBatchMembership,
+    ) -> Result<Option<WorkflowCacheIteration>> {
+        if iteration.last_external_id != expected.start_after {
+            return Err(Error::validation("Retained cache batch membership changed"));
+        }
+        let query = format!(
+            "WITH members AS (
+                SELECT count(*) AS records, max(external_id) AS end_at,
+                       encode(sha256(string_agg(int8send(id), ''::BYTEA ORDER BY external_id)), 'hex') AS digest
+                FROM (
+                    SELECT id, external_id FROM cache_entry
+                    WHERE generation=$10 AND external_id > COALESCE($5, '') COLLATE \"C\"
+                    ORDER BY external_id LIMIT $3
+                ) entries
+             ), frontier AS (
+                UPDATE workflow_cache_iteration SET last_external_id=$2,
+                    next_batch_index=next_batch_index+1, dispatched_count=dispatched_count+1,
+                    scanned_count=scanned_count+$3
+                WHERE id=$1 AND state='scanning' AND next_batch_index=$4
+                  AND last_external_id IS NOT DISTINCT FROM $5
+                  AND EXISTS (SELECT FROM members WHERE records=$3 AND end_at=$2 AND digest=$9)
+                  AND EXISTS (
+                      SELECT FROM workflow_recovery r JOIN workflow_execution w ON w.execution=r.execution
+                      WHERE r.execution=$6 AND r.recovery_retained AND w.id=workflow_cache_iteration.workflow_execution
+                        AND r.selected_task=workflow_cache_iteration.task_name
+                        AND (r.cache_start->>'generation')::BIGINT=workflow_cache_iteration.generation
+                        AND r.cache_start->'reused_batches'->$4::TEXT->'membership'=$7::JSONB
+                  )
+                RETURNING {WORKFLOW_CACHE_ITERATION_SELECT_COLUMNS}
+             ), witness AS (
+                INSERT INTO workflow_cache_batch_witness
+                    (iteration, ordinal, execution, recovery, start_after, end_at, record_count, membership_digest)
+                SELECT id, $4, $8, $6, $5, $2, $3, $9 FROM frontier
+             ) SELECT {WORKFLOW_CACHE_ITERATION_SELECT_COLUMNS} FROM frontier"
+        );
+        Ok(sqlx::query_as(&query)
+            .bind(iteration.id)
+            .bind(&expected.end_at)
+            .bind(expected.record_count)
+            .bind(iteration.next_batch_index)
+            .bind(iteration.last_external_id.as_deref())
+            .bind(recovery)
+            .bind(sqlx::types::Json(expected))
+            .bind(expected.execution)
+            .bind(&expected.membership_digest)
+            .bind(iteration.generation)
             .fetch_optional(conn)
             .await?)
     }

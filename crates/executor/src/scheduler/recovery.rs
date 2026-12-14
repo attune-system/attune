@@ -121,23 +121,43 @@ pub(super) type IterationResultOrigin<'a> = Option<(&'a str, Option<i64>)>;
 
 impl<'a> TaskResultViews<'a> {
     pub(super) fn new(recovery: Option<&'a RecoveryContext>) -> Self {
-        let iteration = recovery
-            .filter(|recovery| recovery.startup_items.is_some())
-            .map(|recovery| IterationResult {
-                task: &recovery.selected_task,
-                selected: recovery
+        let iteration = recovery.and_then(|recovery| {
+            let cached = recovery
+                .cache_start
+                .as_ref()
+                .and_then(|start| start.last_reused_result());
+            if recovery.startup_items.is_none() && cached.is_none() {
+                return None;
+            }
+            let retained = cached.or_else(|| {
+                recovery
                     .reused_items
                     .last_key_value()
-                    .map(|(&index, retained)| OrdinalResult {
-                        index,
-                        retry: 0,
-                        value: retained.value.clone(),
-                        local_attempt: None,
-                    }),
+                    .map(|(&index, result)| (index, result))
             });
+            Some(IterationResult {
+                task: &recovery.selected_task,
+                selected: retained.map(|(index, result)| OrdinalResult {
+                    index,
+                    retry: 0,
+                    value: result.value.clone(),
+                    local_attempt: None,
+                }),
+            })
+        });
         Self {
             results: recovery.map_or_else(HashMap::new, task_results),
             iteration,
+        }
+    }
+
+    pub(super) fn hide_active_cache_result(&mut self, task: &str) {
+        if self
+            .iteration
+            .as_ref()
+            .is_some_and(|iteration| iteration.task == task)
+        {
+            self.iteration = None;
         }
     }
 
@@ -202,6 +222,7 @@ mod tests {
             startup_items: Some(serde_json::json!(["east", "west"])),
             reused_items: Default::default(),
             cache_start: None,
+            cache_named_predecessors: Vec::new(),
             queue_handoff: false,
         };
         let mut views = TaskResultViews::new(Some(&context));
@@ -233,6 +254,51 @@ mod tests {
 }
 
 impl ExecutionScheduler {
+    pub(super) async fn set_recovered_cache_named_result(
+        conn: &mut PgConnection,
+        context: &mut WorkflowContext,
+        parent: &Execution,
+        workflow: i64,
+        task: &str,
+        retained: (
+            i32,
+            &attune_common::repositories::workflow_recovery::RecoveryItemResult,
+        ),
+        encryption_key: Option<&str>,
+    ) -> Result<()> {
+        let (ordinal, retained) = retained;
+        let last = ExecutionRepository::last_workflow_batch_attempt(conn, workflow, task).await?;
+        if let Some(child) = last.filter(|child| {
+            child
+                .workflow_task
+                .as_ref()
+                .and_then(|task| task.task_index)
+                .is_some_and(|index| index > ordinal)
+        }) {
+            anyhow::ensure!(
+                child.parent == Some(parent.id) && child.status == ExecutionStatus::Completed,
+                "Recovered cache named result is unavailable"
+            );
+            let stored = Self::restore_secret_entity(
+                conn,
+                encryption_key,
+                ENTITY_EXECUTION_RESULT,
+                child.id,
+                child
+                    .result
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({})),
+                parent.id,
+            )
+            .await?;
+            context.set_task_result(task, workflow_result_view(&stored));
+            Self::mark_workflow_task_result_secret_sources(context, &[child], workflow, None);
+        } else {
+            context.set_task_result(task, retained.value.clone());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)] // The caller owns the normal scheduling claim and transaction.
     pub(super) fn start_recovered_workflow<'a>(
         mut tx: Transaction<'a, Postgres>,
@@ -347,6 +413,10 @@ impl ExecutionScheduler {
             // immediate transition, then exposes it to later tasks.
             if let Some(predecessor) = predecessor.filter(|task| {
                 recovery.cache_start.is_none()
+                    && !recovery
+                        .cache_named_predecessors
+                        .iter()
+                        .any(|name| name == *task)
                     && graph
                         .get_task(task)
                         .is_some_and(|node| node.iterate_cache.is_some())
@@ -577,6 +647,7 @@ impl ExecutionScheduler {
                     &mut publications,
                     &mut completions,
                     None,
+                    recovery.cache_start.as_ref(),
                 )
                 .await?;
                 if let Some(start) = &recovery.cache_start {
@@ -589,8 +660,8 @@ impl ExecutionScheduler {
                     .ok_or_else(|| {
                         anyhow::anyhow!("Cache recovery scan disappeared during startup")
                     })?;
-                    let verified = start.has_reconciled_batches();
-                    let failed_before_admitting_batches = !verified
+                    let needs_verification = start.needs_start_verification();
+                    let failed_before_admitting_batches = !needs_verification
                         && iteration.state == WorkflowCacheIterationState::Failed
                         && ExecutionRepository::find_by_parent(&mut *dispatch, running.id)
                             .await?
@@ -605,20 +676,20 @@ impl ExecutionScheduler {
                             });
                     if !failed_before_admitting_batches
                         && (iteration.state != WorkflowCacheIterationState::Scanning
-                            || (verified
-                                && !start
-                                    .matches_replayed_batches(&mut dispatch, iteration.id)
-                                    .await?))
+                            || (needs_verification
+                                && (!start.verified_reused_batches(iteration.next_batch_index)
+                                    || !start
+                                        .matches_replayed_batches(&mut dispatch, iteration.id)
+                                        .await?)))
                     {
                         // No message can escape the staged dispatch. Discard the
                         // proposed children, receipts and cursor updates together.
                         dispatch.rollback().await?;
                         publications = WorkflowPublications::default();
                         completions.clear();
-                        let error = iteration
-                            .error_summary
-                            .as_deref()
-                            .unwrap_or("Cache replay does not match the verified batch inputs");
+                        let error = iteration.error_summary.as_deref().unwrap_or(
+                            "Cache replay does not match the verified batch inputs or membership",
+                        );
                         WorkflowCacheIterationRepository::mark_terminal(
                             &mut *conn,
                             iteration.id,

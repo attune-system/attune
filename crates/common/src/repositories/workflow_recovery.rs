@@ -189,6 +189,8 @@ struct CacheExhaustionWitness {
     batch_sizes: Vec<i32>,
     transition_attempt: Id,
     records: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    named_result_on_successor: Option<bool>,
 }
 
 pub struct RecoveryCandidate {
@@ -261,6 +263,11 @@ impl RecoveryCandidate {
         self.reused_items
             .values()
             .map(|item| item.execution_id)
+            .chain(
+                self.cache_start
+                    .iter()
+                    .flat_map(RecoveryCacheStart::reused_attempts),
+            )
             .collect()
     }
 
@@ -326,6 +333,7 @@ pub struct RecoveryContext {
     pub reused_items: BTreeMap<i32, RecoveryItemResult>,
     #[sqlx(json(nullable))]
     pub cache_start: Option<RecoveryCacheStart>,
+    pub cache_named_predecessors: Vec<String>,
     pub queue_handoff: bool,
 }
 
@@ -556,7 +564,9 @@ impl WorkflowRecoveryRepository {
             "SELECT selected_task, reused_tasks, prefix_results, prefix_transition_results, prefix_variables, prefix_inquiry, startup_predecessor,
                     verified_startup_task, additional_start_tasks, startup_items, reused_items, cache_start,
                     reused_attempts[array_position(reused_tasks, verified_startup_task)] AS verified_startup_attempt,
-                    queue_lease IS NOT NULL AS queue_handoff
+                    queue_lease IS NOT NULL AS queue_handoff,
+                    ARRAY(SELECT key FROM jsonb_each(cache_witnesses)
+                          WHERE value->>'named_result_on_successor'='true' ORDER BY key) AS cache_named_predecessors
                          FROM workflow_recovery WHERE execution=$1 AND recovery_retained",
         )
         .bind(execution)
@@ -1506,6 +1516,13 @@ impl WorkflowRecoveryRepository {
                     }
                 }
                 prefix_results.insert(task.task.clone(), result.clone());
+                if let Some(witness) = previous
+                    .cache_witnesses
+                    .get(*name)
+                    .filter(|witness| witness.named_result_on_successor == Some(true))
+                {
+                    cache_witnesses.insert(task.task.clone(), witness.clone());
+                }
                 tasks.push(previous.tasks[position].clone());
                 continue;
             }
@@ -1598,7 +1615,7 @@ impl WorkflowRecoveryRepository {
                     cache_start = Some(start.clone());
                     selected = Some((task.task.clone(), None, retry_count));
                     task.startup_retry_count = Some(retry_count);
-                    task.reused_batch_count = Some(start.next_batch_index as u32);
+                    task.reused_batch_count = Some(start.reused_batch_count());
                     tasks.push(task);
                     continue;
                 }
@@ -1609,6 +1626,7 @@ impl WorkflowRecoveryRepository {
                     predecessor: position.checked_sub(1).map(|index| ordered[index]),
                     attempts: &attempts,
                     dispatches: indexed.ok_or(IncompleteAttempts)?,
+                    prior: prior_start,
                     base_ordinal,
                     retry_count,
                     complete,
@@ -1631,7 +1649,7 @@ impl WorkflowRecoveryRepository {
                     .map(|attempt| attempt.item_index.ok_or(IncompleteAttempts))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let (start, witness, fingerprints) = if !complete {
-                    let start = cache::prove(
+                    let mut start = cache::prove(
                         conn,
                         workflow,
                         node,
@@ -1646,6 +1664,18 @@ impl WorkflowRecoveryRepository {
                         admitted_cache_start,
                     )
                     .await?;
+                    if let Some(prior) = prior_start {
+                        prior
+                            .verify_reused_membership(conn, start.source_iteration())
+                            .await?;
+                    }
+                    start
+                        .retain_successes(
+                            conn,
+                            history.later_successes,
+                            admitted_cache_start.is_some(),
+                        )
+                        .await?;
                     let fingerprints = start
                         .replay_fingerprints(
                             conn,
@@ -1683,7 +1713,9 @@ impl WorkflowRecoveryRepository {
                             .await?
                             .ok_or(IncompleteAttempts)?;
                         let transition_attempt = match batches.as_slice() {
-                            [only] if only.retry_count == 0 => transition.unwrap_or(only.id),
+                            [only] if attempt_ids.len() == 1 && only.retry_count == 0 => {
+                                transition.unwrap_or(only.id)
+                            }
                             _ => transition.ok_or(IncompleteAttempts)?,
                         };
                         CacheExhaustionWitness {
@@ -1694,6 +1726,9 @@ impl WorkflowRecoveryRepository {
                             batch_sizes,
                             transition_attempt,
                             records,
+                            named_result_on_successor: prior_start
+                                .and_then(RecoveryCacheStart::last_reused_result)
+                                .map(|_| true),
                         }
                     };
                     let fingerprints = cache::historical_fingerprints(
@@ -1739,15 +1774,14 @@ impl WorkflowRecoveryRepository {
                 }
                 if let Some(mut start) = start {
                     let mut replay_batches = fingerprints;
-                    replay_batches
-                        .retain(|ordinal, _| i64::from(*ordinal) >= start.next_batch_index);
+                    replay_batches.retain(|ordinal, _| !start.reuses_batch(*ordinal));
                     if admitted_cache_start.is_some() && start.replay_batches != replay_batches {
                         return Err(IncompleteAttempts.into());
                     }
                     start.replay_batches = replay_batches;
                     selected = Some((task.task.clone(), None, retry_count));
                     task.startup_retry_count = Some(retry_count);
-                    task.reused_batch_count = Some(start.next_batch_index as u32);
+                    task.reused_batch_count = Some(start.reused_batch_count());
                     startup_predecessor = position
                         .checked_sub(1)
                         .map(|index| ordered[index].to_owned());
@@ -1756,15 +1790,14 @@ impl WorkflowRecoveryRepository {
                     continue;
                 }
                 let witness = witness.ok_or(IncompleteAttempts)?;
-                if prior_start.is_some_and(|start| start.generation != witness.generation) {
-                    return Err(IncompleteAttempts.into());
+                if let Some(start) = prior_start {
+                    if start.generation != witness.generation {
+                        return Err(IncompleteAttempts.into());
+                    }
+                    start
+                        .verify_reused_membership(conn, witness.iteration)
+                        .await?;
                 }
-                // Ordinary suffix rendering visits child rows in creation order.
-                // The last rendered named batch can differ from the driver of result().
-                let named = batches
-                    .iter()
-                    .max_by_key(|child| (child.created, child.id))
-                    .ok_or(IncompleteAttempts)?;
                 let transition = batches
                     .iter()
                     .find(|child| child.id == witness.transition_attempt)
@@ -1785,18 +1818,19 @@ impl WorkflowRecoveryRepository {
                         .await?,
                     );
                 }
-                let binding = checked_child_binding(conn, named.id, bound).await?;
-                let result = checked_result(conn, named, &binding).await?;
-                if transition.id != named.id {
+                let (named, result) =
+                    cache::named_result(conn, &batches, prior_start, bound).await?;
+                if transition.id != named {
                     let binding = checked_child_binding(conn, transition.id, bound).await?;
                     let value = checked_result(conn, transition, &binding).await?;
                     task.transition_execution_id = Some(transition.id);
                     task.transition_output_paths = output_paths(&value);
                     prefix_transition_results.insert(task.task.clone(), value);
                 }
+                task.reused_execution_id = Some(named);
+                task.reused_batch_count =
+                    Some((base_ordinal + witness.attempts.len() as i64) as u32);
                 cache_witnesses.insert(task.task.clone(), witness);
-                task.reused_execution_id = Some(named.id);
-                task.reused_batch_count = Some((base_ordinal + batches.len() as i64) as u32);
                 task.output_paths = output_paths(&result);
                 prefix_results.insert(task.task.clone(), result);
                 tasks.push(task);
@@ -2389,14 +2423,13 @@ impl WorkflowRecoveryRepository {
                 if completed_tasks.iter().any(|task| task == name) {
                     return Err(IncompleteAttempts.into());
                 }
-                if fork {
-                    if graph.nodes[*name]
+                if fork
+                    && graph.nodes[*name]
                         .transitions
                         .iter()
                         .any(|edge| edge.kind() == TransitionKind::Always)
-                    {
-                        return Err(UnsupportedGraph.into());
-                    }
+                {
+                    return Err(UnsupportedGraph.into());
                 }
                 if let Some((attempt, result)) = verified_success {
                     if fork {
@@ -2507,7 +2540,7 @@ impl WorkflowRecoveryRepository {
                     !reused_items.contains_key(&index)
                         && cache_start
                             .as_ref()
-                            .is_none_or(|start| i64::from(index) >= start.next_batch_index)
+                            .is_none_or(|start| !start.reuses_batch(index))
                 }))
                 || restarted_approval == Some(attempt.task.as_str())
                 || additional_start_tasks

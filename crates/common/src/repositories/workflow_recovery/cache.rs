@@ -4,16 +4,19 @@ use crate::{
     auth::jwt::STANDARD_EXECUTION_ACCESS_REF,
     models::{CacheMode, CacheNamespace, WorkflowCacheIterationState},
     repositories::{
-        cache::CacheNamespaceRepository, workflow_cache_iteration::WorkflowCacheIterationRepository,
+        cache::CacheNamespaceRepository,
+        workflow_cache_iteration::{CacheBatchMembership, WorkflowCacheIterationRepository},
     },
     workflow::{graph::TaskNode, template_uses_task_outcome},
 };
+use std::collections::BTreeSet;
 
 pub(super) struct BatchHistory<'a> {
     pub dispatches: Vec<Id>,
     pub sizes: Vec<i32>,
     pub latest: Vec<&'a Execution>,
     pub completed_prefix: usize,
+    pub later_successes: BTreeMap<i32, RecoveryItemResult>,
     pub uncertain: Vec<RecoveryAttempt>,
 }
 
@@ -22,6 +25,7 @@ pub(super) struct HistoricalBatches<'a> {
     pub predecessor: Option<&'a str>,
     pub attempts: &'a [&'a Execution],
     pub dispatches: BTreeMap<i32, Id>,
+    pub prior: Option<&'a RecoveryCacheStart>,
     pub base_ordinal: i64,
     pub retry_count: u32,
     pub complete: bool,
@@ -51,19 +55,50 @@ impl<'a> HistoricalBatches<'a> {
         if groups.keys().ne(self.dispatches.keys()) {
             return Err(IncompleteAttempts.into());
         }
+        let preserved = self
+            .prior
+            .into_iter()
+            .flat_map(|start| &start.reused_batches);
+        let ordinals: BTreeSet<i32> = groups
+            .keys()
+            .copied()
+            .chain(preserved.clone().map(|(&ordinal, _)| ordinal))
+            .collect();
+        if ordinals.len() != groups.len() + preserved.count() || ordinals.len() > MAX_ATTEMPTS {
+            return Err(IncompleteAttempts.into());
+        }
         let mut result = BatchHistory {
-            dispatches: Vec::with_capacity(groups.len()),
-            sizes: Vec::with_capacity(groups.len()),
+            dispatches: Vec::with_capacity(ordinals.len()),
+            sizes: Vec::with_capacity(ordinals.len()),
             latest: Vec::with_capacity(groups.len()),
             completed_prefix: 0,
+            later_successes: BTreeMap::new(),
             uncertain: Vec::new(),
         };
         let retryable =
             |status| matches!(status, ExecutionStatus::Failed | ExecutionStatus::Timeout);
-        for (offset, (ordinal, mut chain)) in groups.into_iter().enumerate() {
+        for (offset, ordinal) in ordinals.into_iter().enumerate() {
             if i64::from(ordinal) != self.base_ordinal + offset as i64 {
                 return Err(IncompleteAttempts.into());
             }
+            if let Some(reused) = self
+                .prior
+                .and_then(|start| start.reused_batches.get(&ordinal))
+            {
+                result
+                    .dispatches
+                    .push(reused.membership.dispatch_execution());
+                result.sizes.push(reused.membership.record_count());
+                if result.completed_prefix == offset {
+                    result.completed_prefix += 1;
+                } else {
+                    result
+                        .later_successes
+                        .insert(ordinal, reused.result.clone());
+                }
+                continue;
+            }
+            let mut chain = groups.remove(&ordinal).ok_or(IncompleteAttempts)?;
             chain.sort_by_key(|attempt| attempt.retry_count);
             let first = *chain.first().ok_or(IncompleteAttempts)?;
             let latest = *chain.last().ok_or(IncompleteAttempts)?;
@@ -83,6 +118,16 @@ impl<'a> HistoricalBatches<'a> {
             match latest.status {
                 ExecutionStatus::Completed if result.completed_prefix == offset => {
                     result.completed_prefix += 1;
+                }
+                ExecutionStatus::Completed => {
+                    let binding = checked_child_binding(conn, latest.id, self.binding).await?;
+                    result.later_successes.insert(
+                        ordinal,
+                        RecoveryItemResult {
+                            execution_id: latest.id,
+                            value: checked_result(conn, latest, &binding).await?,
+                        },
+                    );
                 }
                 ExecutionStatus::Failed | ExecutionStatus::Timeout | ExecutionStatus::Abandoned
                     if !self.complete => {}
@@ -235,9 +280,104 @@ pub struct RecoveryCacheStart {
     batch_sizes: Vec<i32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) replay_batches: BTreeMap<i32, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reused_batches: BTreeMap<i32, ReusedCacheBatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReusedCacheBatch {
+    membership: CacheBatchMembership,
+    result: RecoveryItemResult,
 }
 
 impl RecoveryCacheStart {
+    pub(super) fn source_iteration(&self) -> Id {
+        self.source_iteration
+    }
+    pub fn reused_membership(&self, ordinal: i32) -> Option<&CacheBatchMembership> {
+        self.reused_batches
+            .get(&ordinal)
+            .map(|batch| &batch.membership)
+    }
+
+    pub fn last_reused_result(&self) -> Option<(i32, &RecoveryItemResult)> {
+        self.reused_batches
+            .last_key_value()
+            .map(|(&index, batch)| (index, &batch.result))
+    }
+
+    pub(super) fn reuses_batch(&self, ordinal: i32) -> bool {
+        i64::from(ordinal) < self.next_batch_index || self.reused_batches.contains_key(&ordinal)
+    }
+
+    pub(super) fn reused_batch_count(&self) -> u32 {
+        self.next_batch_index as u32 + self.reused_batches.len() as u32
+    }
+
+    pub(super) fn reused_attempts(&self) -> impl Iterator<Item = Id> + '_ {
+        self.reused_batches
+            .values()
+            .map(|batch| batch.result.execution_id)
+    }
+
+    pub fn needs_start_verification(&self) -> bool {
+        self.has_reconciled_batches() || !self.reused_batches.is_empty()
+    }
+
+    pub fn verified_reused_batches(&self, next_ordinal: i64) -> bool {
+        self.reused_batches
+            .last_key_value()
+            .is_none_or(|(&ordinal, _)| i64::from(ordinal) < next_ordinal)
+    }
+
+    pub(super) async fn verify_reused_membership(
+        &self,
+        conn: &mut PgConnection,
+        iteration: Id,
+    ) -> std::result::Result<(), RecoveryProofError> {
+        for (&ordinal, reused) in &self.reused_batches {
+            let actual = WorkflowCacheIterationRepository::recovery_batch_membership(
+                conn, iteration, ordinal,
+            )
+            .await?;
+            if actual.as_ref() != Some(&reused.membership) {
+                return Err(RecoveryUnavailable::IncompleteAttempts.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn retain_successes(
+        &mut self,
+        conn: &mut PgConnection,
+        successes: BTreeMap<i32, RecoveryItemResult>,
+        admitted: bool,
+    ) -> std::result::Result<(), RecoveryProofError> {
+        use RecoveryUnavailable::{IncompleteAttempts, UnavailableValues};
+        let mut reused = BTreeMap::new();
+        for (ordinal, result) in successes {
+            let membership = WorkflowCacheIterationRepository::recovery_batch_membership(
+                conn,
+                self.source_iteration,
+                ordinal,
+            )
+            .await?
+            .ok_or(IncompleteAttempts)?;
+            reused.insert(ordinal, ReusedCacheBatch { membership, result });
+        }
+        check_json(
+            &serde_json::to_value(&reused).map_err(Error::from)?,
+            Limits::default(),
+            MAX_CONTEXT_BYTES,
+        )
+        .map_err(|_| UnavailableValues)?;
+        if admitted && self.reused_batches != reused {
+            return Err(IncompleteAttempts.into());
+        }
+        self.reused_batches = reused;
+        Ok(())
+    }
+
     pub fn has_reconciled_batches(&self) -> bool {
         !self.replay_batches.is_empty()
     }
@@ -318,6 +458,39 @@ impl RecoveryCacheStart {
         .await?
         .unwrap_or(false))
     }
+}
+
+pub(super) async fn named_result(
+    conn: &mut PgConnection,
+    local: &[&Execution],
+    start: Option<&RecoveryCacheStart>,
+    binding: &StaticActionSchemaBinding,
+) -> std::result::Result<(Id, Value), RecoveryProofError> {
+    use RecoveryUnavailable::IncompleteAttempts;
+    let ordinal = |child: &&Execution| {
+        child
+            .workflow_task
+            .as_ref()
+            .and_then(|task| task.task_index)
+    };
+    let child = if let Some((retained_ordinal, retained)) =
+        start.and_then(RecoveryCacheStart::last_reused_result)
+    {
+        let local = local.iter().copied().max_by_key(ordinal);
+        match local {
+            Some(child) if ordinal(&child).is_some_and(|index| index > retained_ordinal) => child,
+            _ => return Ok((retained.execution_id, retained.value.clone())),
+        }
+    } else {
+        // Ordinary cache rendering visits child rows in creation order.
+        local
+            .iter()
+            .copied()
+            .max_by_key(|child| (child.created, child.id))
+            .ok_or(IncompleteAttempts)?
+    };
+    let binding = checked_child_binding(conn, child.id, binding).await?;
+    Ok((child.id, checked_result(conn, child, &binding).await?))
 }
 
 async fn readable_namespace(
@@ -481,6 +654,7 @@ pub(super) async fn prove(
             attempts,
             batch_sizes: counts,
             replay_batches: BTreeMap::new(),
+            reused_batches: BTreeMap::new(),
         }
     };
     if admitted.is_none() && !start.require_readable(conn).await? {

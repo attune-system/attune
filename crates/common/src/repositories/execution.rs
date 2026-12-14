@@ -2059,6 +2059,26 @@ impl ExecutionRepository {
             .await?)
     }
 
+    /// The named result of a scan recovered across a gap uses the highest
+    /// ordinal, including batches that were retained without a local child.
+    pub async fn last_workflow_batch_attempt(
+        conn: &mut PgConnection,
+        workflow: Id,
+        task: &str,
+    ) -> Result<Option<Execution>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {SELECT_COLUMNS} FROM execution
+             WHERE workflow_task->>'workflow_execution'=$1 AND workflow_task->>'task_name'=$2
+               AND workflow_task->>'task_index' IS NOT NULL
+             ORDER BY (workflow_task->>'task_index')::INT DESC, retry_count DESC, created DESC, id DESC
+             LIMIT 1",
+        ))
+        .bind(workflow.to_string())
+        .bind(task)
+        .fetch_optional(conn)
+        .await?)
+    }
+
     /// Aggregates the newest attempt for each index. A retryable failure
     /// occupies its slot until retry admission or the tasks settle.
     pub async fn summarize_workflow_task_latest_attempts<'e, E>(
