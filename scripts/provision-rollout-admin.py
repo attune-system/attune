@@ -184,6 +184,8 @@ def configure_managed(cur, root, inventory):
 
     if inventory['operation'] != 'configure' or inventory.get('cache_runtime_profile'):
         raise ValueError('managed bootstrap requires the initial recorded profile')
+    inventory = inventory.copy()
+    supervisor = inventory.pop('supervisor')
     readiness = inventory.pop('readiness')
     if readiness not in inventory['runtimes']:
         raise ValueError('readiness login must be inventoried')
@@ -237,6 +239,55 @@ def configure_managed(cur, root, inventory):
     cur.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(schema, reader))
     cur.execute(sql.SQL('GRANT EXECUTE ON FUNCTION {}.current_recorded_consumer_evidence(uuid) TO {}').format(
         schema, reader))
+    install_native_maintenance(cur, root, inventory, supervisor, creator, readiness)
+
+
+def install_native_maintenance(cur, root, inventory, supervisor, creator, readiness):
+    """Install the two partition DDL entrypoints for an exact non-reporting login."""
+    from psycopg import sql
+
+    if set(supervisor) != {'name', 'oid'} or supervisor not in inventory['runtimes'] or supervisor == readiness:
+        raise ValueError('a distinct inventoried supervisor login is required')
+    schema = sql.Identifier(inventory['schema'])
+    cur.execute(sql.SQL('SET LOCAL search_path TO {}, pg_temp').format(schema))
+    cur.execute("""
+        SELECT EXISTS (
+            SELECT 1 FROM recorded_consumer_managed_roles
+            WHERE creator_oid = %s::oid AND creator_name = %s::name AND readiness_oid = %s::oid
+        )
+    """, (creator['oid'], creator['name'], readiness['oid']))
+    if cur.fetchone() != (True,):
+        raise ValueError('managed role identities do not match this installation')
+
+    def verify_supervisor():
+        cur.execute("""
+            SELECT recorded_consumer_isolated_login(role.oid)
+                AND NOT has_schema_privilege(role.oid, current_schema(), 'CREATE')
+                AND NOT has_database_privilege(role.oid, current_database(), 'CREATE')
+                AND NOT has_function_privilege(role.oid,
+                    'report_recorded_consumer(jsonb,uuid,uuid,uuid,integer,bigint,boolean)', 'EXECUTE')
+                AND NOT EXISTS (
+                    SELECT 1 FROM recorded_consumer_binding
+                    WHERE reporter_oid = role.oid OR reporter = role.rolname
+                )
+            FROM pg_roles role
+            WHERE role.rolname = %s AND role.oid = %s::oid AND role.rolcanlogin
+                AND NOT role.rolsuper AND NOT role.rolcreaterole AND NOT role.rolcreatedb
+                AND NOT role.rolreplication AND NOT role.rolbypassrls
+        """, (supervisor['name'], supervisor['oid']))
+        if cur.fetchone() != (True,):
+            raise ValueError('conflicting supervisor login')
+
+    verify_supervisor()
+    cur.execute((root / 'deployment/rollout-admin/native-maintenance.sql').read_text())
+    cur.execute(sql.SQL("""
+        GRANT EXECUTE ON FUNCTION
+            native_partition_ensure_day(native_partition_parent,timestamptz,bigint),
+            native_partition_expire(native_partition_parent,bigint,timestamptz)
+        TO {}
+    """).format(sql.Identifier(supervisor['name'])))
+    # GRANT addresses the role by name. Check that its inventoried identity still matches.
+    verify_supervisor()
 
 
 def bind_managed(cur, inventory, bindings):
@@ -289,9 +340,10 @@ def bind_managed(cur, inventory, bindings):
                        SELECT 1 FROM pg_proc p
                        JOIN pg_namespace n ON n.oid = p.pronamespace
                        WHERE n.nspname = %s
-                         AND p.proname IN ('stage_recorded_rollout', 'activate_recorded_rollout',
-                                          'issue_recorded_rollout_receipt', 'consume_recorded_rollout_receipt',
-                                          'revoke_recorded_rollout_receipt', 'recorded_rollout_admin_ledger')
+                       AND (p.proname IN ('stage_recorded_rollout', 'activate_recorded_rollout',
+                                         'issue_recorded_rollout_receipt', 'consume_recorded_rollout_receipt',
+                                         'revoke_recorded_rollout_receipt', 'recorded_rollout_admin_ledger')
+                            OR (p.prosecdef AND p.proname IN ('native_partition_ensure_day', 'native_partition_expire')))
                          AND has_function_privilege(role.oid, p.oid, 'EXECUTE')
                    )
             FROM pg_roles role WHERE role.rolname = %s AND role.oid = %s::oid
@@ -340,6 +392,8 @@ def main():
     mode.add_argument('--cache-runtime-profile', action='store_true', help='Explicit cache role supplement; never creates/adopts roles or converts history')
     mode.add_argument('--managed-postgresql', action='store_true',
                       help='Install the recorded profile via the inventoried offline migrator')
+    mode.add_argument('--managed-native-maintenance', action='store_true',
+                      help='Install native maintenance on a previously bootstrapped managed database')
     mode.add_argument('--bind-recorded-consumers', metavar='BINDINGS',
                       help='Bind a complete staged cohort via the inventoried offline migrator')
     args = parser.parse_args()
@@ -348,7 +402,7 @@ def main():
     if set(credential) != {'database_url'}:
         raise ValueError('credential shape')
     url = database_url(credential['database_url'])
-    managed = args.managed_postgresql or args.bind_recorded_consumers
+    managed = args.managed_postgresql or args.managed_native_maintenance or args.bind_recorded_consumers
     if managed:
         ca = dict(parse_qsl(urlsplit(url).query)).get('sslrootcert', '')
         if not Path(ca).is_absolute():
@@ -376,6 +430,10 @@ def main():
                     raise ValueError('the managed PostgreSQL installation UUID does not match')
             if args.managed_postgresql:
                 configure_managed(cur, root, inventory)
+            elif args.managed_native_maintenance:
+                verify_managed_role_custody(cur, inventory, inventory['role_creator'])
+                install_native_maintenance(cur, root, inventory, inventory['supervisor'],
+                                           inventory['role_creator'], inventory['readiness'])
             elif args.bind_recorded_consumers:
                 bind_managed(cur, inventory, private_json(args.bind_recorded_consumers, 1048576))
             else:

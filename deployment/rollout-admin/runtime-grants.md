@@ -16,7 +16,7 @@ per-service least-privilege set remains a deployment integration prerequisite.
 | API cache live write, common/repositories/cache/live.rs `CacheLiveRepository::apply_conn` | Same create_cache_generation_partition on first live backing generation | Same conflict; not fixed here |
 | API/supervisor cache cleanup, `CacheGenerationRepository::drop_if_cleanup_eligible` | `drop_cleanup_cache_generation` canonical replacement in 20261015006013: protected traversal, DROP exact generation child, usage/state DML | Effective child ownership; cache owner assumption conflicts with strict runtime role if added |
 | Supervisor cache statistics, supervisor/cache_retention.rs → `CacheStorageRepository::refresh_statistics` | ANALYZE cache_entry(generation,external_id,id,size_bytes); preflight `pg_has_role(current_user,parent_owner,'USAGE')` | Requires effective parent ownership even when idle; ordinary runtime cannot receive owner membership |
-| Supervisor native partition maintenance, repositories/native_maintenance/partitions.rs `ensure_day`/`expire_before` | `native_partition_ensure_day`: CREATE leaf LIKE parent INCLUDING ALL, ALTER OWNER, ADD/VALIDATE temporary DEFAULT exclusion and leaf bounds, ATTACH partition, DROP exclusion, move bounded DEFAULT rows. `native_partition_expire`: DROP exact registered leaf after retention evidence guards | Dedicated maintenance ownership requirements remain; not granted to API/worker/operator by these assets |
+| Supervisor native partition maintenance, repositories/native_maintenance/partitions.rs `ensure_day`/`expire_before` | `native_partition_ensure_day`: CREATE leaf LIKE parent INCLUDING ALL, ALTER OWNER, ADD/VALIDATE temporary DEFAULT exclusion and leaf bounds, ATTACH partition, DROP exclusion, move bounded DEFAULT rows. `native_partition_expire`: DROP exact registered leaf after retention evidence guards | Managed PostgreSQL bootstrap grants EXECUTE on two owner-executed entrypoints to the dedicated supervisor |
 | Explicit artifact benchmark/operator fixture diagnostics | ArtifactReadDiagnostics::analyze_event_fixtures ANALYZE event; ArtifactRepository::analyze_read_fixtures ANALYZE artifact,artifact_version,execution,execution_secret_value,runtime_schema_binding | Not called by artifact handlers; no diagnostic ownership granted to ordinary runtime |
 | Offline encryption conversion | encryption_conversion_apply performs guarded UPDATE, not runtime DDL; trigger creation/replacement and function search_path ALTER are migration-time DO blocks | Distinct existing operator contract; no encryption credentials/grants used by rollout Jobs |
 | Offline rollout operator | Schema USAGE, five rollout metadata SELECTs, four receipt/ledger EXECUTEs, exact direct capability membership; no schema/table/sequence DDL/DML | This lane only; accepted-work authority remains independent |
@@ -43,13 +43,12 @@ metadata, partitions and statistics. All use repository transactions and their
 existing grants. Neither broad schema DML nor cache-owner membership is safe to
 invent from this summary. The exact per-service runtime ACL inventory and future
 DDL separation design must be approved before a production profile can satisfy
-both cache functionality and rollout verification. Current source posture is
-explicitly denied; an isolated no-DDL role fixture is the only passing posture
-validated by this slice.
+both cache functionality and rollout verification.
 
 ## Recorded rollout with native maintenance
 
-The optional [native-maintenance candidate](native-maintenance.candidate.sql)
+The [managed PostgreSQL bootstrap](../../docs/deployment/managed-postgresql-bootstrap.md)
+installs the [native-maintenance profile](native-maintenance.sql), which
 keeps the existing partition function interfaces. It wraps repair in the
 exclusive file-evidence gate and gives the two entrypoints a fixed search path.
 Both entrypoints require `READ COMMITTED` so their pin checks can see commits
@@ -59,12 +58,10 @@ file-evidence pins and removes summary coverage in the same transaction.
 Native parents and leaves stay with the installation owner. New leaf creation
 targets the installation schema.
 
-On a disposable restore, first use the ownership transfer runbook. In one
-direct DBA transaction, assume the NOLOGIN installation owner locally, set the
-installation schema first on the local search path, and apply the candidate.
-Grant EXECUTE on these two signatures directly to the inventoried supervisor
-login before committing. Bind these grants to its verified role OID and retain
-the normal connection, schema USAGE, and table and sequence grants separately.
+The managed provisioner applies the profile and grants EXECUTE on these two
+signatures directly to the inventoried supervisor login in the same transaction.
+Provision the normal connection, schema USAGE, and table and sequence grants
+separately.
 
 ```sql
 GRANT EXECUTE ON FUNCTION
@@ -88,25 +85,19 @@ needs repair. Check the completion audit's `deferred_pinned` count or the
 retry after the pins clear.
 
 The [native profile smoke runner](../../scripts/test-native-maintenance-profile.sh)
-contains the tested supervisor grants for partition and summary scheduling,
-reconciliation, source and DEFAULT reads, summary writes, startup state and
-audit. This covers native jobs with ordinary row retention, cache cleanup and
-corrective maintenance disabled in the fixture. Those other supervisor paths
-require separate grants and validation.
+contains the fixture grants and exercises scoped repair, expiry, summary jobs,
+and preservation of reporter bindings and grants during the supplement. Cache
+cleanup and corrective maintenance are disabled in the fixture. It uses Docker,
+OpenSSL, and Python with psycopg 3. Run both migration paths on disposable PostgreSQL.
+For SQLx, use the API image whose embedded migrations match the checkout.
 
-On disposable PostgreSQL 18 the runner applied all 218 Docker migrations and
-installed the candidate. SQL probes verified that the separate supervisor
-could repair DEFAULT rows after evidence cleanup, that a pinned DEFAULT row
-returned `deferred_pinned` without moving, that a pin prevented leaf expiry,
-and that expiry resumed after cleanup. Both entrypoints reject `REPEATABLE READ`
-and `SERIALIZABLE`. The API and supervisor calls to unauthorized functions
-were denied. The published supervisor then created
-future leaves and completed both normal partition and summary jobs under its
-separate login. Its test had no pinned backlog during the service run. Use a
-supervisor built with `DeferredPinned` handling before enabling the candidate
-for a live backlog.
+```sh
+bash scripts/test-native-maintenance-profile.sh
+ATTUNE_NATIVE_PROFILE_MIGRATION_RUNNER=sqlx bash scripts/test-native-maintenance-profile.sh
+```
 
-Remaining checks include conflicting ownership and grants, timeout and
-cancellation through the built supervisor, and subsequent migration
-compatibility. The candidate stays offline and outside the ledger while
-these checks and the independent cache and per-service grant work are pending.
+Set `ATTUNE_NATIVE_PROFILE_API_IMAGE` to override the pinned API image for SQLx.
+The supervisor needs
+`DeferredPinned` handling to schedule repair around pinned DEFAULT rows.
+The profile is applied offline after migration. Include its function definitions
+and grants in release validation for later migrations that change these entrypoints.

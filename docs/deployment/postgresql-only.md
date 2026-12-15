@@ -56,7 +56,7 @@ checksums is not a schema migration.
 For an existing shared-owner Helm deployment with recorded rule admission,
 see the [ownership cutover and rollout procedure](recorded-rule-admission-rollout.md).
 
-The migration and supervisor roles need ownership of the managed parents or
+With the default invoker functions, the migration and supervisor roles need ownership of the managed parents or
 effective membership in their owner roles, plus `USAGE` and `CREATE` on the
 application schema. Maintenance creates, alters, attaches, and drops schema-local
 tables. It also reads and updates the partition registry, summary tables,
@@ -65,6 +65,9 @@ sequence privileges. Reconciliation also requires SELECT/UPDATE on
 `native_partition_reconcile_state` and `native_partition_reconcile_cursor`, plus
 execution of the native partition functions. The SQL functions use invoker privileges, not
 `SECURITY DEFINER`. Ordinary DML grants alone cannot authorize partition DDL.
+The [managed PostgreSQL bootstrap](managed-postgresql-bootstrap.md) installs
+owner-executed entrypoints for partition repair and expiry so its scoped
+supervisor can perform those operations with EXECUTE grants.
 
 The summary migration grants existing source
 writers `INSERT` on `native_summary_invalidation` and `USAGE` on its sequence.

@@ -7,28 +7,21 @@ installation owner. The offline rollout operator stages and activates
 generations. Each runtime process uses a separate database login and each
 reporter uses a new login for each boot.
 
-This bootstrap does not yet provide a supported production deployment path.
-Native maintenance is enabled by default and its partition reconciliation
-requires schema `CREATE` and parent ownership. The managed provisioner rejects
-both authorities for an inventoried runtime, so the documented scoped
-supervisor cannot create or retire native partitions. The optional native
-maintenance candidate remains offline pending its listed production
-validation. This is a deployment blocker, including for installations that
-disable Attune caches.
+The managed provisioner installs two native partition entrypoints for the
+inventoried supervisor login. They create, repair, and retire daily partitions
+for `event`, `execution_history`, and `audit_event` as the NOLOGIN installation
+owner. The supervisor keeps its scoped login and its ordinary maintenance grants.
 
-For an owned pre-production validation environment, keep cache-dependent
-workloads disabled. The managed bootstrap does not supply a supported cache
-partition DDL path. The first live cache write and snapshot generation creation
-need DDL that the scoped API login cannot perform, even when recorded readiness
-passes. On a fresh database, set
+Keep cache-dependent workloads disabled in this pre-production profile.
+The first live cache write and snapshot generation creation need DDL that the
+scoped API login cannot perform, even when recorded readiness passes.
+On a fresh database, set
 `ATTUNE__CACHE_RETENTION__ENABLED=false` in the supervisor's environment before
 it seeds retention settings. If those settings already exist, update the
 persisted `cache_retention.enabled` value using `GET` and `PUT` on
 `/api/v1/retention-config`. The
 [runtime DDL inventory](../../deployment/rollout-admin/runtime-grants.md)
-describes the remaining ownership requirements and the offline native
-maintenance candidate. Disabling caches does not resolve that independent
-native-maintenance blocker.
+describes the separate native maintenance and cache ownership requirements.
 
 Cloud SQL's built-in PostgreSQL administrator can create databases and roles
 through its `CREATEDB` and `CREATEROLE` attributes. Use a login with those
@@ -132,9 +125,10 @@ installation-owner credential.
    [offline provisioning inventory](../../deployment/rollout-admin/README.md#dba-ownership-and-configurerotation)
    with `operation: configure` and `previous_operator: null`. Add
    `role_creator` and `readiness` as exact `{"name":"ROLE","oid":12345}`
-   objects. Include the readiness login also in `runtimes`. Keep that login
-   free of application data grants. The capability membership must exist
-   before this command runs. The driver verifies that the owner, migrator,
+   objects. Add `supervisor` as another exact name and OID. Include both logins
+   in `runtimes`. Keep the readiness login free of application data grants
+   and use a dedicated non-reporting login for the supervisor. The capability
+   membership must exist before this command runs. The driver verifies that the owner, migrator,
    operator, capability, and every runtime retain only the documented
    memberships. This rejects a creator session that added automatic `SET` or
    `INHERIT`, a temporary owner grant that was not removed, or any extra
@@ -146,10 +140,29 @@ installation-owner credential.
    ```
 
    This transaction verifies the owner and entire migration history, installs
-   the observation transport, configures the offline operator, and grants the
-   readiness reader access to the aggregate evidence function. It rejects a
-   pre-existing transport. If PostgreSQL drops the connection during commit,
-   inspect the exact installation before retrying.
+   the observation transport, configures the offline operator, grants the
+   readiness reader access to the aggregate evidence function, and installs
+   native partition maintenance for the inventoried supervisor. It rejects
+   a pre-existing transport. If PostgreSQL drops the connection during
+   commit, inspect the exact installation before retrying.
+
+### Add native maintenance after an earlier managed bootstrap
+
+Use the current offline driver and source matching the applied migration
+ledger. Add the exact supervisor login name and OID to the current inventory
+as `supervisor` and include it in `runtimes`, as above. Stop the supervisor and
+hold the deployment change lock while applying the supplement. Restart the
+supervisor with the same scoped credentials once provisioning succeeds.
+
+```sh
+python3 scripts/provision-rollout-admin.py --managed-native-maintenance \
+  --credentials /private/migrator.json --inventory /private/roles.json
+```
+
+The supplement verifies the ledger, installation UUID, and managed role
+custody. It preserves existing partition data and recorded consumer bindings.
+It expects the original invoker functions, so inspect the installed functions
+and grants before retrying after a lost commit acknowledgment.
 
 ## Prepare and start the service cohort
 
@@ -160,7 +173,8 @@ deployment-owned PostgreSQL grant manifest for the exact service images and
 enabled features. Apply its CONNECT, schema USAGE, table and column,
 sequence, and function grants directly to each service login. Use a
 database-scoped `search_path` of `attune, public` for each login, including
-the notifier. The bootstrap supplies the rollout and reporting grants.
+the notifier. The bootstrap supplies the rollout, reporting, and native partition
+EXECUTE grants.
 
 Use the published services' access checks as the minimum for a reporter to
 become ready. For API, executor, and notifier, see

@@ -52,7 +52,7 @@ archive until the restore and the custody checks have passed.
    Preserve and test the live cache backings for these sensors. Exercise the
    actual supervisor retention configuration. Both native and cache retention
    were enabled in revision 51, so production needs a maintenance design that
-   preserves them under the new ownership. See the [native maintenance candidate](../../deployment/rollout-admin/runtime-grants.md#recorded-rollout-with-native-maintenance)
+   preserves them under the new ownership. See the [native maintenance profile](../../deployment/rollout-admin/runtime-grants.md#recorded-rollout-with-native-maintenance)
    for its current scope. The [cache role profile](../../deployment/rollout-admin/cache-runtime-profile.md)
    explains the two-API creator roster and the non-reporting maintenance login.
    Rehearse the optional in-place cache ownership transfer for the existing
