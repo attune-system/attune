@@ -835,9 +835,13 @@ shown for context.
 attune --output json execution recover 123 --yes --acknowledge-attempt 126
 ```
 
-If the preview asks for signed provider outcomes, save the signed statements
-one per line in a file. Pass `--reconciliation-file outcomes.txt` to verify
-them in a new preview and use them for confirmation.
+If the preview asks for signed provider outcomes, give the verifier the
+account and operation details from the web UI or recovery API. On Unix,
+`attune execution recover 123 --preview --export-challenges challenges.json`
+saves those details to a new owner-only file. CLI previews show attempt IDs
+and challenge digests. Save the signed statements one per line and pass
+`--reconciliation-file outcomes.txt` to verify them in a new preview and use
+them for confirmation.
 
 Confirmation prints the linked execution ID. Follow it with
 `attune execution watch <id>`. The `execution rerun` command starts from

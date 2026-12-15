@@ -148,18 +148,63 @@ async fn workflow_recovery_resume_previews_and_forwards_signed_outcomes() {
     challenge["unavailable_reason"] = json!("reconciliation_required");
     challenge["preview_token"] = Value::Null;
     challenge["idempotency_key"] = Value::Null;
-    challenge["reconciliation_challenges"] = json!([{
-        "execution_id": 125, "account": "uploads", "operation": "release-2.8.0",
+    let full_challenges = json!([{
+        "execution_id": 125, "item_index": null,
+        "account": "fixture-provider-account", "operation": "fixture-provider-operation",
         "challenge": "fixture-challenge"
     }]);
-    mock_preview(&fixture, challenge, json!({}), 1).await;
+    challenge["reconciliation_challenges"] = full_challenges.clone();
+    mock_preview(
+        &fixture,
+        challenge,
+        json!({}),
+        if cfg!(unix) { 3 } else { 2 },
+    )
+    .await;
 
-    command(&fixture)
-        .args(["execution", "resume", "123", "--preview"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("fixture-challenge"))
-        .stdout(predicate::str::contains("--reconciliation-file"));
+    for output in ["table", "json"] {
+        command(&fixture)
+            .args([
+                "--output",
+                output,
+                "execution",
+                "resume",
+                "123",
+                "--preview",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("fixture-challenge"))
+            .stdout(predicate::str::contains("fixture-provider-").not())
+            .stderr(predicate::str::contains("fixture-provider-").not());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = fixture.config_dir_path().join("challenges.json");
+        command(&fixture)
+            .args([
+                "execution",
+                "resume",
+                "123",
+                "--preview",
+                "--export-challenges",
+            ])
+            .arg(&path)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("fixture-provider-").not())
+            .stderr(predicate::str::contains("fixture-provider-").not());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+            full_challenges
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     let outcomes = fixture.config_dir_path().join("outcomes.txt");
     std::fs::write(&outcomes, "fixture.statement\n").unwrap();

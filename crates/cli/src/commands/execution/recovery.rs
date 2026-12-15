@@ -11,6 +11,7 @@ use std::{io::IsTerminal, path::PathBuf};
 use crate::{
     client::ApiClient,
     config::CliConfig,
+    execution_disclosure::export_private_json,
     output::{self, OutputFormat},
 };
 
@@ -34,6 +35,10 @@ pub struct RecoveryOptions {
     /// File containing signed provider outcomes, one per line
     #[arg(long, value_name = "PATH")]
     reconciliation_file: Option<PathBuf>,
+
+    /// Export full reconciliation challenges to a new private JSON file (Unix)
+    #[arg(long, requires = "preview", value_name = "PATH")]
+    export_challenges: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -52,7 +57,26 @@ struct Preview {
     tasks: Vec<RecoveryTask>,
     retry_count: Option<u32>,
     uncertain_attempts: Vec<RecoveryAttempt>,
+    #[serde(serialize_with = "serialize_challenge_refs")]
     reconciliation_challenges: Vec<ReconciliationChallenge>,
+}
+
+#[derive(Serialize)]
+struct ChallengeRef<'a> {
+    execution_id: i64,
+    item_index: Option<i32>,
+    challenge: &'a str,
+}
+
+fn serialize_challenge_refs<S: serde::Serializer>(
+    challenges: &[ReconciliationChallenge],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(challenges.iter().map(|challenge| ChallengeRef {
+        execution_id: challenge.execution_id,
+        item_index: challenge.item_index,
+        challenge: &challenge.challenge,
+    }))
 }
 
 #[derive(Serialize)]
@@ -109,6 +133,16 @@ pub(super) async fn handle(
         )
         .await?;
 
+    if let Some(path) = &options.export_challenges {
+        ensure!(
+            !preview.reconciliation_challenges.is_empty(),
+            "The preview returned no reconciliation challenges"
+        );
+        export_private_json(path, &preview.reconciliation_challenges).await?;
+        if format == OutputFormat::Table {
+            output::print_success("Reconciliation challenges exported");
+        }
+    }
     if format == OutputFormat::Table {
         print_preview(options.execution_id, &preview);
     } else if options.preview || preview.unavailable_reason.is_some() {
@@ -287,11 +321,9 @@ fn print_preview(execution_id: i64, preview: &Preview) {
     }
     for challenge in &preview.reconciliation_challenges {
         println!(
-            "  Attempt #{}{} · Account {:?} · Operation {:?}\n    Challenge {}",
+            "  Attempt #{}{}\n    Challenge {}",
             challenge.execution_id,
             item_label(challenge.item_index),
-            challenge.account,
-            challenge.operation,
             challenge.challenge.escape_debug()
         );
     }
