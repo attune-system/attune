@@ -11,6 +11,12 @@ import ExecutionDetailPage from "./ExecutionDetailPage";
 
 const state = vi.hoisted(() => ({
   signedOut: false,
+  workflow: false,
+  recoveryLineage: undefined as
+    | Awaited<
+        ReturnType<typeof ExecutionsService.getWorkflowRecoveryLineage>
+      >["data"]
+    | undefined,
   user: {
     id: 1,
     effective_permissions: [{ resource: "executions", actions: ["decrypt"] }],
@@ -22,6 +28,11 @@ vi.mock("@/contexts/AuthContext", () => ({
 }));
 vi.mock("@/hooks/useExecutions", () => ({
   useExecution: () => ({ data: { data: state.execution } }),
+  useWorkflowRecoveryLineage: () => ({
+    data: state.workflow
+      ? { data: state.recoveryLineage ?? { tasks: [], reused_tasks: [] } }
+      : undefined,
+  }),
   useCancelExecution: () => ({}),
   useRescheduleExecution: () => ({}),
 }));
@@ -44,6 +55,31 @@ vi.mock("@/components/common/EntityHistoryPanel", () => ({
 }));
 vi.mock("@/components/executions/ExecutionArtifactsPanel", () => ({
   default: () => null,
+}));
+vi.mock("@/components/executions/ExecutionProgressBar", () => ({
+  default: () => null,
+}));
+vi.mock("@/components/executions/WorkflowDetailsPanel", () => ({
+  default: ({
+    pinnedDefinition,
+  }: {
+    pinnedDefinition?: { tasks: { name: string }[] };
+  }) => (
+    <div>
+      {pinnedDefinition?.tasks.map(({ name }) => (
+        <p key={name}>{name}</p>
+      ))}
+    </div>
+  ),
+}));
+vi.mock("@/components/executions/WorkflowRecoveryDialog", () => ({
+  default: ({
+    executionId,
+    cancelled,
+  }: {
+    executionId: number;
+    cancelled: boolean;
+  }) => (cancelled ? <p>Continuation preview for #{executionId}</p> : null),
 }));
 
 const marker = { $attune_secret: true, redacted: true };
@@ -106,11 +142,61 @@ function show() {
 beforeEach(() => {
   vi.restoreAllMocks();
   state.signedOut = false;
+  state.workflow = false;
+  state.recoveryLineage = undefined;
   state.user = {
     id: 1,
     effective_permissions: [{ resource: "executions", actions: ["decrypt"] }],
   };
   state.execution = execution;
+});
+
+it("offers continuation after workflow cancellation settles", () => {
+  state.workflow = true;
+  state.execution = { ...execution, status: ExecutionStatus.CANCELING };
+  const page = render(<Page />);
+  expect(
+    screen.queryByRole("button", { name: "Preview continuation" }),
+  ).toBeNull();
+
+  state.execution = { ...execution, status: ExecutionStatus.CANCELLED };
+  page.rerender(<Page />);
+  fireEvent.click(screen.getByRole("button", { name: "Preview continuation" }));
+  expect(screen.getByText("Continuation preview for #42")).toBeVisible();
+});
+
+it("shows both links and the inherited tasks on an intermediate recovery", () => {
+  state.workflow = true;
+  state.execution = { ...execution, status: ExecutionStatus.FAILED };
+  state.recoveryLineage = {
+    recovered_from: 41,
+    recovered_by: 43,
+    selected_task: "send",
+    reused_tasks: ["prepare"],
+    tasks: [],
+  };
+  render(<Page />);
+  expect(screen.getByRole("link", { name: "#41" })).toHaveAttribute(
+    "href",
+    "/executions/41",
+  );
+  expect(screen.getByRole("link", { name: "#43" })).toHaveAttribute(
+    "href",
+    "/executions/43",
+  );
+  expect(screen.getByText("Reused results from prepare.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Preview recovery" })).toBeNull();
+});
+
+it("uses the pinned task names before a recovery is admitted", () => {
+  state.workflow = true;
+  state.execution = { ...execution, status: ExecutionStatus.FAILED };
+  state.recoveryLineage = {
+    tasks: [{ name: "historical_send", action: "test.send", successors: [] }],
+    reused_tasks: [],
+  };
+  render(<Page />);
+  expect(screen.getByText("historical_send")).toBeVisible();
 });
 
 describe("execution secret disclosure", () => {

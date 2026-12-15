@@ -271,6 +271,19 @@ the original active owner, selected refs, grant digest, executable and schema;
 later rule edits cannot reselect that pending enforcement's authority. Queue
 contributors likewise retain their accepted owner and selection.
 
+Workflow recovery requires an Access credential. The original owner can
+confirm, or an operator can confirm with scoped Executions/Recover on the
+source. Both need read access to the required execution history. Confirmation
+revalidates the original owner's active status, Execute permission and original
+grant selection. The linked execution keeps that owner, while its admission and
+audit event identify the confirming operator. For ad hoc rule workflows, dispatch
+retains immutable evidence of the match-time delegated selection with the source
+execution so recovery can validate it after enforcement retention. An operator
+with scoped Recover and Read permissions can also recover an eligible recorded
+workflow at its unlaunched entry. The linked run inherits the recorded policy,
+sponsor and revocation dependency. A queue workflow also requires its live
+original lease. [Recorded workflow recovery](../api/api-executions.md#preview-and-confirm-workflow-recovery)
+
 Ad hoc rule creation requires an Access credential with Rules/Create and coverage
 of the effective execution permission selection (omission uses action defaults;
 `[]` selects none). It establishes durable sponsorship by that active identity.

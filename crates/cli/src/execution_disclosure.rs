@@ -1,4 +1,4 @@
-//! Explicit execution disclosure and private, file-only MCP export.
+//! Explicit execution disclosure and private, file-only export.
 
 use crate::client::{ApiClient, ApiRequestError};
 use anyhow::{anyhow, Result};
@@ -146,8 +146,23 @@ pub async fn export_execution_to_file(
         .get(&execution_detail_path(id, true))
         .await
         .map_err(safe_disclosure_error)?;
-    let mut bytes = serde_json::to_vec_pretty(&execution)
-        .map_err(|_| anyhow!("Cannot encode execution export"))?;
+    write_private_json(path, &execution).await
+}
+
+pub(crate) async fn export_private_json(
+    requested: &Path,
+    value: &impl Serialize,
+) -> Result<ExecutionExportReceipt> {
+    require_private_export_support()?;
+    write_private_json(output_path(requested)?, value).await
+}
+
+async fn write_private_json(
+    path: PathBuf,
+    value: &impl Serialize,
+) -> Result<ExecutionExportReceipt> {
+    let mut bytes =
+        serde_json::to_vec_pretty(value).map_err(|_| anyhow!("Cannot encode private export"))?;
     bytes.push(b'\n');
     let bytes_written = bytes.len() as u64;
     let write_path = path.clone();

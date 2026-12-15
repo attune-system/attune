@@ -462,6 +462,11 @@ generation ID, scanned/dispatched counts, batch/page sizes, concurrency,
 timestamps, and the bounded error summary. It does not invent lease,
 freshness, page-retry, or failed-page fields.
 
+For a linked recovery, the dispatch count includes ordinals carried forward
+from the source scan. Reused ordinals advance the scan without creating another
+child execution. The success transition uses `result()` from the completion that
+advanced the scan. Subsequent tasks can also read the named cache task result.
+
 ## Retry Strategies
 
 Retries preserve the failed attempt's executable snapshot, schema, parameters,

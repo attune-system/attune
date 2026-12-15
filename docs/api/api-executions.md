@@ -344,6 +344,197 @@ curl http://localhost:3000/api/v1/executions/stats
 
 ---
 
+### Preview and confirm workflow recovery
+
+Use an Access token to send `POST /api/v1/executions/{id}/workflow-recovery/preview`
+with an empty JSON object. The preview identifies one eligible starting task,
+completed results that can be reused, the pinned releases, and any attempts that
+require acknowledgement. It returns an eligibility reason when recovery is unavailable.
+
+Every retained worker claim needs shutdown evidence. If a worker loses contact
+and the supervisor marks its attempt abandoned, preview returns
+`attempt_still_unsettled` until the worker can report that the original attempt
+stopped. Settlement covers local execution. An uncertain external outcome can
+still require acknowledgement before retry.
+
+A failed workflow can recover from its first unsuccessful task. A settled cancelled
+workflow can continue from a provably unlaunched task. If a child finishes during
+cancellation, recovery can reuse its validated result when its successor never
+dispatched. In a delegated run, an interrupted task with a single execution
+needs shutdown evidence and a pinned external reconciliation policy to continue
+after a worker claim.
+If cancellation stops an unclaimed retry during backoff, Attune can continue
+at that task once earlier attempts have settled and their uncertain effects
+have been acknowledged.
+
+The original owner or an operator with scoped `executions:recover` permission
+on the source can confirm a delegated recovery at
+`POST /api/v1/executions/{id}/workflow-recovery`. The owner must retain Execute
+permission and the original grant selection. Recorded recovery requires scoped
+Recover permission. All operators need read access to the required history.
+The audit entry records the confirming operator separately from the run's
+authority.
+
+Send the preview's `selected_task` as `task`, the `preview_token`, the
+`idempotency_key`, and the IDs of acknowledged replay attempts in
+`acknowledged_attempts`. For a parallel start, `selected_task` identifies the
+first task in the preview's stable order. Every task with a non-null `startup_retry_count`
+starts in the same admission and needs acknowledgement for its listed replay
+attempts. A successful confirmation returns HTTP 201 with the
+linked `execution_id`. Retrying the same confirmation returns that ID with HTTP 200
+when the caller can still see the linked execution.
+
+If the linked run fails or is cancelled, preview recovery on that run. Attune reuses results
+from earlier runs and tasks completed in the failed recovery. A fresh preview
+includes uncertain attempts from across the retained chain. The lineage
+endpoint can return both `recovered_from` and `recovered_by` when both links
+are visible to the caller. This repeat path requires the historical evidence
+and original recovery authority to remain available.
+
+An ad hoc rule occurrence, including a scheduled occurrence, can recover if its
+original dispatch saved a human-delegated match selection. The linked run uses
+that occurrence's saved inputs, pinned releases and grants after schedule edits
+or disablement. Retiring the original rule or revoking its sponsorship prevents
+a new recovery. A recorded root can recover at its pinned entry if it failed
+or was cancelled before initialization. An initialized recorded root can also
+recover after cancellation if its only admitted entry child was never claimed
+by a worker. The linked run retains the original policy and accepted inputs.
+Recorded tasks with external named-type dependencies require retained type pins
+and are currently ineligible.
+A managed queue workflow with one static entry can recover while all of its
+original items are leased. The source can stop before initialization or cancel
+after admitting its sole entry child. For a claimed child, Attune checks the
+recorded launch decision and a closed runtime-read fence. If launch was
+authorized, it also requires a stop observation from the exact worker attempt.
+Claimed entries require the direct worker launch protocol.
+If the action may have run, confirmation requires an
+acknowledgement of its possible effects. A claimed task that may have run under
+a signed reconciliation policy remains ineligible for this queue handoff.
+Confirmation transfers the single
+item or the whole batch to the linked execution with a new acknowledgement token
+and preserves the original deadline and each attempt count. A batch gets a
+new receipt for the replacement dispatch. The preview returns the deadline in
+`queue_lease_expires_at`. Every member must still be leased when the first
+child is admitted. Ad hoc queue dispatches are ineligible.
+
+In eligible workflows, `publish` directives in the remaining tasks run
+normally. To reuse a completed publishing step, Attune must have captured the
+exact public variable state when it applied the transition. Missing or protected
+checkpoints make that recovery boundary ineligible. A static fork can recover
+several settled failed branches in one linked run. Threshold and conditional
+joins use retained evidence of applied outcomes and triggering transitions.
+A successful join that already ran is reused. A fresh iteration can initialize
+in the remaining suffix. A failed or cancelled `with_items` task can start from
+its saved public membership when its ordinal and retry history is complete.
+Failed iterations also require a recorded aggregate outcome. Attune reuses
+settled successful items with validated public results and starts remaining
+items in their original order. Any claimed attempt must have settled. Replay
+with uncertain effects requires acknowledgement or, when a pinned policy
+applies, a signed statement for every uncertain attempt. A verified success can
+supply the result for one item or a whole batch.
+
+The preview gives the starting and reused batch counts in `startup_batch_count`
+and `reused_batch_count`. An iteration attempt has a zero-based `item_index`,
+which identifies the item or whole batch being acknowledged. Recovery farther
+downstream can reuse a completed iteration when its committed outcome proves
+both its named task result and the result that drove the transition. A publishing
+iteration also needs its public transition checkpoint. A completed cache scan
+can be reused when its settled batch successes account for the sealed snapshot.
+Any earlier claimed failure requires settlement and a signed `not_applied`
+outcome. Several batches or a successful retry require the recorded transition
+attempt. A publishing edge into an ordinary successor also requires its public checkpoint
+from that same attempt. Admission preserves the separate
+`result()` and named task values. When the attempts differ, preview exposes
+the first through `transition_execution_id` and `transition_output_paths`.
+The linked run and later recoveries can use those values after cache reclamation
+while the contributing execution evidence remains available.
+
+A failed or cancelled cache scan can continue at its first unfinished batch while
+the original generation is readable. Earlier successes advance the starting
+cursor. Later successes retain their original ordinals and are skipped after
+their membership is checked. For such a scan, the highest ordinal supplies the
+named task result, and the completion that advances the scan supplies `result()`.
+The platform verifies every attempt from the
+initial dispatch through the terminal retry. A claimed unsuccessful attempt
+requires proven settlement and signed evidence under the pinned task policy.
+A verified success can supply a whole batch's schema-bound public result.
+Replay and earlier failures of reused batches require a signed `not_applied`
+outcome. If the signed successes and retained results cover the entire sealed
+snapshot, the linked run starts at the ordinary successor or completes if the
+scan is final. The highest newly verified ordinal supplies `result()`, and the
+last ordinal overall supplies the named result. Confirmation saves those
+views, so startup can apply the transition after the snapshot is reclaimed.
+
+This supports a linear delegated workflow with a literal workflow-pack cache
+namespace and the `standard` permission set. Batch inputs and dispatch settings
+must be independent of the completion callback. When the linked run has batches
+left to dispatch, confirmation pins the exact generation. Startup rechecks
+cache access, membership, and admitted public inputs and requires an available
+scan slot. It continues on the admitted snapshot if a different generation
+becomes active. A later confirmation that needs to resume scanning requires the
+same generation to be readable when it acquires its new pin.
+
+For an eligible closed inquiry wait, the preview lists the original inquiry
+creator with the `approval_request_reissued` acknowledgement reason. Recovery
+reruns that creator so it can request a new decision in the linked run.
+This includes a released wait whose guarded dispatch was cancelled before a
+worker claimed it. If a worker claimed the unsuccessful guarded action, the
+pinned policy must require provider reconciliation. Each claimed attempt must
+have settled and have a signed `not_applied` outcome. A signed success prevents
+restarting that guarded action. The linked run waits for a response to the new
+inquiry.
+If the guarded action already completed successfully, later work can recover
+using that completed result and its original public inquiry response.
+
+#### Signed external reconciliation
+
+Declare `recovery_policies` in the pinned workflow definition. The key under it
+is the task name. `operation_input` is a JSON Pointer into the task's materialized
+public inputs. `public_key` is the base64url encoding of the verifier's 32-byte
+Ed25519 public key, without padding.
+
+```yaml
+recovery_policies:
+  charge:
+    account: billing-production
+    operation_input: /payment_id
+    public_key: <Ed25519-public-key>
+```
+
+A preview with `reconciliation_required` returns `reconciliation_challenges`
+with `execution_id`, `challenge`, `account` and `operation` for each required
+attempt. An iteration challenge also includes the zero-based `item_index` of
+the item or whole batch. The trusted verifier checks the final provider outcome
+for each exact account and operation after receiving the challenge. It issues a JSON statement
+with `challenge`, `account`, `operation`, `issued_at` and `expires_at` as Unix
+seconds, and `outcome`. A statement is valid for at most 15 minutes.
+Earlier uncertain attempts of a reused task also need verified outcomes if its
+policy requires reconciliation.
+
+- An `outcome` of `{"status":"not_applied"}` certifies that the attempt produced
+  no effect and the operation cannot still take effect from that attempt.
+- An `outcome` of `{"status":"succeeded","data":{...}}` supplies public data
+  for the task's pinned structured output schema. Use an array of records for
+  JSONL output. In a linear workflow, Attune applies the verified task's success
+  transition and its publishes before dispatching the successor. A verified final
+  task applies any terminal publish and completes the linked run using the pinned
+  workflow output map.
+
+For `with_items`, each signed outcome covers one entire dispatched item or
+batch. Recovery can reuse verified results for some ordinals and replay the
+remaining ordinals. When verified results cover every pending ordinal, the
+iteration can advance to an ordinary successor or complete at the end of the
+workflow. Its highest newly verified ordinal supplies `result()` for that
+transition. The highest ordinal overall supplies `task.<name>`.
+
+The verifier signs the ASCII string `attune:workflow-recovery:outcome:v1`, a
+single zero byte, and the exact JSON statement bytes in that order. Encode
+the statement and raw signature separately as unpadded base64url and join
+them with `.`. Submit these strings in the `reconciliation` array in the
+preview request, and send the same array with the resulting confirmation.
+Attune verifies every required statement and allows a single disposition to
+commit for the source run.
+
 ## Use Cases
 
 ### Monitoring Active Executions

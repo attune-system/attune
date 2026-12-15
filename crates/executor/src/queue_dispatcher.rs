@@ -1933,9 +1933,6 @@ impl WorkQueueDispatcher {
             .with_source("executor-queue-dispatcher");
         self.publisher.publish_envelope(&envelope).await?;
 
-        let advanced =
-            WorkQueueDispatchRepository::mark_dispatched_if_leased(&mut *source, dispatch_id)
-                .await?;
         for receipt in &input_receipts {
             receipt.ensure_fresh_on(&mut source).await?;
         }
@@ -1950,6 +1947,10 @@ impl WorkQueueDispatcher {
             fence.ensure_fresh()?;
         }
 
+        // Validation locks the execution. Finish that transaction before
+        // touching the dispatch, which completion and recovery lock first.
+        let advanced =
+            WorkQueueDispatchRepository::mark_dispatched_if_leased(&self.pool, dispatch_id).await?;
         if !advanced {
             return Ok(());
         }

@@ -61,6 +61,13 @@ pub type RuntimeResult<T> = std::result::Result<T, RuntimeError>;
 /// Runtime execution errors
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("Action did not launch: {0}")]
+    BeforeLaunch(String),
+
+    /// A subsequent runtime error occurred after the kernel confirmed shutdown.
+    #[error(transparent)]
+    AfterContainedExit(Box<RuntimeError>),
+
     #[error("Execution failed: {0}")]
     ExecutionFailed(String),
 
@@ -99,6 +106,7 @@ pub struct ExecutionContext {
     /// Prepared only from the immutable admitted launch/schema and protected origins.
     pub native_invocation: Option<NativeInvocation>,
     pub installed_preparation: Option<attune_common::runtime_lifecycle::InstalledPreparation>,
+    pub observe_recovery_exit: bool,
     /// Execution ID
     pub execution_id: i64,
 
@@ -220,6 +228,7 @@ impl ExecutionContext {
         Self {
             native_invocation: None,
             installed_preparation: None,
+            observe_recovery_exit: false,
             execution_id: 1,
             action_ref,
             parameters: HashMap::new(),
@@ -251,6 +260,13 @@ impl ExecutionContext {
             cancel_token: None,
         }
     }
+}
+
+/// Local evidence that an action can no longer run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkloadStop {
+    BeforeLaunch,
+    ContainedExit,
 }
 
 /// Action execution result
@@ -302,6 +318,9 @@ pub struct ExecutionResult {
     pub log_capture_incomplete: Option<(bool, bool)>,
     #[serde(default)]
     pub stdout_inline: bool,
+    /// A proven skipped launch or an observed exit of the isolated PID namespace init.
+    #[serde(skip)]
+    pub(crate) workload_stop: Option<WorkloadStop>,
 }
 
 impl ExecutionResult {
@@ -336,6 +355,7 @@ impl ExecutionResult {
             logs_incomplete: false,
             log_capture_incomplete: None,
             stdout_inline: false,
+            workload_stop: None,
         }
     }
 
@@ -356,6 +376,7 @@ impl ExecutionResult {
             logs_incomplete: false,
             log_capture_incomplete: None,
             stdout_inline: false,
+            workload_stop: None,
         }
     }
 }

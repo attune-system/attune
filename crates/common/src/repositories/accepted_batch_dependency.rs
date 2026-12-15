@@ -18,6 +18,12 @@ pub(in crate::repositories) use queue::QueueContributorSource;
 
 pub const MAX_ACCEPTED_BATCH_ITEMS: usize = 256;
 
+pub(super) struct QueueDispatchRebinding<'a> {
+    pub source: Id,
+    pub target: Id,
+    pub key: &'a str,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ItemProof {
@@ -242,6 +248,7 @@ impl AcceptedBatchDependencyRepository {
         conn: &mut PgConnection,
         source: &RuntimeAdmissionRecord,
         target: &RuntimeAdmissionRecord,
+        queue_dispatch: Option<QueueDispatchRebinding<'_>>,
     ) -> Result<()> {
         if !matches!(
             source.authority.attribution,
@@ -269,6 +276,9 @@ impl AcceptedBatchDependencyRepository {
                 "Retry accepted batch target was not originally staged or already sealed".into(),
             ));
         }
+        if queue_dispatch.is_some() && (!original || present) {
+            return Err(denied());
+        }
         if !original {
             // A later idempotent call validates a complete existing seal; it
             // cannot repair a historical partial manifest or add missing proof.
@@ -281,13 +291,22 @@ impl AcceptedBatchDependencyRepository {
             .map_err(|error| retry_denial(error, "source"))?;
         sqlx::query("INSERT INTO runtime_accepted_batch_manifest(admission,item_ids) SELECT $2,item_ids FROM runtime_accepted_batch_manifest WHERE admission=$1 ON CONFLICT DO NOTHING")
             .bind(source.id).bind(target.id).execute(&mut *conn).await?;
-        sqlx::query("INSERT INTO runtime_accepted_batch_item(admission,item,source_admission,target_policy,proof,proof_digest,configuration_input) SELECT $2,item,source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$1 ON CONFLICT DO NOTHING")
-            .bind(source.id).bind(target.id).execute(&mut *conn).await?;
+        let rebound = if let Some(dispatch) = queue_dispatch {
+            queue::copy_rebound_members(conn, source, target, dispatch).await?;
+            true
+        } else {
+            sqlx::query("INSERT INTO runtime_accepted_batch_item(admission,item,source_admission,target_policy,proof,proof_digest,configuration_input) SELECT $2,item,source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$1 ON CONFLICT DO NOTHING")
+                .bind(source.id).bind(target.id).execute(&mut *conn).await?;
+            false
+        };
         sqlx::query("INSERT INTO runtime_admission_dependency(admission,dependency,dependency_kind) SELECT $2,dependency,'accepted_item' FROM runtime_admission_dependency WHERE admission=$1 AND dependency_kind='accepted_item' ON CONFLICT DO NOTHING")
             .bind(source.id).bind(target.id).execute(&mut *conn).await?;
         Self::validate(conn, target)
             .await
             .map_err(|error| retry_denial(error, "target"))?;
+        if rebound {
+            return Ok(());
+        }
         let exact:bool=sqlx::query_scalar("SELECT NOT EXISTS((SELECT item,source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$1 EXCEPT SELECT item,source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$2) UNION ALL (SELECT item,source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$2 EXCEPT SELECT item,source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$1))")
             .bind(source.id).bind(target.id).fetch_one(conn).await?;
         if !exact {

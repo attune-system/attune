@@ -48,6 +48,7 @@ pub enum Action {
     Delete,
     Execute,
     Cancel,
+    Recover,
     Respond,
     Manage,
     Decrypt,
@@ -92,7 +93,7 @@ impl Resource {
             Self::Queues | Self::QueueItems | Self::Rules | Self::Triggers | Self::Artifacts => {
                 &[Read, Create, Update, Delete, Decrypt]
             }
-            Self::Executions => &[Read, Update, Cancel, Decrypt],
+            Self::Executions => &[Read, Update, Cancel, Recover, Decrypt],
             Self::Events => &[Read, Create, Decrypt],
             Self::Enforcements => &[Read, Decrypt],
             Self::Inquiries => &[Read, Create, Update, Delete, Respond, Decrypt],

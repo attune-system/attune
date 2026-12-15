@@ -920,6 +920,10 @@ impl WorkflowContext {
         }
     }
 
+    pub fn has_protected_inputs(&self) -> bool {
+        !self.secret_sources.is_empty() || !self.current_item_secret_sources.is_empty()
+    }
+
     pub fn rendered_condition_truth(value: &JsonValue) -> bool {
         match value {
             JsonValue::String(value) => !matches!(

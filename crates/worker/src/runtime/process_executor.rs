@@ -601,6 +601,8 @@ pub async fn execute_streaming_cancellable(
         stdout_log_writer,
         stderr_log_writer,
         false,
+        false,
+        None,
         None,
         None,
     )
@@ -647,6 +649,8 @@ pub async fn execute_streaming_recipe(
         stdout_log_writer,
         stderr_log_writer,
         true,
+        false,
+        None,
         None,
         Some(deadline),
     )
@@ -670,6 +674,8 @@ pub(super) async fn execute_streaming_with_ownership(
     stdout_log_writer: Option<BoundedLogFileWriter>,
     stderr_log_writer: Option<BoundedLogFileWriter>,
     require_group_exit: bool,
+    observe_prelaunch: bool,
+    mut sandbox_exit: Option<attune_common::workload_sandbox::WorkloadExit>,
     environment_reader: Option<RuntimeEnvironmentReader>,
     deadline_override: Option<TokioInstant>,
 ) -> RuntimeResult<ExecutionResult> {
@@ -733,6 +739,7 @@ pub(super) async fn execute_streaming_with_ownership(
             start.elapsed().as_millis() as u64,
         );
         result.timed_out = timed_out;
+        result.workload_stop = observe_prelaunch.then_some(super::WorkloadStop::BeforeLaunch);
         result
     };
     let mut attempt = 0;
@@ -741,6 +748,7 @@ pub(super) async fn execute_streaming_with_ownership(
         stdin,
         stdout,
         stderr,
+        exit_confirmation,
     } = loop {
         if cancel_token
             .as_ref()
@@ -758,6 +766,7 @@ pub(super) async fn execute_streaming_with_ownership(
             cancel_token.as_ref(),
             execution_deadline,
             use_process_tree,
+            &mut sandbox_exit,
         ) {
             Ok(process) => break process,
             Err(error) if error.raw_os_error() == Some(26) && attempt < ETXTBSY_RETRY_ATTEMPTS => {
@@ -1034,7 +1043,18 @@ pub(super) async fn execute_streaming_with_ownership(
     let (wait_result, (outputs, finalization_elapsed)) = settlement
         .finish_with_logs(Some(report_exit), finalize_logs)
         .await;
-    let (stdout_output, stderr_output) = outputs?;
+    let contained_process_stopped = match exit_confirmation {
+        Some(confirmation) => confirmation.await.unwrap_or(false),
+        None => false,
+    };
+    let workload_stop = contained_process_stopped.then_some(super::WorkloadStop::ContainedExit);
+    let (stdout_output, stderr_output) = outputs.map_err(|error| {
+        if contained_process_stopped {
+            RuntimeError::AfterContainedExit(Box::new(error))
+        } else {
+            error
+        }
+    })?;
     info!(
         elapsed_ms = finalization_elapsed.as_millis() as u64,
         budget_ms = log_finalization_timeout_ms,
@@ -1153,6 +1173,7 @@ pub(super) async fn execute_streaming_with_ownership(
             logs_incomplete,
             log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
             stdout_inline: false,
+            workload_stop,
         });
     }
 
@@ -1173,6 +1194,7 @@ pub(super) async fn execute_streaming_with_ownership(
             logs_incomplete,
             log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
             stdout_inline: false,
+            workload_stop,
         });
     }
 
@@ -1205,6 +1227,7 @@ pub(super) async fn execute_streaming_with_ownership(
         logs_incomplete,
         log_capture_incomplete: Some((stdout_incomplete, stderr_incomplete)),
         stdout_inline: stdout_output.inline,
+        workload_stop,
     })
 }
 
@@ -1223,6 +1246,7 @@ struct StreamingAction {
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     stderr: ChildStderr,
+    exit_confirmation: Option<oneshot::Receiver<bool>>,
 }
 
 impl StreamingAction {
@@ -1232,6 +1256,7 @@ impl StreamingAction {
         cancel_token: Option<&CancellationToken>,
         deadline: Option<TokioInstant>,
         use_process_tree: bool,
+        sandbox_exit: &mut Option<attune_common::workload_sandbox::WorkloadExit>,
     ) -> io::Result<Self> {
         if use_process_tree {
             let mut tree = SetupProcessTree::spawn_streaming(command)?;
@@ -1245,12 +1270,40 @@ impl StreamingAction {
                 .unwrap_or_default();
             let token = cancellation.clone();
             let (report_leader, leader) = oneshot::channel();
+            let watch = sandbox_exit.take();
+            let (report_exit, exit_confirmation) = if watch.is_some() {
+                let (sender, receiver) = oneshot::channel();
+                (Some(sender), Some(receiver))
+            } else {
+                (None, None)
+            };
             let owner = spawn_runtime_task(async move {
+                #[cfg(target_os = "linux")]
+                let namespace_init = match (watch, tree.leader_pid()) {
+                    (Some(watch), Some(launcher)) => tokio::select! {
+                        result = tokio::time::timeout(Duration::from_secs(2), watch.observe(launcher)) => result.ok().flatten(),
+                        _ = token.cancelled() => None,
+                    },
+                    _ => None,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let _ = (watch, report_exit);
                 let (status, stopped) = tree
                     .finish_action(&token, deadline, |state| {
                         let _ = report_leader.send((state, Instant::now()));
                     })
                     .await;
+                #[cfg(target_os = "linux")]
+                if let Some(report) = report_exit {
+                    let settled = if let Some(init) = namespace_init {
+                        tokio::time::timeout(Duration::from_secs(2), init.readable())
+                            .await
+                            .is_ok_and(|ready| ready.is_ok())
+                    } else {
+                        false
+                    };
+                    let _ = report.send(settled);
+                }
                 if stopped {
                     if let Some(reservation) = environment_use {
                         let cleanup = reservation.confirm_shutdown().map_err(io::Error::other);
@@ -1274,6 +1327,7 @@ impl StreamingAction {
                 stdin,
                 stdout,
                 stderr,
+                exit_confirmation,
             });
         }
 
@@ -1300,6 +1354,7 @@ impl StreamingAction {
             stdin,
             stdout,
             stderr,
+            exit_confirmation: None,
         })
     }
 }

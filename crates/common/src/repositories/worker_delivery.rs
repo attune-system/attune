@@ -116,12 +116,14 @@ impl WorkerDeliveryRepository {
                       ('execution_authority_selection', ARRAY['SELECT']),
                       ('recorded_queue_execution_input', ARRAY['SELECT']),
                       ('recorded_queue_item_input', ARRAY['SELECT']),
+                      ('work_queue_dispatch', ARRAY['SELECT']),
                       ('runtime_input_receipt', ARRAY['SELECT']),
                       ('execution_secret_value', ARRAY['SELECT','INSERT','DELETE']),
                       ('runtime_authority_execution_fence', ARRAY['SELECT','UPDATE']),
                       ('runtime_authority_execution_attempt', ARRAY['SELECT','INSERT']),
                       ('worker_delivery_context', ARRAY['SELECT','INSERT']),
                       ('worker_delivery_permit', ARRAY['SELECT','INSERT']),
+                      ('workflow_recovery_recorded_claim', ARRAY['SELECT','INSERT','UPDATE']),
                       ('execution_runtime_read_fence', ARRAY['SELECT','INSERT','UPDATE']),
                       ('execution_runtime_read_origin', ARRAY['SELECT']),
                       ('execution_key_read_origin', ARRAY['SELECT']),
@@ -412,6 +414,138 @@ impl WorkerDeliveryRepository {
     ) -> Result<Option<DeliveryContext>> {
         Ok(sqlx::query_as("SELECT token AS id,execution,admission,attempt,worker,worker_instance,deadline FROM worker_delivery_context WHERE execution=$1")
             .bind(execution).fetch_optional(connection).await?)
+    }
+
+    /// Track a recorded workflow child's claim in the same transaction that
+    /// changes Scheduled to Running. Ordinary recorded work keeps its launch path.
+    pub(super) async fn record_queue_recovery_claim(
+        connection: &mut PgConnection,
+        execution: &crate::models::Execution,
+        worker: i64,
+        instance: Uuid,
+    ) -> Result<bool> {
+        let Some(parent) = execution.parent.filter(|_| {
+            execution
+                .workflow_task
+                .as_ref()
+                .is_some_and(|task| task.triggered_by.is_none() && task.task_index.is_none())
+        }) else {
+            return Ok(false);
+        };
+        Ok(sqlx::query_scalar(
+            "INSERT INTO workflow_recovery_recorded_claim (execution,admission,worker,worker_instance)
+             SELECT $1,a.id,$3,$4 FROM runtime_authority_admission a
+             WHERE a.owner_kind='execution' AND a.owner_id=$1
+               AND EXISTS (SELECT 1 FROM work_queue_dispatch WHERE execution=$2)
+             RETURNING true",
+        )
+        .bind(execution.id)
+        .bind(parent)
+        .bind(worker)
+        .bind(instance)
+        .fetch_optional(connection)
+        .await?
+        .unwrap_or(false))
+    }
+
+    /// Serialize the last prelaunch step against cancellation. Once this commits,
+    /// recovery requires a stop even if cancellation changes the execution first.
+    pub async fn authorize_queue_recovery_launch(
+        connection: &mut PgConnection,
+        context: &DeliveryContext,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "WITH producer AS (
+                 SELECT c.id,c.execution,c.admission,c.worker,c.worker_instance
+                 FROM worker_delivery_context c
+                 JOIN execution e ON e.id=c.execution AND e.worker=c.worker
+                 JOIN runtime_authority_execution_fence f
+                   ON f.execution=c.execution AND f.admission=c.admission AND f.attempt=c.attempt
+                 WHERE c.token=$1 AND c.execution=$2 AND c.admission=$3 AND c.attempt=$4
+                   AND c.worker=$5 AND c.worker_instance=$6 AND e.status='running'
+                   AND c.deadline>clock_timestamp()
+                 FOR SHARE OF e,f
+             )
+             UPDATE workflow_recovery_recorded_claim claim SET delivery=producer.id FROM producer
+             WHERE claim.execution=producer.execution AND claim.admission=producer.admission
+               AND claim.worker=producer.worker AND claim.worker_instance=producer.worker_instance
+               AND claim.delivery IS NULL RETURNING true",
+        )
+        .bind(context.id)
+        .bind(context.execution)
+        .bind(context.admission)
+        .bind(context.attempt)
+        .bind(context.worker)
+        .bind(context.worker_instance)
+        .fetch_optional(connection)
+        .await?
+        .unwrap_or(false))
+    }
+
+    /// Accept the exact producer's observation even after remediation closed it.
+    pub async fn record_recovery_exit(
+        connection: &mut PgConnection,
+        context: &DeliveryContext,
+        could_have_acted: bool,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "UPDATE workflow_recovery_recorded_claim claim SET
+                 could_have_acted=$7, observed_at=clock_timestamp()
+             FROM worker_delivery_context c
+             JOIN runtime_authority_execution_fence f
+               ON f.execution=c.execution AND f.admission=c.admission AND f.attempt=c.attempt
+             WHERE c.token=$1 AND c.execution=$2 AND c.admission=$3 AND c.attempt=$4
+               AND c.worker=$5 AND c.worker_instance=$6 AND claim.execution=c.execution
+               AND claim.delivery=c.id AND claim.observed_at IS NULL RETURNING true",
+        )
+        .bind(context.id)
+        .bind(context.execution)
+        .bind(context.admission)
+        .bind(context.attempt)
+        .bind(context.worker)
+        .bind(context.worker_instance)
+        .bind(could_have_acted)
+        .fetch_optional(connection)
+        .await?
+        .unwrap_or(false))
+    }
+
+    /// A closed claim can only have launched if the worker committed its gate.
+    /// For a launched claim, retain the exact producer's stop observation.
+    pub(super) async fn retained_recovery_exit(
+        connection: &mut PgConnection,
+        execution: &crate::models::Execution,
+    ) -> Result<Option<bool>> {
+        Ok(sqlx::query_scalar::<_, Option<bool>>(
+            "SELECT CASE WHEN claim.delivery IS NULL THEN false ELSE claim.could_have_acted END
+             FROM workflow_recovery_recorded_claim claim
+             JOIN runtime_authority_execution_fence f
+               ON f.execution=claim.execution AND f.admission=claim.admission
+             JOIN execution_runtime_read_fence reads ON reads.admission=claim.admission AND reads.closed
+             WHERE claim.execution=$1 AND claim.worker=$2 AND (claim.delivery IS NULL OR EXISTS (
+                 SELECT 1 FROM worker_delivery_context c WHERE c.id=claim.delivery AND c.attempt=f.attempt
+             )) FOR SHARE OF claim,f,reads",
+        )
+        .bind(execution.id)
+        .bind(execution.worker)
+        .fetch_optional(connection)
+        .await?
+        .flatten())
+    }
+
+    pub(super) async fn close_reconciled_queue_claim(
+        connection: &mut PgConnection,
+        execution: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO execution_runtime_read_fence (admission,closed)
+             SELECT admission,true FROM workflow_recovery_recorded_claim WHERE execution=$1
+             ON CONFLICT (admission) DO UPDATE SET closed=true",
+        )
+        .bind(execution)
+        .execute(connection)
+        .await?;
+        Ok(())
     }
 
     /// Invoke in the transaction allocating the exact version/stream. The source

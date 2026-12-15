@@ -294,6 +294,9 @@ use attune_common::audit::{AuditCategory, AuditOutcome};
         crate::routes::executions::get_execution_stats,
         crate::routes::executions::cancel_execution,
         crate::routes::executions::reschedule_execution,
+        crate::routes::executions::recovery::preview,
+        crate::routes::executions::recovery::confirm,
+        crate::routes::executions::recovery::lineage,
         crate::routes::executions::stream_execution_updates,
         crate::routes::executions::stream_execution_log,
 
@@ -1056,12 +1059,12 @@ mod tests {
             .sum();
 
         assert_eq!(
-            path_count, 219,
+            path_count, 221,
             "Expected every mounted API path in the OpenAPI spec"
         );
 
         assert_eq!(
-            operation_count, 283,
+            operation_count, 286,
             "Expected every mounted API operation in the OpenAPI spec"
         );
 

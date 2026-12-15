@@ -804,6 +804,51 @@ attune execution cancel 123
 attune execution cancel 123 --yes
 ```
 
+#### Recover or resume a workflow
+
+`execution recover` and its alias `execution resume` use the same preview and
+confirmation API as the web UI. The preview shows the pinned release, reused
+results, starting tasks, and attempts that may already have taken effect.
+
+Use a profile authenticated with an Access token. The operator needs read
+access to the source and its required execution history. For delegated runs,
+the original owner can confirm if they retain Execute permission and their
+original grant selection. Another operator needs scoped `executions:recover`
+on the source. Recorded runs require scoped Recover permission and retain the
+recorded sponsor's authority.
+
+```bash
+attune execution recover 123 --preview
+attune execution recover 123
+attune execution resume 124
+attune --output json execution resume 124 --preview
+```
+
+In an interactive terminal, review the preview and confirm to start a linked
+execution. When replay attempts may have taken effect, acknowledge them before
+confirming. For non-interactive confirmation, pass `--yes` and one
+`--acknowledge-attempt ID` for each replay attempt whose possible effects you
+have checked. Earlier attempts of tasks whose results will be reused are
+shown for context.
+
+```bash
+attune --output json execution recover 123 --yes --acknowledge-attempt 126
+```
+
+If the preview asks for signed provider outcomes, give the verifier the
+account and operation details from the web UI or recovery API. On Unix,
+`attune execution recover 123 --preview --export-challenges challenges.json`
+saves those details to a new owner-only file. CLI previews show attempt IDs
+and challenge digests. Save the signed statements one per line and pass
+`--reconciliation-file outcomes.txt` to verify them in a new preview and use
+them for confirmation.
+
+Confirmation prints the linked execution ID. Follow it with
+`attune execution watch <id>`. The `execution rerun` command starts from
+the beginning using the current release.
+
+See [workflow recovery and signed outcomes](../api/api-executions.md#preview-and-confirm-workflow-recovery).
+
 #### Get Raw Execution Result
 ```bash
 # Get result as JSON (default)

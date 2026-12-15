@@ -27,29 +27,6 @@ impl WorkflowDelegationFixture {
     }
 
     async fn create_with_ownership(named: bool, managed: bool) -> Result<Self> {
-        use attune_common::{
-            repositories::{
-                executable_snapshot::ExecutableSnapshotRepository,
-                execution_admission::ExecutionAdmissionRepository as Admission,
-                identity::{CreatePermissionSetInput, PermissionSetRepository},
-                schema_contract::{BindingOwner, SchemaContractRepository},
-                schema_type::SchemaTypeRepository,
-            },
-            value_schema::CompiledContract,
-        };
-        use sha2::{Digest, Sha256};
-
-        let config = Config::load_from_file(&format!(
-            "{}/../../config.test.yaml",
-            env!("CARGO_MANIFEST_DIR")
-        ))?;
-        let database = TestDatabase::create(&config.database)
-            .await?
-            .with_cleanup_on_drop();
-        let pool = database.pool();
-        let release_files = tempfile::tempdir()?;
-        let content_path = release_files.path().join("pack");
-        std::fs::create_dir_all(&content_path)?;
         let workflow_source = r#"
 version: "1.0.0"
 tasks:
@@ -79,6 +56,33 @@ tasks:
     action: adhoc_workflow_delegation_it.consume
     permission_set_refs: "{{ parameters.refs }}"
 "#;
+        Self::create_with_source(named, managed, workflow_source).await
+    }
+
+    async fn create_with_source(named: bool, managed: bool, workflow_source: &str) -> Result<Self> {
+        use attune_common::{
+            repositories::{
+                executable_snapshot::ExecutableSnapshotRepository,
+                execution_admission::ExecutionAdmissionRepository as Admission,
+                identity::{CreatePermissionSetInput, PermissionSetRepository},
+                schema_contract::{BindingOwner, SchemaContractRepository},
+                schema_type::SchemaTypeRepository,
+            },
+            value_schema::CompiledContract,
+        };
+        use sha2::{Digest, Sha256};
+
+        let config = Config::load_from_file(&format!(
+            "{}/../../config.test.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        ))?;
+        let database = TestDatabase::create(&config.database)
+            .await?
+            .with_cleanup_on_drop();
+        let pool = database.pool();
+        let release_files = tempfile::tempdir()?;
+        let content_path = release_files.path().join("pack");
+        std::fs::create_dir_all(&content_path)?;
         let files = [
             (
                 "pack.yaml",
@@ -166,8 +170,10 @@ tasks:
             },
         )
         .await?;
+        let workflow = attune_common::workflow::parse_workflow_yaml(workflow_source)?;
         let mut actions = Vec::new();
         for name in ["delegation", "consume"] {
+            let provider_result = name == "consume" && !workflow.recovery_policies.is_empty();
             actions.push(
                 ActionRepository::create(
                     pool,
@@ -176,7 +182,7 @@ tasks:
                         parameter_delivery: None,
                         parameter_format: None,
 output_policy: Default::default(),
-                        output_format: Default::default(),
+                        output_format: if provider_result { attune_common::models::OutputFormat::Json } else { Default::default() },
                         r#ref: format!("{}.{}", pack.r#ref, name),
                         pack: pack.id,
                         pack_ref: pack.r#ref.clone(),
@@ -191,7 +197,7 @@ output_policy: Default::default(),
                         worker_tolerations: serde_json::json!([]),
                         worker_affinity: serde_json::json!({}),
                         param_schema: None,
-                        out_schema: None,
+                        out_schema: provider_result.then(|| serde_json::json!({"confirmation":{"type":"string"}})),
                         is_adhoc: !managed,
                         accesses_mcp: false,
                         default_execution_permission_set_refs: Vec::new(),
@@ -208,7 +214,6 @@ output_policy: Default::default(),
                 .await?,
             );
         }
-        let workflow = attune_common::workflow::parse_workflow_yaml(workflow_source)?;
         let graph = TaskGraph::from_workflow(&workflow)?;
         let definition = WorkflowDefinitionRepository::create(
             pool,

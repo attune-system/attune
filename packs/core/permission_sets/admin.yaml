@@ -17,7 +17,7 @@ grants:
   - resource: triggers
     actions: [read, create, update, delete, decrypt]
   - resource: executions
-    actions: [read, update, cancel, decrypt]
+    actions: [read, update, cancel, recover, decrypt]
   - resource: events
     actions: [read, create, decrypt]
   - resource: enforcements

@@ -1380,6 +1380,15 @@ impl RuntimeAuthorityRepository {
         source: Id,
         target: Id,
     ) -> Result<()> {
+        Self::retain_inherited_admission_with_queue_dispatch(connection, source, target, None).await
+    }
+
+    pub(super) async fn retain_inherited_admission_with_queue_dispatch(
+        connection: &mut PgConnection,
+        source: Id,
+        target: Id,
+        queue_dispatch: Option<super::accepted_batch_dependency::QueueDispatchRebinding<'_>>,
+    ) -> Result<()> {
         let source = Self::require_retained_admission(connection, source).await?;
         let target: RuntimeAdmissionRecord = sqlx::query_as(&format!(
             "SELECT {ADMISSION_COLUMNS} FROM runtime_authority_admission WHERE id=$1 FOR SHARE"
@@ -1389,7 +1398,10 @@ impl RuntimeAuthorityRepository {
         .await?
         .ok_or_else(|| Error::PermissionDenied("Retry target admission is unavailable".into()))?;
         super::accepted_batch_dependency::AcceptedBatchDependencyRepository::copy_inherited(
-            connection, &source, &target,
+            connection,
+            &source,
+            &target,
+            queue_dispatch,
         )
         .await?;
         let target = Self::require_retained_admission(connection, target.id).await?;

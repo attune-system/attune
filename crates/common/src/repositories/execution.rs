@@ -195,10 +195,11 @@ pub struct ExecutionTransition {
     pub previous_status: ExecutionStatus,
 }
 
-/// A worker claim and the delegated attempt established in that transaction.
+/// A worker claim and its recovery fences established in the same transaction.
 pub struct WorkerExecutionClaim {
     pub transition: ExecutionTransition,
     pub delegated_attempt: Option<uuid::Uuid>,
+    pub recorded_queue_claim: bool,
 }
 
 pub struct ExecutionRepository;
@@ -277,18 +278,27 @@ impl ExecutionRepository {
         worker: Id,
         assignment: Option<&WorkerExecutionAssignment>,
     ) -> Result<ExecutionTransition> {
-        Ok(
-            Self::claim_worker_execution_with_attempt(tx, id, worker, assignment)
-                .await?
-                .transition,
-        )
+        Ok(Self::claim_worker(tx, id, worker, assignment, false)
+            .await?
+            .transition)
     }
 
+    /// Claim from a direct worker that consumes the returned launch fence.
     pub async fn claim_worker_execution_with_attempt(
         tx: &mut sqlx::Transaction<'_, Postgres>,
         id: Id,
         worker: Id,
         assignment: Option<&WorkerExecutionAssignment>,
+    ) -> Result<WorkerExecutionClaim> {
+        Self::claim_worker(tx, id, worker, assignment, true).await
+    }
+
+    async fn claim_worker(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        id: Id,
+        worker: Id,
+        assignment: Option<&WorkerExecutionAssignment>,
+        direct_worker: bool,
     ) -> Result<WorkerExecutionClaim> {
         use super::execution_runtime_admission::{
             ExecutionAdmissionRepository, ExistingExecutionAuthority,
@@ -305,7 +315,7 @@ impl ExecutionRepository {
         let execution = Self::find_by_id_for_update(tx, id)
             .await?
             .ok_or_else(stale)?;
-        if let Some(assignment) = assignment {
+        let delivery_instance = if let Some(assignment) = assignment {
             if execution.worker != Some(worker)
                 || execution.status != ExecutionStatus::Scheduled
                 || execution.updated != assignment.scheduled_at
@@ -317,19 +327,30 @@ impl ExecutionRepository {
             let instance = assignment.instance.to_string();
             let registration =
                 super::runtime::WorkerRepository::find_registration_for_share(tx, worker).await?;
-            if !registration.is_some_and(|worker| {
-                worker.worker_role == crate::models::WorkerRole::Action
-                    && worker.status == Some(crate::models::WorkerStatus::Active)
-                    && (!recorded || !worker.cordoned)
-                    && worker
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta["registration_incarnation"].as_str())
-                        == Some(instance.as_str())
-            }) {
-                return Err(stale());
-            }
-        }
+            let registration = registration
+                .filter(|worker| {
+                    worker.worker_role == crate::models::WorkerRole::Action
+                        && worker.status == Some(crate::models::WorkerStatus::Active)
+                        && (!recorded || !worker.cordoned)
+                        && worker
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta["registration_incarnation"].as_str())
+                            == Some(instance.as_str())
+                })
+                .ok_or_else(stale)?;
+            // The registration boot guards the assignment. The delivery
+            // instance is a separate identity advertised by direct workers.
+            registration
+                .capabilities
+                .as_ref()
+                .and_then(|capabilities| capabilities.get("log_delivery_instance"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                .filter(|instance| direct_worker && recorded && !instance.is_nil())
+        } else {
+            None
+        };
         let delegated_attempt = if recorded {
             None
         } else {
@@ -346,9 +367,21 @@ impl ExecutionRepository {
             None,
         )
         .await?;
+        let recorded_queue_claim = if let Some(instance) = delivery_instance {
+            super::worker_delivery::WorkerDeliveryRepository::record_queue_recovery_claim(
+                tx,
+                &transition.execution,
+                worker,
+                instance,
+            )
+            .await?
+        } else {
+            false
+        };
         Ok(WorkerExecutionClaim {
             transition,
             delegated_attempt,
+            recorded_queue_claim,
         })
     }
 
@@ -1925,6 +1958,14 @@ impl ExecutionRepository {
         } else {
             None
         };
+        if result.as_ref().is_some_and(|execution| {
+            execution.status == ExecutionStatus::Cancelled && execution.workflow_task.is_some()
+        }) {
+            super::worker_delivery::WorkerDeliveryRepository::close_reconciled_queue_claim(
+                &mut tx, id,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(result)
     }
@@ -2059,7 +2100,28 @@ impl ExecutionRepository {
             .await?)
     }
 
-    /// Aggregates only the newest retry attempt for every materialized index.
+    /// The named result of a scan recovered across a gap uses the highest
+    /// ordinal, including batches that were retained without a local child.
+    pub async fn last_workflow_batch_attempt(
+        conn: &mut PgConnection,
+        workflow: Id,
+        task: &str,
+    ) -> Result<Option<Execution>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {SELECT_COLUMNS} FROM execution
+             WHERE workflow_task->>'workflow_execution'=$1 AND workflow_task->>'task_name'=$2
+               AND workflow_task->>'task_index' IS NOT NULL
+             ORDER BY (workflow_task->>'task_index')::INT DESC, retry_count DESC, created DESC, id DESC
+             LIMIT 1",
+        ))
+        .bind(workflow.to_string())
+        .bind(task)
+        .fetch_optional(conn)
+        .await?)
+    }
+
+    /// Aggregates the newest attempt for each index. A retryable failure
+    /// occupies its slot until retry admission or the tasks settle.
     pub async fn summarize_workflow_task_latest_attempts<'e, E>(
         executor: E,
         workflow_execution_id: Id,
@@ -2070,7 +2132,8 @@ impl ExecutionRepository {
     {
         let (in_flight, has_failed): (i64, bool) = sqlx::query_as(
             "WITH ranked AS ( \
-                 SELECT status, ROW_NUMBER() OVER ( \
+                 SELECT status, retry_count, COALESCE((workflow_task->>'max_retries')::INT, 0) AS max_retries, \
+                        ROW_NUMBER() OVER ( \
                      PARTITION BY (workflow_task->>'task_index')::int \
                      ORDER BY retry_count DESC, created DESC, id DESC) AS attempt_rank \
                  FROM execution \
@@ -2079,9 +2142,10 @@ impl ExecutionRepository {
                    AND workflow_task->>'task_index' IS NOT NULL \
              ) \
              SELECT COUNT(*) FILTER (WHERE status NOT IN \
-                        ('completed', 'failed', 'timeout', 'cancelled', 'abandoned'))::BIGINT, \
-                    COALESCE(BOOL_OR(status IN \
-                        ('failed', 'timeout', 'cancelled', 'abandoned')), FALSE) \
+                        ('completed', 'failed', 'timeout', 'cancelled', 'abandoned') \
+                        OR (status IN ('failed', 'timeout') AND retry_count < max_retries))::BIGINT, \
+                    COALESCE(BOOL_OR(status IN ('cancelled', 'abandoned') \
+                        OR (status IN ('failed', 'timeout') AND retry_count >= max_retries)), FALSE) \
              FROM ranked WHERE attempt_rank = 1",
         )
         .bind(workflow_execution_id.to_string())

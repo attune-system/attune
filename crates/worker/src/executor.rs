@@ -44,6 +44,7 @@ use attune_common::repositories::runtime::WorkerRepository;
 use attune_common::repositories::runtime::SELECT_COLUMNS as RUNTIME_SELECT_COLUMNS;
 use attune_common::repositories::runtime_version::RuntimeVersionRepository;
 use attune_common::repositories::schema_contract::ActionSchemaBinding;
+use attune_common::repositories::worker_delivery::WorkerDeliveryRepository;
 use attune_common::repositories::{FindById, FindByRef, Update};
 use attune_common::runtime_detection::normalize_runtime_name;
 use attune_common::secret_values::{prepare_secret_values, ENTITY_EXECUTION_RESULT};
@@ -60,7 +61,9 @@ use tokio::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::artifacts::ArtifactManager;
-use crate::runtime::{BoundedLogFileWriter, ExecutionContext, ExecutionResult, RuntimeRegistry};
+use crate::runtime::{
+    BoundedLogFileWriter, ExecutionContext, ExecutionResult, RuntimeRegistry, WorkloadStop,
+};
 use crate::secrets::SecretManager;
 
 /// A persisted terminal row and the process outcome. Preparation failures can
@@ -338,6 +341,7 @@ struct ExecutionPreparation {
     binding: ActionSchemaBinding,
     parameter_secret_paths: Option<Vec<String>>,
     delegated_attempt: Option<uuid::Uuid>,
+    recorded_queue_claim: bool,
     recorded_delivery: OnceLock<attune_common::repositories::worker_delivery::DeliveryContext>,
     stdout_path: Arc<OnceLock<PathBuf>>,
     stderr_path: Arc<OnceLock<PathBuf>>,
@@ -683,6 +687,8 @@ impl ActionExecutor {
         let action = match self.load_action(&execution).await {
             Ok(action) => action,
             Err(error) => {
+                self.record_recovery_settlement(&execution, claim.delegated_attempt)
+                    .await;
                 let transition = self
                     .fail_before_preparation(execution_id, "Failed to load pinned action")
                     .await?;
@@ -698,6 +704,8 @@ impl ActionExecutor {
             binding: match self.schema_binding(execution_id).await {
                 Ok(binding) => binding,
                 Err(error) => {
+                    self.record_recovery_settlement(&execution, claim.delegated_attempt)
+                        .await;
                     let transition = self
                         .fail_before_preparation(
                             execution_id,
@@ -712,6 +720,7 @@ impl ActionExecutor {
             },
             parameter_secret_paths: None,
             delegated_attempt: claim.delegated_attempt,
+            recorded_queue_claim: claim.recorded_queue_claim,
             recorded_delivery: OnceLock::new(),
             stdout_path: Arc::new(OnceLock::new()),
             stderr_path: Arc::new(OnceLock::new()),
@@ -724,6 +733,10 @@ impl ActionExecutor {
             Ok(ctx) => ctx,
             Err(e) => {
                 error!("Failed to prepare execution context: {}", e);
+                // Context preparation reads and stages inputs and releases. Pack
+                // code is first launched by the runtime after it returns.
+                self.record_recovery_settlement(&execution, preparation.delegated_attempt)
+                    .await;
                 let transition = self
                     .handle_execution_failure(
                         execution_id,
@@ -753,9 +766,40 @@ impl ActionExecutor {
         // Note: execute_action should rarely return Err - most failures should be
         // captured in ExecutionResult with non-zero exit codes
         let process_started = std::time::Instant::now();
-        let mut result = match self.execute_action(context).await {
+        let launch = if cancel_token.is_cancelled() {
+            Ok(false)
+        } else if preparation.recorded_queue_claim {
+            self.authorize_recorded_queue_launch(&preparation).await
+        } else {
+            Ok(true)
+        };
+        let launch_authorized = matches!(launch, Ok(true));
+        let outcome = match launch {
+            Ok(true) => self.execute_action(context).await,
+            Ok(false) => Ok(ExecutionResult::failure(
+                -1,
+                String::new(),
+                "Execution cancelled before launch".into(),
+                0,
+            )),
+            Err(error) => Err(crate::runtime::RuntimeError::BeforeLaunch(
+                error.to_string(),
+            )),
+        };
+        let mut result = match outcome {
             Ok(result) => result,
             Err(e) => {
+                match &e {
+                    crate::runtime::RuntimeError::BeforeLaunch(_) if launch_authorized => {
+                        self.record_prepared_recovery_exit(&execution, &preparation, false)
+                            .await;
+                    }
+                    crate::runtime::RuntimeError::AfterContainedExit(_) => {
+                        self.record_prepared_recovery_exit(&execution, &preparation, true)
+                            .await;
+                    }
+                    _ => {}
+                }
                 error!("Action execution failed catastrophically: {}", e);
                 if let Err(finalize_err) = self.finalize_file_artifacts(execution_id).await {
                     warn!(
@@ -775,10 +819,22 @@ impl ActionExecutor {
                     .await?;
                 return Ok(ExecutionOutcome {
                     transition,
-                    result: Err(e),
+                    result: Err(Error::Internal(e.to_string())),
                 });
             }
         };
+
+        if let Some(stop) = result.workload_stop {
+            self.record_prepared_recovery_exit(
+                &execution,
+                &preparation,
+                stop == WorkloadStop::ContainedExit,
+            )
+            .await;
+        } else if !launch_authorized {
+            self.record_recovery_settlement(&execution, preparation.delegated_attempt)
+                .await;
+        }
 
         debug!(
             phase = "process_and_capture",
@@ -875,6 +931,74 @@ impl ActionExecutor {
             transition,
             result: Ok(result),
         })
+    }
+
+    async fn record_recovery_settlement(&self, execution: &Execution, attempt: Option<uuid::Uuid>) {
+        let (Some(worker), Some(attempt), Some(_)) =
+            (execution.worker, attempt, &execution.workflow_task)
+        else {
+            return;
+        };
+        let result = async {
+            let mut conn = self.pool.acquire().await?;
+            attune_common::repositories::delegated_execution::DelegatedExecutionRepository::record_worker_settlement(
+                &mut conn, execution.id, worker, attempt,
+            )
+            .await
+        }
+        .await;
+        if !matches!(result, Ok(true)) {
+            warn!(
+                execution_id = execution.id,
+                "Workflow recovery settlement could not be persisted"
+            );
+        }
+    }
+
+    async fn record_prepared_recovery_exit(
+        &self,
+        execution: &Execution,
+        preparation: &ExecutionPreparation,
+        could_have_acted: bool,
+    ) {
+        if execution.workflow_task.is_none() {
+            return;
+        }
+        if !preparation.recorded_queue_claim {
+            self.record_recovery_settlement(execution, preparation.delegated_attempt)
+                .await;
+            return;
+        }
+        let Some(delivery) = preparation.recorded_delivery.get() else {
+            return;
+        };
+        let recorded = async {
+            let mut connection = self.pool.acquire().await?;
+            WorkerDeliveryRepository::record_recovery_exit(
+                &mut connection,
+                delivery,
+                could_have_acted,
+            )
+            .await
+        }
+        .await;
+        if !matches!(recorded, Ok(true)) {
+            warn!(
+                execution_id = execution.id,
+                "Recorded workflow recovery exit could not be persisted"
+            );
+        }
+    }
+
+    async fn authorize_recorded_queue_launch(
+        &self,
+        preparation: &ExecutionPreparation,
+    ) -> Result<bool> {
+        let delivery = preparation.recorded_delivery.get().ok_or_else(|| {
+            Error::PermissionDenied("Recorded queue launch requires its worker delivery".into())
+        })?;
+        let mut conn = self.pool.acquire().await?;
+        WorkerDeliveryRepository::authorize_queue_recovery_launch(&mut conn, delivery).await
     }
 
     /// No parameters were restored and no code was launched at this point.
@@ -1678,6 +1802,8 @@ impl ActionExecutor {
         let context = ExecutionContext {
             native_invocation,
             installed_preparation,
+            observe_recovery_exit: execution.workflow_task.is_some()
+                && (preparation.delegated_attempt.is_some() || preparation.recorded_queue_claim),
             execution_id: execution.id,
             action_ref: execution.action_ref.clone(),
             parameters,
@@ -1987,20 +2113,17 @@ impl ActionExecutor {
     }
 
     /// Execute the action using the runtime registry
-    async fn execute_action(&self, context: ExecutionContext) -> Result<ExecutionResult> {
+    async fn execute_action(
+        &self,
+        context: ExecutionContext,
+    ) -> crate::runtime::RuntimeResult<ExecutionResult> {
         debug!("Executing action: {}", context.action_ref);
 
         let runtime = self
             .runtime_registry
             .get_runtime(&context)
-            .map_err(|e| Error::Internal(e.to_string()))?;
-
-        let result = runtime
-            .execute(context)
-            .await
-            .map_err(|e| Error::Internal(e.to_string()))?;
-
-        Ok(result)
+            .map_err(|e| crate::runtime::RuntimeError::BeforeLaunch(e.to_string()))?;
+        runtime.execute(context).await
     }
 
     /// Store only the classified public result; raw output is a protected channel.
@@ -3506,6 +3629,7 @@ mod tests {
             binding,
             parameter_secret_paths: Some(Vec::new()),
             delegated_attempt: Some(*attempt),
+            recorded_queue_claim: false,
             recorded_delivery: OnceLock::new(),
             stdout_path: Arc::new(OnceLock::new()),
             stderr_path: Arc::new(OnceLock::new()),

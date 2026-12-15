@@ -561,7 +561,18 @@ impl CompletionListener {
         attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(&mut tx)
             .await?;
         let queue = WorkQueueRepository::find_by_id_for_share(&mut tx, dispatch.queue).await?;
-        Self::lock_queue_completion_items(&mut tx, execution.id, &leased_items).await?;
+        let locked_items =
+            Self::lock_queue_completion_items(&mut tx, execution.id, &leased_items).await;
+        let Some(dispatch) =
+            WorkQueueDispatchRepository::find_by_execution_for_update(&mut tx, execution.id)
+                .await?
+        else {
+            return Ok(execution.clone());
+        };
+        if Self::is_terminal_dispatch_status(dispatch.status) {
+            return Ok(execution.clone());
+        }
+        locked_items?;
         let recorded = attune_common::repositories::execution_admission::ExecutionAdmissionRepository::is_recorded(&mut tx, execution.id).await?;
         let accepted_completion = if recorded {
             let queue = queue

@@ -11,6 +11,7 @@ export enum RbacAction {
   DELETE = "delete",
   EXECUTE = "execute",
   CANCEL = "cancel",
+  RECOVER = "recover",
   RESPOND = "respond",
   MANAGE = "manage",
   DECRYPT = "decrypt",

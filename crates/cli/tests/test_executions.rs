@@ -7,6 +7,9 @@ use predicates::prelude::*;
 mod common;
 use common::*;
 
+#[path = "test_executions/recovery.rs"]
+mod recovery;
+
 #[tokio::test]
 async fn test_execution_list_authenticated() {
     let fixture = TestFixture::new().await;

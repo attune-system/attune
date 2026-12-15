@@ -3,6 +3,7 @@ import {
   useExecution,
   useCancelExecution,
   useRescheduleExecution,
+  useWorkflowRecoveryLineage,
 } from "@/hooks/useExecutions";
 import { useExecutionSecretValues } from "@/hooks/useExecutionSecretValues";
 import { useAction } from "@/hooks/useActions";
@@ -38,6 +39,7 @@ import EntityHistoryPanel from "@/components/common/EntityHistoryPanel";
 import ExecutionArtifactsPanel from "@/components/executions/ExecutionArtifactsPanel";
 import ExecutionProgressBar from "@/components/executions/ExecutionProgressBar";
 import WorkflowDetailsPanel from "@/components/executions/WorkflowDetailsPanel";
+import WorkflowRecoveryDialog from "@/components/executions/WorkflowRecoveryDialog";
 import { STANDARD_EXECUTION_ACCESS_REF } from "@/lib/permissions";
 
 /** Format a duration in ms to a human-readable string. */
@@ -184,13 +186,28 @@ export default function ExecutionDetailPage() {
   // Fetch the action so we can get param_schema for the re-run modal
   const { data: actionData } = useAction(execution?.action_ref || "");
 
-  // Determine if this execution is a workflow (action has workflow_def)
-  const isWorkflow = !!actionData?.data?.workflow_def;
+  const { data: recoveryData } = useWorkflowRecoveryLineage(execution?.id);
+  const recovery = recoveryData?.data;
+  const isWorkflow =
+    recovery?.tasks != null || !!actionData?.data?.workflow_def;
+  const pinnedDefinition = useMemo(() => {
+    if (!recovery?.tasks) return undefined;
+    return {
+      tasks: recovery.tasks.map((task) => ({
+        name: task.name,
+        action: task.action ?? undefined,
+        next: task.successors.length
+          ? [{ when: "{{ succeeded() }}", do: task.successors }]
+          : [],
+      })),
+    };
+  }, [recovery]);
   // Actions that may spawn child executions via the MCP server should also
   // surface a child-execution panel even though they are not formal workflows.
   const hasChildExecutions = isWorkflow || !!actionData?.data?.accesses_mcp;
 
   const [showRerunModal, setShowRerunModal] = useState(false);
+  const [recoveryDialogSource, setRecoveryDialogSource] = useState<number>();
   const cancelExecution = useCancelExecution();
   const rescheduleExecution = useRescheduleExecution();
 
@@ -378,6 +395,20 @@ export default function ExecutionDetailPage() {
                 Cancel
               </button>
             )}
+            {isWorkflow &&
+              (execution.status === ExecutionStatus.FAILED ||
+                execution.status === ExecutionStatus.CANCELLED) &&
+              !recovery?.recovered_by && (
+                <button
+                  type="button"
+                  onClick={() => setRecoveryDialogSource(execution.id)}
+                  className="rounded border border-blue-600 px-4 py-2 text-blue-700 hover:bg-blue-50"
+                >
+                  {execution.status === ExecutionStatus.CANCELLED
+                    ? "Preview continuation"
+                    : "Preview recovery"}
+                </button>
+              )}
             <button
               onClick={() => setShowRerunModal(true)}
               disabled={!actionData?.data}
@@ -385,7 +416,9 @@ export default function ExecutionDetailPage() {
               title={
                 !actionData?.data
                   ? "Loading action details..."
-                  : "Re-run this action with the same parameters"
+                  : isWorkflow
+                    ? "Start from the beginning using the current action release"
+                    : "Re-run this action with the same parameters"
               }
             >
               <RotateCcw className="h-4 w-4" />
@@ -401,6 +434,35 @@ export default function ExecutionDetailPage() {
             {execution.action_ref}
           </Link>
         </p>
+        {recovery?.recovered_from != null && (
+          <p className="mt-2 text-sm text-gray-700">
+            Recovered from{" "}
+            <Link
+              className="text-blue-700 underline"
+              to={`/executions/${recovery.recovered_from}`}
+            >
+              #{recovery.recovered_from}
+            </Link>
+          </p>
+        )}
+        {recovery?.recovered_by != null && (
+          <p className="mt-2 text-sm text-gray-700">
+            Recovery run{" "}
+            <Link
+              className="text-blue-700 underline"
+              to={`/executions/${recovery.recovered_by}`}
+            >
+              #{recovery.recovered_by}
+            </Link>
+          </p>
+        )}
+        {recovery?.selected_task &&
+          (recovery.recovered_from != null || recovery.recovered_by == null) &&
+          recovery.reused_tasks.length > 0 && (
+            <p className="mt-2 text-sm text-gray-700">
+              Reused results from {recovery.reused_tasks.join(", ")}.
+            </p>
+          )}
         {execution.workflow_task && (
           <p className="text-sm text-indigo-600 mt-1 flex items-center gap-1.5">
             <span className="text-gray-500">Task</span>{" "}
@@ -429,10 +491,19 @@ export default function ExecutionDetailPage() {
           <WorkflowDetailsPanel
             parentExecution={execution}
             actionRef={execution.action_ref}
+            pinnedDefinition={pinnedDefinition}
             title={isWorkflow ? "Workflow Details" : "Agent Session Details"}
             tasksTabLabel={isWorkflow ? "Tasks" : "Attune MCP Tool Calls"}
           />
         </div>
+      )}
+
+      {recoveryDialogSource === execution.id && (
+        <WorkflowRecoveryDialog
+          executionId={execution.id}
+          cancelled={execution.status === ExecutionStatus.CANCELLED}
+          onClose={() => setRecoveryDialogSource(undefined)}
+        />
       )}
 
       {/* Re-Run Modal */}

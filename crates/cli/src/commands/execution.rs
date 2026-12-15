@@ -15,6 +15,9 @@ use crate::manual_execution::{ManualExecutionOptions, ManualExecutionRequest};
 use crate::output::{self, OutputFormat};
 use crate::wait::{extract_stdout, watch_execution, WaitOptions, WatchOutcome};
 
+mod recovery;
+pub use recovery::RecoveryOptions;
+
 #[derive(Subcommand)]
 pub enum ExecutionCommands {
     /// List executions
@@ -136,6 +139,9 @@ pub enum ExecutionCommands {
         #[arg(long)]
         yes: bool,
     },
+    /// Recover a failed or cancelled workflow using completed results
+    #[command(visible_alias = "resume")]
+    Recover(RecoveryOptions),
     /// Get raw execution result
     Result {
         /// Execution ID
@@ -441,6 +447,9 @@ pub async fn handle_execution_command(
                 api_url,
             )
             .await
+        }
+        ExecutionCommands::Recover(options) => {
+            recovery::handle(profile, options, api_url, output_format).await
         }
         ExecutionCommands::Rerun {
             execution_id,

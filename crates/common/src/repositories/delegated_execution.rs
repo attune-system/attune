@@ -294,10 +294,101 @@ impl DelegatedExecutionRepository {
         let source = Box::pin(Self::validate(conn, parent)).await?;
         require_open_parent(conn, &source).await?;
         let selected = Box::pin(Self::validate(conn, child)).await?;
-        let row = ExecutionRepository::find_by_id(&mut *conn, child)
+        Self::validate_child_ceiling(conn, &source, &selected).await
+    }
+
+    /// Historical relationships authorize recovery inspection only. A child
+    /// that reached a worker needs its closed producer evidence, even if it failed.
+    pub(super) async fn validate_recovery_child(
+        conn: &mut PgConnection,
+        source: &ExecutionAuthoritySelection,
+        child: &crate::models::Execution,
+    ) -> Result<()> {
+        let selected = if child.started_at.is_some()
+            || child.status == crate::models::ExecutionStatus::Completed
+        {
+            Self::require_closed_output(conn, child.id).await?
+        } else {
+            Self::validate(conn, child.id).await?
+        };
+        if !selected.explicit
+            || !matches!(
+                child.status,
+                crate::models::ExecutionStatus::Completed
+                    | crate::models::ExecutionStatus::Failed
+                    | crate::models::ExecutionStatus::Timeout
+                    | crate::models::ExecutionStatus::Abandoned
+                    | crate::models::ExecutionStatus::Cancelled
+            )
+        {
+            return Err(denied());
+        }
+        Self::validate_child_ceiling(conn, source, &selected).await
+    }
+
+    /// Recovery holds the execution row while checking for a durable worker claim.
+    pub(super) async fn has_worker_attempt(conn: &mut PgConnection, execution: Id) -> Result<bool> {
+        let attempt: Option<Id> = sqlx::query_scalar(
+            "SELECT execution FROM delegated_execution_attempt
+             WHERE execution=$1 AND producer_kind='worker' FOR SHARE",
+        )
+        .bind(execution)
+        .fetch_optional(conn)
+        .await?;
+        Ok(attempt.is_some())
+    }
+
+    /// Report that the local action can no longer run. The worker supplies the
+    /// exact claim after observing shutdown, even if remediation closed it first.
+    pub async fn record_worker_settlement(
+        conn: &mut PgConnection,
+        execution: Id,
+        worker: Id,
+        attempt: Uuid,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE delegated_execution_attempt a SET recovery_settled=TRUE,
+                 recovery_settled_at=COALESCE(a.recovery_settled_at,clock_timestamp())
+             FROM execution e
+             WHERE a.execution=$1 AND a.worker=$2 AND a.attempt=$3
+               AND a.producer_kind='worker' AND e.id=a.execution
+               AND e.worker=a.worker AND e.started_at IS NOT NULL
+               AND e.parent IS NOT NULL AND e.workflow_task IS NOT NULL",
+        )
+        .bind(execution)
+        .bind(worker)
+        .bind(attempt)
+        .execute(conn)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn recovery_worker_settled(
+        conn: &mut PgConnection,
+        execution: Id,
+        worker: Option<Id>,
+    ) -> Result<bool> {
+        let settled = sqlx::query_scalar(
+            "SELECT recovery_settled FROM delegated_execution_attempt
+             WHERE execution=$1 AND worker=$2 AND producer_kind='worker' AND closed
+             FOR SHARE",
+        )
+        .bind(execution)
+        .bind(worker)
+        .fetch_optional(conn)
+        .await?;
+        Ok(settled.unwrap_or(false))
+    }
+
+    async fn validate_child_ceiling(
+        conn: &mut PgConnection,
+        source: &ExecutionAuthoritySelection,
+        selected: &ExecutionAuthoritySelection,
+    ) -> Result<()> {
+        let row = ExecutionRepository::find_by_id(&mut *conn, selected.execution)
             .await?
             .ok_or_else(denied)?;
-        if row.parent != Some(parent) || source.owner != selected.owner {
+        if row.parent != Some(source.execution) || source.owner != selected.owner {
             return Err(denied());
         }
         let ceiling = DelegationAuthority::new(

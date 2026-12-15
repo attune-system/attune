@@ -2284,6 +2284,7 @@ impl CacheGenerationRepository {
              WHERE (state = 'failed' \
                 OR (state = 'retired' AND readable_until IS NOT NULL AND readable_until <= NOW())) \
                 AND NOT file_evidence_cache_generation_pinned(g.id) \
+                AND NOT workflow_recovery_cache_generation_pinned(g.id) \
                AND NOT EXISTS (SELECT 1 FROM workflow_cache_iteration i \
                                JOIN workflow_execution w ON w.id = i.workflow_execution \
                                WHERE i.generation = g.id AND i.state = 'scanning' \
@@ -2852,6 +2853,32 @@ pub enum CacheReclamationAdmission {
 }
 
 impl CacheEntryRepository {
+    /// Hold graph, cache admission and parent locks through recovery's pin handoff.
+    /// The outer transaction has not locked source rows. Release graph before
+    /// waiting for a cache operation that may still need shared graph admission.
+    pub async fn protect_recovery_pin(
+        transaction: &mut sqlx::Transaction<'_, Postgres>,
+    ) -> Result<()> {
+        loop {
+            let mut attempt = transaction.begin().await?;
+            super::schema_type::SchemaTypeRepository::lock_selection(&mut attempt).await?;
+            let cache_available: bool =
+                sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, $2)")
+                    .bind(CACHE_ADMISSION_ADVISORY_LOCK_CLASS)
+                    .bind(CACHE_ADMISSION_ADVISORY_LOCK_KEY)
+                    .fetch_one(&mut *attempt)
+                    .await?;
+            if cache_available {
+                Self::protect_transaction(&mut attempt, CacheTransactionMode::PinMutation).await?;
+                return attempt.commit().await.map_err(Into::into);
+            }
+            attempt.rollback().await?;
+            let mut preflight = transaction.begin().await?;
+            lock_cache_admission(&mut preflight).await?;
+            preflight.rollback().await?;
+        }
+    }
+
     /// Acquire graph, cache admission and parent protection without retaining
     /// graph while waiting for cache admission. The caller supplies one absolute
     /// deadline, including time already spent authorizing its request.

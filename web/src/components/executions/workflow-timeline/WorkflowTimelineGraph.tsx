@@ -70,6 +70,7 @@ interface WorkflowTimelineDAGProps {
   parentExecution: ParentExecutionInfo;
   /** The action_ref of the parent execution (used to fetch workflow def) */
   actionRef: string;
+  pinnedDefinition?: WorkflowDefinition;
   /** Whether the panel starts collapsed */
   defaultCollapsed?: boolean;
   /**
@@ -87,6 +88,7 @@ interface WorkflowTimelineDAGProps {
 export default function WorkflowTimelineGraph({
   parentExecution,
   actionRef,
+  pinnedDefinition,
   defaultCollapsed = false,
   embedded = false,
 }: WorkflowTimelineDAGProps) {
@@ -126,7 +128,7 @@ export default function WorkflowTimelineGraph({
 
   // Fetch workflow definition for transition metadata
   // The workflow ref matches the action ref for workflow actions
-  const { data: workflowData } = useWorkflow(actionRef);
+  const { data: workflowData } = useWorkflow(pinnedDefinition ? "" : actionRef);
 
   const childExecutions: ExecutionSummary[] = useMemo(() => {
     return childData?.items ?? [];
@@ -147,9 +149,10 @@ export default function WorkflowTimelineGraph({
   }, [isTerminal, hasWaitingTask, isCollapsed, embedded]);
 
   const workflowDef: WorkflowDefinition | null = useMemo(() => {
+    if (pinnedDefinition) return pinnedDefinition;
     if (!workflowData?.data?.definition) return null;
     return workflowData.data.definition as WorkflowDefinition;
-  }, [workflowData]);
+  }, [pinnedDefinition, workflowData]);
 
   // ---- Observe container width for responsive layout ----
   useEffect(() => {

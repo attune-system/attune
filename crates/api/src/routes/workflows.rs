@@ -1278,14 +1278,21 @@ async fn write_workflow_yaml(
 }
 
 /// Strip action-level fields from a workflow definition JSON, keeping only
-/// the execution graph: `version`, `vars`, `tasks`, `output_map`.
+/// the execution graph and its execution policies.
 ///
 /// Fields removed: `ref`, `label`, `description`, `parameters`, `output`, `tags`.
 fn strip_action_level_fields(definition: &serde_json::Value) -> serde_json::Value {
     if let Some(obj) = definition.as_object() {
         let mut graph = serde_json::Map::new();
         // Keep only graph-level fields
-        for key in &["version", "vars", "tasks", "output_map"] {
+        for key in &[
+            "version",
+            "vars",
+            "tasks",
+            "output_map",
+            "cancellation_policy",
+            "recovery_policies",
+        ] {
             if let Some(val) = obj.get(*key) {
                 graph.insert((*key).to_string(), val.clone());
             }
@@ -1538,6 +1545,9 @@ async fn lock_workflow_reference_packs(
                 workflow_ref, e
             ))
         })?;
+    workflow
+        .validate_recovery_policies()
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
 
     let mut foreign_packs = BTreeSet::new();
     let mut references = Vec::new();

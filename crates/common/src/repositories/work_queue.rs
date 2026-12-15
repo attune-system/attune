@@ -2800,6 +2800,18 @@ impl Delete for WorkQueueDispatchRepository {
 }
 
 impl WorkQueueDispatchRepository {
+    /// A completion or transfer has locked its queue items before this read.
+    pub async fn find_by_execution_for_update(
+        connection: &mut sqlx::PgConnection,
+        execution: Id,
+    ) -> Result<Option<WorkQueueDispatch>> {
+        let query = format!("SELECT {WORK_QUEUE_DISPATCH_SELECT_COLUMNS} FROM work_queue_dispatch WHERE execution=$1 FOR UPDATE");
+        Ok(sqlx::query_as(&query)
+            .bind(execution)
+            .fetch_optional(connection)
+            .await?)
+    }
+
     /// Broker acknowledgement and lease recovery can race a fast completion.
     /// Only the caller that advances the lease owns the dispatched transition.
     pub async fn mark_dispatched_if_leased<'e, E>(executor: E, id: Id) -> Result<bool>

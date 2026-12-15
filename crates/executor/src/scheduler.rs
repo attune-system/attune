@@ -19,6 +19,8 @@ mod advancement_failure;
 mod child_input_receipts;
 #[path = "scheduler/native_iteration.rs"]
 mod native_iteration;
+#[path = "scheduler/recovery.rs"]
+mod recovery;
 use child_input_receipts::{
     PreparedExecutionInputs, PreparedWorkflowInputPublications, TransactionInputReceipts,
     WorkflowPublications,
@@ -60,9 +62,9 @@ use attune_common::{
             CreateWorkflowExecutionInput, WorkflowDefinitionRepository, WorkflowExecutionRepository,
         },
         workflow_cache_iteration::{
-            CreateWorkflowCacheIterationInput, UpdateWorkflowCacheIterationProgressInput,
-            WorkflowCacheIterationRepository,
+            CreateWorkflowCacheIterationInput, WorkflowCacheIterationRepository,
         },
+        workflow_recovery::WorkflowRecoveryRepository,
         workflow_task_wait::{CreateWorkflowTaskWaitInput, WorkflowTaskWaitRepository},
         FindById, FindByRef, Update,
     },
@@ -79,7 +81,7 @@ use attune_common::{
     },
     trace_tag::normalize_trace_tag,
     version_matching::matches_constraint,
-    workflow::{IterateCacheConfig, TaskWaitFor, WorkflowDefinition},
+    workflow::{workflow_result_view, IterateCacheConfig, TaskWaitFor, WorkflowDefinition},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -577,32 +579,6 @@ async fn protect_workflow_error_channel(
     Ok(())
 }
 
-fn workflow_result_view(result: &JsonValue) -> JsonValue {
-    let Some(object) = result.as_object() else {
-        return result.clone();
-    };
-
-    let mut merged = object.clone();
-    if let Some(JsonValue::Object(data)) = object.get("data") {
-        for (key, value) in data {
-            merged.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-    }
-    if !merged.contains_key("data") {
-        if let Some(stdout) = object.get("stdout").and_then(JsonValue::as_str) {
-            if let Ok(JsonValue::Object(parsed_stdout)) =
-                serde_json::from_str::<JsonValue>(stdout.trim())
-            {
-                for (key, value) in parsed_stdout {
-                    merged.entry(key).or_insert(value);
-                }
-            }
-        }
-    }
-
-    JsonValue::Object(merged)
-}
-
 fn workflow_result_secret_paths(result: &JsonValue) -> Vec<JsonPointer> {
     let mut paths = redacted_paths(result);
     let alias_paths = paths
@@ -665,6 +641,7 @@ fn reconcile_authoritative_task_statuses<I>(
     completed_tasks: &mut Vec<String>,
     failed_tasks: &mut Vec<String>,
     child_tasks: I,
+    aggregate_task: impl Fn(&str) -> bool,
 ) where
     I: IntoIterator<Item = (String, Option<i32>, ExecutionStatus, Option<String>, i32)>,
 {
@@ -687,6 +664,9 @@ fn reconcile_authoritative_task_statuses<I>(
     for (task_name, task_index, status, triggered_by, retry_count) in child_tasks {
         if let Some(triggered_by) = triggered_by {
             handled_failed_tasks.insert(triggered_by);
+        }
+        if !aggregate_task(&task_name) {
+            continue;
         }
 
         let key = (task_name, task_index);
@@ -1996,13 +1976,79 @@ impl ExecutionScheduler {
                 serde_json::to_value(&definition.vars).unwrap_or_else(|_| serde_json::json!({}));
 
             let mut initialization = pool.begin().await?;
-            attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(
-                &mut initialization,
-            )
-            .await?;
+            let recovery =
+                WorkflowRecoveryRepository::context(&mut initialization, execution.id).await?;
+            let queue_recovery = recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.queue_handoff);
+            if recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.cache_start.is_some())
+            {
+                CacheEntryRepository::protect_recovery_pin(&mut initialization).await?;
+            } else {
+                attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(
+                    &mut initialization,
+                )
+                .await?;
+            }
+            if queue_recovery
+                && !WorkflowRecoveryRepository::queue_start_allowed(
+                    &mut initialization,
+                    execution.id,
+                )
+                .await?
+            {
+                let completion = Self::fail_recovery_with_lost_queue_lease(
+                    &mut initialization,
+                    execution.id,
+                    encryption_key,
+                )
+                .await?;
+                initialization.commit().await?;
+                if let Some(completion) = completion {
+                    Self::publish_execution_completed_payload(publisher, completion).await?;
+                }
+                return Ok(());
+            }
             let recorded_initialization =
-            attune_common::repositories::execution_admission::ExecutionAdmissionRepository::is_recorded(&mut initialization, execution.id,)
-            .await?;
+                attune_common::repositories::execution_admission::ExecutionAdmissionRepository::is_recorded(&mut initialization, execution.id)
+                    .await?;
+            if let Some(recovery) = recovery {
+                if !recorded_initialization {
+                    anyhow::ensure!(
+                        !queue_recovery,
+                        "Queue recovery requires its recorded admission"
+                    );
+                    return Self::start_recovered_workflow(
+                        initialization,
+                        publisher,
+                        round_robin_counter,
+                        workflow_log_segment_max_bytes,
+                        encryption_key,
+                        execution,
+                        workflow_def.id,
+                        &graph,
+                        task_graph_json,
+                        initial_vars,
+                        recovery,
+                    )
+                    .await;
+                }
+                anyhow::ensure!(
+                    recovery.reused_tasks.is_empty()
+                        && recovery.prefix_results.is_empty()
+                        && recovery.prefix_transition_results.is_empty()
+                        && recovery.prefix_variables.is_none()
+                        && recovery.prefix_inquiry.is_none()
+                        && recovery.verified_startup_task.is_none()
+                        && recovery.additional_start_tasks.is_empty()
+                        && recovery.startup_items.is_none()
+                        && recovery.cache_start.is_none()
+                        && graph.entry_points.as_slice() == [recovery.selected_task],
+                    "Recorded workflow recovery requires a clean entry boundary"
+                );
+            }
             let initialization_closure = if recorded_initialization {
                 Some(attune_common::repositories::native_input_origin::NativeInputOriginRepository::capture_with_key(&mut initialization,execution.id,&[],encryption_key).await?)
             } else {
@@ -2088,6 +2134,22 @@ impl ExecutionScheduler {
             }
             if let Some(closure) = &initialization_closure {
                 closure.ensure_fresh_on(&mut initialization).await?;
+            }
+            if queue_recovery
+                && !WorkflowRecoveryRepository::queue_start_allowed(
+                    &mut initialization,
+                    execution.id,
+                )
+                .await?
+            {
+                initialization.rollback().await?;
+                return Self::settle_lost_queue_recovery(
+                    pool,
+                    publisher,
+                    execution.id,
+                    encryption_key,
+                )
+                .await;
             }
             initialization.commit().await?;
             if let Some(prepared) = &prepared_initial {
@@ -2290,17 +2352,18 @@ impl ExecutionScheduler {
                 return Ok(());
             }
 
-            if ExecutionRepository::update_if_status(
-                pool,
-                execution.id,
-                ExecutionStatus::Scheduling,
-                UpdateExecutionInput {
-                    status: Some(ExecutionStatus::Running),
-                    ..Default::default()
-                },
-            )
-            .await?
-            .is_none()
+            if !queue_recovery
+                && ExecutionRepository::update_if_status(
+                    pool,
+                    execution.id,
+                    ExecutionStatus::Scheduling,
+                    UpdateExecutionInput {
+                        status: Some(ExecutionStatus::Running),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .is_none()
             {
                 let current = ExecutionRepository::find_by_id(pool, execution.id).await?;
                 if !matches!(
@@ -2415,6 +2478,7 @@ impl ExecutionScheduler {
                         &wf_ctx,
                         encryption_key,
                         None, // entry-point task — no predecessor
+                        queue_recovery,
                     )
                     .await?;
                 } else {
@@ -2449,6 +2513,7 @@ impl ExecutionScheduler {
         wf_ctx: &'a WorkflowContext,
         encryption_key: Option<&'a str>,
         triggered_by: Option<&'a str>,
+        queue_recovery: bool,
     ) -> futures::future::BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             if Self::checkpoint_native_cache(
@@ -2500,6 +2565,7 @@ impl ExecutionScheduler {
                     wf_ctx,
                     encryption_key,
                     triggered_by,
+                    queue_recovery,
                 )
                 .await;
             }
@@ -2515,6 +2581,7 @@ impl ExecutionScheduler {
                     wf_ctx,
                     encryption_key,
                     triggered_by,
+                    false,
                 )
                 .await;
             }
@@ -2705,12 +2772,18 @@ impl ExecutionScheduler {
         wf_ctx: &WorkflowContext,
         child_executions: &[Execution],
         workflow_execution_id: i64,
+        iteration_result_source: Option<(&str, Option<i64>)>,
     ) {
         for child in child_executions {
             let Some(workflow_task) = &child.workflow_task else {
                 continue;
             };
             if workflow_task.workflow_execution != workflow_execution_id {
+                continue;
+            }
+            if iteration_result_source.is_some_and(|(task, execution)| {
+                task == workflow_task.task_name && execution != Some(child.id)
+            }) {
                 continue;
             }
             let result = child.result.clone().unwrap_or(JsonValue::Null);
@@ -3828,6 +3901,15 @@ impl ExecutionScheduler {
                 return serde_json::from_value(selected.executable_snapshot.clone()).map_err(Into::into);
             }
         }
+        if WorkflowRecoveryRepository::predecessor(conn, parent.id)
+            .await?
+            .is_some()
+        {
+            return Err(attune_common::Error::PermissionDenied(
+                "Pinned recovery task binding is unavailable".into(),
+            )
+            .into());
+        }
         if let Some(snapshot) = Self::same_release_workflow_task_snapshot(parent, action_ref) {
             return Ok(snapshot);
         }
@@ -3857,6 +3939,7 @@ impl ExecutionScheduler {
         wf_ctx: &'a WorkflowContext,
         encryption_key: Option<&'a str>,
         triggered_by: Option<&'a str>,
+        queue_recovery: bool,
     ) -> futures::future::BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             if task_node.with_items.is_some()
@@ -3935,6 +4018,51 @@ impl ExecutionScheduler {
             // Render task input templates through the WorkflowContext
             // -----------------------------------------------------------------
             let mut child_transaction = pool.begin().await?;
+            if queue_recovery {
+                attune_common::repositories::schema_type::SchemaTypeRepository::lock_selection(
+                    &mut child_transaction,
+                )
+                .await?;
+                if !WorkflowRecoveryRepository::queue_start_allowed(
+                    &mut child_transaction,
+                    parent_execution.id,
+                )
+                .await?
+                {
+                    let completion = Self::fail_recovery_with_lost_queue_lease(
+                        &mut child_transaction,
+                        parent_execution.id,
+                        encryption_key,
+                    )
+                    .await?;
+                    child_transaction.commit().await?;
+                    if let Some(completion) = completion {
+                        Self::publish_execution_completed_payload(publisher, completion).await?;
+                    }
+                    return Ok(());
+                }
+                // Keep Scheduling recoverable until the first child commits.
+                WorkflowExecutionRepository::find_by_id_for_update(
+                    &mut *child_transaction,
+                    *workflow_execution_id,
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Queue recovery workflow state disappeared"))?;
+                if ExecutionRepository::update_if_status(
+                    &mut *child_transaction,
+                    parent_execution.id,
+                    ExecutionStatus::Scheduling,
+                    UpdateExecutionInput {
+                        status: Some(ExecutionStatus::Running),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .is_none()
+                {
+                    return Ok(());
+                }
+            }
             let (child_binding, rendered_input) = Self::resolve_child_task_input(
                 &mut child_transaction,
                 parent_execution,
@@ -4050,6 +4178,22 @@ impl ExecutionScheduler {
             input_receipts
                 .ensure_fresh_on(&mut child_transaction)
                 .await?;
+            if queue_recovery
+                && !WorkflowRecoveryRepository::queue_start_allowed(
+                    &mut child_transaction,
+                    parent_execution.id,
+                )
+                .await?
+            {
+                child_transaction.rollback().await?;
+                return Self::settle_lost_queue_recovery(
+                    pool,
+                    publisher,
+                    parent_execution.id,
+                    encryption_key,
+                )
+                .await;
+            }
             child_transaction.commit().await?;
             input_receipts.ensure_fresh()?;
 
@@ -4343,6 +4487,7 @@ impl ExecutionScheduler {
                 pending_messages,
                 pending_completions,
                 input_plan,
+                None,
             );
         };
         Box::pin(async move {
@@ -4416,6 +4561,7 @@ impl ExecutionScheduler {
                             pending_messages,
                             pending_completions,
                             input_plan,
+                            None,
                         )
                         .await;
                     }
@@ -4483,6 +4629,7 @@ impl ExecutionScheduler {
                     pending_messages,
                     pending_completions,
                     input_plan,
+                    None,
                 )
                 .await;
             }
@@ -4518,6 +4665,7 @@ impl ExecutionScheduler {
                         pending_messages,
                         pending_completions,
                         input_plan,
+                        None,
                     )
                     .await?;
                     WorkflowTaskWaitRepository::transition_waiting(
@@ -4825,7 +4973,7 @@ impl ExecutionScheduler {
 
     async fn advance_resolved_task_wait_with_conn(
         conn: &mut PgConnection,
-        _round_robin_counter: &AtomicUsize,
+        round_robin_counter: &AtomicUsize,
         encryption_key: Option<&str>,
         parent_execution: &Execution,
         workflow_execution_id: i64,
@@ -4872,6 +5020,35 @@ impl ExecutionScheduler {
             workflow_execution.execution == parent_execution.id,
             "Wait workflow owner differs"
         );
+        if prepared.is_none()
+            && matches!(wait.target()?, WorkflowTaskWaitTarget::Inquiry(_))
+            && !attune_common::repositories::execution_admission::ExecutionAdmissionRepository::is_recorded(
+                conn, parent_execution.id,
+            ).await?
+        {
+            let graph = serde_json::from_value(workflow_execution.task_graph.clone())?;
+            if WorkflowRecoveryRepository::is_approval_wait(&graph, task_name) {
+                attune_common::repositories::delegated_execution::DelegatedExecutionRepository::validate(
+                    conn, parent_execution.id,
+                ).await?;
+                WorkflowTaskWaitRepository::mark_terminal_delivery_complete(&mut *conn, wait.id).await?;
+                let mut outcome = Self::task_wait_prerequisite_failure_execution(
+                    parent_execution,
+                    workflow_execution_id,
+                    &TaskWaitPrerequisiteError {
+                        task_name: task_name.to_owned(),
+                        detail: "The approval did not receive a response".to_owned(),
+                    },
+                    None,
+                );
+                if wait.state == WorkflowTaskWaitState::TimedOut {
+                    outcome.status = ExecutionStatus::Timeout;
+                }
+                return Self::advance_workflow_serialized(
+                    conn, round_robin_counter, encryption_key, &outcome, &SchedulerMetadataCaches::new(),
+                ).await;
+            }
+        }
         let key = encryption_key
             .ok_or_else(|| anyhow::anyhow!("Wait input encryption is unavailable"))?;
         let mut plan = prepared.ok_or_else(|| {
@@ -4945,6 +5122,7 @@ impl ExecutionScheduler {
             pending_messages,
             pending_completions,
             None,
+            None,
         )
         .await
     }
@@ -4962,6 +5140,9 @@ impl ExecutionScheduler {
         pending_messages: &'a mut WorkflowPublications,
         pending_completions: &'a mut Vec<PendingExecutionCompleted>,
         input_plan: Option<&'a attune_common::repositories::native_transition_materialization::PreparedNativeTransitions>,
+        cache_recovery: Option<
+            &'a attune_common::repositories::workflow_recovery::RecoveryCacheStart,
+        >,
     ) -> futures::future::BoxFuture<'a, Result<()>> {
         // Keep dispatch state out of every activation branch's native poll frame.
         Box::pin(async move {
@@ -4999,6 +5180,7 @@ impl ExecutionScheduler {
                     triggered_by,
                     pending_messages,
                     pending_completions,
+                    cache_recovery,
                 )
                 .await;
             }
@@ -5263,6 +5445,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             triggered_by,
             &mut pending_messages,
             &mut pending_completions,
+            None,
         )
         .await;
         match result {
@@ -5309,6 +5492,9 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         triggered_by: Option<&'a str>,
         pending_messages: &'a mut WorkflowPublications,
         pending_completions: &'a mut Vec<PendingExecutionCompleted>,
+        cache_recovery: Option<
+            &'a attune_common::repositories::workflow_recovery::RecoveryCacheStart,
+        >,
     ) -> futures::future::BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let config = task_node.iterate_cache.as_ref().ok_or_else(|| {
@@ -5435,6 +5621,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 encryption_key,
                 triggered_by,
                 iteration,
+                cache_recovery,
                 pending_messages,
                 pending_completions,
             )
@@ -5733,6 +5920,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         encryption_key: Option<&str>,
         triggered_by: Option<&str>,
         mut iteration: attune_common::models::WorkflowCacheIteration,
+        recovery: Option<&attune_common::repositories::workflow_recovery::RecoveryCacheStart>,
         pending_messages: &mut WorkflowPublications,
         pending_completions: &mut Vec<PendingExecutionCompleted>,
     ) -> Result<()> {
@@ -5754,7 +5942,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         }
 
         let in_flight = usize::try_from(attempt_summary.in_flight)?;
-        let slots = usize::try_from(iteration.concurrency)?.saturating_sub(in_flight);
+        let mut slots = usize::try_from(iteration.concurrency)?.saturating_sub(in_flight);
         if let Some(fence) = effect_fence {
             fence.ensure_fresh_on(conn).await?;
         }
@@ -5770,8 +5958,27 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         .await?;
         let mut exhausted = false;
         let mut created_batches = 0usize;
-        for _ in 0..slots {
+        loop {
+            let batch_index = i32::try_from(iteration.next_batch_index)?;
+            if let Some(reused) = recovery.and_then(|start| start.reused_membership(batch_index)) {
+                iteration = WorkflowCacheIterationRepository::advance_reused_batch(
+                    conn,
+                    &iteration,
+                    parent_execution.id,
+                    reused,
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Reused cache batch cursor did not advance"))?;
+                if let Some(fence) = effect_fence {
+                    fence.ensure_fresh_on(conn).await?;
+                }
+                continue;
+            }
+            if slots == 0 {
+                break;
+            }
             let mut entries = Vec::new();
+            let mut entry_ids = Vec::new();
             let mut cursor = iteration.last_external_id.clone();
             let mut materialized_bytes = 0usize;
             let batched = iteration.batch_size > 1;
@@ -5801,6 +6008,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                     break;
                 }
                 for entry in page.entries {
+                    let entry_id = entry.id;
                     if !try_materialize_cache_iteration_entry(
                         &mut entries,
                         &mut cursor,
@@ -5812,6 +6020,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                         budget_exhausted = true;
                         break;
                     }
+                    entry_ids.push(entry_id);
                 }
                 if budget_exhausted {
                     break;
@@ -5825,17 +6034,13 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 break;
             }
 
-            let batch_index = i32::try_from(iteration.next_batch_index)?;
+            slots -= 1;
             let item = if iteration.batch_size == 1 {
                 entries.remove(0)
             } else {
                 JsonValue::Array(entries)
             };
-            let batch_count = if let JsonValue::Array(values) = &item {
-                values.len()
-            } else {
-                1
-            };
+            let batch_count = i32::try_from(entry_ids.len())?;
             let mut item_ctx = wf_ctx.clone();
             item_ctx.set_current_item(item, usize::try_from(batch_index)?);
             let item_ctx = Self::bind_workflow_task_keys(
@@ -5878,7 +6083,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 task_name: task_node.name.clone(),
                 triggered_by: triggered_by.map(str::to_string),
                 task_index: Some(batch_index),
-                task_batch: Some(i32::try_from(batch_count)?),
+                task_batch: Some(batch_count),
                 retry_count: 0,
                 max_retries: task_node
                     .retry
@@ -5971,15 +6176,14 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 )
                 .await?;
             }
-            iteration = WorkflowCacheIterationRepository::update_scan_progress(
-                &mut *conn,
-                iteration.id,
-                UpdateWorkflowCacheIterationProgressInput {
-                    last_external_id: cursor.expect("non-empty cache batch has a cursor"),
-                    next_batch_index: iteration.next_batch_index + 1,
-                    scanned_count: iteration.scanned_count + i64::try_from(batch_count)?,
-                    dispatched_count: iteration.dispatched_count + 1,
-                },
+            iteration = WorkflowCacheIterationRepository::advance_admitted_batch(
+                conn,
+                &iteration,
+                child_result.execution.id,
+                cursor
+                    .as_deref()
+                    .expect("non-empty cache batch has a cursor"),
+                &entry_ids,
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("cache iteration cursor did not advance"))?;
@@ -6354,19 +6558,39 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         triggered_by: Option<&str>,
         pending_messages: &mut WorkflowPublications,
     ) -> Result<()> {
-        let items_value = wf_ctx
-            .render_json_with_sensitivity(&JsonValue::String(with_items_expr.to_string()))
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to resolve with_items expression '{}' for task '{}': {}",
-                    with_items_expr,
-                    task_node.name,
-                    e
-                )
-            })?;
+        let membership = WorkflowRecoveryRepository::retained_item_membership(
+            conn,
+            *workflow_execution_id,
+            &task_node.name,
+        )
+        .await?;
+        let existing_membership = membership.is_some();
+        let reused_items = if existing_membership {
+            WorkflowRecoveryRepository::reused_iteration_items(
+                conn,
+                parent_execution.id,
+                &task_node.name,
+            )
+            .await?
+        } else {
+            Default::default()
+        };
+        let items_value = match membership {
+            Some(items) => RenderedJson::plain(items),
+            None => wf_ctx
+                .render_json_with_sensitivity(&JsonValue::String(with_items_expr.to_string()))
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to resolve with_items expression '{}' for task '{}': {}",
+                        with_items_expr,
+                        task_node.name,
+                        e
+                    )
+                })?,
+        };
 
         let array_source = items_value.value.is_array();
-        let item_sources = items_value.secret_path_sources;
+        let item_sources = &items_value.secret_path_sources;
         let items = match items_value.value.as_array() {
             Some(arr) => arr.clone(),
             None => {
@@ -6375,14 +6599,16 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                      Wrapping in single-element array.",
                     task_node.name
                 );
-                vec![items_value.value]
+                vec![items_value.value.clone()]
             }
         };
         let items = iteration_items(items, task_node.batch_size);
 
         let total = items.len();
         let concurrency_limit = task_node.concurrency.unwrap_or(1);
-        let dispatch_count = total.min(concurrency_limit);
+        let dispatch_count = total
+            .saturating_sub(reused_items.len())
+            .min(concurrency_limit);
 
         info!(
             "Expanding with_items for task '{}': {} items (concurrency: {}, dispatching first {})",
@@ -6401,6 +6627,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         .bind(task_node.name.as_str())
         .fetch_all(&mut *conn)
         .await?;
+        let mut public_membership = !existing_membership && existing_children.is_empty();
 
         let existing_by_index: HashMap<usize, (i64, ExecutionStatus)> = existing_children
             .into_iter()
@@ -6414,6 +6641,9 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         let mut child_ids: Vec<i64> = Vec::with_capacity(total);
 
         for (index, item) in items.iter().enumerate() {
+            if reused_items.contains_key(&(index as i32)) {
+                continue;
+            }
             if let Some((existing_id, _)) = existing_by_index.get(&index) {
                 child_ids.push(*existing_id);
                 continue;
@@ -6422,7 +6652,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             let mut item_ctx = wf_ctx.clone();
             item_ctx.set_current_item(item.clone(), index);
             item_ctx.set_current_item_sources(&iteration_item_sources(
-                &item_sources,
+                item_sources,
                 index,
                 task_node.batch_size,
                 array_source,
@@ -6456,6 +6686,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 &item_ctx,
 attune_common::repositories::execution_admission::ExecutionAdmissionRepository::is_recorded(&mut *conn, parent_execution.id).await?,
 )?;
+            public_membership &= rendered_input.secret_inputs.is_empty();
 
             let task_config: Option<JsonValue> = if rendered_input.value.is_object()
                 && !rendered_input.value.as_object().unwrap().is_empty()
@@ -6574,6 +6805,16 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             child_ids.push(child_execution.id);
         }
 
+        if public_membership {
+            WorkflowRecoveryRepository::record_item_membership(
+                conn,
+                *workflow_execution_id,
+                parent_execution.id,
+                &task_node.name,
+                &items_value,
+            )
+            .await?;
+        }
         for &child_id in child_ids.iter().take(dispatch_count) {
             let child = ExecutionRepository::find_by_id(&mut *conn, child_id)
                 .await?
@@ -6745,14 +6986,19 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
     ) -> futures::future::BoxFuture<'a, Result<Option<PendingExecutionCompleted>>> {
         Box::pin(async move {
             if execution.parent.is_none() {
-                let Some(dispatch) = attune_common::repositories::work_queue::WorkQueueDispatchRepository::find_by_execution(
+                let active_dispatch = attune_common::repositories::work_queue::WorkQueueDispatchRepository::find_by_execution(
                     &mut *conn, execution.id,
-                ).await? else { return Ok(None) };
-                if !matches!(
+                ).await?.is_some_and(|dispatch| matches!(
                     dispatch.status,
                     attune_common::models::WorkQueueDispatchStatus::Leased
                         | attune_common::models::WorkQueueDispatchStatus::Dispatched
-                ) {
+                ));
+                if !active_dispatch
+                    && !(execution.status == ExecutionStatus::Failed
+                        && WorkflowRecoveryRepository::context(conn, execution.id)
+                            .await?
+                            .is_some_and(|recovery| recovery.queue_handoff))
+                {
                     return Ok(None);
                 }
             }
@@ -6992,7 +7238,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
              FROM execution \
              WHERE workflow_task->>'workflow_execution' = $1::text \
                AND workflow_task->>'task_name' = $2 \
-               AND status = 'requested' \
+               AND status = 'requested' AND retry_count=0 AND original_execution IS NULL \
              ORDER BY (workflow_task->>'task_index')::int ASC \
              LIMIT $3",
         )
@@ -7212,7 +7458,9 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             .await?;
             let child_executions =
                 ExecutionRepository::find_by_parent(&mut *transaction, parent_execution.id).await?;
-            let mut task_results = HashMap::new();
+            let recovery =
+                WorkflowRecoveryRepository::context(&mut transaction, parent_execution.id).await?;
+            let mut task_results = recovery::TaskResultViews::new(recovery.as_ref());
             for child in &child_executions {
                 let Some(metadata) = child.workflow_task.as_ref() else {
                     continue;
@@ -7239,8 +7487,9 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                     parent_execution.id,
                 )
                 .await?;
-                task_results.insert(metadata.task_name.clone(), workflow_result_view(&result));
+                task_results.insert(metadata, child.id, workflow_result_view(&result));
             }
+            let (task_results, iteration_result_source) = task_results.finish();
             let parameters = workflow_parameters_for_execution(
                 &mut *transaction,
                 parent_execution.id,
@@ -7257,6 +7506,9 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             .await?;
             let mut wf_ctx =
                 WorkflowContext::rebuild(parameters, &stored_variables.0, task_results);
+            if let Some(recovery) = &recovery {
+                recovery::restore_inquiry(recovery, &mut wf_ctx);
+            }
             let native_closure = Self::bind_native_workflow_closure(
                 &mut transaction,
                 parent_execution.id,
@@ -7280,6 +7532,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 &wf_ctx,
                 &child_executions,
                 workflow_execution.id,
+                iteration_result_source,
             );
             Self::populate_task_wait_context(
                 &mut transaction,
@@ -7466,7 +7719,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
         )
         .await?;
         Self::mark_workflow_parameter_secret_sources(&context, &parent);
-        Self::mark_workflow_task_result_secret_sources(&context, &children, workflow.id);
+        Self::mark_workflow_task_result_secret_sources(&context, &children, workflow.id, None);
         Ok(context)
     }
 
@@ -8831,8 +9084,17 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 });
             }
 
-            // Load the workflow definition so we can apply param_schema defaults
-            let workflow_def = if let Some(cached) = metadata_caches
+            let recovery = WorkflowRecoveryRepository::context(conn, parent_execution.id).await?;
+            // A recovery keeps the admitted definition even if the action has
+            // since published a different graph under the same reference.
+            let workflow_def = if recovery.is_some() {
+                parent_execution
+                    .executable_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.executable.workflow_definition.clone())
+                    .filter(|definition| definition.id == workflow_execution.workflow_def)
+                    .ok_or_else(|| anyhow::anyhow!("Pinned recovery definition is unavailable"))?
+            } else if let Some(cached) = metadata_caches
                 .cached_workflow_definition_by_id(workflow_execution.workflow_def)
                 .await
             {
@@ -8866,6 +9128,73 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                     )
                 })?;
 
+            let is_cache_iteration = graph
+                .get_task(task_name)
+                .is_some_and(|node| node.iterate_cache.is_some());
+            let publish_producer = if is_cache_iteration {
+                workflow_task.task_index.is_some()
+            } else {
+                workflow_task.task_index.is_none() && workflow_task.task_batch.is_none()
+            };
+            let mut eligible_publish_edge = if prepared_transitions.is_none()
+                && task_succeeded
+                && execution.id > 0
+                && publish_producer
+            {
+                WorkflowRecoveryRepository::public_publish_edge(&graph, task_name)
+            } else {
+                None
+            };
+            let recoverable_conditions = prepared_transitions.is_none()
+                && WorkflowRecoveryRepository::is_conditional_graph(&graph);
+            let fork_outcomes = if prepared_transitions.is_none()
+                && (recoverable_conditions || WorkflowRecoveryRepository::is_static_fork(&graph))
+            {
+                Some(WorkflowRecoveryRepository::fork_outcomes(conn, workflow_execution_id).await?)
+            } else {
+                None
+            };
+            let already_applied = fork_outcomes.as_ref().map_or_else(
+                || {
+                    eligible_publish_edge.is_some()
+                        && workflow_execution.completed_tasks.contains(task_name)
+                },
+                |outcomes| outcomes.contains_key(task_name),
+            );
+            if already_applied {
+                // The original publication and dispatch committed together.
+                // A redelivery can republish that request without reading live
+                // inputs or changing the workflow variables again.
+                let successor = match eligible_publish_edge {
+                    Some(edge) => {
+                        WorkflowRecoveryRepository::requested_publish_successor(
+                            conn, execution, edge,
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
+                if let Some(child) = successor {
+                    if let Some(action_id) = child.action {
+                        pending_messages.push(PendingExecutionRequested {
+                            execution_id: child.id,
+                            action_id,
+                            action_ref: child.action_ref,
+                            parent_id: parent_execution.id,
+                            enforcement_id: child.enforcement,
+                            config: child.config,
+                            release_id: child.pack_release,
+                            release_digest: child.pack_release_digest,
+                        });
+                    }
+                }
+                return Ok(WorkflowAdvanceOutcome {
+                    execution_requests: pending_messages,
+                    completed_children: pending_completed_children,
+                    completed_execution: None,
+                });
+            }
+
             // Update completed/failed task lists
             let mut completed_tasks: Vec<String> = workflow_execution.completed_tasks.clone();
             let mut failed_tasks: Vec<String> = workflow_execution.failed_tasks.clone();
@@ -8873,11 +9202,69 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             // For with_items tasks, only mark completed/failed when ALL items
             // for this task are done (no more running children with the same
             // task_name).
-            let is_cache_iteration = graph
-                .get_task(task_name)
-                .is_some_and(|node| node.iterate_cache.is_some());
-            let is_with_items = workflow_task.task_index.is_some() && !is_cache_iteration;
-            if is_with_items {
+            let item_index = workflow_task.task_index.filter(|_| !is_cache_iteration);
+            let is_with_items = item_index.is_some();
+            let resumed_iteration = recovery
+                .as_ref()
+                .filter(|recovery| !recovery.reused_items.is_empty());
+            let tracked_items = if is_with_items {
+                WorkflowRecoveryRepository::retained_item_membership(
+                    conn,
+                    workflow_execution_id,
+                    task_name,
+                )
+                .await?
+            } else {
+                None
+            };
+            if let Some(item_index) = item_index {
+                if tracked_items.is_some()
+                    && !WorkflowRecoveryRepository::record_item_completion(
+                        conn,
+                        workflow_execution_id,
+                        task_name,
+                        item_index,
+                        execution.id,
+                    )
+                    .await?
+                {
+                    let requests = WorkflowRecoveryRepository::item_completion_publications(
+                        conn,
+                        workflow_execution_id,
+                        task_name,
+                        item_index,
+                        execution.id,
+                    )
+                    .await?;
+                    for id in requests {
+                        if let Some(child) = ExecutionRepository::find_by_id(&mut *conn, id)
+                            .await?
+                            .filter(|child| {
+                                child.status == ExecutionStatus::Requested
+                                    && child.parent == Some(parent_execution.id)
+                            })
+                        {
+                            let action = child.action.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Requested iteration successor {id} is missing its action"
+                                )
+                            })?;
+                            Self::publish_execution_requested_with_conn(
+                                conn,
+                                id,
+                                action,
+                                &child.action_ref,
+                                &parent_execution,
+                                &mut pending_messages,
+                            )
+                            .await?;
+                        }
+                    }
+                    return Ok(WorkflowAdvanceOutcome {
+                        execution_requests: pending_messages,
+                        ..Default::default()
+                    });
+                }
                 // ---------------------------------------------------------
                 // Concurrency: publish next Requested-status sibling(s) to
                 // fill the slot freed by this completion.
@@ -8931,42 +9318,14 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                     )
                     .await
                     {
+                        if tracked_items.is_some() {
+                            return Err(e);
+                        }
                         error!(
                             "Failed to publish pending with_items for task '{}': {}",
                             task_name, e
                         );
                     }
-                }
-
-                // Count how many siblings are NOT in a terminal state
-                // (Requested items are pending, in-flight items are working).
-                let siblings_remaining: Vec<(String,)> = sqlx::query_as(
-                    "SELECT workflow_task->>'task_name' as task_name \
-                 FROM execution \
-                 WHERE workflow_task->>'workflow_execution' = $1::text \
-                   AND workflow_task->>'task_name' = $2 \
-                   AND status NOT IN ('completed', 'failed', 'timeout', 'cancelled') \
-                   AND id != $3",
-                )
-                .bind(workflow_execution_id.to_string())
-                .bind(task_name)
-                .bind(execution.id)
-                .fetch_all(&mut *conn)
-                .await?;
-
-                if !siblings_remaining.is_empty() {
-                    debug!(
-                        "with_items task '{}' item {} done, but {} siblings remaining — \
-                     not advancing yet",
-                        task_name,
-                        workflow_task.task_index.unwrap_or(-1),
-                        siblings_remaining.len(),
-                    );
-                    return Ok(WorkflowAdvanceOutcome {
-                        execution_requests: pending_messages,
-                        completed_children: pending_completed_children,
-                        completed_execution: None,
-                    });
                 }
 
                 // ---------------------------------------------------------
@@ -9005,22 +9364,76 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                         completed_execution: None,
                     });
                 }
-
-                // All items done — check if any failed
-                let any_failed: Vec<(i64,)> = sqlx::query_as(
-                    "SELECT id \
-                 FROM execution \
-                 WHERE workflow_task->>'workflow_execution' = $1::text \
-                   AND workflow_task->>'task_name' = $2 \
-                   AND status IN ('failed', 'timeout') \
-                 LIMIT 1",
-                )
-                .bind(workflow_execution_id.to_string())
-                .bind(task_name)
-                .fetch_all(&mut *conn)
-                .await?;
-
-                if any_failed.is_empty() {
+                let status = if let Some(items) = &tracked_items {
+                    let node = graph
+                        .get_task(task_name)
+                        .ok_or_else(|| anyhow::anyhow!("Iteration task is unavailable"))?;
+                    let items = items
+                        .as_array()
+                        .ok_or_else(|| anyhow::anyhow!("Iteration membership is unavailable"))?;
+                    let total = items.len().div_ceil(node.batch_size.unwrap_or(1).max(1));
+                    let reused = resumed_iteration
+                        .filter(|recovery| recovery.selected_task == *task_name)
+                        .map_or(0, |recovery| recovery.reused_items.len());
+                    let expected = total.checked_sub(reused).ok_or_else(|| {
+                        anyhow::anyhow!("Iteration membership differs from the admitted set")
+                    })?;
+                    let Some(status) = WorkflowRecoveryRepository::iteration_completion_summary(
+                        conn,
+                        workflow_execution_id,
+                        task_name,
+                        expected,
+                    )
+                    .await?
+                    else {
+                        let requests: Vec<_> = pending_messages
+                            .iter()
+                            .map(|pending| pending.execution_id)
+                            .collect();
+                        WorkflowRecoveryRepository::record_item_completion_publications(
+                            conn,
+                            workflow_execution_id,
+                            task_name,
+                            item_index,
+                            execution.id,
+                            &requests,
+                        )
+                        .await?;
+                        return Ok(WorkflowAdvanceOutcome {
+                            execution_requests: pending_messages,
+                            completed_children: pending_completed_children,
+                            completed_execution: None,
+                        });
+                    };
+                    status
+                } else {
+                    let status = WorkflowExecutionRepository::settled_item_status(
+                        conn,
+                        workflow_execution_id,
+                        task_name,
+                    )
+                    .await?;
+                    let Some(status) = status else {
+                        return Ok(WorkflowAdvanceOutcome {
+                            execution_requests: pending_messages,
+                            completed_children: pending_completed_children,
+                            completed_execution: None,
+                        });
+                    };
+                    status
+                };
+                task_succeeded = status == ExecutionStatus::Completed;
+                task_timed_out = status == ExecutionStatus::Timeout;
+                task_outcome = match status {
+                    ExecutionStatus::Completed => TaskOutcome::Succeeded,
+                    ExecutionStatus::Timeout => TaskOutcome::TimedOut,
+                    _ => TaskOutcome::Failed,
+                };
+                if tracked_items.is_some() && task_succeeded && prepared_transitions.is_none() {
+                    eligible_publish_edge =
+                        WorkflowRecoveryRepository::public_publish_edge(&graph, task_name);
+                }
+                if task_succeeded {
                     if !completed_tasks.contains(task_name) {
                         completed_tasks.push(task_name.clone());
                     }
@@ -9070,7 +9483,10 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             } else {
                 ExecutionRepository::find_by_parent(&mut *conn, parent_execution.id).await?
             };
-            let mut task_results_map: HashMap<String, JsonValue> = HashMap::new();
+            let mut task_results = recovery::TaskResultViews::new(recovery.as_ref());
+            if is_cache_iteration {
+                task_results.hide_active_cache_result(task_name);
+            }
             for child in &child_executions {
                 if let Some(ref wt) = child.workflow_task {
                     if wt.workflow_execution == workflow_execution_id
@@ -9102,29 +9518,85 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                             )
                             .await?
                         };
-                        task_results_map
-                            .insert(wt.task_name.clone(), workflow_result_view(&result_val));
+                        task_results.insert(wt, child.id, workflow_result_view(&result_val));
                     }
                 }
             }
-
-            reconcile_authoritative_task_statuses(
-                &mut completed_tasks,
-                &mut failed_tasks,
-                child_executions.iter().filter_map(|child| {
-                    child.workflow_task.as_ref().and_then(|wt| {
-                        (wt.workflow_execution == workflow_execution_id).then(|| {
-                            (
-                                wt.task_name.clone(),
-                                wt.task_index,
-                                child.status,
-                                wt.triggered_by.clone(),
-                                wt.retry_count,
-                            )
+            let (task_results_map, iteration_result_source) = task_results.finish();
+            if tracked_items.is_some() {
+                let named = match iteration_result_source.filter(|(task, _)| *task == task_name) {
+                    Some((_, Some(attempt))) => Some(attempt),
+                    Some((_, None)) => resumed_iteration
+                        .and_then(|recovery| recovery.reused_items.last_key_value())
+                        .map(|(_, result)| result.execution_id),
+                    None => child_executions
+                        .iter()
+                        .rev()
+                        .find(|child| {
+                            child.workflow_task.as_ref().is_some_and(|metadata| {
+                                metadata.workflow_execution == workflow_execution_id
+                                    && metadata.task_name == *task_name
+                                    && matches!(
+                                        child.status,
+                                        ExecutionStatus::Completed
+                                            | ExecutionStatus::Failed
+                                            | ExecutionStatus::Timeout
+                                    )
+                            })
                         })
+                        .map(|child| child.id),
+                };
+                WorkflowRecoveryRepository::record_iteration_outcome(
+                    conn,
+                    workflow_execution_id,
+                    task_name,
+                    execution.id,
+                    named,
+                    task_succeeded,
+                )
+                .await?;
+            }
+
+            if fork_outcomes.is_none() {
+                let tracked = if graph.nodes.values().any(|node| node.with_items.is_some()) {
+                    WorkflowRecoveryRepository::tracked_item_tasks(conn, workflow_execution_id)
+                        .await?
+                } else {
+                    HashSet::new()
+                };
+                let child_tasks = child_executions.iter().filter_map(|child| {
+                    let task = child.workflow_task.as_ref()?;
+                    (task.workflow_execution == workflow_execution_id).then(|| {
+                        (
+                            task.task_name.clone(),
+                            task.task_index,
+                            child.status,
+                            task.triggered_by.clone(),
+                            task.retry_count,
+                        )
                     })
-                }),
-            );
+                });
+                let current_cache = is_cache_iteration.then(|| {
+                    (
+                        task_name.clone(),
+                        workflow_task.task_index,
+                        execution.status,
+                        workflow_task.triggered_by.clone(),
+                        workflow_task.retry_count,
+                    )
+                });
+                reconcile_authoritative_task_statuses(
+                    &mut completed_tasks,
+                    &mut failed_tasks,
+                    child_tasks.chain(current_cache),
+                    |name| {
+                        !tracked.contains(name)
+                            && graph
+                                .get_task(name)
+                                .is_none_or(|node| node.iterate_cache.is_none())
+                    },
+                );
+            }
 
             // -----------------------------------------------------------------
             // Rebuild the WorkflowContext from persisted state + completed task
@@ -9195,6 +9667,9 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             }
             wf_ctx.retain_namespace_control_sources("workflow");
             if prepared_context.is_none() {
+                if let Some(recovery) = &recovery {
+                    recovery::restore_inquiry(recovery, &mut wf_ctx);
+                }
                 Self::populate_task_wait_context(
                     &mut *conn,
                     workflow_execution_id,
@@ -9209,6 +9684,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 &wf_ctx,
                 &child_executions,
                 workflow_execution_id,
+                iteration_result_source,
             );
 
             // Set the just-completed task's outcome so that `result()`,
@@ -9314,6 +9790,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                         workflow_task.triggered_by.as_deref(),
                         &mut pending_messages,
                         &mut pending_completed_children,
+                        None,
                     )
                     .await?;
                     iteration = WorkflowCacheIterationRepository::find_by_workflow_task_for_update(
@@ -9357,6 +9834,33 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
 
                     match iteration.state {
                         WorkflowCacheIterationState::Completed => {
+                            if prepared_transitions.is_none()
+                                && execution.id > 0
+                                && execution.status == ExecutionStatus::Completed
+                                && workflow_task.task_index.is_some()
+                            {
+                                WorkflowCacheIterationRepository::record_recovery_transition_attempt(
+                                    conn, iteration.id, execution.id,
+                                )
+                                .await?;
+                            }
+                            if let Some((ordinal, retained)) = recovery
+                                .as_ref()
+                                .filter(|context| context.selected_task == *task_name)
+                                .and_then(|context| context.cache_start.as_ref())
+                                .and_then(|start| start.last_reused_result())
+                            {
+                                Self::set_recovered_cache_named_result(
+                                    conn,
+                                    &mut wf_ctx,
+                                    &parent_execution,
+                                    workflow_execution_id,
+                                    task_name,
+                                    (ordinal, retained),
+                                    encryption_key,
+                                )
+                                .await?;
+                            }
                             completed_tasks.push(task_name.clone());
                             task_succeeded = true;
                             task_timed_out = false;
@@ -9389,7 +9893,11 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             // directives, collect successor tasks.
             // -----------------------------------------------------------------
             let mut tasks_to_schedule: Vec<String> = Vec::new();
-            let mut deferred_join_tasks: Vec<String> = Vec::new();
+            let mut deferred_join = false;
+            let mut applied_publish_edge = None;
+            let mut recovery_fired_targets = (recoverable_conditions
+                && !wf_ctx.has_protected_inputs())
+            .then(std::collections::BTreeSet::new);
 
             let recorded_transitions = if let Some(plan) = prepared_transitions {
                 plan.require_transitions(&serde_json::to_value(
@@ -9449,6 +9957,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                                     match wf_ctx.evaluate_condition(when_expr) {
                                         Ok(val) => val,
                                         Err(e) => {
+                                            recovery_fired_targets = None;
                                             warn!(
                                                 "Custom condition '{}' evaluation failed: {}. \
                                          Defaulting to fire-on-success.",
@@ -9465,6 +9974,9 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                     };
 
                     if should_fire {
+                        if let Some(fired) = &mut recovery_fired_targets {
+                            fired.extend(transition.do_tasks.iter().cloned());
+                        }
                         // Process publish directives from this transition
                         if !transition.publish.is_empty() {
                             if let Some(recorded) = &recorded_transitions {
@@ -9503,6 +10015,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                                         task_name, e
                                     );
                                 } else {
+                                    applied_publish_edge = eligible_publish_edge;
                                     debug!(
                                         "Published {} variables from task '{}' transition",
                                         publish_map.len(),
@@ -9538,9 +10051,7 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                                         "Task '{}' join barrier not met ({}/{} predecessors done)",
                                         next_task_name, inbound_completed, join_count
                                     );
-                                        if !deferred_join_tasks.contains(next_task_name) {
-                                            deferred_join_tasks.push(next_task_name.clone());
-                                        }
+                                        deferred_join = true;
                                         continue;
                                     }
                                 }
@@ -9624,8 +10135,23 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 }
             }
 
+            // A terminal batch can still have a scan refill or transition to apply.
+            let pending_cache = child_executions
+                .iter()
+                .filter_map(|child| child.workflow_task.as_ref())
+                .filter(|task| {
+                    task.workflow_execution == workflow_execution_id
+                        && graph
+                            .get_task(&task.task_name)
+                            .is_some_and(|node| node.iterate_cache.is_some())
+                        && !completed_tasks.contains(&task.task_name)
+                        && !failed_tasks.contains(&task.task_name)
+                        && !workflow_execution.skipped_tasks.contains(&task.task_name)
+                })
+                .map(|task| &task.task_name)
+                .collect::<std::collections::BTreeSet<_>>();
             // Determine current executing tasks (for the workflow_execution record)
-            let current_tasks: Vec<String> = tasks_to_schedule
+            let mut current_tasks: Vec<String> = tasks_to_schedule
                 .iter()
                 .filter(|task| {
                     !logical_prerequisite_failures
@@ -9635,6 +10161,27 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 })
                 .cloned()
                 .collect();
+            for task in &pending_cache {
+                if !current_tasks.contains(task) {
+                    current_tasks.push((*task).clone());
+                }
+            }
+            if let Some(outcomes) = &fork_outcomes {
+                for task in child_executions
+                    .iter()
+                    .filter_map(|child| child.workflow_task.as_ref())
+                {
+                    if task.workflow_execution == workflow_execution_id
+                        && task.task_name != *task_name
+                        && !outcomes.contains_key(&task.task_name)
+                        && !workflow_execution.completed_tasks.contains(&task.task_name)
+                        && !workflow_execution.failed_tasks.contains(&task.task_name)
+                        && !current_tasks.contains(&task.task_name)
+                    {
+                        current_tasks.push(task.task_name.clone());
+                    }
+                }
+            }
 
             // Persist updated workflow variables (from publish directives) and
             // completed/failed task lists.
@@ -9642,6 +10189,26 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 (recorded.variables.clone(), Vec::new())
             } else {
                 let rendered_variables = wf_ctx.export_variables_with_sensitivity()?;
+                if let Some(edge) = applied_publish_edge {
+                    WorkflowRecoveryRepository::record_fork_checkpoint(
+                        conn,
+                        &graph,
+                        execution,
+                        edge,
+                        &rendered_variables,
+                    )
+                    .await?;
+                }
+                if let (Some(edge), [successor]) = (applied_publish_edge, &*pending_messages) {
+                    WorkflowRecoveryRepository::record_publish_checkpoint(
+                        conn,
+                        execution,
+                        successor.execution_id,
+                        edge,
+                        &rendered_variables,
+                    )
+                    .await?;
+                }
                 attune_common::secret_values::redact_secret_path_sources(
                     rendered_variables.value,
                     &rendered_variables.secret_path_sources,
@@ -9728,6 +10295,21 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 if let Some(closure) = &native_closure {
                     closure.ensure_fresh_on(conn).await?;
                 }
+                if let Some(item_index) = item_index.filter(|_| tracked_items.is_some()) {
+                    let requests: Vec<_> = pending_messages
+                        .iter()
+                        .map(|pending| pending.execution_id)
+                        .collect();
+                    WorkflowRecoveryRepository::record_item_completion_publications(
+                        conn,
+                        workflow_execution_id,
+                        task_name,
+                        item_index,
+                        execution.id,
+                        &requests,
+                    )
+                    .await?;
+                }
                 return Ok(WorkflowAdvanceOutcome {
                     execution_requests: pending_messages,
                     completed_children: pending_completed_children,
@@ -9737,8 +10319,37 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
 
             // Check if workflow is complete: no more tasks to schedule and no
             // children still running (excluding the ones we just scheduled).
+            // Tracked static graphs have no other producers. Once every child
+            // outcome was applied, an unmet join has no pending work to await.
+            let joins_can_finish = !deferred_join || fork_outcomes.is_some();
+            let pending_fork_outcomes = if let Some(outcomes) = fork_outcomes {
+                let fired_targets =
+                    recovery_fired_targets.map(|targets| targets.into_iter().collect::<Vec<_>>());
+                WorkflowRecoveryRepository::record_fork_outcome(
+                    conn,
+                    workflow_execution_id,
+                    task_name,
+                    execution.id,
+                    fired_targets.as_deref(),
+                    &tasks_to_schedule,
+                )
+                .await?;
+                child_executions.iter().any(|child| {
+                    child.workflow_task.as_ref().is_some_and(|task| {
+                        task.workflow_execution == workflow_execution_id
+                            && task.task_name != *task_name
+                            && !outcomes.contains_key(&task.task_name)
+                            && !workflow_execution.completed_tasks.contains(&task.task_name)
+                            && !workflow_execution.failed_tasks.contains(&task.task_name)
+                    })
+                })
+            } else {
+                false
+            };
             let all_done = tasks_to_schedule.is_empty()
-                && deferred_join_tasks.is_empty()
+                && joins_can_finish
+                && !pending_fork_outcomes
+                && pending_cache.is_empty()
                 && running_children == 0
                 && WorkflowTaskWaitRepository::count_waiting(&mut *conn, workflow_execution_id)
                     .await?
@@ -9989,6 +10600,21 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
             }
             if let Some(output) = prepared_success_output {
                 output.ensure_fresh_on(conn).await?;
+            }
+            if let Some(item_index) = item_index.filter(|_| tracked_items.is_some()) {
+                let requests: Vec<_> = pending_messages
+                    .iter()
+                    .map(|pending| pending.execution_id)
+                    .collect();
+                WorkflowRecoveryRepository::record_item_completion_publications(
+                    conn,
+                    workflow_execution_id,
+                    task_name,
+                    item_index,
+                    execution.id,
+                    &requests,
+                )
+                .await?;
             }
             Ok(WorkflowAdvanceOutcome {
                 execution_requests: pending_messages,
@@ -12622,6 +13248,11 @@ true,
         "/tests/adhoc_workflow_delegation_fixture/retry.rs"
     ));
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/adhoc_workflow_delegation_fixture/recovery.rs"
+    ));
+
     #[tokio::test]
     async fn cancelled_workflow_child_cancels_workflow_and_parent() {
         let fixture = InquirySchedulerFixture::create().await;
@@ -13763,6 +14394,7 @@ true,
                     0,
                 ),
             ],
+            |_| true,
         );
 
         assert!(completed_tasks.contains(&"success_1".to_string()));
@@ -13794,6 +14426,7 @@ true,
                     0,
                 ),
             ],
+            |_| true,
         );
 
         assert!(completed_tasks.contains(&"validate".to_string()));
@@ -14731,6 +15364,7 @@ true,
                     0,
                 ),
             ],
+            |_| true,
         );
 
         assert!(completed_tasks.contains(&"build_artifacts".to_string()));
@@ -14771,6 +15405,7 @@ true,
                     0,
                 ),
             ],
+            |_| true,
         );
 
         assert!(failed_tasks.contains(&"build_artifacts".to_string()));
@@ -14810,6 +15445,7 @@ true,
                     2,
                 ),
             ],
+            |_| true,
         );
 
         assert!(completed_tasks.contains(&"flaky_task".to_string()));

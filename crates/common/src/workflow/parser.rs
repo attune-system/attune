@@ -117,6 +117,10 @@ pub struct WorkflowDefinition {
     #[serde(default)]
     pub vars: HashMap<String, JsonValue>,
 
+    /// Pinned provider-verification requirements for individual tasks.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recovery_policies: std::collections::BTreeMap<String, ExternalRecoveryPolicy>,
+
     /// Task definitions
     #[validate(length(min = 1))]
     #[serde(deserialize_with = "deserialize_task_collection")]
@@ -139,6 +143,28 @@ pub struct WorkflowDefinition {
     ///   Running processes receive SIGINT → SIGTERM → SIGKILL via the worker.
     #[serde(default, skip_serializing_if = "CancellationPolicy::is_default")]
     pub cancellation_policy: CancellationPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalRecoveryPolicy {
+    pub account: String,
+    pub operation_input: String,
+    pub public_key: String,
+}
+
+impl ExternalRecoveryPolicy {
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.account.trim().is_empty()
+            && self.account.len() <= 255
+            && self.operation_input.starts_with('/')
+            && self.operation_input.len() <= 255
+            && self.public_key.len() == 43
+            && self
+                .public_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -819,9 +845,23 @@ fn normalize_all_transitions(workflow: &mut WorkflowDefinition) {
     }
 }
 
+impl WorkflowDefinition {
+    pub fn validate_recovery_policies(&self) -> ParseResult<()> {
+        if self.recovery_policies.iter().any(|(task, policy)| {
+            !policy.is_valid() || !self.tasks.iter().any(|configured| configured.name == *task)
+        }) {
+            return Err(ParseError::InvalidField {
+                field: "recovery_policies".into(),
+                reason: "each policy needs an existing task, an account, an operation input pointer and a base64url Ed25519 public key".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Validate workflow structure and references
 fn validate_workflow_structure(workflow: &WorkflowDefinition) -> ParseResult<()> {
-    // Collect all task names
+    workflow.validate_recovery_policies()?;
     let task_names: std::collections::HashSet<_> =
         workflow.tasks.iter().map(|t| t.name.as_str()).collect();
 

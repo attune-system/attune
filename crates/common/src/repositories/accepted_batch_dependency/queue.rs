@@ -357,6 +357,82 @@ pub(super) async fn check_item(
     Ok(())
 }
 
+pub(super) async fn copy_rebound_members(
+    conn: &mut PgConnection,
+    source: &RuntimeAdmissionRecord,
+    target: &RuntimeAdmissionRecord,
+    rebinding: QueueDispatchRebinding<'_>,
+) -> Result<()> {
+    use crate::{
+        models::{WorkQueueBatchMode, WorkQueueDispatchStatus},
+        repositories::work_queue::WorkQueueDispatchRepository as Dispatch,
+    };
+    let old = Dispatch::find_by_execution_for_update(conn, source.owner_id)
+        .await?
+        .filter(|dispatch| {
+            dispatch.id == rebinding.source && dispatch.status == WorkQueueDispatchStatus::Released
+        })
+        .ok_or_else(denied)?;
+    let new = Dispatch::find_by_execution_for_update(conn, target.owner_id)
+        .await?
+        .filter(|dispatch| {
+            dispatch.id == rebinding.target
+                && dispatch.status == WorkQueueDispatchStatus::Leased
+                && dispatch.queue == old.queue
+                && dispatch.queue_ref == old.queue_ref
+                && dispatch.leased_item_count == old.leased_item_count
+        })
+        .ok_or_else(denied)?;
+    let rows: Vec<(Id, Id, Value, String, Option<Id>)> = sqlx::query_as(
+        "SELECT item,target_policy,proof,proof_digest,configuration_input
+         FROM runtime_accepted_batch_item WHERE admission=$1 ORDER BY item FOR SHARE",
+    )
+    .bind(source.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.len() != usize::try_from(new.leased_item_count).map_err(|_| denied())? {
+        return Err(denied());
+    }
+    for (item, policy, body, expected, fixed) in rows {
+        if hash(&body)? != expected {
+            return Err(denied());
+        }
+        let mut proof: ItemProof = serde_json::from_value(body)?;
+        authenticate(&proof, item, rebinding.key)?;
+        validate_origin(conn, source.id, &proof).await?;
+        let template: WorkQueue = serde_json::from_value(proof.template.clone())?;
+        let payload = proof.queue_payload.as_mut().ok_or_else(denied)?;
+        if template.batch_mode != WorkQueueBatchMode::Batch
+            || template.is_adhoc
+            || payload.queue != old.queue
+            || payload.queue_ref != old.queue_ref
+            || payload.dispatch != Some(old.id)
+            || fixed != Some(payload.fixed_input)
+        {
+            return Err(denied());
+        }
+        payload.dispatch = Some(new.id);
+        payload.attestation.original_admission = target.id;
+        seal(&mut proof, rebinding.key)?;
+        let body = serde_json::to_value(&proof)?;
+        let digest = hash(&body)?;
+        sqlx::query(
+            "INSERT INTO runtime_accepted_batch_item
+             (admission,item,source_admission,target_policy,proof,proof_digest,configuration_input)
+             VALUES($1,$2,NULL,$3,$4,$5,$6)",
+        )
+        .bind(target.id)
+        .bind(item)
+        .bind(policy)
+        .bind(body)
+        .bind(digest)
+        .bind(fixed)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 pub(in crate::repositories) struct QueueContributorSource {
     payload: QueuePayload,
     item: Id,

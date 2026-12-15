@@ -630,6 +630,7 @@ async fn worker_probe(ctx: &TestContext) -> Result<()> {
     });
     let result = runtime
         .execute(ExecutionContext {
+            observe_recovery_exit: false,
             native_invocation: None,
             installed_preparation: None,
             execution_id: execution.id,
