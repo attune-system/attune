@@ -463,7 +463,7 @@ dependencies = [
  "serde_yaml_bw",
  "sha1 0.11.0",
  "sha2 0.10.9",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "sqlx",
  "subtle",
  "tar",
@@ -522,7 +522,7 @@ dependencies = [
  "serde_path_to_error",
  "serde_yaml_bw",
  "sha2 0.10.9",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "terminal_size",
@@ -582,7 +582,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_yaml_bw",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "sqlx",
  "tar",
  "tempfile",
@@ -623,7 +623,7 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "serde_yaml_bw",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -730,7 +730,7 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "serde_yaml_bw",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -1809,9 +1809,9 @@ dependencies = [
 
 [[package]]
 name = "dialoguer"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25f104b501bf2364e78d0d3974cbc774f738f5865306ed128e1e0d7499c0ad96"
+checksum = "7d88c1848e5c9f6573b751bc794a8b73a433b3771b962a66916a00fd882d88e6"
 dependencies = [
  "console",
  "shell-words",
@@ -4921,7 +4921,7 @@ version = "8.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42ffa149f6aa81b58a5b3011d01a857c4ed12c7a732d2c51947a4c7c692185f0"
 dependencies = [
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "walkdir",
 ]
 
@@ -4974,9 +4974,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -5411,9 +5411,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
