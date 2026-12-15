@@ -10,7 +10,7 @@ pub const MAX_STATEMENTS: usize = 64;
 pub const MAX_STATEMENT_BYTES: usize = 16 * 1024;
 const MAX_LIFETIME_SECONDS: i64 = 900;
 
-#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ReconciliationChallenge {
     pub execution_id: Id,
     /// Zero-based ordinal when the statement covers an item or a whole batch.

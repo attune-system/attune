@@ -53,7 +53,7 @@ const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
 
 pub struct WorkflowRecoveryRepository;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryUnavailable {
     NotFailed,
@@ -101,7 +101,7 @@ impl From<RecoveryUnavailable> for RecoveryProofError {
     }
 }
 
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RecoveryAttempt {
     pub execution_id: Id,
     pub task: String,
@@ -131,7 +131,7 @@ impl RecoveryAttempt {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryUncertainty {
     TimedOut,
@@ -140,7 +140,7 @@ pub enum RecoveryUncertainty {
     ApprovalRequestReissued,
 }
 
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RecoveryTask {
     pub task: String,
     pub action_ref: String,
@@ -150,7 +150,7 @@ pub struct RecoveryTask {
     /// Result used by the historical transition when it differs from the named result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transition_execution_id: Option<Id>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transition_output_paths: Vec<String>,
     pub externally_verified: bool,
     pub output_paths: Vec<String>,
