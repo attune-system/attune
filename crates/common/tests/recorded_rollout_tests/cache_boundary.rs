@@ -680,6 +680,12 @@ pub(super) async fn maintenance_pool(f: &mut Fixture) -> PgPool {
 }
 pub(super) async fn maintenance_drop(f: &mut Fixture, generation: i64) {
     let maintenance = maintenance_pool(f).await;
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT has_table_privilege(current_user, 'workflow_recovery', 'SELECT')"
+    )
+    .fetch_one(&maintenance)
+    .await
+    .unwrap());
     CacheGenerationRepository::fail(&f.pools[1], generation, "candidate cleanup")
         .await
         .unwrap();
