@@ -1047,7 +1047,10 @@ impl WorkflowRecoveryRepository {
             }) {
                 return Err(CancellationPending.into());
             }
-        } else if children.iter().any(|child| cancelled(child.status)) {
+        } else if children
+            .iter()
+            .any(|child| child.status == ExecutionStatus::Canceling)
+        {
             return Err(Cancelled.into());
         }
         let dispatch = super::work_queue::WorkQueueDispatchRepository::find_by_execution(
@@ -1288,7 +1291,11 @@ impl WorkflowRecoveryRepository {
         .bind(&history_ids)
         .fetch_all(&mut *conn)
         .await?;
-        if !from_cancellation && history.iter().any(|(_, _, stopped, _, _, _)| *stopped) {
+        if !from_cancellation
+            && history
+                .iter()
+                .any(|(id, _, stopped, _, _, _)| *id == source.id && *stopped)
+        {
             return Err(Cancelled.into());
         }
         if history.len() != history_ids.len()
@@ -1391,30 +1398,19 @@ impl WorkflowRecoveryRepository {
                         .copied()
                         .find(|child| child.id == *id)
                 }) {
-                    let failed_with_policy =
-                        definition.recovery_policies.contains_key(boundary.guarded)
-                            && guarded_attempts
-                                .iter()
-                                .max_by_key(|child| child.retry_count)
-                                .is_some_and(|child| {
-                                    matches!(
-                                        child.status,
-                                        ExecutionStatus::Failed
-                                            | ExecutionStatus::Timeout
-                                            | ExecutionStatus::Abandoned
-                                            | ExecutionStatus::Cancelled
-                                    )
-                                });
-                    let cancelled_before_launch = from_cancellation
-                        && guarded_attempts.len() == 1
-                        && original.status == ExecutionStatus::Cancelled
-                        && original.started_at.is_none()
-                        && !history
-                            .iter()
-                            .any(|(id, _, _, _, _, launched)| *id == original.id && *launched)
-                        && !DelegatedExecutionRepository::has_worker_attempt(conn, original.id)
-                            .await?;
-                    if failed_with_policy || cancelled_before_launch {
+                    if guarded_attempts
+                        .iter()
+                        .max_by_key(|child| child.retry_count)
+                        .is_some_and(|child| {
+                            matches!(
+                                child.status,
+                                ExecutionStatus::Failed
+                                    | ExecutionStatus::Timeout
+                                    | ExecutionStatus::Abandoned
+                                    | ExecutionStatus::Cancelled
+                            )
+                        })
+                    {
                         restart_guard = Some(original);
                     }
                 }
@@ -1694,7 +1690,6 @@ impl WorkflowRecoveryRepository {
                     base_ordinal,
                     retry_count,
                     complete,
-                    cancelled: from_cancellation,
                     has_recovery_policy: definition.recovery_policies.contains_key(*name),
                     ran: &ran,
                     authority: root_selection.as_ref().ok_or(UnsupportedSource)?,
@@ -1712,9 +1707,11 @@ impl WorkflowRecoveryRepository {
                     + batch_sizes.iter().map(|&size| i64::from(size)).sum::<i64>();
                 let frontier = base_ordinal + attempt_ids.len() as i64;
                 let mut last_verified_batch = None;
+                let policy = definition.recovery_policies.get(*name);
                 let ordinals = history
                     .uncertain
                     .iter()
+                    .filter(|_| policy.is_some())
                     .map(|attempt| attempt.item_index.ok_or(IncompleteAttempts))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let (start, witness, fingerprints) = if !complete {
@@ -1801,11 +1798,7 @@ impl WorkflowRecoveryRepository {
                     .await?;
                     (None, Some(witness), fingerprints)
                 };
-                if !history.uncertain.is_empty() {
-                    let policy = definition
-                        .recovery_policies
-                        .get(*name)
-                        .ok_or(IncompleteAttempts)?;
+                if let Some(policy) = policy.filter(|_| !history.uncertain.is_empty()) {
                     match cache::reconciliation(
                         conn,
                         &history.uncertain,
@@ -1850,6 +1843,8 @@ impl WorkflowRecoveryRepository {
                             reconciled.extend(verified.facts);
                         }
                     }
+                } else {
+                    uncertain.extend(history.uncertain);
                 }
                 if let Some(mut start) = start {
                     start
@@ -2410,28 +2405,9 @@ impl WorkflowRecoveryRepository {
                 // attempt that expired. The surviving prefix cannot prove settlement.
                 return Err(IncompleteAttempts.into());
             }
-            let stopped_before_launch = from_cancellation
-                && latest.status == ExecutionStatus::Cancelled
-                && latest.started_at.is_none()
-                && !ran.contains(&latest.id)
-                && !DelegatedExecutionRepository::has_worker_attempt(conn, latest.id).await?;
-            let interrupted_with_policy = from_cancellation
-                && latest.status == ExecutionStatus::Cancelled
-                && !stopped_before_launch
-                && definition.recovery_policies.contains_key(*name);
-            if from_cancellation
-                && !stopped_before_launch
-                && !interrupted_with_policy
-                && latest.status != ExecutionStatus::Completed
-                && restarted_guard.is_none()
-            {
-                return Err(CancellationBoundaryUnproven.into());
-            }
-            if !is_failed
-                && !stopped_before_launch
-                && !interrupted_with_policy
-                && latest.status != ExecutionStatus::Completed
-            {
+            let interrupted = latest.status == ExecutionStatus::Cancelled;
+            let at_recovery_boundary = is_failed || interrupted;
+            if !at_recovery_boundary && latest.status != ExecutionStatus::Completed {
                 return Err(IncompleteAttempts.into());
             }
             let local_uncertainty = uncertain.len();
@@ -2448,9 +2424,7 @@ impl WorkflowRecoveryRepository {
                             child.status,
                             ExecutionStatus::Failed | ExecutionStatus::Timeout
                         ))
-                    || (stopped.contains(&child.id)
-                        && !((stopped_before_launch || interrupted_with_policy)
-                            && child.id == latest.id))
+                    || (stopped.contains(&child.id) && !(interrupted && child.id == latest.id))
                     || child.action != Some(pinned.executable.action.id)
                     || child.action_ref != task.action_ref
                     || child.pack_release != Some(pinned.release.id)
@@ -2460,20 +2434,19 @@ impl WorkflowRecoveryRepository {
                 {
                     return Err(IncompleteAttempts.into());
                 }
-                DelegatedExecutionRepository::validate_recovery_child(
+                let claimed = DelegatedExecutionRepository::validate_recovery_child(
                     conn,
                     root_selection.as_ref().ok_or(UnsupportedSource)?,
                     child,
+                    ran.contains(&child.id),
                 )
                 .await
                 .map_err(authority_error)?;
                 if restarted_guard.is_some() {
                     checked_child_binding(conn, child.id, bound).await?;
                 }
-                let claimed = child.started_at.is_some()
-                    || ran.contains(&child.id)
-                    || DelegatedExecutionRepository::has_worker_attempt(conn, child.id).await?;
                 if claimed
+                    && child.status == ExecutionStatus::Completed
                     && !DelegatedExecutionRepository::recovery_worker_settled(
                         conn,
                         child.id,
@@ -2483,14 +2456,12 @@ impl WorkflowRecoveryRepository {
                 {
                     return Err(AttemptStillUnsettled.into());
                 }
-                // A retained claim needs shutdown evidence. For a never-claimed
-                // attempt, the settled execution row and history fence launch.
+                // The terminal row and closed producer fence establish eligibility.
+                // Warn about possible effects even when the worker reports shutdown.
                 if child.status != ExecutionStatus::Completed && claimed {
                     uncertain.push(RecoveryAttempt::uncertain_effect(child, name, None));
                 }
             }
-            let at_recovery_boundary =
-                is_failed || stopped_before_launch || interrupted_with_policy;
             let mut verified_success = None;
             if let Some(policy) = definition.recovery_policies.get(*name) {
                 let requirements = reconciliation::requirements(
@@ -2978,9 +2949,6 @@ async fn lock_source_workflow(
         .ok_or(IncompleteAttempts)?;
     if from_cancellation {
         if workflow.status != ExecutionStatus::Cancelled {
-            return Err(CancellationBoundaryUnproven.into());
-        }
-        if !workflow.failed_tasks.is_empty() {
             return Err(CancellationBoundaryUnproven.into());
         }
     } else if cancelled(workflow.status) {

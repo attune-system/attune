@@ -15,11 +15,11 @@ type WorkflowRecoveryPreview = Awaited<
 
 const unavailableReasons: Record<string, string> = {
   not_failed: "Recovery requires a failed or cancelled workflow.",
-  cancelled: "This failed run has cancellation history that prevents recovery.",
+  cancelled: "The workflow's cancellation history does not match its status.",
   cancellation_pending:
     "Wait for cancellation and any running tasks to finish.",
   cancellation_boundary_unproven:
-    "Attune could not verify a safe place to continue. A task may have already started.",
+    "Attune could not verify where the cancelled workflow can continue.",
   queue_lease_unavailable:
     "The original queue item lease expired or was released.",
   attempt_still_unsettled:
@@ -248,7 +248,6 @@ function RecoveryConfirmation({
 }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const [acknowledged, setAcknowledged] = useState(false);
   const retryAttempts = data.uncertain_attempts.filter(
     (attempt) => attempt.will_retry_task,
   );
@@ -497,7 +496,7 @@ function RecoveryConfirmation({
                     ? "A remote service may have accepted the request"
                     : attempt.reason === "abandoned"
                       ? "Completion could not be verified"
-                      : "The action may have produced effects before it stopped"}{" "}
+                      : "The action may already have produced effects"}{" "}
                 ·{" "}
                 {attempt.will_retry_task
                   ? attempt.item_index != null
@@ -508,16 +507,7 @@ function RecoveryConfirmation({
             ))}
           </ul>
           {data.preview_token && retryAttempts.length > 0 && (
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                className="mt-1"
-                checked={acknowledged}
-                onChange={(event) => setAcknowledged(event.target.checked)}
-              />
-              I’ve checked the possible external effects and want to start
-              recovery.
-            </label>
+            <p>Continuing can repeat external effects.</p>
           )}
         </section>
       )}
@@ -550,12 +540,7 @@ function RecoveryConfirmation({
           <button
             type="button"
             onClick={() => confirm.mutate()}
-            disabled={
-              confirm.isPending ||
-              refreshing ||
-              evidenceEdited ||
-              (retryAttempts.length > 0 && !acknowledged)
-            }
+            disabled={confirm.isPending || refreshing || evidenceEdited}
             className="rounded bg-blue-600 px-4 py-2 font-medium text-white disabled:opacity-50"
           >
             {confirm.isPending

@@ -825,8 +825,8 @@ attune --output json execution resume 124 --preview
 ```
 
 In an interactive terminal, review the preview and confirm to start a linked
-execution. When replay attempts may have taken effect, acknowledge them before
-confirming. For non-interactive confirmation, pass `--yes` and one
+execution. The confirmation prompt warns when retried tasks may repeat external
+effects. For non-interactive confirmation, pass `--yes` and one
 `--acknowledge-attempt ID` for each replay attempt whose possible effects you
 have checked. Earlier attempts of tasks whose results will be reused are
 shown for context.

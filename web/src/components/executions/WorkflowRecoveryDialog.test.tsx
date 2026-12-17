@@ -41,7 +41,7 @@ describe("workflow recovery preview", () => {
     });
   });
 
-  it("requires acknowledgement for every branch that starts again", async () => {
+  it("warns about possible effects and acknowledges every replay when the operator starts recovery", async () => {
     services.previewWorkflowRecovery.mockResolvedValue({
       data: {
         preview_token: "test-preview",
@@ -110,7 +110,10 @@ describe("workflow recovery preview", () => {
     });
     const close = renderDialog();
     const start = await screen.findByRole("button", { name: "Start recovery" });
-    expect(start).toBeDisabled();
+    expect(start).toBeEnabled();
+    expect(
+      screen.getByText("Continuing can repeat external effects."),
+    ).toBeVisible();
     expect(
       screen.getByRole("link", { name: "View result #43" }),
     ).toHaveAttribute("href", "/executions/43");
@@ -125,7 +128,6 @@ describe("workflow recovery preview", () => {
       screen.getByRole("link", { name: /archive.*item or batch 2/ }),
     ).toHaveAttribute("href", "/executions/44");
     const user = userEvent.setup();
-    await user.click(screen.getByRole("checkbox"));
     await user.click(start);
     await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(services.confirmWorkflowRecovery).toHaveBeenCalledWith({
@@ -150,7 +152,9 @@ describe("workflow recovery preview", () => {
     });
     renderDialog(true);
     expect(
-      await screen.findByText(/could not verify a safe place to continue/),
+      await screen.findByText(
+        /could not verify where the cancelled workflow can continue/,
+      ),
     ).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "Continue workflow" }),

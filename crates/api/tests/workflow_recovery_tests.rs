@@ -733,23 +733,16 @@ async fn admitted_recovery_is_idempotent_and_keeps_public_context_after_source_r
 }
 
 #[tokio::test]
-async fn cancelled_child_blocks_recovery_even_after_workflow_is_marked_failed() -> Result<()> {
+async fn failed_workflow_recovers_from_a_cancelled_child() -> Result<()> {
     let ctx = TestContext::new().await?.with_auth().await?;
     let source = source(&ctx, SourceBoundary::Failed(ExecutionStatus::Cancelled)).await?;
-    let response = ctx
-        .post(
-            &format!(
-                "/api/v1/executions/{}/workflow-recovery/preview",
-                source.root.id
-            ),
-            json!({}),
-            ctx.token(),
-        )
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body: Value = response.json().await?;
-    assert_eq!(body["data"]["unavailable_reason"], "cancelled");
-    assert!(body["data"]["preview_token"].is_null());
+    let preview = preview_source(&ctx, source.root.id).await?;
+    assert_eq!(preview["selected_task"], "send", "{preview}");
+    let child = source.children[1].id;
+    assert_eq!(preview["uncertain_attempts"][0]["execution_id"], child);
+    assert_eq!(preview["uncertain_attempts"][0]["status"], "cancelled");
+    let (status, response) = confirm_source(&ctx, source.root.id, &preview, &[child]).await?;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
     ctx.cleanup().await?;
     Ok(())
 }
@@ -989,91 +982,62 @@ async fn with_allow_finish_the_unapplied_success_becomes_the_prefix() -> Result<
 }
 
 #[tokio::test]
-async fn abandoned_worker_must_report_shutdown_before_recovery_can_replay() -> Result<()> {
-    let ctx = TestContext::new().await?.with_auth().await?;
-    let source = source(&ctx, SourceBoundary::SecondRunning).await?;
-    let running = &source.children[1];
-    let mut conn = ctx.pool.acquire().await?;
-    let attempt = DelegatedExecutionRepository::current_attempt(&mut conn, running.id).await?;
-    drop(conn);
-    let abandoned = ExecutionRepository::reconcile_legacy_execution(
-        &ctx.pool,
-        running.id,
-        ExecutionStatus::Running,
-        running.updated,
-        UpdateExecutionInput {
-            status: Some(ExecutionStatus::Abandoned),
-            ..Default::default()
-        },
-    )
-    .await?
-    .unwrap();
-    let mut tx = ctx.pool.begin().await?;
-    WorkflowExecutionRepository::update(
-        &mut *tx,
-        running.workflow_task.as_ref().unwrap().workflow_execution,
-        UpdateWorkflowExecutionInput {
-            status: Some(ExecutionStatus::Failed),
-            failed_tasks: Some(vec!["send".into()]),
-            ..Default::default()
-        },
-    )
-    .await?;
-    ExecutionRepository::update(
-        &mut *tx,
-        source.root.id,
-        UpdateExecutionInput {
-            status: Some(ExecutionStatus::Failed),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let worker = abandoned.worker.unwrap();
-    assert!(
-        !DelegatedExecutionRepository::record_worker_settlement(
-            &mut tx,
+async fn terminal_unsuccessful_attempt_can_be_replayed_without_worker_shutdown_report() -> Result<()>
+{
+    for (terminal_status, reason) in [
+        (ExecutionStatus::Failed, "outcome_unverified"),
+        (ExecutionStatus::Abandoned, "abandoned"),
+    ] {
+        let ctx = TestContext::new().await?.with_auth().await?;
+        let source = source(&ctx, SourceBoundary::SecondRunning).await?;
+        let running = &source.children[1];
+        ExecutionRepository::reconcile_legacy_execution(
+            &ctx.pool,
             running.id,
-            worker,
-            Uuid::new_v4(),
+            ExecutionStatus::Running,
+            running.updated,
+            UpdateExecutionInput {
+                status: Some(terminal_status),
+                ..Default::default()
+            },
         )
         .await?
-    );
-    assert!(
-        !DelegatedExecutionRepository::record_worker_settlement(
-            &mut tx,
-            running.id,
-            worker + 1,
-            attempt,
+        .unwrap();
+        let mut tx = ctx.pool.begin().await?;
+        WorkflowExecutionRepository::update(
+            &mut *tx,
+            running.workflow_task.as_ref().unwrap().workflow_execution,
+            UpdateWorkflowExecutionInput {
+                status: Some(ExecutionStatus::Failed),
+                failed_tasks: Some(vec!["send".into()]),
+                ..Default::default()
+            },
         )
-        .await?
-    );
-    tx.commit().await?;
-    let blocked = preview_source(&ctx, source.root.id).await?;
-    assert_eq!(
-        blocked["unavailable_reason"], "attempt_still_unsettled",
-        "{blocked}"
-    );
-    assert!(blocked["preview_token"].is_null());
+        .await?;
+        ExecutionRepository::update(
+            &mut *tx,
+            source.root.id,
+            UpdateExecutionInput {
+                status: Some(ExecutionStatus::Failed),
+                ..Default::default()
+            },
+        )
+        .await?;
+        tx.commit().await?;
 
-    let mut conn = ctx.pool.acquire().await?;
-    assert!(
-        DelegatedExecutionRepository::record_worker_settlement(
-            &mut conn, running.id, worker, attempt,
-        )
-        .await?
-    );
-    drop(conn);
-    let preview = preview_source(&ctx, source.root.id).await?;
-    assert_eq!(preview["selected_task"], "send", "{preview}");
-    assert_eq!(preview["uncertain_attempts"][0]["reason"], "abandoned");
-    assert_eq!(preview["uncertain_attempts"][0]["execution_id"], running.id);
-    assert_eq!(
-        confirm_source(&ctx, source.root.id, &preview, &[]).await?.0,
-        StatusCode::BAD_REQUEST,
-    );
-    let (status, response) = confirm_source(&ctx, source.root.id, &preview, &[running.id]).await?;
-    assert_eq!(status, StatusCode::CREATED, "{response}");
-    ctx.cleanup().await?;
+        let preview = preview_source(&ctx, source.root.id).await?;
+        assert_eq!(preview["selected_task"], "send", "{preview}");
+        assert_eq!(preview["uncertain_attempts"][0]["reason"], reason);
+        assert_eq!(preview["uncertain_attempts"][0]["execution_id"], running.id);
+        assert_eq!(
+            confirm_source(&ctx, source.root.id, &preview, &[]).await?.0,
+            StatusCode::BAD_REQUEST,
+        );
+        let (status, response) =
+            confirm_source(&ctx, source.root.id, &preview, &[running.id]).await?;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
+        ctx.cleanup().await?;
+    }
     Ok(())
 }
 
@@ -1092,12 +1056,11 @@ async fn retained_retry_prefix_does_not_prove_the_terminal_attempt() -> Result<(
 }
 
 #[tokio::test]
-async fn cancelled_backoff_recovers_only_after_earlier_attempt_settled() -> Result<()> {
+async fn cancelled_backoff_warns_about_the_earlier_attempt() -> Result<()> {
     let ctx = TestContext::new().await?.with_auth().await?;
     let source = source(&ctx, SourceBoundary::RetryBackoff).await?;
     let running = &source.children[1];
     let mut tx = ctx.pool.begin().await?;
-    let claim = DelegatedExecutionRepository::current_attempt(&mut tx, running.id).await?;
     let worker = running.worker.unwrap();
     let first = ExecutionRepository::transition_worker(
         &mut *tx,
@@ -1113,17 +1076,6 @@ async fn cancelled_backoff_recovers_only_after_earlier_attempt_settled() -> Resu
 
     assert_eq!(cancel_source(&ctx, source.root.id).await?, "canceling");
     assert_eq!(cancel_source(&ctx, source.root.id).await?, "cancelled");
-    let blocked = preview_source(&ctx, source.root.id).await?;
-    assert_eq!(
-        blocked["unavailable_reason"], "attempt_still_unsettled",
-        "{blocked}"
-    );
-    let mut conn = ctx.pool.acquire().await?;
-    assert!(
-        DelegatedExecutionRepository::record_worker_settlement(&mut conn, first.id, worker, claim)
-            .await?
-    );
-    drop(conn);
     let preview = preview_source(&ctx, source.root.id).await?;
     assert_eq!(preview["selected_task"], "send", "{preview}");
     let warning = preview["uncertain_attempts"].as_array().unwrap();
@@ -1137,7 +1089,7 @@ async fn cancelled_backoff_recovers_only_after_earlier_attempt_settled() -> Resu
 }
 
 #[tokio::test]
-async fn cancel_running_cannot_continue_from_an_interrupted_claim() -> Result<()> {
+async fn cancel_running_can_continue_from_an_interrupted_claim() -> Result<()> {
     let ctx = TestContext::new().await?.with_auth().await?;
     let source = source(&ctx, SourceBoundary::SecondRunning).await?;
     let id = source.root.id;
@@ -1151,11 +1103,18 @@ async fn cancel_running_cannot_continue_from_an_interrupted_claim() -> Result<()
     assert!(stopped.started_at.is_some());
     assert_eq!(cancel_source(&ctx, id).await?, "cancelled");
     let preview = preview_source(&ctx, id).await?;
+    assert_eq!(preview["selected_task"], "send", "{preview}");
     assert_eq!(
-        preview["unavailable_reason"], "cancellation_boundary_unproven",
-        "{preview}"
+        preview["tasks"][0]["reused_execution_id"],
+        source.children[0].id
     );
-    assert!(preview["preview_token"].is_null());
+    let warning = preview["uncertain_attempts"].as_array().unwrap();
+    assert_eq!(warning.len(), 1, "{preview}");
+    assert_eq!(warning[0]["execution_id"], second.id);
+    assert_eq!(warning[0]["status"], "cancelled");
+    assert_eq!(warning[0]["will_retry_task"], true);
+    let (status, response) = confirm_source(&ctx, id, &preview, &[second.id]).await?;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
     ctx.cleanup().await?;
     Ok(())
 }

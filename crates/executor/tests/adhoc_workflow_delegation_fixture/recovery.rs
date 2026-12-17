@@ -1350,7 +1350,7 @@ tasks:
         },
     )
     .await?;
-    let claim = ExecutionRepository::claim_worker_execution_with_attempt(
+    ExecutionRepository::claim_worker_execution_with_attempt(
         &mut tx,
         items[0].id,
         worker,
@@ -1375,25 +1375,6 @@ tasks:
     .await?;
     tx.commit().await?;
     let mut tx = pool.begin().await?;
-    let source = ExecutionRepository::find_by_id_for_update(&mut tx, continued.id)
-        .await?
-        .unwrap();
-    let evidence = WorkflowRecoveryRepository::evidence(&mut tx, &source)
-        .await
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    use attune_common::repositories::workflow_recovery::{RecoveryProofError, RecoveryUnavailable};
-    assert!(matches!(
-        WorkflowRecoveryRepository::prove(&mut tx, source, evidence, None).await,
-        Err(RecoveryProofError::Unavailable(
-            RecoveryUnavailable::AttemptStillUnsettled
-        ))
-    ));
-    tx.rollback().await?;
-
-    let mut tx = pool.begin().await?;
-    assert!(attune_common::repositories::delegated_execution::DelegatedExecutionRepository::record_worker_settlement(
-        &mut tx, items[0].id, worker, claim.delegated_attempt.unwrap(),
-    ).await?);
     let source = ExecutionRepository::find_by_id_for_update(&mut tx, continued.id)
         .await?
         .unwrap();
@@ -1978,6 +1959,7 @@ async fn recovery_hands_off_an_unfinished_cache_scan() -> Result<()> {
     for record_count in [2, 3, 4, 5, 6] {
         Box::pin(exercise_completed_cache_recovery(record_count, true, None)).await?;
     }
+    Box::pin(exercise_completed_cache_recovery(4, true, Some(ClaimedCacheBatch::UnsignedCancelled))).await?;
     Ok(())
 }
 
@@ -2010,6 +1992,7 @@ async fn assert_cache_recovery_start_failed(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClaimedCacheBatch {
     Cancelled,
+    UnsignedCancelled,
     Failed,
     ChangedInput,
     ExhaustedRetries,
@@ -2278,7 +2261,10 @@ tasks:
     let preserves_later_batch = imports_later_batch || matches!(replay_claimed, Some(
         ClaimedCacheBatch::LaterSuccess | ClaimedCacheBatch::LaterSuccessDirect,
     ));
-    let signer = replay_claimed.filter(|_| !preserves_later_batch || imports_later_batch)
+    let signer = replay_claimed.filter(|case| {
+        *case != ClaimedCacheBatch::UnsignedCancelled
+            && (!preserves_later_batch || imports_later_batch)
+    })
         .map(|_| Ed25519KeyPair::from_seed_unchecked(&[63; 32]).unwrap());
     let fail_materialization = interrupted && record_count == 6;
     let imports_success = replay_claimed == Some(ClaimedCacheBatch::ImportedSuccess);
@@ -2879,8 +2865,19 @@ tasks:
 
         let mut check = pool.begin().await?;
         assert!(WorkflowRecoveryRepository::may_pin_cache(&mut check, fixture.parent.id).await?);
+        if replay_claimed == Some(ClaimedCacheBatch::UnsignedCancelled) {
+            CacheEntryRepository::protect_recovery_pin(&mut check).await?;
+            let source = ExecutionRepository::find_by_id_for_update(&mut check, fixture.parent.id)
+                .await?.unwrap();
+            let evidence = WorkflowRecoveryRepository::evidence(&mut check, &source).await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let proof = WorkflowRecoveryRepository::prove(&mut check, source, evidence, Some("cached"))
+                .await.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            assert!(proof.required_reconciliation.is_empty());
+            assert_eq!(proof.required_acknowledgements(), vec![claims[0].execution_id]);
+        }
         check.rollback().await?;
-        let mut recovery = if claims.is_empty() {
+        let mut recovery = if claims.is_empty() || signer.is_none() {
             admit_recovery_fixture(pool, fixture.parent.id, "cached").await?
         } else {
             admit_claimed_cache_batch(
@@ -3736,12 +3733,14 @@ async fn recovery_reissues_an_approval_and_requires_a_new_response() -> Result<(
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    for (cancelled, released, claimed) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (true, true, true),
-        (false, true, true),
+    for (cancelled, released, claimed, signed) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, true, true, false),
+        (false, true, true, false),
+        (true, true, true, true),
+        (false, true, true, true),
     ] {
         let signer = Ed25519KeyPair::from_seed_unchecked(&[59; 32]).expect("valid fixture key");
         let mut yaml = r#"
@@ -3770,7 +3769,7 @@ tasks:
       approved: "{{ inquiry.deploy.response.approved }}"
 "#
         .to_owned();
-        if claimed {
+        if signed {
             yaml.push_str(&format!(
                 "recovery_policies:\n  deploy:\n    account: test-merchant\n    operation_input: /operation_id\n    public_key: {}\n",
                 URL_SAFE_NO_PAD.encode(signer.public_key().as_ref()),
@@ -3984,7 +3983,7 @@ tasks:
                 .len(),
             1 + usize::from(released)
         );
-        if released && !claimed {
+        if released && !signed {
             let mut tx = pool.begin().await?;
             let source = ExecutionRepository::find_by_id_for_update(&mut tx, fixture.parent.id)
                 .await?
@@ -3996,7 +3995,11 @@ tasks:
                 WorkflowRecoveryRepository::prove(&mut tx, source.clone(), evidence, Some("first"))
                     .await
                     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-            assert_eq!(proof.required_acknowledgements(), vec![first]);
+            let mut expected = vec![first];
+            if claimed {
+                expected.push(original_guard.unwrap());
+            }
+            assert_eq!(proof.required_acknowledgements(), expected);
             assert!(WorkflowRecoveryRepository::admit(
                 &mut tx,
                 &proof,
@@ -4021,7 +4024,7 @@ tasks:
             ));
             tx.rollback().await?;
         }
-        let recovery = if let Some(claim) = claim {
+        let recovery = if let Some(claim) = claim.filter(|_| signed) {
             let guard = original_guard.unwrap();
             let mut tx = pool.begin().await?;
             let source = ExecutionRepository::find_by_id_for_update(&mut tx, fixture.parent.id)

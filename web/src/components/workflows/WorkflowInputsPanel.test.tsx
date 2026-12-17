@@ -22,6 +22,7 @@ function panel(override?: Record<string, ParamDefinition>) {
     } as unknown as Record<string, ParamDefinition>);
   const onOutputChange = vi.fn();
   const onOutputMapChange = vi.fn();
+  const onCancellationPolicyChange = vi.fn();
   render(
     <WorkflowInputsPanel
       label="Example"
@@ -42,14 +43,29 @@ function panel(override?: Record<string, ParamDefinition>) {
       onTagsChange={vi.fn()}
       onReferenceVisibilityChange={vi.fn()}
       onReferenceAllowedPackRefsChange={vi.fn()}
-      onCancellationPolicyChange={vi.fn()}
+      onCancellationPolicyChange={onCancellationPolicyChange}
       onParametersChange={vi.fn()}
       onOutputChange={onOutputChange}
       onOutputMapChange={onOutputMapChange}
     />,
   );
-  return { output, onOutputChange, onOutputMapChange };
+  return {
+    output,
+    onOutputChange,
+    onOutputMapChange,
+    onCancellationPolicyChange,
+  };
 }
+
+it("lets an operator select immediate cancellation for running tasks", () => {
+  const { onCancellationPolicyChange } = panel();
+  const policy = screen.getByRole("combobox", { name: "Cancellation Policy" });
+  expect(policy).toHaveAccessibleDescription(
+    /Eligible workflows can continue after cancellation finishes/,
+  );
+  fireEvent.change(policy, { target: { value: "cancel_running" } });
+  expect(onCancellationPolicyChange).toHaveBeenCalledWith("cancel_running");
+});
 
 describe("workflow output schema editing", () => {
   it("preserves nested secret annotations and child requiredness when editing an expression", () => {

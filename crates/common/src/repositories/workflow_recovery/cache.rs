@@ -29,7 +29,6 @@ pub(super) struct HistoricalBatches<'a> {
     pub base_ordinal: i64,
     pub retry_count: u32,
     pub complete: bool,
-    pub cancelled: bool,
     pub has_recovery_policy: bool,
     pub ran: &'a HashSet<Id>,
     pub authority: &'a super::super::delegated_execution::ExecutionAuthoritySelection,
@@ -129,9 +128,11 @@ impl<'a> HistoricalBatches<'a> {
                         },
                     );
                 }
-                ExecutionStatus::Failed | ExecutionStatus::Timeout | ExecutionStatus::Abandoned
+                ExecutionStatus::Failed
+                | ExecutionStatus::Timeout
+                | ExecutionStatus::Abandoned
+                | ExecutionStatus::Cancelled
                     if !self.complete => {}
-                ExecutionStatus::Cancelled if !self.complete && self.cancelled => {}
                 _ => return Err(IncompleteAttempts.into()),
             }
             for (retry, child) in chain.into_iter().enumerate() {
@@ -152,14 +153,17 @@ impl<'a> HistoricalBatches<'a> {
                 {
                     return Err(IncompleteAttempts.into());
                 }
-                DelegatedExecutionRepository::validate_recovery_child(conn, self.authority, child)
-                    .await
-                    .map_err(authority_error)?;
+                let claimed = DelegatedExecutionRepository::validate_recovery_child(
+                    conn,
+                    self.authority,
+                    child,
+                    self.ran.contains(&child.id),
+                )
+                .await
+                .map_err(authority_error)?;
                 checked_child_binding(conn, child.id, self.binding).await?;
-                let claimed = child.started_at.is_some()
-                    || self.ran.contains(&child.id)
-                    || DelegatedExecutionRepository::has_worker_attempt(conn, child.id).await?;
-                if (claimed || child.status == ExecutionStatus::Completed)
+                if (child.status == ExecutionStatus::Completed
+                    || (claimed && self.has_recovery_policy))
                     && !DelegatedExecutionRepository::recovery_worker_settled(
                         conn,
                         child.id,
@@ -170,11 +174,9 @@ impl<'a> HistoricalBatches<'a> {
                     return Err(AttemptStillUnsettled.into());
                 }
                 if claimed && child.status != ExecutionStatus::Completed {
-                    if !self.has_recovery_policy {
-                        return Err(IncompleteAttempts.into());
-                    }
-                    if first.config != child.config
-                        || !child.config.as_ref().is_some_and(public_variable_state)
+                    if self.has_recovery_policy
+                        && (first.config != child.config
+                            || !child.config.as_ref().is_some_and(public_variable_state))
                     {
                         return Err(UnavailableValues.into());
                     }

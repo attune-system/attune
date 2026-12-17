@@ -351,21 +351,18 @@ with an empty JSON object. The preview identifies one eligible starting task,
 completed results that can be reused, the pinned releases, and any attempts that
 require acknowledgement. It returns an eligibility reason when recovery is unavailable.
 
-Every retained worker claim needs shutdown evidence. If a worker loses contact
-and the supervisor marks its attempt abandoned, preview returns
-`attempt_still_unsettled` until the worker can report that the original attempt
-stopped. Settlement covers local execution. An uncertain external outcome can
-still require acknowledgement before retry.
+An eligible failed or cancelled delegated workflow can resume from a terminal
+unsuccessful task, including one that was cancelled after it started. Attune
+checks the retained attempt history and requires a closed producer fence for
+claimed attempts. A claimed unsuccessful attempt may already have affected an
+external system. The preview lists those attempts and the operator can confirm
+the retry based on the retained history. If a child finishes successfully
+during cancellation, recovery can reuse its validated result when its successor
+never dispatched.
 
-A failed workflow can recover from its first unsuccessful task. A settled cancelled
-workflow can continue from a provably unlaunched task. If a child finishes during
-cancellation, recovery can reuse its validated result when its successor never
-dispatched. In a delegated run, an interrupted task with a single execution
-needs shutdown evidence and a pinned external reconciliation policy to continue
-after a worker claim.
-If cancellation stops an unclaimed retry during backoff, Attune can continue
-at that task once earlier attempts have settled and their uncertain effects
-have been acknowledged.
+A pinned external reconciliation policy still requires worker settlement and
+signed provider evidence. Managed queue handoffs also retain the launch and stop
+checks described below.
 
 The original owner or an operator with scoped `executions:recover` permission
 on the source can confirm a delegated recovery at
@@ -421,16 +418,16 @@ In eligible workflows, `publish` directives in the remaining tasks run
 normally. To reuse a completed publishing step, Attune must have captured the
 exact public variable state when it applied the transition. Missing or protected
 checkpoints make that recovery boundary ineligible. A static fork can recover
-several settled failed branches in one linked run. Threshold and conditional
+several terminal failed branches in one linked run. Threshold and conditional
 joins use retained evidence of applied outcomes and triggering transitions.
 A successful join that already ran is reused. A fresh iteration can initialize
 in the remaining suffix. A failed or cancelled `with_items` task can start from
 its saved public membership when its ordinal and retry history is complete.
 Failed iterations also require a recorded aggregate outcome. Attune reuses
 settled successful items with validated public results and starts remaining
-items in their original order. Any claimed attempt must have settled. Replay
-with uncertain effects requires acknowledgement or, when a pinned policy
-applies, a signed statement for every uncertain attempt. A verified success can
+items in their original order. The operator acknowledges possible effects for
+the items being retried. When a pinned reconciliation policy applies, Attune
+requires a signed statement for every uncertain attempt. A verified success can
 supply the result for one item or a whole batch.
 
 The preview gives the starting and reused batch counts in `startup_batch_count`
@@ -440,9 +437,10 @@ downstream can reuse a completed iteration when its committed outcome proves
 both its named task result and the result that drove the transition. A publishing
 iteration also needs its public transition checkpoint. A completed cache scan
 can be reused when its settled batch successes account for the sealed snapshot.
-Any earlier claimed failure requires settlement and a signed `not_applied`
-outcome. Several batches or a successful retry require the recorded transition
-attempt. A publishing edge into an ordinary successor also requires its public checkpoint
+If the pinned task policy requires reconciliation, an earlier claimed failure
+requires settlement and a signed `not_applied` outcome. Several batches or a
+successful retry require the recorded transition attempt. A publishing edge
+into an ordinary successor also requires its public checkpoint
 from that same attempt. Admission preserves the separate
 `result()` and named task values. When the attempts differ, preview exposes
 the first through `transition_execution_id` and `transition_output_paths`.
@@ -455,8 +453,9 @@ cursor. Later successes retain their original ordinals and are skipped after
 their membership is checked. For such a scan, the highest ordinal supplies the
 named task result, and the completion that advances the scan supplies `result()`.
 The platform verifies every attempt from the
-initial dispatch through the terminal retry. A claimed unsuccessful attempt
-requires proven settlement and signed evidence under the pinned task policy.
+initial dispatch through the terminal retry. The preview warns about possible
+effects from claimed unsuccessful attempts. When a pinned task policy requires
+reconciliation, these attempts need settlement and signed evidence.
 A verified success can supply a whole batch's schema-bound public result.
 Replay and earlier failures of reused batches require a signed `not_applied`
 outcome. If the signed successes and retained results cover the entire sealed
@@ -477,12 +476,11 @@ same generation to be readable when it acquires its new pin.
 For an eligible closed inquiry wait, the preview lists the original inquiry
 creator with the `approval_request_reissued` acknowledgement reason. Recovery
 reruns that creator so it can request a new decision in the linked run.
-This includes a released wait whose guarded dispatch was cancelled before a
-worker claimed it. If a worker claimed the unsuccessful guarded action, the
-pinned policy must require provider reconciliation. Each claimed attempt must
-have settled and have a signed `not_applied` outcome. A signed success prevents
-restarting that guarded action. The linked run waits for a response to the new
-inquiry.
+This includes a released wait whose guarded action failed or was cancelled.
+The preview warns if the original guard may have acted. If its pinned policy
+requires reconciliation, each claimed unsuccessful attempt needs settlement
+and a signed `not_applied` outcome before replay. The linked run waits for a
+response to the new inquiry.
 If the guarded action already completed successfully, later work can recover
 using that completed result and its original public inquiry response.
 

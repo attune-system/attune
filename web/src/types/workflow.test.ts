@@ -41,6 +41,22 @@ function state(workflowTask: WorkflowTask): WorkflowBuilderState {
   };
 }
 
+it("preserves the cancellation policy when saving and reopening a workflow", () => {
+  const workflow = {
+    ...state(task()),
+    cancellationPolicy: "cancel_running" as const,
+  };
+  const definition = builderStateToDefinition(workflow);
+  expect(definition.cancellation_policy).toBe("cancel_running");
+  expect(builderStateToGraph(workflow).cancellation_policy).toBe(
+    "cancel_running",
+  );
+  expect(
+    definitionToBuilderState(definition, "core", workflow.name)
+      .cancellationPolicy,
+  ).toBe("cancel_running");
+});
+
 it("preserves a pinned external recovery policy when saving a workflow", () => {
   const recoveryPolicies = {
     process_cache: {
