@@ -364,6 +364,15 @@ A pinned external reconciliation policy still requires worker settlement and
 signed provider evidence. Managed queue handoffs also retain the launch and stop
 checks described below.
 
+Preview recovery on the outer workflow to continue a cancelled or failed
+delegated subworkflow invoked by a static action task. The linked subworkflow
+starts from its own unfinished task with its saved inputs and completed
+results. The preview shows nested task paths and any attempts that may have
+already produced effects. Each level needs readable retained history and
+pinned releases. Recovery supports up to eight levels of nested calls within
+its existing attempt budget. A nested continuation requires a graph without
+cache scans or signed reconciliation policies.
+
 The original owner or an operator with scoped `executions:recover` permission
 on the source can confirm a delegated recovery at
 `POST /api/v1/executions/{id}/workflow-recovery`. The owner must retain Execute

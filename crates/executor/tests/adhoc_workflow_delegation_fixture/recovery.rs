@@ -311,8 +311,7 @@ fn start_recovery_fixture_suffix<'a>(
             schema_type::SchemaTypeRepository,
         };
         let pool = fixture.database.pool();
-        let definition = fixture
-            .parent
+        let definition = recovery
             .executable_snapshot
             .as_ref()
             .unwrap()
@@ -324,7 +323,7 @@ fn start_recovery_fixture_suffix<'a>(
             .await?
             .unwrap();
         let encryption_key = Some(key);
-        let graph = serde_json::to_value(&fixture.graph)?;
+        let graph = TaskGraph::from_workflow(&serde_json::from_value(definition.definition.clone())?)?;
         for commit in [false, true] {
             let mut tx = pool.begin().await?;
             let context = WorkflowRecoveryRepository::context(&mut tx, claimed.id)
@@ -343,8 +342,8 @@ fn start_recovery_fixture_suffix<'a>(
                 encryption_key,
                 &claimed,
                 definition.id,
-                &fixture.graph,
-                graph.clone(),
+                &graph,
+                serde_json::to_value(&graph)?,
                 serde_json::json!({}),
                 context,
             )
@@ -850,6 +849,7 @@ fn start_publish_fixture<'a>(
             &mut completions,
             None,
             None,
+            None,
         )
         .await?;
         let [first] = &*requests else {
@@ -861,6 +861,294 @@ fn start_publish_fixture<'a>(
         tx.commit().await?;
         Ok((worker.id, first.execution_id))
     })
+}
+
+#[tokio::test]
+async fn recovery_resumes_cancelled_nested_workflow_at_its_unfinished_task() -> Result<()> {
+    use attune_common::repositories::{schema_type::SchemaTypeRepository, Delete};
+
+    let mut fixture = Box::pin(WorkflowDelegationFixture::create_with_nested_source(
+        false,
+        false,
+        r#"
+version: "1.0.0"
+cancellation_policy: cancel_running
+tasks:
+  - name: first
+    action: adhoc_workflow_delegation_it.nested
+    input:
+      label: "{{ config.label }}"
+    next:
+      - when: "{{ succeeded() }}"
+        do: [last]
+  - name: last
+    action: adhoc_workflow_delegation_it.consume
+    input:
+      receipt: "{{ task.first.receipt }}"
+"#,
+        Some(
+            r#"
+version: "1.0.0"
+output:
+  receipt: {type: string, required: true}
+  succeeded: {type: boolean}
+output_map:
+  receipt: "{{ task.prepare.receipt }}"
+tasks:
+  - name: prepare
+    action: adhoc_workflow_delegation_it.consume
+    next:
+      - when: "{{ succeeded() }}"
+        do: [send]
+  - name: send
+    action: adhoc_workflow_delegation_it.consume
+    input:
+      label: "{{ parameters.label }}"
+      receipt: "{{ task.prepare.receipt }}"
+"#,
+        ),
+    ))
+    .await?;
+    let pool = fixture.database.pool();
+    let counter = AtomicUsize::new(0);
+    let key = "35".repeat(32);
+    write_publish_fixture_config(&fixture, "original", false, &key).await?;
+    fixture
+        .context
+        .set_pack_config(serde_json::json!({"label":"original"}));
+    let (worker, nested) = start_publish_fixture(&fixture, &counter, &key).await?;
+    let mut tx = pool.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    let nested = ExecutionRepository::update(
+        &mut *tx,
+        nested,
+        UpdateExecutionInput {
+            status: Some(ExecutionStatus::Running),
+            started_at: Some(chrono::Utc::now()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let definition = nested
+        .executable_snapshot
+        .as_ref()
+        .unwrap()
+        .executable
+        .workflow_definition
+        .as_ref()
+        .unwrap();
+    let graph = TaskGraph::from_workflow(&serde_json::from_value(definition.definition.clone())?)?;
+    let workflow = WorkflowExecutionRepository::create(
+        &mut *tx,
+        attune_common::repositories::workflow::CreateWorkflowExecutionInput {
+            execution: nested.id,
+            workflow_def: definition.id,
+            task_graph: serde_json::to_value(&graph)?,
+            variables: serde_json::json!({}),
+            status: ExecutionStatus::Running,
+        },
+    )
+    .await?;
+    let mut requests = WorkflowPublications::default();
+    let mut completions = Vec::new();
+    ExecutionScheduler::dispatch_workflow_task_with_input_plan(
+        &mut tx,
+        &counter,
+        &nested,
+        &workflow.id,
+        &graph.nodes["prepare"],
+        &WorkflowContext::new(serde_json::json!({"label":"original"}), HashMap::new()),
+        Some(&key),
+        None,
+        &mut requests,
+        &mut completions,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let prepare = requests[0].execution_id;
+    tx.commit().await?;
+    advance_recovery_fixture_child(
+        pool,
+        worker,
+        prepare,
+        &counter,
+        &key,
+        ExecutionStatus::Completed,
+        serde_json::json!({"data":{"receipt":"retained"}}),
+    )
+    .await?;
+    let send = ExecutionRepository::find_by_parent(pool, nested.id)
+        .await?
+        .into_iter()
+        .find(|child| {
+            child
+                .workflow_task
+                .as_ref()
+                .is_some_and(|task| task.task_name == "send")
+        })
+        .unwrap();
+    let mut tx = pool.begin().await?;
+    ExecutionRepository::update(
+        &mut *tx,
+        send.id,
+        UpdateExecutionInput {
+            status: Some(ExecutionStatus::Scheduled),
+            worker: Some(worker),
+            ..Default::default()
+        },
+    )
+    .await?;
+    ExecutionRepository::claim_worker_execution_with_attempt(&mut tx, send.id, worker, None)
+        .await?;
+    WorkflowExecutionRepository::cancel_with_prerequisites_with_conn(
+        &mut tx,
+        workflow.id,
+        "operator cancelled",
+        Some((ExecutionStatus::Cancelled, None)),
+    )
+    .await?;
+    ExecutionRepository::update(
+        &mut *tx,
+        send.id,
+        UpdateExecutionInput {
+            status: Some(ExecutionStatus::Cancelled),
+            ..Default::default()
+        },
+    )
+    .await?;
+    WorkflowExecutionRepository::cancel_with_prerequisites_with_conn(
+        &mut tx,
+        fixture.workflow_execution_id,
+        "operator cancelled",
+        Some((ExecutionStatus::Cancelled, None)),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = pool.begin().await?;
+    let source = ExecutionRepository::find_by_id_for_update(&mut tx, fixture.parent.id)
+        .await?
+        .unwrap();
+    let evidence = WorkflowRecoveryRepository::evidence(&mut tx, &source)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert!(evidence
+        .executions()
+        .any(|execution| execution.id == send.id));
+    let proof = WorkflowRecoveryRepository::prove(&mut tx, source, evidence, Some("first"))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert_eq!(proof.required_acknowledgements(), vec![send.id]);
+    assert_eq!(proof.preview_uncertainty()[0].task, "first / send");
+    assert!(proof
+        .preview_tasks()
+        .iter()
+        .any(|task| task.task == "first / prepare" && task.reused_execution_id == Some(prepare)));
+    tx.rollback().await?;
+
+    // Cancellation before the new root starts must carry its nested continuation forward.
+    let first_recovery = admit_recovery_fixture(pool, fixture.parent.id, "first").await?;
+    ExecutionRepository::update(
+        pool,
+        first_recovery.id,
+        UpdateExecutionInput {
+            status: Some(ExecutionStatus::Cancelled),
+            ..Default::default()
+        },
+    )
+    .await?;
+    write_publish_fixture_config(&fixture, "changed", false, &key).await?;
+    let recovery = admit_recovery_fixture(pool, first_recovery.id, "first").await?;
+    let child = start_recovery_fixture_suffix(
+        &fixture,
+        &recovery,
+        &counter,
+        &key,
+        "first",
+        serde_json::json!({"label":"original"}),
+    )
+    .await?;
+    let child = ExecutionRepository::find_by_id(pool, child).await?.unwrap();
+    {
+        let mut conn = pool.acquire().await?;
+        let outer = WorkflowRecoveryRepository::predecessor(&mut conn, recovery.id)
+            .await?
+            .unwrap();
+        let inner = WorkflowRecoveryRepository::predecessor(&mut conn, child.id)
+            .await?
+            .unwrap();
+        assert_eq!(inner.source_execution, nested.id);
+        assert_ne!(outer.idempotency_key, inner.idempotency_key);
+    }
+    let replay = start_recovery_fixture_suffix(
+        &fixture,
+        &child,
+        &counter,
+        &key,
+        "send",
+        serde_json::json!({"label":"original","receipt":"retained"}),
+    )
+    .await?;
+    advance_recovery_fixture_child(
+        pool,
+        worker,
+        replay,
+        &counter,
+        &key,
+        ExecutionStatus::Completed,
+        serde_json::json!({}),
+    )
+    .await?;
+    let child = ExecutionRepository::find_by_id(pool, child.id)
+        .await?
+        .unwrap();
+    assert_eq!(child.status, ExecutionStatus::Completed);
+    let outcome = apply_recovery_fixture_completion(pool, &child, &counter, &key).await?;
+    let [next] = &*outcome.execution_requests else {
+        anyhow::bail!("expected the parent workflow to continue");
+    };
+    advance_recovery_fixture_child(
+        pool,
+        worker,
+        next.execution_id,
+        &counter,
+        &key,
+        ExecutionStatus::Failed,
+        serde_json::json!({}),
+    )
+    .await?;
+    let suffix = admit_recovery_fixture(pool, recovery.id, "last").await?;
+    let final_action = start_recovery_fixture_suffix(
+        &fixture,
+        &suffix,
+        &counter,
+        &key,
+        "last",
+        serde_json::json!({"receipt":"retained"}),
+    )
+    .await?;
+    advance_recovery_fixture_child(
+        pool,
+        worker,
+        final_action,
+        &counter,
+        &key,
+        ExecutionStatus::Completed,
+        serde_json::json!({}),
+    )
+    .await?;
+    assert_eq!(
+        ExecutionRepository::find_by_id(pool, suffix.id)
+            .await?
+            .unwrap()
+            .status,
+        ExecutionStatus::Completed
+    );
+    // Recovery state has its owner's lifetime even while the source survives.
+    assert!(ExecutionRepository::delete(pool, recovery.id).await?);
+    fixture.cleanup().await
 }
 
 #[tokio::test]

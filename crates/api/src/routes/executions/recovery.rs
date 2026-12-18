@@ -118,6 +118,8 @@ pub(crate) async fn preview(
                                 format!("/{}", key.replace('~', "~0").replace('/', "~1"))
                             })
                             .collect();
+                        let tasks = candidate.preview_tasks();
+                        let uncertain_attempts = candidate.preview_uncertainty();
                         WorkflowRecoveryPreview {
                             unavailable_reason: if !can_confirm {
                                 Some(RecoveryUnavailable::AuthorityUnavailable)
@@ -134,13 +136,9 @@ pub(crate) async fn preview(
                             workflow_release_digest: Some(candidate.snapshot.release.digest),
                             active_release_id,
                             reused_input_paths,
-                            tasks: candidate
-                                .tasks
-                                .into_iter()
-                                .filter(|task| !candidate.pruned_tasks.contains(&task.task))
-                                .collect(),
+                            tasks,
                             retry_count: Some(candidate.retry_count),
-                            uncertain_attempts: candidate.uncertain,
+                            uncertain_attempts,
                             reconciliation_challenges: candidate.required_reconciliation,
                         }
                     }
@@ -316,8 +314,8 @@ pub(crate) async fn confirm(
             "selected_task": candidate.selected, "selected_attempt": candidate.selected_attempt,
             "additional_start_tasks": candidate.additional_start_tasks,
             "release_id": candidate.snapshot.release.id, "release_digest": candidate.snapshot.release.digest,
-            "reused_attempts": candidate.tasks.iter().filter_map(|task| task.reused_execution_id).collect::<Vec<_>>(),
-            "reused_transition_attempts": candidate.tasks.iter().filter_map(|task| task.transition_execution_id.map(|attempt| (&task.task, attempt))).collect::<std::collections::BTreeMap<_, _>>(),
+            "reused_attempts": candidate.preview_tasks().into_iter().filter_map(|task| task.reused_execution_id).collect::<Vec<_>>(),
+            "reused_transition_attempts": candidate.preview_tasks().into_iter().filter_map(|task| task.transition_execution_id.map(|attempt| (task.task, attempt))).collect::<std::collections::BTreeMap<_, _>>(),
             "reused_item_attempts": candidate.reused_item_attempts(),
             "acknowledged_attempts": required,
             "verified_external_outcomes": candidate.reconciled,

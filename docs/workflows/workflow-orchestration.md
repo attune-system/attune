@@ -417,6 +417,11 @@ tasks:
 
 #### 2.6 Subworkflows
 
+Use **Preview continuation** on the outer workflow to resume an eligible
+cancelled subworkflow. Attune carries the nested workflow's completed results
+and inputs into the linked run and shows which nested tasks will retry.
+[Nested workflow recovery](../api/api-executions.md#preview-and-confirm-workflow-recovery)
+
 Invoke other workflows:
 
 ```yaml

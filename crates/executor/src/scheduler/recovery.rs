@@ -599,8 +599,22 @@ impl ExecutionScheduler {
                     &mut completions,
                     None,
                     recovery.cache_start.as_ref(),
+                    recovery.nested_starts.get(task),
                 )
                 .await?;
+                if let Some(start) = recovery.nested_starts.get(task) {
+                    let [child] = &publications[previous_count..] else {
+                        anyhow::bail!("A nested recovery requires one requested child");
+                    };
+                    WorkflowRecoveryRepository::attach_nested_start(
+                        &mut dispatch,
+                        running.id,
+                        task,
+                        child.execution_id,
+                        start,
+                    )
+                    .await?;
+                }
                 if let Some(start) = &recovery.cache_start {
                     let iteration = WorkflowCacheIterationRepository::find_by_workflow_task(
                         &mut *dispatch,
@@ -799,6 +813,7 @@ mod tests {
             cache_start: None,
             cache_named_predecessors: Vec::new(),
             queue_handoff: false,
+            nested_starts: Default::default(),
         };
         let mut views = TaskResultViews::new(Some(&context));
         let mut task = WorkflowTaskMetadata {
