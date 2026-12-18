@@ -303,10 +303,11 @@ impl DelegatedExecutionRepository {
         conn: &mut PgConnection,
         source: &ExecutionAuthoritySelection,
         child: &crate::models::Execution,
-    ) -> Result<()> {
-        let selected = if child.started_at.is_some()
-            || child.status == crate::models::ExecutionStatus::Completed
-        {
+        ran: bool,
+    ) -> Result<bool> {
+        let claimed =
+            child.started_at.is_some() || ran || Self::has_worker_attempt(conn, child.id).await?;
+        let selected = if claimed || child.status == crate::models::ExecutionStatus::Completed {
             Self::require_closed_output(conn, child.id).await?
         } else {
             Self::validate(conn, child.id).await?
@@ -323,11 +324,12 @@ impl DelegatedExecutionRepository {
         {
             return Err(denied());
         }
-        Self::validate_child_ceiling(conn, source, &selected).await
+        Self::validate_child_ceiling(conn, source, &selected).await?;
+        Ok(claimed)
     }
 
     /// Recovery holds the execution row while checking for a durable worker claim.
-    pub(super) async fn has_worker_attempt(conn: &mut PgConnection, execution: Id) -> Result<bool> {
+    async fn has_worker_attempt(conn: &mut PgConnection, execution: Id) -> Result<bool> {
         let attempt: Option<Id> = sqlx::query_scalar(
             "SELECT execution FROM delegated_execution_attempt
              WHERE execution=$1 AND producer_kind='worker' FOR SHARE",

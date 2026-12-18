@@ -191,19 +191,13 @@ pub(super) async fn handle(
             format == OutputFormat::Table && std::io::stdin().is_terminal(),
             "Use --preview to inspect recovery or --yes to confirm non-interactively"
         );
-        if !required.is_empty() {
-            let acknowledged = dialoguer::Confirm::new()
-                .with_prompt(
-                    "Have you checked the possible external effects of the replay attempts?",
-                )
-                .default(false)
-                .interact()?;
-            if !acknowledged {
-                return Ok(());
-            }
-        }
+        let prompt = if required.is_empty() {
+            "Start the linked workflow?"
+        } else {
+            "Start the linked workflow? Retried tasks may repeat external effects."
+        };
         if !dialoguer::Confirm::new()
-            .with_prompt("Start the linked workflow?")
+            .with_prompt(prompt)
             .default(false)
             .interact()?
         {
@@ -299,7 +293,7 @@ fn print_preview(execution_id: i64, preview: &Preview) {
             RecoveryUncertainty::TimedOut => "A remote service may have accepted the request",
             RecoveryUncertainty::Abandoned => "Completion could not be verified",
             RecoveryUncertainty::OutcomeUnverified => {
-                "The action may have produced effects before stopping"
+                "The action may already have produced effects"
             }
             RecoveryUncertainty::ApprovalRequestReissued => {
                 "The linked run will require a fresh approval"
@@ -339,9 +333,11 @@ fn unavailable_message(reason: RecoveryUnavailable) -> &'static str {
     use RecoveryUnavailable::*;
     match reason {
         NotFailed => "Recovery requires a failed or cancelled workflow.",
-        Cancelled => "This failed run has cancellation history that prevents recovery.",
+        Cancelled => "The workflow's cancellation history does not match its status.",
         CancellationPending => "Wait for cancellation and running tasks to finish.",
-        CancellationBoundaryUnproven => "Attune could not verify a safe place to continue.",
+        CancellationBoundaryUnproven => {
+            "Attune could not verify where the cancelled workflow can continue."
+        }
         QueueLeaseUnavailable => "The original queue item lease expired or was released.",
         AttemptStillUnsettled => "Attune could not verify that an earlier attempt stopped.",
         ReconciliationRequired => {

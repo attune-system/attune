@@ -1,6 +1,6 @@
 import type { OutputPolicy } from "@/api";
 import OutputPolicyEditor from "@/components/common/OutputPolicyEditor";
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   Pencil,
   Plus,
@@ -469,6 +469,7 @@ export default function WorkflowInputsPanel({
   onOutputChange,
   onOutputMapChange,
 }: WorkflowInputsPanelProps) {
+  const cancellationPolicyId = useId();
   const [modalTarget, setModalTarget] = useState<ModalTarget>(null);
   const [advancedOutputSchema, setAdvancedOutputSchema] = useState(false);
 
@@ -597,10 +598,15 @@ export default function WorkflowInputsPanel({
               </div>
 
               <div>
-                <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                <label
+                  htmlFor={cancellationPolicyId}
+                  className="block text-[11px] font-medium text-gray-600 mb-1"
+                >
                   Cancellation Policy
                 </label>
                 <select
+                  id={cancellationPolicyId}
+                  aria-describedby={`${cancellationPolicyId}-help`}
                   value={cancellationPolicy}
                   onChange={(e) =>
                     onCancellationPolicyChange(
@@ -608,7 +614,6 @@ export default function WorkflowInputsPanel({
                     )
                   }
                   className="w-full px-2.5 py-2 border border-gray-300 rounded-md text-sm text-gray-700 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white"
-                  title="Controls how running tasks behave when the workflow is cancelled"
                 >
                   {Object.entries(CANCELLATION_POLICY_LABELS).map(
                     ([value, optionLabel]) => (
@@ -618,6 +623,13 @@ export default function WorkflowInputsPanel({
                     ),
                   )}
                 </select>
+                <p
+                  id={`${cancellationPolicyId}-help`}
+                  className="mt-1 text-xs text-gray-600"
+                >
+                  Cancel running tasks sends stop requests immediately. Eligible
+                  workflows can continue after cancellation finishes.
+                </p>
               </div>
 
               <div>

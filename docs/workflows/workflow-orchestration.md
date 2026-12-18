@@ -389,6 +389,22 @@ tasks:
 
 #### 2.5 Timeout and Cancellation
 
+To request cancellation of running child tasks as soon as the workflow is
+cancelled, choose **Cancel running tasks** under **Cancellation Policy** in the
+Workflow Builder. For YAML workflows, set this field at the top level of the
+workflow graph file.
+
+```yaml
+cancellation_policy: cancel_running
+```
+
+The default, `allow_finish`, lets running tasks complete and cancels pending
+tasks. With `cancel_running`, workers receive a stop request for running tasks.
+Once the workflow and its children reach terminal states, use **Preview
+continuation** on the execution detail page to see which tasks will retry and
+which results will be reused. The preview warns if a retried action may have
+already taken effect. See [workflow recovery](../api/api-executions.md#preview-and-confirm-workflow-recovery).
+
 ```yaml
 tasks:
   - name: long_running_task
@@ -400,6 +416,11 @@ tasks:
 ```
 
 #### 2.6 Subworkflows
+
+Use **Preview continuation** on the outer workflow to resume an eligible
+cancelled subworkflow. Attune carries the nested workflow's completed results
+and inputs into the linked run and shows which nested tasks will retry.
+[Nested workflow recovery](../api/api-executions.md#preview-and-confirm-workflow-recovery)
 
 Invoke other workflows:
 

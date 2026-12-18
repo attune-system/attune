@@ -39,16 +39,19 @@ use uuid::Uuid;
 mod approval;
 mod cache;
 mod items;
+mod nested;
 mod queue;
 mod reconciliation;
 mod recorded;
 pub use cache::RecoveryCacheStart;
+pub use nested::NestedRecoveryStart;
 pub use reconciliation::{
     ReconciledAttempt, ReconciliationChallenge, MAX_STATEMENTS, MAX_STATEMENT_BYTES,
 };
 
 const MAX_TASKS: usize = 64;
 pub(super) const MAX_ATTEMPTS: usize = 256;
+const MAX_NESTED_DEPTH: usize = 8;
 const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
 
 pub struct WorkflowRecoveryRepository;
@@ -226,6 +229,7 @@ pub struct RecoveryCandidate {
     recorded_startup: Option<recorded::RecordedStartup>,
     fired_transitions: BTreeMap<String, Vec<String>>,
     pub pruned_tasks: HashSet<String>,
+    nested_starts: BTreeMap<String, NestedRecoveryStart>,
 }
 
 impl RecoveryCandidate {
@@ -262,12 +266,46 @@ impl RecoveryCandidate {
         let mut ids: Vec<_> = self
             .uncertain
             .iter()
+            .chain(
+                self.nested_starts
+                    .values()
+                    .flat_map(|start| &start.uncertain),
+            )
             .filter(|attempt| attempt.will_retry_task)
             .map(|attempt| attempt.execution_id)
             .collect();
         ids.sort_unstable();
         ids.dedup();
         ids
+    }
+
+    pub fn preview_uncertainty(&self) -> Vec<RecoveryAttempt> {
+        let mut uncertain = self.uncertain.clone();
+        for (task, start) in &self.nested_starts {
+            uncertain.extend(start.uncertain.iter().cloned().map(|mut attempt| {
+                attempt.task = format!("{task} / {}", attempt.task);
+                attempt
+            }));
+        }
+        uncertain
+    }
+
+    pub fn preview_tasks(&self) -> Vec<RecoveryTask> {
+        let mut tasks = Vec::new();
+        for task in self
+            .tasks
+            .iter()
+            .filter(|task| !self.pruned_tasks.contains(&task.task))
+        {
+            tasks.push(task.clone());
+            if let Some(start) = self.nested_starts.get(&task.task) {
+                tasks.extend(start.tasks.iter().cloned().map(|mut nested| {
+                    nested.task = format!("{} / {}", task.task, nested.task);
+                    nested
+                }));
+            }
+        }
+        tasks
     }
 
     pub fn reused_item_attempts(&self) -> Vec<Id> {
@@ -346,6 +384,8 @@ pub struct RecoveryContext {
     pub cache_start: Option<RecoveryCacheStart>,
     pub cache_named_predecessors: Vec<String>,
     pub queue_handoff: bool,
+    #[sqlx(json)]
+    pub nested_starts: BTreeMap<String, NestedRecoveryStart>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -357,17 +397,24 @@ pub struct ForkOutcome {
 }
 
 pub struct RecoveryEvidence {
+    histories: BTreeMap<Id, RecoveryHistory>,
+}
+
+struct RecoveryHistory {
     children: Vec<Execution>,
     predecessors: Vec<RecoveryPredecessor>,
 }
 
 impl RecoveryEvidence {
     pub fn executions(&self) -> impl Iterator<Item = &Execution> {
-        self.children.iter().chain(
-            self.predecessors
-                .iter()
-                .flat_map(|run| std::iter::once(&run.source).chain(run.children.iter())),
-        )
+        self.histories.values().flat_map(|history| {
+            history.children.iter().chain(
+                history
+                    .predecessors
+                    .iter()
+                    .flat_map(|run| std::iter::once(&run.source).chain(&run.children)),
+            )
+        })
     }
 }
 
@@ -415,6 +462,8 @@ struct RecoveryEdge {
     cache_start: Option<RecoveryCacheStart>,
     #[sqlx(json(nullable))]
     queue_source: Option<queue::QueueRecoverySource>,
+    #[sqlx(json)]
+    nested_starts: BTreeMap<String, NestedRecoveryStart>,
 }
 
 impl RecoveryEdge {
@@ -465,6 +514,8 @@ impl RecoveryEdge {
             || self.cache_witnesses != proof.cache_witnesses
             || self.cache_start != proof.cache_start
             || self.queue_source != proof.queue_source
+            || serde_json::to_value(&self.nested_starts).map_err(Error::from)?
+                != serde_json::to_value(&proof.nested_starts).map_err(Error::from)?
         {
             return Err(RecoveryUnavailable::IncompleteAttempts.into());
         }
@@ -600,7 +651,7 @@ impl WorkflowRecoveryRepository {
                     COALESCE((reused_transition_attempts->>verified_startup_task)::BIGINT,
                              (cache_witnesses->verified_startup_task->>'transition_attempt')::BIGINT,
                              reused_attempts[array_position(reused_tasks, verified_startup_task)]) AS verified_startup_attempt,
-                    queue_lease IS NOT NULL AS queue_handoff,
+                    queue_lease IS NOT NULL AS queue_handoff, nested_starts,
                     ARRAY(SELECT key FROM jsonb_each(cache_witnesses)
                           WHERE value->>'named_result_on_successor'='true' ORDER BY key) AS cache_named_predecessors
                          FROM workflow_recovery WHERE execution=$1 AND recovery_retained",
@@ -884,20 +935,53 @@ impl WorkflowRecoveryRepository {
         conn: &mut PgConnection,
         tip: &Execution,
     ) -> std::result::Result<RecoveryEvidence, RecoveryProofError> {
-        use RecoveryUnavailable::*;
-        let children = Self::children(conn, tip.id, MAX_ATTEMPTS).await?;
-        let mut count = children.len();
-        if count > MAX_ATTEMPTS {
-            return Err(IncompleteAttempts.into());
+        let mut histories = BTreeMap::new();
+        let mut pending = vec![(tip.id, 0)];
+        let mut remaining = MAX_ATTEMPTS;
+        while let Some((id, depth)) = pending.pop() {
+            if histories.contains_key(&id) {
+                continue;
+            }
+            if depth > MAX_NESTED_DEPTH {
+                return Err(RecoveryUnavailable::UnsupportedGraph.into());
+            }
+            let history = Self::history(conn, id, &mut remaining).await?;
+            let children = history
+                .children
+                .iter()
+                .chain(history.predecessors.iter().flat_map(|run| &run.children));
+            for child in children.filter(|child| {
+                is_nested_workflow(child)
+                    && matches!(
+                        child.status,
+                        ExecutionStatus::Cancelled | ExecutionStatus::Failed
+                    )
+            }) {
+                pending.push((child.id, depth + 1));
+            }
+            histories.insert(id, history);
         }
+        Ok(RecoveryEvidence { histories })
+    }
+
+    async fn history(
+        conn: &mut PgConnection,
+        tip: Id,
+        remaining: &mut usize,
+    ) -> std::result::Result<RecoveryHistory, RecoveryProofError> {
+        use RecoveryUnavailable::*;
+        let children = Self::children(conn, tip, *remaining).await?;
+        *remaining = remaining
+            .checked_sub(children.len())
+            .ok_or(IncompleteAttempts)?;
         let mut predecessors = Vec::new();
-        let mut visited = HashSet::from([tip.id]);
-        let mut current = tip.id;
+        let mut visited = HashSet::from([tip]);
+        let mut current = tip;
         while let Some(admission) = sqlx::query_as::<_, RecoveryEdge>(
             "SELECT source_execution, source_workflow, owner, selected_task, selected_attempt,
                     reused_tasks, reused_attempts, reused_transition_attempts, acknowledged_attempts, prefix_results, prefix_transition_results, prefix_variables, prefix_inquiry,
                     reconciliation, reconciliation_verified_at, startup_predecessor, verified_startup_task,
-                    additional_start_tasks, startup_items, reused_items, cache_witnesses, cache_start, queue_source
+                    additional_start_tasks, startup_items, reused_items, cache_witnesses, cache_start, queue_source, nested_starts
              FROM workflow_recovery WHERE execution=$1",
         )
         .bind(current)
@@ -905,8 +989,8 @@ impl WorkflowRecoveryRepository {
         .await?
         {
             current = admission.source_execution;
-            count += 1;
-            if count > MAX_ATTEMPTS || !visited.insert(current) {
+            *remaining = remaining.checked_sub(1).ok_or(IncompleteAttempts)?;
+            if !visited.insert(current) {
                 return Err(IncompleteAttempts.into());
             }
             if admission.queue_source.is_some() {
@@ -921,18 +1005,15 @@ impl WorkflowRecoveryRepository {
             .fetch_optional(&mut *conn)
             .await?
             .ok_or(IncompleteAttempts)?;
-            let children = Self::children(conn, source.id, MAX_ATTEMPTS - count).await?;
-            count += children.len();
-            if count > MAX_ATTEMPTS {
-                return Err(IncompleteAttempts.into());
-            }
+            let children = Self::children(conn, source.id, *remaining).await?;
+            *remaining = remaining.checked_sub(children.len()).ok_or(IncompleteAttempts)?;
             predecessors.push(RecoveryPredecessor {
                 source,
                 children,
                 admission,
             });
         }
-        Ok(RecoveryEvidence {
+        Ok(RecoveryHistory {
             children,
             predecessors,
         })
@@ -965,28 +1046,14 @@ impl WorkflowRecoveryRepository {
         statements: &[String],
         encryption_key: Option<&str>,
     ) -> std::result::Result<RecoveryCandidate, RecoveryProofError> {
-        let mut previous = None;
-        for run in evidence.predecessors.into_iter().rev() {
-            let proof = Self::prove_run(
-                conn,
-                run.source,
-                &run.children,
-                previous.as_ref(),
-                RecoveryEvidenceSource::Admitted(&run.admission),
-                encryption_key,
-            )
-            .await?;
-            run.admission.verify(&proof)?;
-            previous = Some(proof);
-        }
-        let proof = Self::prove_run(
+        let proof = Box::pin(Self::prove_history(
             conn,
             source,
-            &evidence.children,
-            previous.as_ref(),
-            RecoveryEvidenceSource::Submitted(statements),
+            &evidence,
+            statements,
             encryption_key,
-        )
+            0,
+        ))
         .await?;
         if requested_task.is_some_and(|requested| requested != proof.selected) {
             return Err(RecoveryUnavailable::WrongTask.into());
@@ -994,6 +1061,51 @@ impl WorkflowRecoveryRepository {
         Ok(proof)
     }
 
+    async fn prove_history(
+        conn: &mut PgConnection,
+        source: Execution,
+        evidence: &RecoveryEvidence,
+        statements: &[String],
+        encryption_key: Option<&str>,
+        depth: usize,
+    ) -> std::result::Result<RecoveryCandidate, RecoveryProofError> {
+        if depth > MAX_NESTED_DEPTH {
+            return Err(RecoveryUnavailable::UnsupportedGraph.into());
+        }
+        let history = evidence
+            .histories
+            .get(&source.id)
+            .ok_or(RecoveryUnavailable::IncompleteAttempts)?;
+        let mut previous = None;
+        for run in history.predecessors.iter().rev() {
+            let proof = Self::prove_run(
+                conn,
+                run.source.clone(),
+                &run.children,
+                previous.as_ref(),
+                RecoveryEvidenceSource::Admitted(&run.admission),
+                encryption_key,
+                evidence,
+                depth,
+            )
+            .await?;
+            run.admission.verify(&proof)?;
+            previous = Some(proof);
+        }
+        Self::prove_run(
+            conn,
+            source,
+            &history.children,
+            previous.as_ref(),
+            RecoveryEvidenceSource::Submitted(statements),
+            encryption_key,
+            evidence,
+            depth,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn prove_run(
         conn: &mut PgConnection,
         source: Execution,
@@ -1001,6 +1113,8 @@ impl WorkflowRecoveryRepository {
         previous: Option<&RecoveryCandidate>,
         evidence_source: RecoveryEvidenceSource<'_>,
         encryption_key: Option<&str>,
+        evidence: &RecoveryEvidence,
+        depth: usize,
     ) -> std::result::Result<RecoveryCandidate, RecoveryProofError> {
         use RecoveryUnavailable::*;
         let (
@@ -1047,7 +1161,10 @@ impl WorkflowRecoveryRepository {
             }) {
                 return Err(CancellationPending.into());
             }
-        } else if children.iter().any(|child| cancelled(child.status)) {
+        } else if children
+            .iter()
+            .any(|child| child.status == ExecutionStatus::Canceling)
+        {
             return Err(Cancelled.into());
         }
         let dispatch = super::work_queue::WorkQueueDispatchRepository::find_by_execution(
@@ -1055,17 +1172,20 @@ impl WorkflowRecoveryRepository {
         )
         .await?;
         let queued = dispatch.is_some() || admitted_queue.is_some();
-        if source.parent.is_some()
-            || source.workflow_task.is_some()
-            || source.original_execution.is_some()
-            || source.retry_count != 0
+        let nested = depth > 0;
+        if (nested && (source.parent.is_none() || source.workflow_task.is_none() || queued))
+            || (!nested
+                && (source.parent.is_some()
+                    || source.workflow_task.is_some()
+                    || source.original_execution.is_some()
+                    || source.retry_count != 0))
             || (!queued && source.executor.is_none())
             || (queued && (source.enforcement.is_some() || source.executor.is_some()))
         {
             return Err(UnsupportedSource.into());
         }
         if let Some(previous) = previous {
-            if source.enforcement.is_some()
+            if (!nested && source.enforcement.is_some())
                 || source.executor != previous.source.executor
                 || source.config != previous.source.config
                 || source.permission_set_refs != previous.source.permission_set_refs
@@ -1075,7 +1195,8 @@ impl WorkflowRecoveryRepository {
             {
                 return Err(UnavailableBinding.into());
             }
-        } else if !queued
+        } else if !nested
+            && !queued
             && source.enforcement.is_none()
             && !AuditRepository::retain_manual_execution_request(
                 conn,
@@ -1103,7 +1224,7 @@ impl WorkflowRecoveryRepository {
             return Err(AuthorityUnavailable.into());
         }
         let workflow = lock_source_workflow(conn, &source, is_recorded).await?;
-        if queued && !is_recorded {
+        if (queued && !is_recorded) || (nested && is_recorded) {
             return Err(UnsupportedSource.into());
         }
         if is_recorded {
@@ -1130,6 +1251,15 @@ impl WorkflowRecoveryRepository {
         let definition: WorkflowDefinition =
             serde_json::from_value(pinned_workflow.definition.clone())
                 .map_err(|_| UnsupportedGraph)?;
+        if nested
+            && (!definition.recovery_policies.is_empty()
+                || definition
+                    .tasks
+                    .iter()
+                    .any(|task| task.iterate_cache.is_some()))
+        {
+            return Err(UnsupportedGraph.into());
+        }
         let graph = TaskGraph::from_workflow(&definition).map_err(|_| UnsupportedGraph)?;
         if queued
             && !matches!(graph.entry_points.as_slice(), [name] if static_action(&graph.nodes[name]))
@@ -1200,8 +1330,8 @@ impl WorkflowRecoveryRepository {
         };
         let rule_origin = if let Some(previous) = previous {
             previous.rule_origin.clone()
-        } else if let (Some(enforcement), Some(root_selection)) =
-            (source.enforcement, &root_selection)
+        } else if let (false, Some(enforcement), Some(root_selection)) =
+            (nested, source.enforcement, &root_selection)
         {
             let origin: RuleRecoveryOrigin = sqlx::query_as(
                 "SELECT enforcement, rule, rule_ref, trigger_ref, sponsor,
@@ -1288,7 +1418,11 @@ impl WorkflowRecoveryRepository {
         .bind(&history_ids)
         .fetch_all(&mut *conn)
         .await?;
-        if !from_cancellation && history.iter().any(|(_, _, stopped, _, _, _)| *stopped) {
+        if !from_cancellation
+            && history
+                .iter()
+                .any(|(id, _, stopped, _, _, _)| *id == source.id && *stopped)
+        {
             return Err(Cancelled.into());
         }
         if history.len() != history_ids.len()
@@ -1391,30 +1525,19 @@ impl WorkflowRecoveryRepository {
                         .copied()
                         .find(|child| child.id == *id)
                 }) {
-                    let failed_with_policy =
-                        definition.recovery_policies.contains_key(boundary.guarded)
-                            && guarded_attempts
-                                .iter()
-                                .max_by_key(|child| child.retry_count)
-                                .is_some_and(|child| {
-                                    matches!(
-                                        child.status,
-                                        ExecutionStatus::Failed
-                                            | ExecutionStatus::Timeout
-                                            | ExecutionStatus::Abandoned
-                                            | ExecutionStatus::Cancelled
-                                    )
-                                });
-                    let cancelled_before_launch = from_cancellation
-                        && guarded_attempts.len() == 1
-                        && original.status == ExecutionStatus::Cancelled
-                        && original.started_at.is_none()
-                        && !history
-                            .iter()
-                            .any(|(id, _, _, _, _, launched)| *id == original.id && *launched)
-                        && !DelegatedExecutionRepository::has_worker_attempt(conn, original.id)
-                            .await?;
-                    if failed_with_policy || cancelled_before_launch {
+                    if guarded_attempts
+                        .iter()
+                        .max_by_key(|child| child.retry_count)
+                        .is_some_and(|child| {
+                            matches!(
+                                child.status,
+                                ExecutionStatus::Failed
+                                    | ExecutionStatus::Timeout
+                                    | ExecutionStatus::Abandoned
+                                    | ExecutionStatus::Cancelled
+                            )
+                        })
+                    {
                         restart_guard = Some(original);
                     }
                 }
@@ -1449,6 +1572,7 @@ impl WorkflowRecoveryRepository {
         let mut unapplied_success = false;
         let mut tasks = Vec::new();
         let mut uncertain = previous.map_or_else(Vec::new, |previous| previous.uncertain.clone());
+        let mut nested_starts = BTreeMap::new();
         let mut prefix_results = BTreeMap::new();
         let mut prefix_transition_results = previous.map_or_else(BTreeMap::new, |prior| {
             prior.prefix_transition_results.clone()
@@ -1491,8 +1615,13 @@ impl WorkflowRecoveryRepository {
                     .map_err(|_| UnavailableBinding)?;
                 (pinned, bound.clone())
             };
-            if pinned.executable.workflow_definition.is_some()
-                || pinned.executable.action.workflow_def.is_some()
+            let nested_workflow = pinned.executable.workflow_definition.is_some();
+            let node = &graph.nodes[*name];
+            if nested_workflow != pinned.executable.action.workflow_def.is_some()
+                || (nested_workflow
+                    && (is_recorded
+                        || !static_action(node)
+                        || definition.recovery_policies.contains_key(*name)))
             {
                 return Err(UnsupportedGraph.into());
             }
@@ -1694,7 +1823,6 @@ impl WorkflowRecoveryRepository {
                     base_ordinal,
                     retry_count,
                     complete,
-                    cancelled: from_cancellation,
                     has_recovery_policy: definition.recovery_policies.contains_key(*name),
                     ran: &ran,
                     authority: root_selection.as_ref().ok_or(UnsupportedSource)?,
@@ -1712,9 +1840,11 @@ impl WorkflowRecoveryRepository {
                     + batch_sizes.iter().map(|&size| i64::from(size)).sum::<i64>();
                 let frontier = base_ordinal + attempt_ids.len() as i64;
                 let mut last_verified_batch = None;
+                let policy = definition.recovery_policies.get(*name);
                 let ordinals = history
                     .uncertain
                     .iter()
+                    .filter(|_| policy.is_some())
                     .map(|attempt| attempt.item_index.ok_or(IncompleteAttempts))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let (start, witness, fingerprints) = if !complete {
@@ -1801,11 +1931,7 @@ impl WorkflowRecoveryRepository {
                     .await?;
                     (None, Some(witness), fingerprints)
                 };
-                if !history.uncertain.is_empty() {
-                    let policy = definition
-                        .recovery_policies
-                        .get(*name)
-                        .ok_or(IncompleteAttempts)?;
+                if let Some(policy) = policy.filter(|_| !history.uncertain.is_empty()) {
                     match cache::reconciliation(
                         conn,
                         &history.uncertain,
@@ -1850,6 +1976,8 @@ impl WorkflowRecoveryRepository {
                             reconciled.extend(verified.facts);
                         }
                     }
+                } else {
+                    uncertain.extend(history.uncertain);
                 }
                 if let Some(mut start) = start {
                     start
@@ -2288,6 +2416,9 @@ impl WorkflowRecoveryRepository {
                 if workflow.is_some() && !unapplied_success {
                     return Err(CancellationBoundaryUnproven.into());
                 }
+                if let Some(start) = previous.and_then(|prior| prior.nested_starts.get(*name)) {
+                    nested_starts.insert(task.task.clone(), start.clone());
+                }
                 if fork && selected.is_some() {
                     let predecessor = previous
                         .and_then(|prior| prior.startup_predecessor_for(name))
@@ -2410,31 +2541,13 @@ impl WorkflowRecoveryRepository {
                 // attempt that expired. The surviving prefix cannot prove settlement.
                 return Err(IncompleteAttempts.into());
             }
-            let stopped_before_launch = from_cancellation
-                && latest.status == ExecutionStatus::Cancelled
-                && latest.started_at.is_none()
-                && !ran.contains(&latest.id)
-                && !DelegatedExecutionRepository::has_worker_attempt(conn, latest.id).await?;
-            let interrupted_with_policy = from_cancellation
-                && latest.status == ExecutionStatus::Cancelled
-                && !stopped_before_launch
-                && definition.recovery_policies.contains_key(*name);
-            if from_cancellation
-                && !stopped_before_launch
-                && !interrupted_with_policy
-                && latest.status != ExecutionStatus::Completed
-                && restarted_guard.is_none()
-            {
-                return Err(CancellationBoundaryUnproven.into());
-            }
-            if !is_failed
-                && !stopped_before_launch
-                && !interrupted_with_policy
-                && latest.status != ExecutionStatus::Completed
-            {
+            let interrupted = latest.status == ExecutionStatus::Cancelled;
+            let at_recovery_boundary = is_failed || interrupted;
+            if !at_recovery_boundary && latest.status != ExecutionStatus::Completed {
                 return Err(IncompleteAttempts.into());
             }
             let local_uncertainty = uncertain.len();
+            let nested_workflow = pinned.executable.workflow_definition.is_some();
             for (retry, child) in chain.iter().enumerate() {
                 let metadata = child.workflow_task.as_ref().ok_or(IncompleteAttempts)?;
                 if !valid_attempt(original, retry, child)
@@ -2448,9 +2561,7 @@ impl WorkflowRecoveryRepository {
                             child.status,
                             ExecutionStatus::Failed | ExecutionStatus::Timeout
                         ))
-                    || (stopped.contains(&child.id)
-                        && !((stopped_before_launch || interrupted_with_policy)
-                            && child.id == latest.id))
+                    || (stopped.contains(&child.id) && !(interrupted && child.id == latest.id))
                     || child.action != Some(pinned.executable.action.id)
                     || child.action_ref != task.action_ref
                     || child.pack_release != Some(pinned.release.id)
@@ -2460,20 +2571,20 @@ impl WorkflowRecoveryRepository {
                 {
                     return Err(IncompleteAttempts.into());
                 }
-                DelegatedExecutionRepository::validate_recovery_child(
+                let claimed = DelegatedExecutionRepository::validate_recovery_child(
                     conn,
                     root_selection.as_ref().ok_or(UnsupportedSource)?,
                     child,
+                    ran.contains(&child.id),
                 )
                 .await
                 .map_err(authority_error)?;
                 if restarted_guard.is_some() {
                     checked_child_binding(conn, child.id, bound).await?;
                 }
-                let claimed = child.started_at.is_some()
-                    || ran.contains(&child.id)
-                    || DelegatedExecutionRepository::has_worker_attempt(conn, child.id).await?;
                 if claimed
+                    && !nested_workflow
+                    && child.status == ExecutionStatus::Completed
                     && !DelegatedExecutionRepository::recovery_worker_settled(
                         conn,
                         child.id,
@@ -2483,14 +2594,15 @@ impl WorkflowRecoveryRepository {
                 {
                     return Err(AttemptStillUnsettled.into());
                 }
-                // A retained claim needs shutdown evidence. For a never-claimed
-                // attempt, the settled execution row and history fence launch.
-                if child.status != ExecutionStatus::Completed && claimed {
+                // The terminal row and closed producer fence establish eligibility.
+                // Warn about possible effects even when the worker reports shutdown.
+                if child.status != ExecutionStatus::Completed
+                    && claimed
+                    && !(nested_workflow && child.id == latest.id)
+                {
                     uncertain.push(RecoveryAttempt::uncertain_effect(child, name, None));
                 }
             }
-            let at_recovery_boundary =
-                is_failed || stopped_before_launch || interrupted_with_policy;
             let mut verified_success = None;
             if let Some(policy) = definition.recovery_policies.get(*name) {
                 let requirements = reconciliation::requirements(
@@ -2595,6 +2707,22 @@ impl WorkflowRecoveryRepository {
                     prefix_results.insert(task.task.clone(), result);
                     tasks.push(task);
                     continue;
+                }
+                if nested_workflow {
+                    checked_child_binding(conn, latest.id, bound).await?;
+                    let proof = Box::pin(Self::prove_history(
+                        conn,
+                        latest.clone(),
+                        evidence,
+                        &[],
+                        encryption_key,
+                        depth + 1,
+                    ))
+                    .await?;
+                    nested_starts.insert(
+                        task.task.clone(),
+                        NestedRecoveryStart::from_candidate(&proof)?,
+                    );
                 }
                 if fork && selected.is_some() {
                     additional_start_tasks.push(RecoveryStartTask {
@@ -2736,6 +2864,9 @@ impl WorkflowRecoveryRepository {
             }
         }
         let public_context = serde_json::to_value(&prefix_results).map_err(Error::from)?;
+        let nested_context = serde_json::to_value(&nested_starts).map_err(Error::from)?;
+        check_json(&nested_context, Limits::default(), MAX_CONTEXT_BYTES)
+            .map_err(|_| UnavailableValues)?;
         check_json(&public_context, Limits::default(), MAX_CONTEXT_BYTES)
             .map_err(|_| UnavailableValues)?;
         check_json(
@@ -2779,6 +2910,7 @@ impl WorkflowRecoveryRepository {
             "approval_restart": approval_restart,
             "approval_release": approval_release,
             "prefix_inquiry": prefix_inquiry,
+            "nested_starts": nested_context,
         })).map_err(|_| UnavailableValues)?;
         Ok(RecoveryCandidate {
             source,
@@ -2812,6 +2944,7 @@ impl WorkflowRecoveryRepository {
             recorded_startup,
             fired_transitions,
             pruned_tasks,
+            nested_starts,
         })
     }
 
@@ -2928,8 +3061,8 @@ impl WorkflowRecoveryRepository {
             "INSERT INTO workflow_recovery
              (source_execution, source_workflow, execution, actor, owner, idempotency_key, request_digest,
               selected_task, selected_attempt, reused_tasks, reused_attempts, acknowledged_attempts, prefix_results, prefix_variables,
-              reconciliation, reconciliation_verified_at, startup_predecessor, verified_startup_task, additional_start_tasks, startup_items, prefix_inquiry, reused_items, prefix_transition_results, cache_witnesses, cache_start, queue_source, queue_lease, reused_transition_attempts)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)",
+              reconciliation, reconciliation_verified_at, startup_predecessor, verified_startup_task, additional_start_tasks, startup_items, prefix_inquiry, reused_items, prefix_transition_results, cache_witnesses, cache_start, queue_source, queue_lease, reused_transition_attempts, nested_starts)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)",
         )
         .bind(source.id).bind(candidate.workflow).bind(execution.id).bind(actor).bind(owner).bind(key)
         .bind(request_digest).bind(&candidate.selected).bind(candidate.selected_attempt)
@@ -2950,9 +3083,17 @@ impl WorkflowRecoveryRepository {
         .bind(candidate.queue_source.as_ref().map(sqlx::types::Json))
         .bind(queue_lease)
         .bind(sqlx::types::Json(candidate.reused_transition_attempts()))
+        .bind(sqlx::types::Json(&candidate.nested_starts))
         .execute(conn).await?;
         Ok(execution)
     }
+}
+
+fn is_nested_workflow(execution: &Execution) -> bool {
+    execution
+        .executable_snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.executable.workflow_definition.is_some())
 }
 
 async fn lock_source_workflow(
@@ -2978,9 +3119,6 @@ async fn lock_source_workflow(
         .ok_or(IncompleteAttempts)?;
     if from_cancellation {
         if workflow.status != ExecutionStatus::Cancelled {
-            return Err(CancellationBoundaryUnproven.into());
-        }
-        if !workflow.failed_tasks.is_empty() {
             return Err(CancellationBoundaryUnproven.into());
         }
     } else if cancelled(workflow.status) {
@@ -3295,7 +3433,13 @@ async fn checked_result(
     {
         return Err(UnavailableValues.into());
     }
-    if !checked_bound_output(result.get("data").unwrap_or(&json!({})), binding) {
+    let empty_output = json!({});
+    let data = if is_nested_workflow(child) {
+        result
+    } else {
+        result.get("data").unwrap_or(&empty_output)
+    };
+    if !checked_bound_output(data, binding) {
         return Err(UnavailableValues.into());
     }
     let projections =

@@ -4488,6 +4488,7 @@ impl ExecutionScheduler {
                 pending_completions,
                 input_plan,
                 None,
+                None,
             );
         };
         Box::pin(async move {
@@ -4562,6 +4563,7 @@ impl ExecutionScheduler {
                             pending_completions,
                             input_plan,
                             None,
+                            None,
                         )
                         .await;
                     }
@@ -4630,6 +4632,7 @@ impl ExecutionScheduler {
                     pending_completions,
                     input_plan,
                     None,
+                    None,
                 )
                 .await;
             }
@@ -4665,6 +4668,7 @@ impl ExecutionScheduler {
                         pending_messages,
                         pending_completions,
                         input_plan,
+                        None,
                         None,
                     )
                     .await?;
@@ -5123,6 +5127,7 @@ impl ExecutionScheduler {
             pending_completions,
             None,
             None,
+            None,
         )
         .await
     }
@@ -5142,6 +5147,9 @@ impl ExecutionScheduler {
         input_plan: Option<&'a attune_common::repositories::native_transition_materialization::PreparedNativeTransitions>,
         cache_recovery: Option<
             &'a attune_common::repositories::workflow_recovery::RecoveryCacheStart,
+        >,
+        nested_recovery: Option<
+            &'a attune_common::repositories::workflow_recovery::NestedRecoveryStart,
         >,
     ) -> futures::future::BoxFuture<'a, Result<()>> {
         // Keep dispatch state out of every activation branch's native poll frame.
@@ -5212,7 +5220,7 @@ impl ExecutionScheduler {
                 parent_execution.id,
             )
             .await?;
-            let legacy_task_context = if input_plan.is_none() {
+            let legacy_task_context = if input_plan.is_none() && nested_recovery.is_none() {
                 Some(
                     Self::bind_workflow_task_keys(
                         &mut *conn,
@@ -5226,9 +5234,12 @@ impl ExecutionScheduler {
             } else {
                 None
             };
-            let child_binding = attune_common::repositories::execution_admission::ExecutionAdmissionRepository::workflow_schema(
-            &mut *conn, parent_execution.id, &task_snapshot,
-        ).await?;
+            let child_binding = match nested_recovery {
+                Some(start) => start.binding.clone(),
+                None => attune_common::repositories::execution_admission::ExecutionAdmissionRepository::workflow_schema(
+                    &mut *conn, parent_execution.id, &task_snapshot,
+                ).await?,
+            };
             let contract =
                 attune_common::value_schema::CompiledContract::new(&child_binding.input)?;
             let canonical = match input_plan {
@@ -5237,7 +5248,17 @@ impl ExecutionScheduler {
             };
             // A genuine frame owns this profile's one evaluation. Do not first
             // render it through the cloneable context's flattened source transport.
-            let rendered_input = if canonical {
+            let rendered_input = if let Some(start) = nested_recovery {
+                let supplied = start
+                    .config
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                Some(RenderedWorkflowTaskInput {
+                    value: supplied.clone(),
+                    supplied,
+                    secret_inputs: Vec::new(),
+                })
+            } else if canonical {
                 None
             } else {
                 let task_context = if let Some(context) = legacy_task_context {
@@ -5269,8 +5290,10 @@ attune_common::repositories::execution_admission::ExecutionAdmissionRepository::
                 }
             });
 
-            let permission_set_refs =
-                Self::workflow_task_permission_set_refs(task_node, &task_action, wf_ctx)?;
+            let permission_set_refs = match nested_recovery {
+                Some(start) => start.permission_set_refs.clone(),
+                None => Self::workflow_task_permission_set_refs(task_node, &task_action, wf_ctx)?,
+            };
             let (worker_selector, worker_tolerations, worker_affinity) =
                 Self::workflow_task_placement_overrides(task_node, wf_ctx)?;
             let task_timeout_seconds = Self::resolve_workflow_task_timeout(task_node, wf_ctx)?;

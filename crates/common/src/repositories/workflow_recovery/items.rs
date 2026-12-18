@@ -370,10 +370,15 @@ impl HistoricalItems<'_> {
                 {
                     return Err(IncompleteAttempts.into());
                 }
-                let claimed = child.started_at.is_some()
-                    || self.ran.contains(&child.id)
-                    || DelegatedExecutionRepository::has_worker_attempt(conn, child.id).await?;
-                if (claimed || child.status == ExecutionStatus::Completed)
+                let claimed = DelegatedExecutionRepository::validate_recovery_child(
+                    conn,
+                    self.parent_authority,
+                    child,
+                    self.ran.contains(&child.id),
+                )
+                .await
+                .map_err(authority_error)?;
+                if child.status == ExecutionStatus::Completed
                     && !DelegatedExecutionRepository::recovery_worker_settled(
                         conn,
                         child.id,
@@ -383,13 +388,6 @@ impl HistoricalItems<'_> {
                 {
                     return Err(RecoveryUnavailable::AttemptStillUnsettled.into());
                 }
-                DelegatedExecutionRepository::validate_recovery_child(
-                    conn,
-                    self.parent_authority,
-                    child,
-                )
-                .await
-                .map_err(authority_error)?;
                 if claimed && child.status != ExecutionStatus::Completed {
                     uncertain.push(RecoveryAttempt::uncertain_effect(
                         child,

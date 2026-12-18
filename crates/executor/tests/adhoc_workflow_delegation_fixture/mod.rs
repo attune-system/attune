@@ -60,6 +60,15 @@ tasks:
     }
 
     async fn create_with_source(named: bool, managed: bool, workflow_source: &str) -> Result<Self> {
+        Self::create_with_nested_source(named, managed, workflow_source, None).await
+    }
+
+    async fn create_with_nested_source(
+        named: bool,
+        managed: bool,
+        workflow_source: &str,
+        nested_source: Option<&str>,
+    ) -> Result<Self> {
         use attune_common::{
             repositories::{
                 executable_snapshot::ExecutableSnapshotRepository,
@@ -83,7 +92,7 @@ tasks:
         let release_files = tempfile::tempdir()?;
         let content_path = release_files.path().join("pack");
         std::fs::create_dir_all(&content_path)?;
-        let files = [
+        let mut files = vec![
             (
                 "pack.yaml",
                 "ref: adhoc_workflow_delegation_it\nversion: 1.0.0\n",
@@ -102,6 +111,12 @@ tasks:
             ),
             ("scripts/run.sh", "#!/bin/sh\nprintf '{}\\n'\n"),
         ];
+        if let Some(nested_source) = nested_source {
+            files.extend([
+                ("actions/nested.yaml", "ref: nested\nworkflow_file: workflows/nested.workflow.yaml\n"),
+                ("actions/workflows/nested.workflow.yaml", nested_source),
+            ]);
+        }
         // Own real code bytes and a matching archive digest. No object backend
         // or worker is needed for this repository/scheduler characterization.
         let mut archive = Vec::new();
@@ -172,7 +187,7 @@ tasks:
         .await?;
         let workflow = attune_common::workflow::parse_workflow_yaml(workflow_source)?;
         let mut actions = Vec::new();
-        for name in ["delegation", "consume"] {
+        for name in ["delegation", "consume"].into_iter().chain(nested_source.map(|_| "nested")) {
             let provider_result = name == "consume" && !workflow.recovery_policies.is_empty();
             actions.push(
                 ActionRepository::create(
@@ -232,6 +247,28 @@ output_policy: Default::default(),
         )
         .await?;
         ActionRepository::link_workflow_def(pool, actions[0].id, definition.id).await?;
+        let mut workflows = vec![definition.id];
+        if let Some(nested_source) = nested_source {
+            let nested = attune_common::workflow::parse_workflow_yaml(nested_source)?;
+            let nested_def = WorkflowDefinitionRepository::create(
+                pool,
+                CreateWorkflowDefinitionInput {
+                    r#ref: actions[2].r#ref.clone(),
+                    pack: pack.id,
+                    pack_ref: pack.r#ref.clone(),
+                    label: "Nested workflow".into(),
+                    description: None,
+                    version: "1.0.0".into(),
+                    param_schema: None,
+                    out_schema: None,
+                    definition: serde_json::to_value(&nested)?,
+                    tags: Vec::new(),
+                },
+            )
+            .await?;
+            ActionRepository::link_workflow_def(pool, actions[2].id, nested_def.id).await?;
+            workflows.push(nested_def.id);
+        }
         let set = PermissionSetRepository::create(
             pool,
             CreatePermissionSetInput {
@@ -269,7 +306,7 @@ output_policy: Default::default(),
                 &mut activation, pack.id, release.id,
                 &attune_common::repositories::component_lifecycle::PackProjectionIds {
                     actions: actions.iter().map(|action| action.id).collect(),
-                    workflows: vec![definition.id],
+                    workflows,
                     ..Default::default()
                 },
             ).await?;
