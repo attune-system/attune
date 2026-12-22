@@ -145,7 +145,7 @@ pub(crate) async fn list_items(
     let has_more = items.len() > limit as usize;
     items.truncate(limit as usize);
     let next_after = items.last().filter(|_| has_more).map(|item| item.id);
-    let mut response = Vec::with_capacity(items.len());
+    let mut response = Vec::new();
     for item in &items {
         response.push(BulkDispatchItem {
             id: item.id,
