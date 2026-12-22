@@ -2522,6 +2522,7 @@ impl WorkQueueItemRepository {
         let candidates = Self::bulk_candidates(
             connection,
             queue.id,
+            queue.is_adhoc,
             dispatch.separate_requesters,
             &bulk,
             manual_through.or(through),
@@ -2543,12 +2544,32 @@ impl WorkQueueItemRepository {
     async fn bulk_candidates(
         connection: &mut PgConnection,
         queue: Id,
+        is_adhoc: bool,
         separate_requesters: bool,
         bulk: &crate::models::WorkQueueBulkDispatchConfig,
         through: Option<Id>,
         bypass_threshold: bool,
     ) -> Result<BulkCandidates> {
-        Ok(sqlx::query_as(
+        // Referencing a table requires SELECT even when a condition excludes
+        // every row. Managed dispatch uses only the fixed-input binding.
+        let (joins, cohort, same_cohort) = if is_adhoc {
+            (
+                "LEFT JOIN work_queue_item_ad_hoc_dispatch admitted ON admitted.item=item.id AND admitted.bulk",
+                "admitted.template_digest AS cohort",
+                "admitted.template_digest IS NOT DISTINCT FROM anchor.cohort",
+            )
+        } else {
+            (
+                "LEFT JOIN work_queue_item_configuration_input admitted ON admitted.item=item.id AND admitted.bulk",
+                "jsonb_build_array(admitted.policy_revision, admitted.configuration_revision,
+                    admitted.binding->'template_digest', admitted.binding->'item_schema_digest',
+                    admitted.binding->'key_versions') AS cohort",
+                "jsonb_build_array(admitted.policy_revision, admitted.configuration_revision,
+                    admitted.binding->'template_digest', admitted.binding->'item_schema_digest',
+                    admitted.binding->'key_versions') IS NOT DISTINCT FROM anchor.cohort",
+            )
+        };
+        let sql = format!(
             "WITH pending AS MATERIALIZED (
                 SELECT id FROM work_queue_item
                 WHERE NOT $8 AND queue=$1 AND status IN ('queued','retry') AND ($7::BIGINT IS NULL OR id <= $7)
@@ -2564,28 +2585,22 @@ impl WorkQueueItemRepository {
                 ) ELSE (SELECT count(*) FROM pending) END AS pending
              ), anchor AS MATERIALIZED (
                 SELECT binding.executable_snapshot, binding.pack_release, item.historical_requester_identity,
-                       ad_hoc.template_digest,
-                       fixed.policy_revision, fixed.configuration_revision,
-                       fixed.binding->'template_digest' AS fixed_template,
-                       fixed.binding->'item_schema_digest' AS fixed_schema,
-                       fixed.binding->'key_versions' AS fixed_keys
+                       {cohort}
                 FROM work_queue_item item
                 JOIN work_queue_item_bulk_executable binding ON binding.item=item.id
-                LEFT JOIN work_queue_item_ad_hoc_dispatch ad_hoc ON ad_hoc.item=item.id AND ad_hoc.bulk
-                LEFT JOIN work_queue_item_configuration_input fixed ON fixed.item=item.id AND fixed.bulk
+                {joins}
                 WHERE item.queue=$1 AND item.status IN ('queued','retry')
                   AND (SELECT pending FROM backlog) >= $9
                   AND ($7::BIGINT IS NULL OR item.id <= $7)
                   AND ($8 OR item.id IN (SELECT id FROM pending))
-                  AND binding.executable_snapshot #>> '{executable,action,ref}' = $3
+                  AND binding.executable_snapshot #>> '{{executable,action,ref}}' = $3
                   AND binding.action_params=$5 AND binding.api_delivery=$6
                 ORDER BY item.priority DESC, item.created, item.id LIMIT 1
              ), compatible AS MATERIALIZED (
                 SELECT item.id, item.priority, item.created
                 FROM work_queue_item item
                 JOIN work_queue_item_bulk_executable binding ON binding.item=item.id
-                LEFT JOIN work_queue_item_ad_hoc_dispatch ad_hoc ON ad_hoc.item=item.id AND ad_hoc.bulk
-                LEFT JOIN work_queue_item_configuration_input fixed ON fixed.item=item.id AND fixed.bulk
+                {joins}
                 CROSS JOIN anchor
                 WHERE item.queue=$1 AND item.status IN ('queued','retry')
                   AND ($7::BIGINT IS NULL OR item.id <= $7)
@@ -2593,28 +2608,32 @@ impl WorkQueueItemRepository {
                   AND (NOT $4 OR anchor.historical_requester_identity IS NOT DISTINCT FROM item.historical_requester_identity)
                   AND binding.pack_release=anchor.pack_release
                   AND binding.executable_snapshot=anchor.executable_snapshot
-                  AND ad_hoc.template_digest IS NOT DISTINCT FROM anchor.template_digest
-                  AND fixed.policy_revision IS NOT DISTINCT FROM anchor.policy_revision
-                  AND fixed.configuration_revision IS NOT DISTINCT FROM anchor.configuration_revision
-                  AND fixed.binding->'template_digest' IS NOT DISTINCT FROM anchor.fixed_template
-                  AND fixed.binding->'item_schema_digest' IS NOT DISTINCT FROM anchor.fixed_schema
-                  AND fixed.binding->'key_versions' IS NOT DISTINCT FROM anchor.fixed_keys
+                  AND ({same_cohort})
                   AND binding.action_params=$5 AND binding.api_delivery=$6
                 ORDER BY item.priority DESC, item.created, item.id LIMIT $2
              )
              SELECT (SELECT pending FROM backlog) AS pending,
                     ARRAY(SELECT id FROM compatible ORDER BY priority DESC, created, id) AS compatible",
-        )
-        .bind(queue)
-        .bind(i64::from(bulk.max_items_per_run.unwrap_or(crate::models::MAX_WHOLE_BULK_BACKLOG_ITEMS)))
-        .bind(&bulk.action_ref)
-        .bind(separate_requesters)
-        .bind(sqlx::types::Json(&bulk.action_params))
-        .bind(bulk.delivery == crate::models::WorkQueueBulkDelivery::Api)
-        .bind(through)
-        .bind(bulk.max_items_per_run.is_some())
-        .bind(if bypass_threshold { 1_i64 } else { i64::from(bulk.threshold) })
-        .fetch_one(connection).await?)
+        );
+        Ok(sqlx::query_as(&sql)
+            .bind(queue)
+            .bind(i64::from(
+                bulk.max_items_per_run
+                    .unwrap_or(crate::models::MAX_WHOLE_BULK_BACKLOG_ITEMS),
+            ))
+            .bind(&bulk.action_ref)
+            .bind(separate_requesters)
+            .bind(sqlx::types::Json(&bulk.action_params))
+            .bind(bulk.delivery == crate::models::WorkQueueBulkDelivery::Api)
+            .bind(through)
+            .bind(bulk.max_items_per_run.is_some())
+            .bind(if bypass_threshold {
+                1_i64
+            } else {
+                i64::from(bulk.threshold)
+            })
+            .fetch_one(connection)
+            .await?)
     }
 
     /// The queue lock serializes leasing and the bounded drain's cutoff. A
@@ -2622,14 +2641,16 @@ impl WorkQueueItemRepository {
     pub async fn lease_bulk_backlog(
         connection: &mut PgConnection,
         input: LeaseWorkQueueItemsInput,
+        is_adhoc: bool,
         bulk: &crate::models::WorkQueueBulkDispatchConfig,
     ) -> Result<Vec<WorkQueueItem>> {
-        Self::lease_bulk_dispatch(connection, input, bulk, None).await
+        Self::lease_bulk_dispatch(connection, input, is_adhoc, bulk, None).await
     }
 
     pub async fn lease_bulk_dispatch(
         connection: &mut PgConnection,
         input: LeaseWorkQueueItemsInput,
+        is_adhoc: bool,
         bulk: &crate::models::WorkQueueBulkDispatchConfig,
         manual_through: Option<Id>,
     ) -> Result<Vec<WorkQueueItem>> {
@@ -2648,6 +2669,7 @@ impl WorkQueueItemRepository {
         let candidates = Self::bulk_candidates(
             connection,
             input.queue,
+            is_adhoc,
             input.separate_requesters,
             bulk,
             manual_through.or(drain).or(start_cutoff),
@@ -2655,11 +2677,26 @@ impl WorkQueueItemRepository {
         )
         .await?;
         if candidates.readiness(bulk, bypass_threshold) != WorkQueueBulkReadiness::Ready {
-            if drain.is_some() {
-                sqlx::query("DELETE FROM work_queue_bulk_drain WHERE queue=$1")
-                    .bind(input.queue)
-                    .execute(connection)
-                    .await?;
+            if let Some(cutoff) = drain {
+                // A member leased in another run may still return to retry.
+                // Recheck ready states too, in case completion raced selection.
+                sqlx::query(
+                    "DELETE FROM work_queue_bulk_drain WHERE queue=$1 AND NOT EXISTS (
+                        SELECT 1 FROM work_queue_item item
+                        JOIN work_queue_item_bulk_executable binding ON binding.item=item.id
+                        WHERE item.queue=$1 AND item.id <= $2
+                          AND item.status IN ('queued','retry','leased')
+                          AND binding.executable_snapshot #>> '{executable,action,ref}'=$3
+                          AND binding.action_params=$4 AND binding.api_delivery=$5
+                    )",
+                )
+                .bind(input.queue)
+                .bind(cutoff)
+                .bind(&bulk.action_ref)
+                .bind(sqlx::types::Json(&bulk.action_params))
+                .bind(bulk.delivery == crate::models::WorkQueueBulkDelivery::Api)
+                .execute(connection)
+                .await?;
             }
             return Ok(Vec::new());
         }

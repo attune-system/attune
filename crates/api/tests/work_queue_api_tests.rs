@@ -424,7 +424,7 @@ async fn exercise_bulk_dispatch(
             Default::default()
         },
         action_params: serde_json::from_value(if api_delivery {
-            json!({"source":"orders"})
+            json!({"queue":"orders"})
         } else {
             json!({"backlog":"{{ items }}","source":"orders"})
         })?,
@@ -536,7 +536,7 @@ async fn exercise_bulk_dispatch(
     let mut tx = ctx.pool.begin().await?;
     WorkQueueRepository::find_by_id_for_update(&mut tx, queue.id).await?;
     assert!(
-        WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bulk)
+        WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), queue.is_adhoc, &bulk)
             .await?
             .is_empty()
     );
@@ -557,18 +557,27 @@ async fn exercise_bulk_dispatch(
     changed
         .action_params
         .insert("source".into(), json!("changed"));
-    assert!(
-        WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &changed)
-            .await?
-            .is_empty()
-    );
+    assert!(WorkQueueItemRepository::lease_bulk_backlog(
+        &mut tx,
+        lease(),
+        queue.is_adhoc,
+        &changed
+    )
+    .await?
+    .is_empty());
     let through = if manual {
         WorkQueueItemRepository::latest_ready_item_id(&mut tx, queue.id).await?
     } else {
         None
     };
-    let items =
-        WorkQueueItemRepository::lease_bulk_dispatch(&mut tx, lease(), &bulk, through).await?;
+    let items = WorkQueueItemRepository::lease_bulk_dispatch(
+        &mut tx,
+        lease(),
+        queue.is_adhoc,
+        &bulk,
+        through,
+    )
+    .await?;
     assert_eq!(
         items.iter().map(|item| item.priority).collect::<Vec<_>>(),
         [3, 2, 1]
@@ -629,14 +638,30 @@ async fn exercise_bulk_dispatch(
             WorkQueueItemRepository::bulk_backlog_readiness(&mut tx, &queue).await?,
             Some(WorkQueueBulkReadiness::ExceedsLimit)
         );
+        let mut first_leased_item = None;
         for size in [113, 113, 34, 0] {
-            assert_eq!(
-                WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bounded)
-                    .await?
-                    .len(),
-                size
-            );
+            let leased = WorkQueueItemRepository::lease_bulk_backlog(
+                &mut tx,
+                lease(),
+                queue.is_adhoc,
+                &bounded,
+            )
+            .await?;
+            assert_eq!(leased.len(), size);
+            if first_leased_item.is_none() {
+                first_leased_item = leased.first().map(|item| item.id);
+            }
         }
+        let retry = first_leased_item.unwrap();
+        sqlx::query("UPDATE work_queue_item SET status='retry', lease_token=NULL, lease_expires_at=NULL WHERE id=$1")
+            .bind(retry).execute(&mut *tx).await?;
+        let resumed =
+            WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), queue.is_adhoc, &bounded)
+                .await?;
+        assert_eq!(
+            resumed.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [retry]
+        );
         tx.rollback().await?;
 
         let mut tx = ctx.pool.begin().await?;
@@ -656,18 +681,24 @@ async fn exercise_bulk_dispatch(
              SELECT added.id,example.pack_release,example.executable_snapshot,example.action_params,TRUE
              FROM added CROSS JOIN example",
         ).bind(queue.id).bind(&queue_ref).execute(&mut *tx).await?;
-        assert!(
-            WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bounded)
-                .await?
-                .is_empty()
-        );
+        assert!(WorkQueueItemRepository::lease_bulk_backlog(
+            &mut tx,
+            lease(),
+            queue.is_adhoc,
+            &bounded
+        )
+        .await?
+        .is_empty());
         // The threshold counts all ready work. The chosen run still contains
         // only the eligible pinned bindings.
         sqlx::query("INSERT INTO work_queue_item (queue,queue_ref,payload,enqueue_source) VALUES ($1,$2,'{}','test')")
             .bind(queue.id).bind(&queue_ref).execute(&mut *tx).await?;
-        let first = WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bounded).await?;
+        let first =
+            WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), queue.is_adhoc, &bounded)
+                .await?;
         let second =
-            WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bounded).await?;
+            WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), queue.is_adhoc, &bounded)
+                .await?;
         assert_eq!(first.len(), 1_000);
         assert_eq!(second.len(), 1_000);
         assert!(first.last().unwrap().id < second.first().unwrap().id);
@@ -760,7 +791,7 @@ async fn exercise_bulk_dispatch(
             .unwrap();
         assert_eq!(execution.action_ref, bulk.action_ref);
         if api_delivery {
-            assert_eq!(execution.config, Some(json!({"source":"orders"})));
+            assert_eq!(execution.config, Some(json!({"queue":"orders"})));
             let outcomes = exercise_bulk_api(&ctx, execution.id, &admin).await?;
             finish_bulk_execution(&ctx, broker_url, &publisher, &execution, queue.id, outcomes)
                 .await?;
@@ -874,11 +905,17 @@ async fn finish_bulk_execution(
     };
     use std::time::Duration;
 
+    let mut live_config = WorkQueueRepository::find_by_id(&ctx.pool, queue)
+        .await?
+        .unwrap()
+        .config;
+    live_config["dispatch"]["retry_limit"] = json!(0);
     WorkQueueRepository::update(
         &ctx.pool,
         queue,
         UpdateWorkQueueInput {
             enabled: Some(false),
+            config: Some(live_config),
             ..Default::default()
         },
     )

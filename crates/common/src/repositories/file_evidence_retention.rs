@@ -81,6 +81,26 @@ mod purpose_retention_tests {
         );
     }
     #[test]
+    fn queue_member_pins_have_their_own_bounded_cost() {
+        let mut closure = Closure::default();
+        for id in 1..=257 {
+            closure
+                .push_queue_member("work_queue_item_configuration_input", id, 0)
+                .unwrap();
+        }
+        while let Some((node, _)) = closure.pop().unwrap() {
+            assert!(closure.visit(&node).unwrap());
+        }
+        assert_eq!(closure.seen.len(), 257);
+        closure.rows(MAX_NODES).unwrap();
+        assert!(closure.rows(1).is_err());
+        closure
+            .charge_queue_bytes(MAX_QUEUE_RETENTION_BYTES)
+            .unwrap();
+        assert!(closure.charge_queue_bytes(1).is_err());
+        closure.charge_bytes(MAX_BYTES).unwrap();
+    }
+    #[test]
     fn native_snapshot_selections_require_the_authenticated_storage_walker() {
         for purpose in [
             "authored",
@@ -91,6 +111,7 @@ mod purpose_retention_tests {
             "system",
             "iteration",
             "native_snapshot",
+            "queue_contributor",
         ] {
             assert!(retained_selection_supported(
                 &serde_json::json!({"source":{"purpose":purpose}})
@@ -374,12 +395,18 @@ fn retained_selection_supported(selection: &Value) -> bool {
                 | "iteration"
                 | "native_snapshot"
                 | "native_iteration_outcome"
+                | "queue_contributor"
         )
     )
 }
 const MAX_NODES: usize = 256;
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_NATIVE_SNAPSHOTS: usize = 128;
+// Queue evidence retains both the accepted member proof and its fixed input
+// or raw payload pin. Keep those costs independent of the nonqueue graph.
+const MAX_QUEUE_RETENTION_BYTES: usize =
+    2 * super::accepted_batch_dependency::MAX_QUEUE_PROOF_BYTES;
+const MAX_QUEUE_RETENTION_MEMBERS: usize = super::accepted_batch_dependency::MAX_QUEUE_MEMBER_READS;
 
 #[derive(Default)]
 struct Closure {
@@ -387,6 +414,10 @@ struct Closure {
     seen: BTreeSet<Node>,
     bytes: usize,
     proof_rows: usize,
+    queue_bytes: usize,
+    queue_proof_rows: usize,
+    queue_members: BTreeSet<Node>,
+    seen_queue_members: usize,
     native_bytes: BTreeMap<i64, usize>,
     native_predecessors: BTreeMap<i64, Option<i64>>,
     charged_native: BTreeSet<i64>,
@@ -495,7 +526,52 @@ impl Closure {
     }
     fn rows(&mut self, count: usize) -> Result<()> {
         self.proof_rows = self.proof_rows.checked_add(count).ok_or_else(denied)?;
-        if self.proof_rows + self.seen.len() > MAX_NODES {
+        self.check_nodes()
+    }
+    fn check_nodes(&self) -> Result<()> {
+        if self.proof_rows + (self.seen.len() - self.seen_queue_members) > MAX_NODES {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    fn visit(&mut self, node: &Node) -> Result<bool> {
+        if !self.seen.insert(node.clone()) {
+            return Ok(false);
+        }
+        self.seen_queue_members += usize::from(self.queue_members.contains(node));
+        self.check_nodes()?;
+        Ok(true)
+    }
+    fn rows_queue_proofs(&mut self, count: usize) -> Result<()> {
+        self.queue_proof_rows = self
+            .queue_proof_rows
+            .checked_add(count)
+            .ok_or_else(denied)?;
+        if self.queue_proof_rows > super::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    fn push_queue_member(&mut self, kind: &str, id: i64, depth: usize) -> Result<()> {
+        if id <= 0 || depth > 32 {
+            return Err(denied());
+        }
+        let node = Node::new(kind, id);
+        if self.queue_members.insert(node.clone()) {
+            if self.queue_members.len() > MAX_QUEUE_RETENTION_MEMBERS {
+                return Err(denied());
+            }
+            if self.seen.contains(&node) {
+                self.seen_queue_members += 1;
+            } else {
+                self.queue.push_back((node, depth));
+            }
+        }
+        Ok(())
+    }
+    fn charge_queue_bytes(&mut self, bytes: usize) -> Result<()> {
+        self.queue_bytes = self.queue_bytes.checked_add(bytes).ok_or_else(denied)?;
+        if self.queue_bytes > MAX_QUEUE_RETENTION_BYTES {
             return Err(denied());
         }
         Ok(())
@@ -525,7 +601,10 @@ impl Closure {
         }
     }
     fn push(&mut self, kind: &str, id: i64, depth: usize) -> Result<()> {
-        if id <= 0 || depth > 32 || self.queue.len() + self.seen.len() > 2048 {
+        if id <= 0
+            || depth > 32
+            || self.queue.len() + self.seen.len() > 2048 + self.queue_members.len()
+        {
             return Err(denied());
         }
         self.queue.push_back((Node::new(kind, id), depth));
@@ -644,7 +723,7 @@ impl Closure {
             } = origin
             {
                 self.push("work_queue", *queue_id, depth + 1)?;
-                self.push("work_queue_item", *item_id, depth + 1)?;
+                self.push_queue_member("work_queue_item", *item_id, depth + 1)?;
             }
             // Key/QueueItem/etc identity is already frozen in C's provenance.
             // Never pin Key or human IAM rows: live revocation still denies.
@@ -946,11 +1025,8 @@ impl FileEvidenceRetentionRepository {
             if depth > 32 {
                 return Err(denied());
             }
-            if !closure.seen.insert(node.clone()) {
+            if !closure.visit(&node)? {
                 continue;
-            }
-            if closure.seen.len() + closure.proof_rows > MAX_NODES {
-                return Err(denied());
             }
             Self::expand(conn, &node, depth, &mut closure).await?;
         }
@@ -978,7 +1054,10 @@ impl FileEvidenceRetentionRepository {
         {
             return Err(denied());
         }
-        Ok(closure.bytes)
+        closure
+            .bytes
+            .checked_add(closure.queue_bytes)
+            .ok_or_else(denied)
     }
     /// Caller entered exclusive graph admission BEFORE source/target locks.
     /// Epoch rows are independent historical identities, not live source grants.
@@ -1569,11 +1648,8 @@ impl FileEvidenceRetentionRepository {
             if depth > 32 {
                 return Err(denied());
             }
-            if !closure.seen.insert(node.clone()) {
+            if !closure.visit(&node)? {
                 continue;
-            }
-            if closure.seen.len() + closure.proof_rows > MAX_NODES {
-                return Err(denied());
             }
             Self::expand(conn, &node, depth, &mut closure).await.map_err(|error| match error {
                 Error::Database(_) => error,
@@ -2075,7 +2151,7 @@ impl FileEvidenceRetentionRepository {
             for parent in evidence.physical_parents() {
                 let node = Self::native_parent(parent)?;
                 c.native_physical.insert(node.clone());
-                if depth > 32 || c.queue.len() + c.seen.len() > 2048 {
+                if depth > 32 || c.queue.len() + c.seen.len() > 2048 + c.queue_members.len() {
                     return Err(denied());
                 }
                 let parent_depth = if matches!(
@@ -2273,7 +2349,12 @@ impl FileEvidenceRetentionRepository {
             .await?
             .flatten();
         let body = body.ok_or_else(denied)?;
-        c.charge(&body)?;
+        let is_queue_member = c.queue_members.contains(node);
+        if is_queue_member {
+            c.charge_queue_bytes(serde_json::to_vec(&body)?.len())?;
+        } else {
+            c.charge(&body)?;
+        }
         if node.kind == "work_queue_item_configuration_input" {
             let binding = body.get("binding").ok_or_else(denied)?;
             if crate::value_schema::digest(binding)
@@ -2311,7 +2392,11 @@ impl FileEvidenceRetentionRepository {
                     .ok_or_else(denied)?,
             )
             .map_err(|_| denied())?;
-            c.charge_bytes(ciphertext)?;
+            if is_queue_member {
+                c.charge_queue_bytes(ciphertext)?;
+            } else {
+                c.charge_bytes(ciphertext)?;
+            }
             // These normalized holds were installed under shared graph
             // admission from authenticated transfer proofs. They retain data;
             // runtime consumption independently checks source/ancestor fences.
@@ -2362,15 +2447,15 @@ impl FileEvidenceRetentionRepository {
         }
         if node.kind == "runtime_authority_admission" {
             let batches=super::accepted_batch_dependency::AcceptedBatchDependencyRepository::retention_evidence(conn,node.id).await?;
-            c.rows(batches.len())?;
+            c.rows_queue_proofs(batches.len())?;
             for batch in batches {
-                c.charge_bytes(batch.bytes)?;
+                c.charge_queue_bytes(batch.bytes)?;
                 c.push("pack_runtime_policy_revision", batch.policy, depth + 1)?;
                 if let Some(source) = batch.source {
                     c.push("runtime_authority_admission", source, depth + 1)?;
                 }
                 if let Some(input) = batch.input {
-                    c.push("work_queue_item_configuration_input", input, depth + 1)?;
+                    c.push_queue_member("work_queue_item_configuration_input", input, depth + 1)?;
                 }
                 c.proof(&batch.schema, 0)?;
                 c.proof(&batch.executable, 0)?;
@@ -2450,7 +2535,16 @@ impl FileEvidenceRetentionRepository {
             .and_then(|proof| proof.get("selections"))
             .and_then(Value::as_array)
             .ok_or_else(denied)?;
-        if selections.len() > MAX_NODES || !selections.iter().all(retained_selection_supported) {
+        let selections: Vec<ReadSelection> = selections
+            .iter()
+            .map(|selection| {
+                if !retained_selection_supported(selection) {
+                    return Err(denied());
+                }
+                Ok(serde_json::from_value(selection.clone())?)
+            })
+            .collect::<Result<_>>()?;
+        if !super::inherited_input::bounded_selections(&selections) {
             return Err(denied());
         }
         // A authenticates direct receipt/admission/archive/original-origin
@@ -2464,7 +2558,11 @@ impl FileEvidenceRetentionRepository {
         }
         // A's aggregate already contains native bytes. Deduct only an exact
         // snapshot charged earlier in this SAME cumulative closure.
-        c.charge_receipt(parents.retained_bytes(), &native)?;
+        c.charge_receipt(
+            parents.retained_bytes() - parents.retained_queue_bytes(),
+            &native,
+        )?;
+        c.charge_queue_bytes(parents.retained_queue_bytes())?;
         c.rows(
             parents.receipts().len()
                 + parents.admissions().len()
@@ -2472,7 +2570,11 @@ impl FileEvidenceRetentionRepository {
                 + parents.native_snapshots().len()
                 + parents.policies().len()
                 + parents.approvals().len()
-                + parents.origins().len(),
+                + parents
+                    .origins()
+                    .iter()
+                    .filter(|origin| !matches!(origin, SecretOrigin::QueueItem { .. }))
+                    .count(),
         )?;
         let mut envelope = body.clone();
         let envelope = envelope.as_object_mut().ok_or_else(denied)?;
@@ -2524,11 +2626,6 @@ impl FileEvidenceRetentionRepository {
         let declaration = body.get("declaration").and_then(Value::as_i64);
         if let Some(declaration) = declaration {
             c.push("runtime_declared_input_binding", declaration, depth + 1)?;
-        }
-        let selections: Vec<ReadSelection> =
-            serde_json::from_value(proof.get("selections").cloned().ok_or_else(denied)?)?;
-        if selections.len() > 256 {
-            return Err(denied());
         }
         for selection in selections {
             // Only selected authored approval/read and structural evidence need

@@ -30,8 +30,8 @@ pub(super) async fn validate(conn: &mut PgConnection) -> Result<Vec<(&'static st
             purpose: InputSitePurpose::Value,
             path: String::new(),
         };
-        let (_, _, bytes, _) = AcceptedInputRepository::retention_evidence(conn, id, &site).await?;
-        evidence.push(("accepted", id, bytes));
+        let retained = AcceptedInputRepository::retention_evidence(conn, id, &site).await?;
+        evidence.push(("accepted", id, retained.bytes + retained.queue_bytes));
     }
     let receipts: Vec<i64> = sqlx::query_scalar("SELECT id FROM runtime_input_receipt ORDER BY id")
         .fetch_all(&mut *conn)

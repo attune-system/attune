@@ -196,7 +196,9 @@ For an explicit deployment, use this sequence.
    API bulk delivery. Grant the API, executor, and supervisor logins `SELECT` on
    `work_queue_bulk_api_dispatch` and `work_queue_bulk_api_outcome`. The executor
    inserts the dispatch marker and the API inserts per-item outcomes. Grant
-   `INSERT` on those respective tables.
+   `INSERT` on those respective tables. Apply the bulk retry-budget migration
+   before upgrading the executor and supervisor to versions that retain the
+   dispatch's retry policy.
    Apply the bulk controls migration before enabling bounded drains or manual
    bulk runs. Grant the API `SELECT` on `work_queue_item_bulk_executable`
    and `work_queue_bulk_drain` for queue diagnostics. Grant executors `SELECT`,

@@ -12,11 +12,18 @@ use crate::{
 pub struct WorkQueueBulkRepository;
 
 impl WorkQueueBulkRepository {
-    pub async fn enable_api_delivery(connection: &mut PgConnection, dispatch: Id) -> Result<()> {
-        sqlx::query("INSERT INTO work_queue_bulk_api_dispatch (dispatch) VALUES ($1)")
-            .bind(dispatch)
-            .execute(connection)
-            .await?;
+    pub async fn enable_api_delivery(
+        connection: &mut PgConnection,
+        dispatch: Id,
+        retry_limit: u32,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO work_queue_bulk_api_dispatch (dispatch, retry_limit) VALUES ($1, $2)",
+        )
+        .bind(dispatch)
+        .bind(i64::from(retry_limit))
+        .execute(connection)
+        .await?;
         Ok(())
     }
 
@@ -27,6 +34,30 @@ impl WorkQueueBulkRepository {
         .bind(dispatch)
         .fetch_one(connection)
         .await?)
+    }
+
+    /// The outer option distinguishes inline delivery from a bulk dispatch
+    /// recorded before the retry budget was stored.
+    pub async fn api_retry_limit(
+        connection: &mut PgConnection,
+        dispatch: Id,
+    ) -> Result<Option<Option<u32>>> {
+        let stored: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT retry_limit FROM work_queue_bulk_api_dispatch WHERE dispatch=$1",
+        )
+        .bind(dispatch)
+        .fetch_optional(connection)
+        .await?;
+        stored
+            .map(|limit| {
+                limit
+                    .map(|value| {
+                        u32::try_from(value)
+                            .map_err(|_| Error::invalid_state("Invalid bulk retry limit"))
+                    })
+                    .transpose()
+            })
+            .transpose()
     }
 
     /// The caller retains the queue lock and revalidates the active dispatch

@@ -4,7 +4,7 @@ use super::native_input_snapshot::IssuedWaitRead;
 use super::{
     accepted_batch_dependency::{
         bounded_queue_origins, QueueContributorBatch, MAX_ACCEPTED_BATCH_ITEMS,
-        MAX_QUEUE_MEMBER_READS,
+        MAX_QUEUE_MEMBER_READS, MAX_QUEUE_PROOF_BYTES,
     },
     declared_input::{DeclaredInputPermit, DeclaredInputRepository},
     runtime_authority::{ApprovalEffectFence, RuntimeAdmissionRecord, RuntimeAuthorityRepository},
@@ -238,6 +238,7 @@ enum ReceiptGraphCharge {
     Receipt(Id),
     Snapshot(Id),
     Accepted(Id),
+    QueueAccepted(Id),
     EmptyRootRecipe(Id),
 }
 /// An original source reached by the authenticated receipt graph. This is not
@@ -495,6 +496,7 @@ pub struct InputReceiptParents {
     accepted_inputs: Vec<Id>,
     origins: Vec<SecretOrigin>,
     bytes: usize,
+    queue_bytes: usize,
 }
 impl InputReceiptParents {
     pub fn native_snapshots(&self) -> &[Id] {
@@ -519,7 +521,10 @@ impl InputReceiptParents {
         &self.origins
     }
     pub fn retained_bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.queue_bytes
+    }
+    pub(super) fn retained_queue_bytes(&self) -> usize {
+        self.queue_bytes
     }
 }
 impl PreparedInputSource {
@@ -1131,6 +1136,7 @@ impl InheritedInputRepository {
         let mut bytes = serde_json::to_vec(&body)?.len()
             + serde_json::to_vec(&encrypted)?.len()
             + cache_control::staged_storage_bytes(conn, receipt).await?;
+        let mut queue_bytes = 0;
         let proof: RenderProof = serde_json::from_value(body)?;
         check_site(&proof.site)?;
         if proof.renderer != renderer || proof.declaration != declaration {
@@ -1331,24 +1337,24 @@ impl InheritedInputRepository {
             {
                 return Err(denied());
             }
-            let (admission, parents, charge, source_receipts) =
-                super::accepted_input::AcceptedInputRepository::retention_evidence(
-                    conn,
-                    accepted,
-                    &proof.site,
-                )
-                .await?;
-            if admission != destination {
+            let evidence = super::accepted_input::AcceptedInputRepository::retention_evidence(
+                conn,
+                accepted,
+                &proof.site,
+            )
+            .await?;
+            if evidence.admission != destination {
                 return Err(denied());
             }
-            for source in source_receipts {
+            for source in evidence.parents {
                 if source >= receipt {
                     return Err(denied());
                 }
                 receipts.insert(source);
             }
-            origins.extend(parents);
-            bytes += charge;
+            origins.extend(evidence.origins);
+            bytes += evidence.bytes;
+            queue_bytes = evidence.queue_bytes;
             accepted_inputs.push(accepted);
         }
         let actual:Vec<Id>=sqlx::query_scalar("SELECT source_receipt FROM runtime_input_receipt_source WHERE receipt = $1 ORDER BY source_receipt").bind(receipt).fetch_all(&mut *conn).await?;
@@ -1391,6 +1397,7 @@ impl InheritedInputRepository {
             accepted_inputs,
             origins,
             bytes,
+            queue_bytes,
         })
     }
     pub(crate) async fn record_accepted(
@@ -4068,6 +4075,7 @@ impl InheritedInputRepository {
         let mut root_value = None;
         let mut fence: Option<ApprovalEffectFence> = None;
         let mut bytes = 0usize;
+        let mut queue_bytes = 0usize;
         let mut charges = std::collections::BTreeMap::new();
         while let Some((id, expected_site)) = pending.pop() {
             // Check every incoming site's identity even for an already verified
@@ -4184,16 +4192,25 @@ impl InheritedInputRepository {
                     return Err(denied());
                 }
                 if accepted_seen.insert(accepted) {
-                    let (_, _, charge, _) =
+                    let evidence =
                         super::accepted_input::AcceptedInputRepository::retention_evidence(
                             conn,
                             accepted,
                             &proof.site,
                         )
                         .await?;
-                    bytes = bytes.checked_add(charge).ok_or_else(denied)?;
-                    charges.insert(ReceiptGraphCharge::Accepted(accepted), charge);
-                    if bytes > 1024 * 1024 {
+                    bytes = bytes.checked_add(evidence.bytes).ok_or_else(denied)?;
+                    charges.insert(ReceiptGraphCharge::Accepted(accepted), evidence.bytes);
+                    if evidence.queue_bytes > 0 {
+                        queue_bytes = queue_bytes
+                            .checked_add(evidence.queue_bytes)
+                            .ok_or_else(denied)?;
+                        charges.insert(
+                            ReceiptGraphCharge::QueueAccepted(accepted),
+                            evidence.queue_bytes,
+                        );
+                    }
+                    if bytes > 1024 * 1024 || queue_bytes > MAX_QUEUE_PROOF_BYTES {
                         return Err(denied());
                     }
                 }
@@ -4817,7 +4834,7 @@ impl InheritedInputRepository {
                     .cloned()
                     .collect(),
                 graph_accounting: Some(std::sync::Arc::new(ReceiptGraphAccounting {
-                    bytes,
+                    bytes: bytes.checked_add(queue_bytes).ok_or_else(denied)?,
                     nodes: graph_nodes.clone(),
                     charges,
                     key_hash: crate::crypto::hash_encryption_key(encryption_key),
@@ -5254,7 +5271,7 @@ impl EvalContext for TraceContext<'_> {
         Ok(None)
     }
 }
-fn bounded_selections(selections: &[ReadSelection]) -> bool {
+pub(super) fn bounded_selections(selections: &[ReadSelection]) -> bool {
     let members = selections
         .iter()
         .filter(|selection| matches!(selection.source, SelectionSource::QueueContributor { .. }))

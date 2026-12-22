@@ -153,6 +153,14 @@ pub(crate) struct AcceptedFieldEvidence {
     pub(crate) fence: ApprovalEffectFence,
     pub(crate) parents: Vec<(Id, InputSite)>,
 }
+pub(super) struct AcceptedInputRetentionEvidence {
+    pub admission: Id,
+    pub origins: Vec<SecretOrigin>,
+    pub bytes: usize,
+    pub queue_bytes: usize,
+    pub parents: Vec<Id>,
+}
+
 pub struct AcceptedInputRepository;
 impl AcceptedInputRepository {
     /// Revalidate a completed original acceptance without creating, repairing or
@@ -251,11 +259,11 @@ impl AcceptedInputRepository {
         source_fence.ensure_fresh_on(conn).await?;
         Ok((authorities, manifests))
     }
-    pub(crate) async fn retention_evidence(
+    pub(super) async fn retention_evidence(
         conn: &mut PgConnection,
         id: Id,
         site: &InputSite,
-    ) -> Result<(Id, Vec<SecretOrigin>, usize, Vec<Id>)> {
+    ) -> Result<AcceptedInputRetentionEvidence> {
         let row: Option<(Id, Value, String)> = sqlx::query_as(
             "SELECT admission,body,body_digest FROM runtime_accepted_input WHERE id = $1",
         )
@@ -267,7 +275,12 @@ impl AcceptedInputRepository {
         if hash(&body)? != expected {
             return Err(denied());
         }
-        let mut bytes = serde_json::to_vec(&body)?.len();
+        let body_bytes = serde_json::to_vec(&body)?.len();
+        let queue_bytes = if queue_contributor_count(&body) > 256 {
+            body_bytes
+        } else {
+            0
+        };
         let body: Body = serde_json::from_value(body)?;
         if body.admission != admission
             || body.execution != site.execution
@@ -277,7 +290,7 @@ impl AcceptedInputRepository {
         {
             return Err(denied());
         }
-        bytes += serde_json::to_vec(&body.fields)?.len();
+        let bytes = body_bytes - queue_bytes + serde_json::to_vec(&body.fields)?.len();
         let mut origins = Vec::new();
         let mut parents = Vec::new();
         controls::validate(&body)?;
@@ -303,7 +316,13 @@ impl AcceptedInputRepository {
         if !bounded_queue_origins(&origins) || parents.len() > 256 {
             return Err(denied());
         }
-        Ok((admission, origins, bytes, parents))
+        Ok(AcceptedInputRetentionEvidence {
+            admission,
+            origins,
+            bytes,
+            queue_bytes,
+            parents,
+        })
     }
     /// After ALL contributors/schema/config/encrypted fields and the batch
     /// manifest are committed to this transaction, before consuming authority.
@@ -1261,17 +1280,19 @@ fn overlaps(a: &str, b: &str) -> bool {
 fn hash(value: &Value) -> Result<String> {
     digest(value).map_err(|_| denied())
 }
+fn queue_contributor_count(value: &Value) -> usize {
+    value
+        .get("contributors")
+        .and_then(Value::as_array)
+        .map_or(0, |contributors| {
+            contributors
+                .iter()
+                .filter(|root| root.get("kind").and_then(Value::as_str) == Some("queue"))
+                .count()
+        })
+}
 fn bounded_body(value: &Value) -> Result<()> {
-    let queue_contributors =
-        value
-            .get("contributors")
-            .and_then(Value::as_array)
-            .map_or(0, |contributors| {
-                contributors
-                    .iter()
-                    .filter(|root| root.get("kind").and_then(Value::as_str) == Some("queue"))
-                    .count()
-            });
+    let queue_contributors = queue_contributor_count(value);
     if queue_contributors > MAX_ACCEPTED_BATCH_ITEMS
         || serde_json::to_vec(value)?.len() > batch_proof_budget(queue_contributors)
     {

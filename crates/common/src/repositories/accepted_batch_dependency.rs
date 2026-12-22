@@ -22,11 +22,13 @@ pub const MAX_ACCEPTED_BATCH_ITEMS: usize = 64 * 1024 / std::mem::size_of::<Id>(
 pub(super) const ACCEPTED_BATCH_PROBE_LIMIT: i64 = MAX_ACCEPTED_BATCH_ITEMS as i64 + 1;
 pub(super) const MAX_QUEUE_MEMBER_READS: usize = 2 * MAX_ACCEPTED_BATCH_ITEMS + 4;
 
+pub(super) const MAX_QUEUE_PROOF_BYTES: usize = 16 * 1024 * 1024;
+
 pub(super) fn batch_proof_budget(member_count: usize) -> usize {
     if member_count <= 256 {
         1024 * 1024
     } else {
-        16 * 1024 * 1024
+        MAX_QUEUE_PROOF_BYTES
     }
 }
 

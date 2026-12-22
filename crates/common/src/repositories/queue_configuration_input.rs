@@ -524,11 +524,12 @@ impl QueueConfigurationInputRepository {
             }
         }
         fence.ensure_fresh_on(conn).await?;
-        let metadata:Value = sqlx::query_scalar("SELECT metadata FROM managed_dispatch_metadata_revision WHERE policy_revision=$1 AND component_kind='queues' AND component_id=$2")
+        let mut metadata:Value = sqlx::query_scalar("SELECT metadata FROM managed_dispatch_metadata_revision WHERE policy_revision=$1 AND component_kind='queues' AND component_id=$2")
             .bind(sealed.binding.policy).bind(sealed.binding.queue).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
         if hash(&metadata)? != sealed.binding.template_digest {
             return Err(denied());
         }
+        normalize_action_metadata(&mut metadata, accepted.binding.action_ref())?;
         let render_keys = validate_selector_partition(&sealed, &metadata)?;
         Ok(QueueConfigurationInput {
             sealed,
@@ -840,6 +841,23 @@ fn validate_selector_partition(sealed: &Sealed, metadata: &Value) -> Result<Vec<
     Ok(render_keys)
 }
 
+fn normalize_action_metadata(metadata: &mut Value, action_ref: &str) -> Result<()> {
+    if metadata.get("dispatch_action_ref").and_then(Value::as_str) == Some(action_ref) {
+        return Ok(());
+    }
+    if metadata
+        .pointer("/config/dispatch/bulk/action_ref")
+        .and_then(Value::as_str)
+        != Some(action_ref)
+    {
+        return Err(denied());
+    }
+    metadata["action_params"] =
+        crate::models::WorkQueueBulkDispatchConfig::action_params_from_config(&metadata["config"]);
+    metadata["trace_tag_template"] = Value::Null;
+    Ok(())
+}
+
 async fn binding(
     conn: &mut PgConnection,
     queue: &WorkQueue,
@@ -871,20 +889,7 @@ async fn binding(
     if hash(&metadata)? != template_digest {
         return Err(denied());
     }
-    if queue.uses_bulk_binding() {
-        if metadata
-            .pointer("/config/dispatch/bulk/action_ref")
-            .and_then(Value::as_str)
-            != Some(snapshot.executable.action.r#ref.as_str())
-        {
-            return Err(denied());
-        }
-        metadata["action_params"] =
-            crate::models::WorkQueueBulkDispatchConfig::action_params_from_config(
-                &metadata["config"],
-            );
-        metadata["trace_tag_template"] = Value::Null;
-    }
+    normalize_action_metadata(&mut metadata, snapshot.executable.action.r#ref.as_str())?;
     let invocation = crate::runtime_authority::InvocationBinding::Queue {
         queue_ref: queue.r#ref.clone(),
         action_ref: snapshot.executable.action.r#ref.clone(),

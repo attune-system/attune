@@ -585,6 +585,10 @@ impl CompletionListener {
         } else {
             None
         };
+        use attune_common::repositories::work_queue_bulk::WorkQueueBulkRepository;
+        let api_retry_limit =
+            WorkQueueBulkRepository::api_retry_limit(&mut tx, dispatch.id).await?;
+        let api_delivery = api_retry_limit.is_some();
         let (expected_ack_version, retry_limit) = match (&accepted_completion, queue.as_ref()) {
             (Some(binding), _) => (binding.ack_version(), binding.retry_limit()),
             (None, Some(queue)) => (
@@ -600,27 +604,30 @@ impl CompletionListener {
             }
         };
 
-        if let Err(message) = Self::validate_execution_queue_metadata(
-            execution,
-            &dispatch,
-            &leased_items,
-            expected_ack_version,
-        ) {
-            return Self::fail_queue_dispatch_completion(
-                tx,
-                pool,
+        let retry_limit = api_retry_limit.flatten().unwrap_or(retry_limit);
+        if !api_delivery {
+            if let Err(message) = Self::validate_execution_queue_metadata(
                 execution,
                 &dispatch,
                 &leased_items,
-                QueueDispatchCompletionFailure {
-                    recorded: accepted_completion,
-                    retry_limit,
-                    error_code: "queue_dispatch_metadata_mismatch",
-                    error_message: message,
-                },
-                publisher,
-            )
-            .await;
+                expected_ack_version,
+            ) {
+                return Self::fail_queue_dispatch_completion(
+                    tx,
+                    pool,
+                    execution,
+                    &dispatch,
+                    &leased_items,
+                    QueueDispatchCompletionFailure {
+                        recorded: accepted_completion,
+                        retry_limit,
+                        error_code: "queue_dispatch_metadata_mismatch",
+                        error_message: message,
+                    },
+                    publisher,
+                )
+                .await;
+            }
         }
 
         if leased_items.is_empty() {
@@ -645,8 +652,6 @@ impl CompletionListener {
         }
 
         let expected_item_ids: Vec<_> = leased_items.iter().map(|item| item.id).collect();
-        use attune_common::repositories::work_queue_bulk::WorkQueueBulkRepository;
-        let api_delivery = WorkQueueBulkRepository::uses_api_delivery(&mut tx, dispatch.id).await?;
         let (validation, recorded_origins) = if api_delivery {
             let current = ExecutionRepository::find_by_id_for_update(&mut tx, execution.id)
                 .await?

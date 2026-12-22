@@ -777,7 +777,7 @@ impl MaintenanceRepository {
                             THEN 'cancelled'::work_queue_dispatch_status_enum
                         ELSE 'failed'::work_queue_dispatch_status_enum
                     END AS new_dispatch_status,
-                    COALESCE((q.config->'dispatch'->>'retry_limit')::INT, 0) AS retry_limit,
+                    COALESCE(bulk.retry_limit, (q.config->'dispatch'->>'retry_limit')::BIGINT, 0) AS retry_limit,
                     bulk.dispatch IS NOT NULL AS api_delivery
                 FROM work_queue_dispatch d
                 LEFT JOIN execution e ON e.id = d.execution

@@ -193,6 +193,8 @@ earlier 256-item execution limit.
 For API-managed queues, use `attune queue update orders.inbox --patch bulk.yaml`
 to apply a YAML patch. The API can apply the same recursive merge through
 `PUT /api/v1/queues/{ref}` with `config_patch`. Use `null` to remove a setting.
+For 1,000-item primary executions in this example, select **Batch dispatch**
+in the web client or set `batch_mode: batch` through the API or queue definition.
 
 ```yaml
 permission_set_refs: [orders.bulk_items]
