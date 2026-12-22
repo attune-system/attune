@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAction, useActions } from "@/hooks/useActions";
+import { QueuesService } from "@/api/services/QueuesService";
 import { usePacks } from "@/hooks/usePacks";
 import { useCreateQueue, useUpdateQueue } from "@/hooks/useQueues";
 import ParamSchemaForm, {
@@ -19,6 +20,9 @@ import {
 } from "@/api/queues";
 import { parseQueueConfig } from "./queueUtils";
 
+// Mirrors the backend's 64 KiB budget for execution membership IDs.
+const QUEUE_EXECUTION_ITEM_LIMIT = (64 * 1024) / 8;
+
 interface QueueFormProps {
   initialData?: WorkQueueResponse;
   isEditing?: boolean;
@@ -28,11 +32,17 @@ type PermissionOverrideMode = "inherit" | "none" | "custom";
 type TunableSource = "literal" | "pack_config" | "keystore";
 type JsonObject = Record<string, JsonValue>;
 type FlatSchema = Record<string, Record<string, unknown>>;
+const EMPTY_PARAM_SCHEMA: ParamSchema = {};
 
 function getErrorMessage(error: unknown, fallback: string): string {
-  const maybeAxios = error as { response?: { data?: { message?: string } } };
+  const maybeAxios = error as {
+    response?: { data?: { error?: string; message?: string } };
+    body?: { error?: string };
+  };
   return (
+    maybeAxios.response?.data?.error ||
     maybeAxios.response?.data?.message ||
+    maybeAxios.body?.error ||
     (error instanceof Error ? error.message : fallback)
   );
 }
@@ -169,6 +179,94 @@ export default function QueueForm({
     () => initialPermissionSetRefs?.join(", ") ?? "",
   );
   const initialQueueConfig = parseQueueConfig(initialData?.config);
+  const [bulkActionRef, setBulkActionRef] = useState(
+    () => initialQueueConfig.dispatch?.bulk?.action_ref ?? "",
+  );
+  const [bulkThreshold, setBulkThreshold] = useState(() =>
+    String(initialQueueConfig.dispatch?.bulk?.threshold ?? ""),
+  );
+  const [bulkDelivery, setBulkDelivery] = useState<"inline" | "api">(
+    () => initialQueueConfig.dispatch?.bulk?.delivery ?? "inline",
+  );
+  const [bulkRunSize, setBulkRunSize] = useState(() =>
+    String(initialQueueConfig.dispatch?.bulk?.max_items_per_run ?? ""),
+  );
+  const [bulkPermissionCheck, setBulkPermissionCheck] = useState<{
+    key: string;
+    message: string;
+    ok: boolean;
+  } | null>(null);
+  const [checkingBulkPermissions, setCheckingBulkPermissions] = useState(false);
+  const [bulkActionParams, setBulkActionParams] = useState<JsonObject | null>(
+    () => {
+      const params = asJsonObject(
+        initialQueueConfig.dispatch?.bulk?.action_params,
+      );
+      return Object.keys(params).length ? params : null;
+    },
+  );
+  const [bulkActionParamFieldErrors, setBulkActionParamFieldErrors] = useState<
+    Record<string, string>
+  >({});
+  const { data: bulkActionData, isFetching: isFetchingBulkAction } =
+    useAction(bulkActionRef);
+  const permissionSetRefs =
+    permissionMode === "custom"
+      ? permissionSetRefsInput
+          .split(",")
+          .map((ref) => ref.trim())
+          .filter(Boolean)
+      : permissionMode === "none"
+        ? []
+        : null;
+  const bulkPermissionRefs =
+    permissionSetRefs ??
+    bulkActionData?.data?.default_execution_permission_set_refs ??
+    [];
+  const fullRef = selectedPack
+    ? combineRefs(selectedPack.ref, localRef.trim())
+    : initialData?.ref || localRef.trim();
+  const bulkPermissionRequest = {
+    queue_ref: fullRef,
+    action_ref: bulkActionRef,
+    pack_ref: selectedPack?.ref ?? initialData?.pack_ref,
+    permission_set_refs: permissionSetRefs,
+    reference_visibility: referenceVisibility,
+    reference_allowed_pack_refs: referenceAllowedPackRefs
+      .split(/[\s,]+/)
+      .filter(Boolean),
+  };
+  const bulkPermissionKey = JSON.stringify(bulkPermissionRequest);
+  const currentBulkPermissionCheck =
+    bulkPermissionCheck?.key === bulkPermissionKey ? bulkPermissionCheck : null;
+
+  async function checkBulkPermissions() {
+    setCheckingBulkPermissions(true);
+    try {
+      const { data } = await QueuesService.previewBulkPermissions({
+        requestBody: bulkPermissionRequest,
+      });
+      setBulkPermissionCheck({
+        key: bulkPermissionKey,
+        ok: data.missing.length === 0,
+        message:
+          data.missing.length === 0
+            ? "The selected permission sets cover queue item reads and updates."
+            : `Missing ${data.missing.join(" and ")} on this queue.`,
+      });
+    } catch (error) {
+      setBulkPermissionCheck({
+        key: bulkPermissionKey,
+        ok: false,
+        message: getErrorMessage(
+          error,
+          "Could not check bulk action permissions",
+        ),
+      });
+    } finally {
+      setCheckingBulkPermissions(false);
+    }
+  }
   const [separateRequesters, setSeparateRequesters] = useState(
     () => initialQueueConfig.dispatch?.separate_requesters === true,
   );
@@ -304,6 +402,48 @@ export default function QueueForm({
       ),
     };
 
+    if (bulkActionRef) {
+      if (bulkActionRef === dispatchActionRef) {
+        throw new Error("Choose a different action for bulk dispatch");
+      }
+      const threshold = Number(bulkThreshold);
+      const runSize =
+        bulkDelivery === "api" && bulkRunSize.trim()
+          ? Number(bulkRunSize)
+          : undefined;
+      if (
+        runSize !== undefined &&
+        (!Number.isInteger(runSize) ||
+          runSize < 1 ||
+          runSize > QUEUE_EXECUTION_ITEM_LIMIT)
+      ) {
+        throw new Error(
+          `Items per bulk run must be between 1 and ${QUEUE_EXECUTION_ITEM_LIMIT.toLocaleString()}`,
+        );
+      }
+      if (
+        !Number.isInteger(threshold) ||
+        threshold < 1 ||
+        threshold > 4294967295
+      ) {
+        throw new Error(
+          "Bulk dispatch threshold must be between 1 and 4294967295",
+        );
+      }
+      if (threshold > 256 && runSize === undefined) {
+        throw new Error("Set items per bulk run for thresholds above 256");
+      }
+      dispatch.bulk = {
+        action_ref: bulkActionRef,
+        threshold,
+        ...(bulkDelivery === "api" ? { delivery: bulkDelivery } : {}),
+        ...(runSize !== undefined ? { max_items_per_run: runSize } : {}),
+        ...(bulkActionParams && Object.keys(bulkActionParams).length
+          ? { action_params: bulkActionParams }
+          : {}),
+      };
+    }
+
     if (batchMode === WorkQueueBatchMode.BATCH) {
       dispatch.batch_size = buildTunableConfig(
         "Batch size",
@@ -385,7 +525,11 @@ export default function QueueForm({
     (action) => action.ref === dispatchActionRef,
   );
   const dispatchActionParamSchema: ParamSchema =
-    (selectedActionData?.data?.param_schema as ParamSchema | null) || {};
+    (selectedActionData?.data?.param_schema as ParamSchema | null) ||
+    EMPTY_PARAM_SCHEMA;
+  const bulkActionParamSchema: ParamSchema =
+    (bulkActionData?.data?.param_schema as ParamSchema | null) ||
+    EMPTY_PARAM_SCHEMA;
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -424,6 +568,15 @@ export default function QueueForm({
       nextErrors.action_params = "Fix the highlighted action parameters";
     }
 
+    const nextBulkActionParamFieldErrors =
+      bulkActionRef && bulkActionParams && Object.keys(bulkActionParams).length
+        ? validateParamSchema(bulkActionParamSchema, bulkActionParams, true)
+        : {};
+    if (Object.keys(nextBulkActionParamFieldErrors).length > 0) {
+      nextErrors.bulk_action_params =
+        "Fix the highlighted bulk action parameters";
+    }
+
     let parsedConfig: JsonObject | undefined;
     try {
       parsedConfig = buildQueueConfig();
@@ -436,25 +589,14 @@ export default function QueueForm({
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       setActionParamFieldErrors(nextActionParamFieldErrors);
+      setBulkActionParamFieldErrors(nextBulkActionParamFieldErrors);
       return;
     }
 
     setActionParamFieldErrors({});
+    setBulkActionParamFieldErrors({});
 
     try {
-      const permissionSetRefs =
-        permissionMode === "custom"
-          ? permissionSetRefsInput
-              .split(",")
-              .map((permissionSetRef) => permissionSetRef.trim())
-              .filter(Boolean)
-          : permissionMode === "none"
-            ? []
-            : null;
-      const fullRef = selectedPack
-        ? combineRefs(selectedPack.ref, localRef.trim())
-        : initialData?.ref || localRef.trim();
-
       if (isEditing && initialData) {
         await updateQueue.mutateAsync({
           ref: initialData.ref,
@@ -645,6 +787,11 @@ export default function QueueForm({
                 setDispatchActionRef("");
                 setActionParams({});
                 setActionParamFieldErrors({});
+                setBulkActionRef("");
+                setBulkDelivery("inline");
+                setBulkRunSize("");
+                setBulkActionParams(null);
+                setBulkActionParamFieldErrors({});
               }}
               options={packs.map((pack) => ({
                 value: pack.id,
@@ -863,6 +1010,203 @@ export default function QueueForm({
             )}
           </div>
 
+          <div className="grid gap-4 md:grid-cols-2">
+            <div>
+              <label
+                htmlFor="bulk-dispatch-action"
+                className="block text-sm font-medium text-gray-700 mb-1"
+              >
+                Bulk action
+              </label>
+              <SearchableSelect
+                id="bulk-dispatch-action"
+                ariaLabel="Bulk action"
+                value={bulkActionRef}
+                onChange={(value) => {
+                  setBulkActionRef(String(value));
+                  setBulkActionParams(null);
+                  setBulkActionParamFieldErrors({});
+                }}
+                options={[
+                  ...actionOptions
+                    .filter(
+                      (action) =>
+                        action.ref !== dispatchActionRef ||
+                        action.ref === bulkActionRef,
+                    )
+                    .map((action) => ({
+                      value: action.ref,
+                      label: action.ref,
+                    })),
+                  ...(bulkActionRef &&
+                  !actionOptions.some((action) => action.ref === bulkActionRef)
+                    ? [{ value: bulkActionRef, label: bulkActionRef }]
+                    : []),
+                ]}
+                placeholder="Select a bulk action (optional)"
+              />
+              <p className="mt-1 text-xs text-gray-500">
+                Starts when the pending backlog reaches the bulk threshold.
+              </p>
+            </div>
+            {bulkActionRef && (
+              <div>
+                <label
+                  htmlFor="bulk-dispatch-threshold"
+                  className="block text-sm font-medium text-gray-700 mb-1"
+                >
+                  Bulk dispatch threshold
+                </label>
+                <input
+                  id="bulk-dispatch-threshold"
+                  type="number"
+                  min={1}
+                  max={bulkDelivery === "api" ? 4294967295 : 256}
+                  value={bulkThreshold}
+                  onChange={(event) => setBulkThreshold(event.target.value)}
+                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
+                />
+              </div>
+            )}
+          </div>
+
+          {bulkActionRef && (
+            <div className="space-y-3">
+              <div>
+                <label
+                  htmlFor="bulk-delivery"
+                  className="block text-sm font-medium text-gray-700 mb-1"
+                >
+                  Bulk item delivery
+                </label>
+                <select
+                  id="bulk-delivery"
+                  value={bulkDelivery}
+                  onChange={(event) =>
+                    setBulkDelivery(
+                      event.target.value === "api" ? "api" : "inline",
+                    )
+                  }
+                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
+                >
+                  <option value="inline">Action input and result</option>
+                  <option value="api">Queue items API</option>
+                </select>
+              </div>
+              {bulkDelivery === "api" && (
+                <div className="space-y-3">
+                  <div>
+                    <label
+                      htmlFor="bulk-run-size"
+                      className="block text-sm font-medium text-gray-700 mb-1"
+                    >
+                      Items per bulk run
+                    </label>
+                    <input
+                      id="bulk-run-size"
+                      type="number"
+                      min={1}
+                      max={QUEUE_EXECUTION_ITEM_LIMIT}
+                      value={bulkRunSize}
+                      onChange={(event) => setBulkRunSize(event.target.value)}
+                      placeholder="Require the whole backlog"
+                      className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
+                    />
+                    <p className="mt-1 text-xs text-gray-500">
+                      Set a limit to drain a large backlog in successive bulk
+                      runs.
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-gray-200 p-3 text-sm text-gray-700">
+                    <p>Bulk action permission sets</p>
+                    <p className="mt-1 font-mono">
+                      {bulkPermissionRefs.length
+                        ? bulkPermissionRefs.join(", ")
+                        : "None selected"}
+                    </p>
+                    <p className="mt-1 text-xs text-gray-500">
+                      {permissionSetRefs === null
+                        ? "Inherited from the bulk action."
+                        : "The queue override applies to both dispatch actions."}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={checkBulkPermissions}
+                      disabled={!fullRef || checkingBulkPermissions}
+                      className="mt-2 text-blue-700 hover:underline disabled:opacity-50"
+                    >
+                      {checkingBulkPermissions
+                        ? "Checking permissions…"
+                        : "Check bulk permissions"}
+                    </button>
+                    {currentBulkPermissionCheck && (
+                      <p
+                        role={
+                          currentBulkPermissionCheck.ok ? "status" : "alert"
+                        }
+                        className={
+                          currentBulkPermissionCheck.ok
+                            ? "mt-2 text-green-700"
+                            : "mt-2 text-red-700"
+                        }
+                      >
+                        {currentBulkPermissionCheck.message}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+              <label className="flex items-start gap-2 text-sm font-medium text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={bulkActionParams !== null}
+                  onChange={(event) => {
+                    setBulkActionParams(event.target.checked ? {} : null);
+                    setBulkActionParamFieldErrors({});
+                  }}
+                />
+                Customize bulk action parameters
+              </label>
+              {bulkActionParams !== null &&
+                (isFetchingBulkAction && !bulkActionData ? (
+                  <p role="status" className="text-sm text-gray-600">
+                    Loading bulk action parameters...
+                  </p>
+                ) : (
+                  <>
+                    {bulkDelivery === "inline" && (
+                      <p className="text-xs text-gray-500">
+                        Use <code>{"{{ items }}"}</code> for the pending
+                        payloads and <code>{"{{ queue_items }}"}</code> for
+                        records with queue item IDs.
+                      </p>
+                    )}
+                    <ParamSchemaForm
+                      key={bulkActionRef}
+                      schema={bulkActionParamSchema}
+                      values={bulkActionParams}
+                      onChange={(values) => {
+                        setBulkActionParams(values);
+                        setBulkActionParamFieldErrors({});
+                      }}
+                      errors={bulkActionParamFieldErrors}
+                      allowTemplates
+                      templateExpression={
+                        bulkDelivery === "api"
+                          ? "{{ queue.ref }}"
+                          : "{{ items }}"
+                      }
+                    />
+                  </>
+                ))}
+              {errors.bulk_action_params && (
+                <p role="alert" className="text-sm text-red-600">
+                  {errors.bulk_action_params}
+                </p>
+              )}
+            </div>
+          )}
+
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1">
               Trace tag template
@@ -956,6 +1300,12 @@ export default function QueueForm({
               access to the whole batch's results or logs.
             </p>
           </div>
+
+          {errors.config && (
+            <p className="text-sm text-red-600" role="alert">
+              {errors.config}
+            </p>
+          )}
 
           <div className="rounded-lg border border-gray-200">
             <button
@@ -1281,11 +1631,6 @@ export default function QueueForm({
                   </p>
                 </div>
               </div>
-            )}
-            {errors.config && (
-              <p className="border-t border-red-100 px-4 py-2 text-sm text-red-600">
-                {errors.config}
-              </p>
             )}
           </div>
         </div>

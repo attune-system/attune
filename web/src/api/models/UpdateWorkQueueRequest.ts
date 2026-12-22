@@ -12,6 +12,10 @@ export type UpdateWorkQueueRequest = {
   allow_pending_update?: boolean | null;
   batch_mode?: null | WorkQueueBatchMode;
   config?: Record<string, any> | null;
+  /**
+   * Merge into the current queue config. JSON null removes a member.
+   */
+  config_patch?: Record<string, any>;
   default_priority?: number | null;
   description?: null | NullableStringPatch;
   dispatch_action_ref?: string | null;

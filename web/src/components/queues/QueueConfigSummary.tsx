@@ -296,7 +296,7 @@ function QueueConfigPreview({
     {
       label: "Requester grouping",
       value:
-        queue.batch_mode !== "batch"
+        queue.batch_mode !== "batch" && !config.dispatch?.bulk
           ? "Single item dispatch"
           : config.dispatch?.separate_requesters === true
             ? "Separate batches by requester"
@@ -311,6 +311,41 @@ function QueueConfigPreview({
       value: getUpdateStrategyLabel(queue.update_strategy),
     },
     { label: "Priority", value: priority },
+    ...(config.dispatch?.bulk
+      ? [
+          { label: "Bulk action", value: config.dispatch.bulk.action_ref },
+          {
+            label: "Bulk item delivery",
+            value:
+              config.dispatch.bulk.delivery === "api"
+                ? "Queue items API"
+                : "Action input and result",
+          },
+          {
+            label: "Bulk dispatch threshold",
+            value: String(config.dispatch.bulk.threshold),
+          },
+          {
+            label: "Items per bulk run",
+            value: config.dispatch.bulk.max_items_per_run ?? "Whole backlog",
+          },
+          ...(queue.bulk_readiness
+            ? [
+                {
+                  label: "Bulk backlog",
+                  value: {
+                    ready: "Compatible items are eligible",
+                    paused: "Automatic dispatch paused",
+                    below_threshold: "Below the bulk threshold",
+                    exceeds_limit: "Backlog exceeds the whole-backlog limit",
+                    incompatible_items:
+                      "Pending items do not share a compatible bulk binding",
+                  }[queue.bulk_readiness],
+                },
+              ]
+            : []),
+        ]
+      : []),
     { label: "Ack contract", value: ackContract },
   ];
 

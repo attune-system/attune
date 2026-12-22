@@ -585,6 +585,10 @@ impl CompletionListener {
         } else {
             None
         };
+        use attune_common::repositories::work_queue_bulk::WorkQueueBulkRepository;
+        let api_retry_limit =
+            WorkQueueBulkRepository::api_retry_limit(&mut tx, dispatch.id).await?;
+        let api_delivery = api_retry_limit.is_some();
         let (expected_ack_version, retry_limit) = match (&accepted_completion, queue.as_ref()) {
             (Some(binding), _) => (binding.ack_version(), binding.retry_limit()),
             (None, Some(queue)) => (
@@ -600,27 +604,30 @@ impl CompletionListener {
             }
         };
 
-        if let Err(message) = Self::validate_execution_queue_metadata(
-            execution,
-            &dispatch,
-            &leased_items,
-            expected_ack_version,
-        ) {
-            return Self::fail_queue_dispatch_completion(
-                tx,
-                pool,
+        let retry_limit = api_retry_limit.flatten().unwrap_or(retry_limit);
+        if !api_delivery {
+            if let Err(message) = Self::validate_execution_queue_metadata(
                 execution,
                 &dispatch,
                 &leased_items,
-                QueueDispatchCompletionFailure {
-                    recorded: accepted_completion,
-                    retry_limit,
-                    error_code: "queue_dispatch_metadata_mismatch",
-                    error_message: message,
-                },
-                publisher,
-            )
-            .await;
+                expected_ack_version,
+            ) {
+                return Self::fail_queue_dispatch_completion(
+                    tx,
+                    pool,
+                    execution,
+                    &dispatch,
+                    &leased_items,
+                    QueueDispatchCompletionFailure {
+                        recorded: accepted_completion,
+                        retry_limit,
+                        error_code: "queue_dispatch_metadata_mismatch",
+                        error_message: message,
+                    },
+                    publisher,
+                )
+                .await;
+            }
         }
 
         if leased_items.is_empty() {
@@ -645,7 +652,32 @@ impl CompletionListener {
         }
 
         let expected_item_ids: Vec<_> = leased_items.iter().map(|item| item.id).collect();
-        let (validation, recorded_origins) = if let Some(accepted) = &accepted_completion {
+        let (validation, recorded_origins) = if api_delivery {
+            let current = ExecutionRepository::find_by_id_for_update(&mut tx, execution.id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Bulk dispatch execution is missing"))?;
+            if !matches!(
+                current.status,
+                ExecutionStatus::Completed
+                    | ExecutionStatus::Failed
+                    | ExecutionStatus::Cancelled
+                    | ExecutionStatus::Timeout
+                    | ExecutionStatus::Abandoned
+            ) {
+                return Ok(current);
+            }
+            if let Some(accepted) = &accepted_completion {
+                QueueOutput::require_closed_recorded_producer(&mut tx, accepted).await?;
+            }
+            let ack = WorkQueueBulkRepository::completion_ack(
+                &mut tx,
+                dispatch.id,
+                &expected_item_ids,
+                expected_ack_version,
+            )
+            .await?;
+            (Ok(ack), None)
+        } else if let Some(accepted) = &accepted_completion {
             use attune_common::repositories::delegated_execution::ProtectedQueueAck;
             let (ack, origins) =
                 QueueOutput::recorded_ack_controls(&mut tx, accepted, encryption_key).await?;
@@ -705,9 +737,20 @@ impl CompletionListener {
                 .iter()
                 .position(|item| item.id == leased_item.id)
                 .expect("validated acknowledgement index is present");
-            let protected_output = attune_common::repositories::work_queue_output::WorkQueueOutputRepository::prepare_item_metadata(
-                &mut tx,execution.id,ack_index,new_status,ack_summary,last_error,encryption_key,
-            ).await?;
+            let protected_output = if api_delivery {
+                QueueOutput::status_only_item_metadata(new_status, ack_summary, last_error)
+            } else {
+                QueueOutput::prepare_item_metadata(
+                    &mut tx,
+                    execution.id,
+                    ack_index,
+                    new_status,
+                    ack_summary,
+                    last_error,
+                    encryption_key,
+                )
+                .await?
+            };
             let ack_summary = protected_output.summary.clone();
             let last_error = protected_output.error.clone();
 
@@ -788,7 +831,7 @@ impl CompletionListener {
                 publisher,
                 queue,
                 &dispatch,
-                execution.id,
+                execution,
                 leased_items.len(),
                 WorkQueueDispatchStatus::Completed,
             )
@@ -911,7 +954,7 @@ impl CompletionListener {
                 publisher,
                 &queue,
                 dispatch,
-                updated_execution.id,
+                &updated_execution,
                 leased_items.len(),
                 dispatch_status,
             )
@@ -1201,7 +1244,8 @@ impl CompletionListener {
         attempt_count: i32,
         retry_limit: u32,
     ) -> WorkQueueItemStatus {
-        if status == WorkQueueItemStatus::Retry && attempt_count > retry_limit as i32 {
+        if status == WorkQueueItemStatus::Retry && i64::from(attempt_count) > i64::from(retry_limit)
+        {
             return WorkQueueItemStatus::Failed;
         }
         status
@@ -1248,7 +1292,7 @@ impl CompletionListener {
                     "code": "queue_dispatch_retry_limit_exhausted",
                     "message": format!(
                         "queue item exhausted retry limit after {} attempt(s); configured retry_limit={}",
-                        retry_limit as i32 + 1,
+                        u64::from(retry_limit) + 1,
                         retry_limit
                     ),
                     "retry_error": ack_item.error.clone(),
@@ -1416,6 +1460,10 @@ mod tests {
         assert_eq!(
             CompletionListener::apply_retry_limit(WorkQueueItemStatus::Retry, 2, 1),
             WorkQueueItemStatus::Failed
+        );
+        assert_eq!(
+            CompletionListener::apply_retry_limit(WorkQueueItemStatus::Retry, 1, u32::MAX),
+            WorkQueueItemStatus::Retry
         );
     }
 

@@ -27,6 +27,7 @@ import {
   getStatusBadge,
   isMutablePendingStatus,
   parseJsonObject,
+  parseQueueConfig,
 } from "@/components/queues/queueUtils";
 import {
   WorkQueueItemBulkOperation,
@@ -548,7 +549,9 @@ export function QueueDetailPage() {
         ? "Waiting for runtime services to be ready"
         : queue.manual_dispatch_waiting_for_executor
           ? "Waiting for a compatible executor"
-          : "Waiting to dispatch"
+          : queue.manual_bulk_pending
+            ? "Waiting to run the bulk action"
+            : "Waiting to dispatch"
       : hasLeasedItems
         ? "Processing queue items"
         : undefined;
@@ -690,6 +693,33 @@ export function QueueDetailPage() {
                   )}
                 </button>
               )}
+              {canUpdateQueues &&
+                !queue.enabled &&
+                parseQueueConfig(queue.config).dispatch?.bulk && (
+                  <button
+                    type="button"
+                    disabled={updateQueue.isPending || stepBusy}
+                    onClick={async () => {
+                      setActionError(null);
+                      try {
+                        await stepQueue.mutateAsync({
+                          ref: queue.ref,
+                          bulk: true,
+                        });
+                      } catch (error) {
+                        setActionError(
+                          getErrorMessage(
+                            error,
+                            "Failed to request a bulk run",
+                          ),
+                        );
+                      }
+                    }}
+                    className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                  >
+                    Run bulk now
+                  </button>
+                )}
             </QueueFlagToggle>
             <QueueFlagToggle
               label="Accepting items"

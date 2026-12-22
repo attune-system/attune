@@ -75,9 +75,11 @@ impl WorkQueueOutputRepository {
         items: &[crate::models::WorkQueueItem],
     ) -> Result<AcceptedQueueCompletion> {
         use super::{
+            ad_hoc_queue_admission::AdHocQueueAdmissionRepository,
             execution_admission::ExecutionAdmissionRepository as Admission,
             runtime_authority::{RuntimeAuthorityRepository as Authority, RuntimeOwner},
-            work_queue::WorkQueueItemRepository,
+            work_queue::{WorkQueueDispatchRepository, WorkQueueItemRepository},
+            work_queue_bulk::WorkQueueBulkRepository,
         };
         use crate::runtime_authority::{InvocationBinding, RequestAttribution};
 
@@ -104,13 +106,6 @@ impl WorkQueueOutputRepository {
         let (record, fence) =
             Admission::require_with_fence(conn, RuntimeOwner::Execution(execution.id)).await?;
         let authority = &record.authority;
-        let InvocationBinding::Queue {
-            queue_ref,
-            action_ref,
-        } = &authority.binding
-        else {
-            return Err(denied());
-        };
         let RequestAttribution::QueueBatch {
             queue_ref: attribution,
             items: accepted,
@@ -119,48 +114,80 @@ impl WorkQueueOutputRepository {
             return Err(denied());
         };
         let actual: std::collections::BTreeSet<_> = items.iter().map(|item| item.id).collect();
-        if queue.is_adhoc
-            || queue_ref != &queue.r#ref
-            || attribution != queue_ref
-            || action_ref != &execution.action_ref
-            || queue.pack != Some(authority.owner.pack_id)
+        if attribution != &queue.r#ref
             || items.is_empty()
             || actual.len() != items.len()
             || actual.iter().ne(accepted.keys())
             || items.iter().any(|item| {
                 item.queue != queue.id
-                    || item.queue_ref != *queue_ref
+                    || item.queue_ref != queue.r#ref
                     || item.leased_execution != Some(execution.id)
                     || item.lease_token.is_none()
             })
         {
             return Err(denied());
         }
-        let policy = Authority::require_policy(conn, record.policy_revision).await?;
-        let invocation = policy
-            .policy
-            .invocations
-            .iter()
-            .find(|candidate| {
-                candidate.binding == authority.binding && candidate.source_id == Some(queue.id)
-            })
-            .ok_or_else(denied)?;
-        let metadata: Option<(Value, String)> = sqlx::query_as(
-            "SELECT metadata, metadata_digest FROM managed_dispatch_metadata_revision \
-             WHERE policy_revision=$1 AND component_kind='queues' AND component_id=$2 FOR SHARE",
-        )
-        .bind(policy.id)
-        .bind(queue.id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let (metadata, digest) = metadata.ok_or_else(denied)?;
-        if invocation.dispatch_template_digest.as_deref() != Some(digest.as_str())
-            || crate::value_schema::digest(&metadata).map_err(|_| denied())? != digest
-        {
-            return Err(denied());
-        }
-        let config: crate::models::WorkQueueConfig =
-            serde_json::from_value(metadata.get("config").cloned().ok_or_else(denied)?)?;
+        let config = if queue.is_adhoc {
+            let InvocationBinding::Action { action_ref } = &authority.binding else {
+                return Err(denied());
+            };
+            let dispatch = WorkQueueDispatchRepository::find_by_execution(&mut *conn, execution.id)
+                .await?
+                .filter(|dispatch| dispatch.queue == queue.id)
+                .ok_or_else(denied)?;
+            if action_ref != &execution.action_ref
+                || !WorkQueueBulkRepository::uses_api_delivery(conn, dispatch.id).await?
+            {
+                return Err(denied());
+            }
+            let pinned =
+                AdHocQueueAdmissionRepository::template_for_dispatch(conn, queue, items, true)
+                    .await?
+                    .filter(|pinned| {
+                        pinned.uses_api_bulk_delivery() && pinned.dispatch_action_ref == *action_ref
+                    })
+                    .ok_or_else(denied)?;
+            pinned.config
+        } else {
+            let InvocationBinding::Queue {
+                queue_ref,
+                action_ref,
+            } = &authority.binding
+            else {
+                return Err(denied());
+            };
+            if queue_ref != &queue.r#ref
+                || action_ref != &execution.action_ref
+                || queue.pack != Some(authority.owner.pack_id)
+            {
+                return Err(denied());
+            }
+            let policy = Authority::require_policy(conn, record.policy_revision).await?;
+            let invocation = policy
+                .policy
+                .invocations
+                .iter()
+                .find(|candidate| {
+                    candidate.binding == authority.binding && candidate.source_id == Some(queue.id)
+                })
+                .ok_or_else(denied)?;
+            let metadata: Option<(Value, String)> = sqlx::query_as(
+                "SELECT metadata, metadata_digest FROM managed_dispatch_metadata_revision \
+                 WHERE policy_revision=$1 AND component_kind='queues' AND component_id=$2 FOR SHARE",
+            )
+            .bind(policy.id)
+            .bind(queue.id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let (metadata, digest) = metadata.ok_or_else(denied)?;
+            if invocation.dispatch_template_digest.as_deref() != Some(digest.as_str())
+                || crate::value_schema::digest(&metadata).map_err(|_| denied())? != digest
+            {
+                return Err(denied());
+            }
+            metadata.get("config").cloned().ok_or_else(denied)?
+        };
+        let config: crate::models::WorkQueueConfig = serde_json::from_value(config)?;
         let ack_version = config.ack_contract.map_or(1, |ack| ack.version);
         if ack_version < 1 {
             return Err(denied());
@@ -277,6 +304,21 @@ impl WorkQueueOutputRepository {
         let controls = ProtectedQueueAck::validate(&value, &accepted.items, accepted.ack_version);
         origins.ensure_fresh_on(conn).await?;
         Ok((controls, origins))
+    }
+
+    /// API bulk outcomes contain only status controls. Stdout is independent.
+    pub fn status_only_item_metadata(
+        status: WorkQueueItemStatus,
+        summary: Value,
+        error: Option<Value>,
+    ) -> PreparedQueueItemOutput {
+        PreparedQueueItemOutput {
+            summary,
+            error,
+            summary_fields: Vec::new(),
+            error_fields: Vec::new(),
+            status,
+        }
     }
 
     /// Caller holds the queue item's completion lease lock through commit.

@@ -6,6 +6,7 @@ import type { ActionReferenceVisibility } from "./ActionReferenceVisibility";
 import type { i64 } from "./i64";
 import type { ResolvedWorkQueueDispatchTuningResponse } from "./ResolvedWorkQueueDispatchTuningResponse";
 import type { WorkQueueBatchMode } from "./WorkQueueBatchMode";
+import type { WorkQueueBulkReadiness } from "./WorkQueueBulkReadiness";
 import type { WorkQueueUpdateStrategy } from "./WorkQueueUpdateStrategy";
 /**
  * Standard API response wrapper
@@ -16,6 +17,7 @@ export type ApiResponse_WorkQueueResponse = {
     action_params: Record<string, any>;
     allow_pending_update: boolean;
     batch_mode: WorkQueueBatchMode;
+    bulk_readiness?: null | WorkQueueBulkReadiness;
     config: Record<string, any>;
     created: string;
     default_priority: number;
@@ -27,6 +29,10 @@ export type ApiResponse_WorkQueueResponse = {
     is_adhoc: boolean;
     item_schema: Record<string, any>;
     label: string;
+    /**
+     * Whether the pending request targets the bulk action.
+     */
+    manual_bulk_pending: boolean;
     /**
      * Whether a manual step is waiting to create a dispatch.
      */

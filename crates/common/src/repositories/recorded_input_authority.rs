@@ -1,5 +1,6 @@
 //! Accepted human input authority is purpose-limited and independent of login
 //! liveness. It never supplies execution API grants or a runtime sponsor.
+use super::accepted_batch_dependency::{ACCEPTED_BATCH_PROBE_LIMIT, MAX_ACCEPTED_BATCH_ITEMS};
 use crate::{
     delegation::DelegationAuthority,
     models::Id,
@@ -238,7 +239,7 @@ impl RecordedInputAuthorityRepository {
         execution: Id,
         items: &[Id],
     ) -> Result<()> {
-        if items.is_empty() || items.len() > 256 {
+        if items.is_empty() || items.len() > MAX_ACCEPTED_BATCH_ITEMS {
             return Err(Error::validation("Queue input batch is empty or too large"));
         }
         // Validate nested evidence before copying, including an explicit gap
@@ -247,7 +248,7 @@ impl RecordedInputAuthorityRepository {
         for item in items {
             Self::item_snapshots(connection, *item).await?;
         }
-        sqlx::query("WITH selected(item) AS (SELECT unnest($2::BIGINT[])), candidates AS (SELECT owner_id AS item,''::TEXT AS contributor,authority,authority_digest FROM recorded_execution_input_authority WHERE owner_kind = 'queue_item' AND owner_id = ANY($2) UNION ALL SELECT item,contributor,authority,authority_digest FROM recorded_queue_item_input WHERE item = ANY($2)), expected AS (SELECT SUM(GREATEST((SELECT COUNT(*) FROM candidates c WHERE c.item = s.item),1))::INTEGER AS n FROM selected s) INSERT INTO recorded_queue_execution_input(execution,item,contributor,expected_items,authority,authority_digest) SELECT $1,c.item,c.contributor,e.n,c.authority,c.authority_digest FROM candidates c CROSS JOIN expected e")
+        sqlx::query("WITH selected(item) AS (SELECT unnest($2::BIGINT[])), candidates AS (SELECT owner_id AS item,''::TEXT AS contributor,authority,authority_digest FROM recorded_execution_input_authority WHERE owner_kind = 'queue_item' AND owner_id = ANY($2) UNION ALL SELECT item,contributor,authority,authority_digest FROM recorded_queue_item_input WHERE item = ANY($2)), counts AS (SELECT item,COUNT(*) AS n FROM candidates GROUP BY item), expected AS (SELECT SUM(COALESCE(counts.n,1))::INTEGER AS n FROM selected LEFT JOIN counts USING(item)) INSERT INTO recorded_queue_execution_input(execution,item,contributor,expected_items,authority,authority_digest) SELECT $1,c.item,c.contributor,e.n,c.authority,c.authority_digest FROM candidates c CROSS JOIN expected e")
             .bind(execution).bind(items).execute(connection).await?;
         Ok(())
     }
@@ -256,12 +257,12 @@ impl RecordedInputAuthorityRepository {
         connection: &mut PgConnection,
         execution: Id,
     ) -> Result<Option<Vec<DelegationAuthority>>> {
-        let rows: Vec<(i32, Json<InputAuthority>, String)> = sqlx::query_as("SELECT expected_items,authority,authority_digest FROM recorded_queue_execution_input WHERE execution = $1 ORDER BY item,contributor LIMIT 257 FOR SHARE").bind(execution).fetch_all(connection).await?;
+        let rows: Vec<(i32, Json<InputAuthority>, String)> = sqlx::query_as("SELECT expected_items,authority,authority_digest FROM recorded_queue_execution_input WHERE execution = $1 ORDER BY item,contributor LIMIT $2 FOR SHARE").bind(execution).bind(ACCEPTED_BATCH_PROBE_LIMIT).fetch_all(connection).await?;
         if rows.is_empty() {
             return Ok(None);
         }
         let count = rows.len();
-        if count > 256 {
+        if count > MAX_ACCEPTED_BATCH_ITEMS {
             return Err(Error::validation(
                 "Queue input contributors exceed their bound",
             ));
@@ -293,9 +294,9 @@ impl RecordedInputAuthorityRepository {
             .await?
             .into_iter()
             .collect::<Vec<_>>();
-        let rows: Vec<(i32, Json<InputAuthority>, String)> = sqlx::query_as("SELECT expected_contributors,authority,authority_digest FROM recorded_queue_item_input WHERE item = $1 ORDER BY contributor LIMIT 257 FOR SHARE")
-            .bind(item).fetch_all(connection).await?;
-        if rows.len() > 256 {
+        let rows: Vec<(i32, Json<InputAuthority>, String)> = sqlx::query_as("SELECT expected_contributors,authority,authority_digest FROM recorded_queue_item_input WHERE item = $1 ORDER BY contributor LIMIT $2 FOR SHARE")
+            .bind(item).bind(ACCEPTED_BATCH_PROBE_LIMIT).fetch_all(connection).await?;
+        if rows.len() > MAX_ACCEPTED_BATCH_ITEMS {
             return Err(Error::validation(
                 "Item input contributors exceed their bound",
             ));
@@ -311,7 +312,7 @@ impl RecordedInputAuthorityRepository {
             }
             values.push(authority.0.clone());
         }
-        if values.len() > 256 {
+        if values.len() > MAX_ACCEPTED_BATCH_ITEMS {
             return Err(Error::validation(
                 "Item input contributors exceed their bound",
             ));

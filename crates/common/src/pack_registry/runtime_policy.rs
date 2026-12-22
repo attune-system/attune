@@ -610,6 +610,9 @@ impl CandidateRuntimePolicyPlan {
                 .as_str()
                 .ok_or_else(|| Error::validation("Dispatch target is missing"))?
                 .to_string();
+            if kind == "queues" {
+                plan.read_bulk_queue_target(&definition, &reference, &file)?;
+            }
             let binding = if kind == "rules" {
                 InvocationBinding::Rule {
                     rule_ref: reference,
@@ -751,6 +754,9 @@ impl CandidateRuntimePolicyPlan {
                 RefValidator::validate_component_ref(&action).map_err(|error| {
                     super::diagnostics::located(error, &file, &format!("/{action_key}"))
                 })?;
+                if folder == "queues" {
+                    plan.read_bulk_queue_target(&value, &reference, &file)?;
+                }
                 let binding = if folder == "queues" {
                     InvocationBinding::Queue {
                         queue_ref: reference,
@@ -779,6 +785,39 @@ impl CandidateRuntimePolicyPlan {
             }
         }
         Ok(plan)
+    }
+
+    fn read_bulk_queue_target(
+        &mut self,
+        definition: &Value,
+        queue_ref: &str,
+        file: &str,
+    ) -> Result<()> {
+        let Some(action_ref) = definition
+            .pointer("/config/dispatch/bulk/action_ref")
+            .and_then(Value::as_str)
+        else {
+            return Ok(());
+        };
+        let path = "/config/dispatch/bulk/action_ref";
+        RefValidator::validate_component_ref(action_ref)
+            .map_err(|error| super::diagnostics::located(error, file, path))?;
+        self.invocations.push(CandidateInvocation {
+            binding: InvocationBinding::Queue {
+                queue_ref: queue_ref.into(),
+                action_ref: action_ref.into(),
+            },
+            refs: references(
+                definition.get("permission_set_refs"),
+                file,
+                "/permission_set_refs",
+            )?,
+            include_target_defaults: false,
+            file: file.into(),
+            path: "/permission_set_refs".into(),
+            target_path: path.into(),
+        });
+        Ok(())
     }
 
     fn read_tasks(&mut self, value: &Value, workflow: &str, file: &str, base: &str) -> Result<()> {

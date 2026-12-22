@@ -142,13 +142,6 @@ impl ManagedComponentReadmission {
                                 "Dispatch source has no matching structural projection",
                             )
                         })?;
-                        if action != Some(target.executable.action.id)
-                            || action_ref != invocation.binding.action_ref()
-                        {
-                            return Err(Error::validation(
-                                "Dispatch target differs from its captured executable",
-                            ));
-                        }
                         let release = release.ok_or_else(|| {
                             Error::validation("Dispatch source has no immutable code release")
                         })?;
@@ -159,6 +152,18 @@ impl ManagedComponentReadmission {
                             reference,
                         )
                         .await?;
+                        if (action != Some(target.executable.action.id)
+                            || action_ref != invocation.binding.action_ref())
+                            && !(kind == "queues"
+                                && metadata
+                                    .pointer("/config/dispatch/bulk/action_ref")
+                                    .and_then(Value::as_str)
+                                    == Some(invocation.binding.action_ref()))
+                        {
+                            return Err(Error::validation(
+                                "Dispatch target differs from its captured executable",
+                            ));
+                        }
                         if kind == "rules" {
                             use crate::repositories::{trigger::TriggerRepository, FindById};
                             let trigger = TriggerRepository::find_by_id(
@@ -196,8 +201,14 @@ impl ManagedComponentReadmission {
             if actual != hash
                 || digest(&metadata).ok().as_deref() != Some(hash)
                 || owner != Some(stored.policy.owner.pack_id)
-                || metadata[target_column].as_i64() != Some(target.executable.action.id)
-                || metadata[target_ref_column].as_str() != Some(invocation.binding.action_ref())
+                || ((metadata[target_column].as_i64() != Some(target.executable.action.id)
+                    || metadata[target_ref_column].as_str()
+                        != Some(invocation.binding.action_ref()))
+                    && !(kind == "queues"
+                        && metadata
+                            .pointer("/config/dispatch/bulk/action_ref")
+                            .and_then(Value::as_str)
+                            == Some(invocation.binding.action_ref())))
                 || kind == "rules"
                     && (metadata["rule_id"].as_i64() != Some(source)
                         || metadata["rule_ref"].as_str() != Some(reference.as_str())

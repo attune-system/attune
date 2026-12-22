@@ -121,8 +121,8 @@ impl AdHocQueueAdmissionRepository {
         let authority = admission.authority();
         let digest = crate::value_schema::digest(&serde_json::to_value(authority)?)
             .map_err(|_| Error::validation("Invalid ad-hoc item authority"))?;
-        sqlx::query("INSERT INTO work_queue_item_runtime_admission(item,policy_revision,authority,authority_digest) VALUES ($1,$2,$3,$4)")
-            .bind(item.id).bind(authority.policy_id).bind(sqlx::types::Json(authority)).bind(digest).execute(&mut *conn).await?;
+        sqlx::query("INSERT INTO work_queue_item_runtime_admission(item,policy_revision,authority,authority_digest,bulk) VALUES ($1,$2,$3,$4,$5)")
+            .bind(item.id).bind(authority.policy_id).bind(sqlx::types::Json(authority)).bind(digest).bind(queue.uses_bulk_binding()).execute(&mut *conn).await?;
         let template = serde_json::to_value(queue)?;
         if serde_json::to_vec(&template)?.len() > 1024 * 1024 {
             return Err(Error::validation(
@@ -143,8 +143,8 @@ impl AdHocQueueAdmissionRepository {
         }
         let schema_digest = crate::value_schema::digest(&binding)
             .map_err(|_| Error::validation("Invalid accepted action schema"))?;
-        sqlx::query("INSERT INTO work_queue_item_ad_hoc_dispatch(item,source_admission,template,template_digest,schema_binding,schema_digest) VALUES ($1,$2,$3,$4,$5,$6)")
-            .bind(item.id).bind(source_admission).bind(template).bind(digest).bind(binding).bind(schema_digest).execute(&mut *conn).await?;
+        sqlx::query("INSERT INTO work_queue_item_ad_hoc_dispatch(item,source_admission,template,template_digest,schema_binding,schema_digest,bulk) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+            .bind(item.id).bind(source_admission).bind(template).bind(digest).bind(binding).bind(schema_digest).bind(queue.uses_bulk_binding()).execute(&mut *conn).await?;
         admission.ensure_fresh_on(conn).await
     }
 
@@ -153,18 +153,29 @@ impl AdHocQueueAdmissionRepository {
         queue: &WorkQueue,
         items: &[WorkQueueItem],
     ) -> Result<Option<WorkQueue>> {
+        Self::template_for_dispatch(conn, queue, items, queue.uses_bulk_binding()).await
+    }
+
+    pub(super) async fn template_for_dispatch(
+        conn: &mut PgConnection,
+        queue: &WorkQueue,
+        items: &[WorkQueueItem],
+        bulk: bool,
+    ) -> Result<Option<WorkQueue>> {
         if !queue.is_adhoc {
             return Ok(None);
         }
-        if items.is_empty() || items.len() > 256 {
+        if items.is_empty()
+            || items.len() > super::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS
+        {
             return Err(Error::validation(
                 "Ad-hoc dispatch item set exceeds its bound",
             ));
         }
         let mut accepted = None;
         for item in items {
-            let row: Option<(Option<Id>, serde_json::Value, String)> = sqlx::query_as("SELECT source_admission,template,template_digest FROM work_queue_item_ad_hoc_dispatch WHERE item = $1 FOR SHARE")
-                .bind(item.id).fetch_optional(&mut *conn).await?;
+            let row: Option<(Option<Id>, serde_json::Value, String)> = sqlx::query_as("SELECT source_admission,template,template_digest FROM work_queue_item_ad_hoc_dispatch WHERE item = $1 AND bulk = $2 FOR SHARE")
+                .bind(item.id).bind(bulk).fetch_optional(&mut *conn).await?;
             let Some((source_admission, body, expected)) = row else {
                 if ExecutionAdmissionRepository::has_queue_item_admission(conn, items).await? {
                     return Err(Error::PermissionDenied(
@@ -173,8 +184,8 @@ impl AdHocQueueAdmissionRepository {
                 }
                 return Ok(None);
             };
-            let attribution: serde_json::Value = sqlx::query_scalar("SELECT authority->'attribution' FROM work_queue_item_runtime_admission WHERE item = $1")
-                .bind(item.id).fetch_one(&mut *conn).await?;
+            let attribution: serde_json::Value = sqlx::query_scalar("SELECT authority->'attribution' FROM work_queue_item_runtime_admission WHERE item = $1 AND bulk = $2")
+                .bind(item.id).bind(bulk).fetch_one(&mut *conn).await?;
             let attribution: RequestAttribution = serde_json::from_value(attribution)?;
             let valid_source = if let Some(id) = source_admission {
                 let source = super::runtime_authority::RuntimeAuthorityRepository::require_retained_admission(conn, id).await?;
@@ -225,10 +236,11 @@ impl AdHocQueueAdmissionRepository {
     pub async fn source_effect_fence(
         conn: &mut PgConnection,
         item: Id,
+        bulk: bool,
     ) -> Result<Option<super::runtime_authority::ApprovalEffectFence>> {
         let source: Option<Id> = sqlx::query_scalar(
-            "SELECT source_admission FROM work_queue_item_ad_hoc_dispatch WHERE item = $1 FOR SHARE",
-        ).bind(item).fetch_one(&mut *conn).await?;
+            "SELECT source_admission FROM work_queue_item_ad_hoc_dispatch WHERE item = $1 AND bulk = $2 FOR SHARE",
+        ).bind(item).bind(bulk).fetch_one(&mut *conn).await?;
         match source {
             Some(source) => {
                 super::runtime_authority::RuntimeAuthorityRepository::retained_admission_fence(
@@ -255,9 +267,10 @@ impl AdHocQueueAdmissionRepository {
     pub async fn schema(
         conn: &mut PgConnection,
         item: Id,
+        bulk: bool,
     ) -> Result<super::schema_contract::ActionSchemaBinding> {
-        let (body, expected): (serde_json::Value, String) = sqlx::query_as("SELECT schema_binding,schema_digest FROM work_queue_item_ad_hoc_dispatch WHERE item = $1 FOR SHARE")
-            .bind(item).fetch_one(conn).await?;
+        let (body, expected): (serde_json::Value, String) = sqlx::query_as("SELECT schema_binding,schema_digest FROM work_queue_item_ad_hoc_dispatch WHERE item = $1 AND bulk = $2 FOR SHARE")
+            .bind(item).bind(bulk).fetch_one(conn).await?;
         if crate::value_schema::digest(&body)
             .map_err(|_| Error::validation("Invalid accepted schema"))?
             != expected

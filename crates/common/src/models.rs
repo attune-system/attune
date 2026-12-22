@@ -673,8 +673,9 @@ pub mod enums {
         Cancelled,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
     #[serde(rename_all = "lowercase")]
+    #[sqlx(type_name = "work_queue_bulk_outcome_status", rename_all = "lowercase")]
     pub enum WorkQueueAckItemStatus {
         Completed,
         Retry,
@@ -2686,6 +2687,8 @@ pub mod work_queue {
         pub updated: DateTime<Utc>,
     }
 
+    pub const MAX_WHOLE_BULK_BACKLOG_ITEMS: u32 = 256;
+
     pub const WORK_QUEUE_DISPATCH_SELECT_COLUMNS: &str =
         "id, queue, queue_ref, execution, status, leased_item_count, created, updated";
 
@@ -2701,6 +2704,8 @@ pub mod work_queue {
     #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     pub struct WorkQueueDispatchConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub bulk: Option<WorkQueueBulkDispatchConfig>,
         /// Opt in to grouping batches by requester identity. The default
         /// aggregates otherwise eligible items without transferring visibility.
         #[serde(default)]
@@ -2715,6 +2720,83 @@ pub mod work_queue {
         pub inter_execution_delay_seconds: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub coalescing: Option<WorkQueueBatchCoalescingConfig>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct WorkQueueBulkDispatchConfig {
+        pub action_ref: String,
+        pub threshold: u32,
+        #[serde(default, skip_serializing_if = "WorkQueueBulkDelivery::is_inline")]
+        pub delivery: WorkQueueBulkDelivery,
+        /// Opt in to successive API bulk runs with this many members at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub max_items_per_run: Option<u32>,
+        #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+        pub action_params: serde_json::Map<String, JsonValue>,
+    }
+
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum WorkQueueBulkDelivery {
+        #[default]
+        Inline,
+        Api,
+    }
+
+    impl WorkQueueBulkDelivery {
+        fn is_inline(&self) -> bool {
+            *self == Self::Inline
+        }
+    }
+
+    impl WorkQueueBulkDispatchConfig {
+        pub(crate) fn action_params_from_config(config: &JsonValue) -> JsonValue {
+            config
+                .pointer("/dispatch/bulk/action_params")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}))
+        }
+    }
+
+    impl WorkQueue {
+        pub fn uses_bulk_binding(&self) -> bool {
+            self.config
+                .pointer("/dispatch/bulk/action_ref")
+                .and_then(JsonValue::as_str)
+                == Some(self.dispatch_action_ref.as_str())
+        }
+
+        pub fn uses_api_bulk_delivery(&self) -> bool {
+            self.uses_bulk_binding()
+                && self
+                    .config
+                    .pointer("/dispatch/bulk/delivery")
+                    .and_then(JsonValue::as_str)
+                    == Some("api")
+        }
+
+        pub fn for_bulk_dispatch(&self, action: &Action) -> crate::Result<Self> {
+            if self
+                .config
+                .pointer("/dispatch/bulk/action_ref")
+                .and_then(JsonValue::as_str)
+                != Some(action.r#ref.as_str())
+                || self.dispatch_action_ref == action.r#ref
+            {
+                return Err(crate::Error::validation(
+                    "Bulk queue action differs from the configured target",
+                ));
+            }
+            let mut queue = self.clone();
+            queue.dispatch_action = Some(action.id);
+            queue.dispatch_action_ref = action.r#ref.clone();
+            queue.batch_mode = WorkQueueBatchMode::Batch;
+            queue.action_params =
+                WorkQueueBulkDispatchConfig::action_params_from_config(&self.config);
+            queue.trace_tag_template = None;
+            Ok(queue)
+        }
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

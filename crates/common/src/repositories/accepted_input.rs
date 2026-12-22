@@ -2,6 +2,10 @@
 //! once, in the admission transaction. Inheritance reads ciphertext and frozen
 //! contributor evidence, never a current Key or a human's IAM assignments.
 use super::{
+    accepted_batch_dependency::{
+        batch_proof_budget, bounded_queue_origins, ACCEPTED_BATCH_PROBE_LIMIT,
+        MAX_ACCEPTED_BATCH_ITEMS,
+    },
     execution_secret_value::ExecutionSecretValueRepository,
     inherited_input::{
         InheritedInputRepository, InputEntityKind, InputSite, InputSitePurpose,
@@ -125,7 +129,7 @@ pub(in crate::repositories) fn convert_encryption_metadata(
         conversion.field(&field.encrypted_value, &mut field.encryption_key_hash)?;
     }
     let converted = serde_json::to_value(body)?;
-    bounded(&converted)?;
+    bounded_body(&converted)?;
     Ok(converted)
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -149,6 +153,14 @@ pub(crate) struct AcceptedFieldEvidence {
     pub(crate) fence: ApprovalEffectFence,
     pub(crate) parents: Vec<(Id, InputSite)>,
 }
+pub(super) struct AcceptedInputRetentionEvidence {
+    pub admission: Id,
+    pub origins: Vec<SecretOrigin>,
+    pub bytes: usize,
+    pub queue_bytes: usize,
+    pub parents: Vec<Id>,
+}
+
 pub struct AcceptedInputRepository;
 impl AcceptedInputRepository {
     /// Revalidate a completed original acceptance without creating, repairing or
@@ -238,18 +250,20 @@ impl AcceptedInputRepository {
                 .await?,
             );
         }
-        if authorities.is_empty() || authorities.len() > 256 || authorities.len() != manifests.len()
+        if authorities.is_empty()
+            || authorities.len() > MAX_ACCEPTED_BATCH_ITEMS + 2
+            || authorities.len() != manifests.len()
         {
             return Err(denied());
         }
         source_fence.ensure_fresh_on(conn).await?;
         Ok((authorities, manifests))
     }
-    pub(crate) async fn retention_evidence(
+    pub(super) async fn retention_evidence(
         conn: &mut PgConnection,
         id: Id,
         site: &InputSite,
-    ) -> Result<(Id, Vec<SecretOrigin>, usize, Vec<Id>)> {
+    ) -> Result<AcceptedInputRetentionEvidence> {
         let row: Option<(Id, Value, String)> = sqlx::query_as(
             "SELECT admission,body,body_digest FROM runtime_accepted_input WHERE id = $1",
         )
@@ -257,11 +271,16 @@ impl AcceptedInputRepository {
         .fetch_optional(&mut *conn)
         .await?;
         let (admission, body, expected) = row.ok_or_else(denied)?;
-        bounded(&body)?;
+        bounded_body(&body)?;
         if hash(&body)? != expected {
             return Err(denied());
         }
-        let mut bytes = serde_json::to_vec(&body)?.len();
+        let body_bytes = serde_json::to_vec(&body)?.len();
+        let queue_bytes = if queue_contributor_count(&body) > 256 {
+            body_bytes
+        } else {
+            0
+        };
         let body: Body = serde_json::from_value(body)?;
         if body.admission != admission
             || body.execution != site.execution
@@ -271,7 +290,7 @@ impl AcceptedInputRepository {
         {
             return Err(denied());
         }
-        bytes += serde_json::to_vec(&body.fields)?.len();
+        let bytes = body_bytes - queue_bytes + serde_json::to_vec(&body.fields)?.len();
         let mut origins = Vec::new();
         let mut parents = Vec::new();
         controls::validate(&body)?;
@@ -294,10 +313,16 @@ impl AcceptedInputRepository {
                 }
             }
         }
-        if origins.len() > 256 || parents.len() > 256 {
+        if !bounded_queue_origins(&origins) || parents.len() > 256 {
             return Err(denied());
         }
-        Ok((admission, origins, bytes, parents))
+        Ok(AcceptedInputRetentionEvidence {
+            admission,
+            origins,
+            bytes,
+            queue_bytes,
+            parents,
+        })
     }
     /// After ALL contributors/schema/config/encrypted fields and the batch
     /// manifest are committed to this transaction, before consuming authority.
@@ -325,7 +350,7 @@ impl AcceptedInputRepository {
         let body = load_body(conn, execution, record.id)
             .await?
             .ok_or_else(denied)?;
-        bounded(&serde_json::to_value(&body)?)?;
+        bounded_body(&serde_json::to_value(&body)?)?;
         controls::require_held(conn, &body, encryption_key, controls).await?;
         for control in controls {
             fence = fence.intersect(control.accepted_fence());
@@ -389,7 +414,7 @@ impl AcceptedInputRepository {
             .ok_or_else(denied)?;
             authorities.push(snapshot.input_authority(conn).await?);
         }
-        if authorities.len() > 256 || body.contributors.is_empty() {
+        if authorities.len() > MAX_ACCEPTED_BATCH_ITEMS + 2 || body.contributors.is_empty() {
             return Err(denied());
         }
         let schema = SchemaContractRepository::find(conn, BindingOwner::Execution, execution)
@@ -520,7 +545,7 @@ impl AcceptedInputRepository {
         )
         .await?;
         let value = serde_json::to_value(&body)?;
-        bounded(&value)?;
+        bounded_body(&value)?;
         let id:Id=sqlx::query_scalar("INSERT INTO runtime_accepted_input(execution,admission,body,body_digest,encryption_key_hash) VALUES ($1,$2,$3,$4,$5) RETURNING id")
             .bind(execution).bind(record.id).bind(&value).bind(hash(&value)?).bind(crate::crypto::hash_encryption_key(encryption_key)).fetch_one(&mut *conn).await?;
         let archived = body
@@ -727,7 +752,7 @@ impl AcceptedInputRepository {
         for field in selected {
             provenance.merge(field.provenance()?);
         }
-        if provenance.origins.len() > 256 {
+        if !bounded_queue_origins(&provenance.origins) {
             return Err(denied());
         }
         let restored = restore(&body, encryption_key)?;
@@ -752,7 +777,7 @@ impl AcceptedInputRepository {
                 templates: vec![],
             });
         }
-        if provenance.origins.len() > 256 {
+        if !bounded_queue_origins(&provenance.origins) {
             return Err(denied());
         }
         for origin in &provenance.origins {
@@ -897,7 +922,7 @@ fn require_uncontrolled_body(
     execution: Id,
     admission: Id,
 ) -> Result<()> {
-    bounded(value)?;
+    bounded_body(value)?;
     if hash(value)? != expected {
         return Err(denied());
     }
@@ -947,7 +972,7 @@ async fn saved(
     Ok(sqlx::query_as("SELECT id,body,body_digest,encryption_key_hash FROM runtime_accepted_input WHERE admission = $1").bind(admission).fetch_optional(conn).await?)
 }
 fn validate_saved(body: &Value, expected: &str, key_hash: &str, key: &str) -> Result<()> {
-    bounded(body)?;
+    bounded_body(body)?;
     if hash(body)? != expected || key_hash != crate::crypto::hash_encryption_key(key) {
         return Err(denied());
     }
@@ -994,9 +1019,9 @@ async fn contributors(
     execution: Id,
     admission: Id,
 ) -> Result<Vec<Contributor>> {
-    let rows:Vec<(String,Id,String,Id,Value,String)>=sqlx::query_as("SELECT kind,item,name,expected,body,digest FROM (SELECT 'execution'::TEXT AS kind,0::BIGINT AS item,''::TEXT AS name,1::BIGINT AS expected,authority AS body,authority_digest AS digest FROM recorded_execution_input_authority WHERE owner_kind = 'execution' AND owner_id = $1 UNION ALL SELECT 'rule'::TEXT,0::BIGINT,''::TEXT,1::BIGINT,authority,authority_digest FROM runtime_input_authority WHERE owner_kind = 'execution' AND owner_id = $1 UNION ALL SELECT 'queue'::TEXT,item,contributor,expected_items::BIGINT,authority,authority_digest FROM recorded_queue_execution_input WHERE execution = $1) originals ORDER BY kind,item,name LIMIT 257")
-        .bind(execution).fetch_all(&mut *conn).await?;
-    if rows.len() > 256 {
+    let rows:Vec<(String,Id,String,Id,Value,String)>=sqlx::query_as("SELECT kind,item,name,expected,body,digest FROM (SELECT 'execution'::TEXT AS kind,0::BIGINT AS item,''::TEXT AS name,1::BIGINT AS expected,authority AS body,authority_digest AS digest FROM recorded_execution_input_authority WHERE owner_kind = 'execution' AND owner_id = $1 UNION ALL SELECT 'rule'::TEXT,0::BIGINT,''::TEXT,1::BIGINT,authority,authority_digest FROM runtime_input_authority WHERE owner_kind = 'execution' AND owner_id = $1 UNION ALL SELECT 'queue'::TEXT,item,contributor,expected_items::BIGINT,authority,authority_digest FROM recorded_queue_execution_input WHERE execution = $1) originals ORDER BY kind,item,name LIMIT $2")
+        .bind(execution).bind(ACCEPTED_BATCH_PROBE_LIMIT + 2).fetch_all(&mut *conn).await?;
+    if rows.len() > MAX_ACCEPTED_BATCH_ITEMS + 2 {
         return Err(denied());
     }
     let authority: Value =
@@ -1014,16 +1039,21 @@ async fn contributors(
         RequestAttribution::ParentExecution { .. } => (vec![], true),
         _ => (vec![], false),
     };
+    let recorded_items: std::collections::BTreeSet<_> = rows
+        .iter()
+        .filter(|row| row.0 == "queue")
+        .map(|row| row.1)
+        .collect();
     let missing = items
         .iter()
         .copied()
-        .filter(|item| !rows.iter().any(|row| row.0 == "queue" && row.1 == *item))
+        .filter(|item| !recorded_items.contains(item))
         .collect::<Vec<_>>();
     let queue_count = rows.iter().filter(|row| row.0 == "queue").count() + missing.len();
     if !items.is_empty()
         && rows
             .iter()
-            .any(|row| row.0 == "queue" && !items.contains(&row.1))
+            .any(|row| row.0 == "queue" && items.binary_search(&row.1).is_err())
     {
         return Err(denied());
     }
@@ -1060,7 +1090,7 @@ async fn contributors(
         });
     }
     result.sort_by(|a, b| (&a.kind, a.item, &a.name).cmp(&(&b.kind, b.item, &b.name)));
-    if result.is_empty() || result.len() > 256 {
+    if result.is_empty() || queue_count > MAX_ACCEPTED_BATCH_ITEMS {
         return Err(denied());
     }
     Ok(result)
@@ -1250,12 +1280,27 @@ fn overlaps(a: &str, b: &str) -> bool {
 fn hash(value: &Value) -> Result<String> {
     digest(value).map_err(|_| denied())
 }
-fn bounded(value: &Value) -> Result<()> {
-    if serde_json::to_vec(value)?.len() > 1024 * 1024 {
+fn queue_contributor_count(value: &Value) -> usize {
+    value
+        .get("contributors")
+        .and_then(Value::as_array)
+        .map_or(0, |contributors| {
+            contributors
+                .iter()
+                .filter(|root| root.get("kind").and_then(Value::as_str) == Some("queue"))
+                .count()
+        })
+}
+fn bounded_body(value: &Value) -> Result<()> {
+    let queue_contributors = queue_contributor_count(value);
+    if queue_contributors > MAX_ACCEPTED_BATCH_ITEMS
+        || serde_json::to_vec(value)?.len() > batch_proof_budget(queue_contributors)
+    {
         return Err(denied());
     }
     Ok(())
 }
+
 fn denied() -> Error {
     Error::PermissionDenied(
         "Accepted input field, contributor manifest or acceptance seal does not match".into(),

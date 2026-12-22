@@ -111,7 +111,7 @@ impl ManagedComponentReadmission {
         let query = if kind == "rules" {
             "SELECT pack,pack_ref,jsonb_build_object('ref',ref,'action_ref',action_ref,'permission_set_refs',permission_set_refs) FROM rule WHERE id = $1 AND management_origin = 'pack' AND retired_at IS NULL FOR SHARE"
         } else {
-            "SELECT pack,pack_ref,jsonb_build_object('ref',ref,'action_ref',dispatch_action_ref,'permission_set_refs',permission_set_refs) FROM work_queue WHERE id = $1 AND management_origin = 'pack' AND retired_at IS NULL FOR SHARE"
+            "SELECT pack,pack_ref,jsonb_build_object('ref',ref,'action_ref',dispatch_action_ref,'permission_set_refs',permission_set_refs,'config',config) FROM work_queue WHERE id = $1 AND management_origin = 'pack' AND retired_at IS NULL FOR SHARE"
         };
         let row: Option<(Id, String, Value)> = sqlx::query_as(query)
             .bind(id)

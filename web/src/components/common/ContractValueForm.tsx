@@ -74,6 +74,7 @@ type NodeProps = {
   disabled: boolean;
   templates: boolean;
   templateNamespace?: string;
+  templateExpression?: string;
   path: string;
   depth?: number;
   secret?: boolean;
@@ -90,6 +91,7 @@ function Node({
   disabled,
   templates,
   templateNamespace = "event.payload",
+  templateExpression,
   path,
   depth = 0,
   secret = false,
@@ -125,7 +127,7 @@ function Node({
           onChange(
             secret
               ? "{{ keystore['system.key'] }}"
-              : `{{ ${templateNamespace}.value }}`,
+              : (templateExpression ?? `{{ ${templateNamespace}.value }}`),
           )
         }
       >
@@ -331,6 +333,7 @@ function Node({
                   disabled={disabled}
                   templates={templates}
                   templateNamespace={templateNamespace}
+                  templateExpression={templateExpression}
                   secret={secret}
                   budget={Math.floor(
                     (budget - 1) / Math.max(1, Object.keys(properties).length),
@@ -405,6 +408,7 @@ function Node({
               disabled={disabled}
               templates={templates}
               templateNamespace={templateNamespace}
+              templateExpression={templateExpression}
               secret={secret}
               budget={Math.floor((budget - 1) / Math.max(1, value.length))}
               path={`${path}/${index}`}
@@ -605,6 +609,7 @@ export default function ContractValueForm({
   disabled = false,
   allowTemplates = false,
   templateNamespace = "event.payload",
+  templateExpression,
   context = SchemaPreviewContext.FLAT_DOCUMENT,
   maskValue = false,
   onPreviewDigest,
@@ -616,6 +621,7 @@ export default function ContractValueForm({
   disabled?: boolean;
   allowTemplates?: boolean;
   templateNamespace?: string;
+  templateExpression?: string;
   context?: SchemaPreviewContext;
   maskValue?: boolean;
   onPreviewDigest?: (digest: string | undefined) => void;
@@ -710,6 +716,7 @@ export default function ContractValueForm({
         disabled={disabled}
         templates={allowTemplates}
         templateNamespace={templateNamespace}
+        templateExpression={templateExpression}
         allowNodeTemplate={context !== SchemaPreviewContext.FLAT_DOCUMENT}
         secret={maskValue}
         path=""

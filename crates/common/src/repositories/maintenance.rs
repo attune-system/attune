@@ -750,6 +750,22 @@ impl MaintenanceRepository {
         stale_seconds: u64,
     ) -> Result<QueueRemediationResult> {
         let cutoff = seconds_ago(stale_seconds);
+        let mut tx = pool.begin().await?;
+        // Use a fresh statement snapshot after taking these locks. An API
+        // outcome may have committed while remediation waited for an item.
+        let locked_api_items: Vec<Id> = sqlx::query_scalar(
+            "SELECT item.id FROM work_queue_item item
+             JOIN work_queue_dispatch d ON d.execution = item.leased_execution
+             JOIN work_queue_bulk_api_dispatch bulk ON bulk.dispatch = d.id
+             LEFT JOIN execution e ON e.id = d.execution
+             WHERE item.status = 'leased' AND d.status IN ('leased', 'dispatched')
+               AND (d.updated < $1 OR e.id IS NULL
+                    OR e.status IN ('completed', 'failed', 'cancelled', 'timeout', 'abandoned'))
+             ORDER BY item.id FOR UPDATE OF item",
+        )
+        .bind(cutoff)
+        .fetch_all(&mut *tx)
+        .await?;
         let row = sqlx::query(
             "WITH active_dispatch AS (
                 SELECT
@@ -761,49 +777,57 @@ impl MaintenanceRepository {
                             THEN 'cancelled'::work_queue_dispatch_status_enum
                         ELSE 'failed'::work_queue_dispatch_status_enum
                     END AS new_dispatch_status,
-                    COALESCE((q.config->'dispatch'->>'retry_limit')::INT, 0) AS retry_limit
+                    COALESCE(bulk.retry_limit, (q.config->'dispatch'->>'retry_limit')::BIGINT, 0) AS retry_limit,
+                    bulk.dispatch IS NOT NULL AS api_delivery
                 FROM work_queue_dispatch d
                 LEFT JOIN execution e ON e.id = d.execution
                 LEFT JOIN work_queue q ON q.id = d.queue
+                LEFT JOIN work_queue_bulk_api_dispatch bulk ON bulk.dispatch = d.id
                 WHERE d.status IN ('leased', 'dispatched')
                   AND (
                     d.updated < $1
                     OR e.id IS NULL
                     OR e.status IN ('completed', 'failed', 'cancelled', 'timeout', 'abandoned')
                   )
+                  AND (bulk.dispatch IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM work_queue_item item
+                      WHERE item.leased_execution = d.execution AND item.status = 'leased'
+                        AND NOT (item.id = ANY($2::BIGINT[]))
+                  ))
              ),
              locked_items AS MATERIALIZED (
                 SELECT item.id, item.leased_execution, item.lease_token,
-                       candidate.id AS dispatch, candidate.retry_limit
+                       candidate.id AS dispatch, COALESCE(outcome.status::TEXT, 'retry') AS requested_status,
+                       CASE
+                           WHEN outcome.status IN ('completed', 'failed', 'skipped') THEN outcome.status::TEXT
+                           WHEN candidate.api_delivery AND item.attempt_count <= candidate.retry_limit THEN 'retry'
+                           WHEN NOT candidate.api_delivery AND item.attempt_count < candidate.retry_limit THEN 'retry'
+                           ELSE 'failed'
+                       END AS effective_status
                 FROM work_queue_item item
                 JOIN active_dispatch candidate ON candidate.execution = item.leased_execution
+                LEFT JOIN work_queue_bulk_api_outcome outcome
+                    ON outcome.dispatch = candidate.id AND outcome.item = item.id
                 WHERE item.status = 'leased'
                 ORDER BY item.id
                 FOR UPDATE OF item
              ),
              updated_items AS (
                 UPDATE work_queue_item item
-                SET status = CASE
-                        WHEN item.attempt_count < locked_items.retry_limit
-                            THEN 'retry'::work_queue_item_status_enum
-                        ELSE 'failed'::work_queue_item_status_enum
-                    END,
+                SET status = locked_items.effective_status::work_queue_item_status_enum,
                     leased_execution = NULL,
                     lease_token = NULL,
                     lease_expires_at = NULL,
-                    last_error = jsonb_build_object(
+                    last_error = CASE WHEN locked_items.requested_status IN ('completed', 'skipped')
+                        THEN NULL ELSE jsonb_build_object(
                         'code', 'supervisor_stale_dispatch_reconciled',
                         'message', 'Supervisor released stale queue dispatch lease',
                         'execution_id', locked_items.leased_execution,
                         'dispatch_id', locked_items.dispatch
-                    ),
+                    ) END,
                     ack_summary = jsonb_build_object(
-                        'status', 'retry',
-                        'effective_status', CASE
-                            WHEN item.attempt_count < locked_items.retry_limit
-                                THEN 'retry'
-                            ELSE 'failed'
-                        END,
+                        'status', locked_items.requested_status,
+                        'effective_status', locked_items.effective_status,
                         'corrected_by', 'attune-supervisor'
                     ),
                     updated = NOW()
@@ -880,8 +904,10 @@ impl MaintenanceRepository {
                 ) AS items_corrected",
         )
         .bind(cutoff)
-        .fetch_one(pool)
+        .bind(&locked_api_items)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(QueueRemediationResult {
             dispatches_corrected: row.get("dispatches_corrected"),

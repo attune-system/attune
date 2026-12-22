@@ -174,6 +174,20 @@ impl QueueConfigurationInput {
                 .cloned()
                 .ok_or_else(denied)?,
         )?;
+        if current.uses_bulk_binding() {
+            if queue
+                .config
+                .pointer("/dispatch/bulk/action_ref")
+                .and_then(Value::as_str)
+                != Some(current.dispatch_action_ref.as_str())
+            {
+                return Err(denied());
+            }
+            queue.dispatch_action = current.dispatch_action;
+            queue.dispatch_action_ref = current.dispatch_action_ref.clone();
+            queue.batch_mode = crate::models::WorkQueueBatchMode::Batch;
+            queue.trace_tag_template = None;
+        }
         Ok(queue)
     }
     pub fn id(&self) -> Id {
@@ -510,11 +524,12 @@ impl QueueConfigurationInputRepository {
             }
         }
         fence.ensure_fresh_on(conn).await?;
-        let metadata:Value = sqlx::query_scalar("SELECT metadata FROM managed_dispatch_metadata_revision WHERE policy_revision=$1 AND component_kind='queues' AND component_id=$2")
+        let mut metadata:Value = sqlx::query_scalar("SELECT metadata FROM managed_dispatch_metadata_revision WHERE policy_revision=$1 AND component_kind='queues' AND component_id=$2")
             .bind(sealed.binding.policy).bind(sealed.binding.queue).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
         if hash(&metadata)? != sealed.binding.template_digest {
             return Err(denied());
         }
+        normalize_action_metadata(&mut metadata, accepted.binding.action_ref())?;
         let render_keys = validate_selector_partition(&sealed, &metadata)?;
         Ok(QueueConfigurationInput {
             sealed,
@@ -548,9 +563,10 @@ impl QueueConfigurationInputRepository {
         transfers: &[QueueInputTransfer],
     ) -> Result<QueueConfigurationInput> {
         if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM work_queue_item_configuration_input WHERE item=$1)",
+            "SELECT EXISTS(SELECT 1 FROM work_queue_item_configuration_input WHERE item=$1 AND bulk=$2)",
         )
         .bind(item.id)
+        .bind(queue.uses_bulk_binding())
         .fetch_one(&mut *conn)
         .await?
         {
@@ -708,9 +724,9 @@ impl QueueConfigurationInputRepository {
         // The authenticated encrypted envelope includes the complete public
         // binding, preventing ciphertext substitution across items or policies.
         let ciphertext = crypto::encrypt_json(&plaintext, encryption_key)?;
-        sqlx::query("INSERT INTO work_queue_item_configuration_input(item,policy_revision,configuration_revision,binding,binding_digest,encrypted_context,encryption_key_hash,id,source_receipts) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        sqlx::query("INSERT INTO work_queue_item_configuration_input(item,policy_revision,configuration_revision,binding,binding_digest,encrypted_context,encryption_key_hash,id,source_receipts,bulk) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
             .bind(item.id).bind(sealed.binding.policy).bind(sealed.binding.configuration).bind(&body).bind(hash(&body)?)
-            .bind(ciphertext).bind(crypto::hash_encryption_key(encryption_key)).bind(sealed.binding.id).bind(&sealed.binding.source_receipts).execute(&mut *conn).await?;
+            .bind(ciphertext).bind(crypto::hash_encryption_key(encryption_key)).bind(sealed.binding.id).bind(&sealed.binding.source_receipts).bind(queue.uses_bulk_binding()).execute(&mut *conn).await?;
         let input = QueueConfigurationInput {
             sealed,
             fence,
@@ -736,8 +752,8 @@ impl QueueConfigurationInputRepository {
             Admission::queue_batch(conn, queue, std::slice::from_ref(item), snapshot).await?;
         type RetainedInputRow = (Id, Option<Id>, Value, String, Value, String, Id, Vec<Id>);
         let row: Option<RetainedInputRow> = sqlx::query_as(
-            "SELECT policy_revision,configuration_revision,binding,binding_digest,encrypted_context,encryption_key_hash,id,source_receipts FROM work_queue_item_configuration_input WHERE item=$1 FOR SHARE",
-        ).bind(item.id).fetch_optional(&mut *conn).await?;
+            "SELECT policy_revision,configuration_revision,binding,binding_digest,encrypted_context,encryption_key_hash,id,source_receipts FROM work_queue_item_configuration_input WHERE item=$1 AND bulk=$2 FOR SHARE",
+        ).bind(item.id).bind(queue.uses_bulk_binding()).fetch_optional(&mut *conn).await?;
         let (policy, configuration, body, expected, encrypted, key_hash, id, source_receipts) =
             row.ok_or_else(denied)?;
         if hash(&body)? != expected || key_hash != crypto::hash_encryption_key(encryption_key) {
@@ -825,6 +841,23 @@ fn validate_selector_partition(sealed: &Sealed, metadata: &Value) -> Result<Vec<
     Ok(render_keys)
 }
 
+fn normalize_action_metadata(metadata: &mut Value, action_ref: &str) -> Result<()> {
+    if metadata.get("dispatch_action_ref").and_then(Value::as_str) == Some(action_ref) {
+        return Ok(());
+    }
+    if metadata
+        .pointer("/config/dispatch/bulk/action_ref")
+        .and_then(Value::as_str)
+        != Some(action_ref)
+    {
+        return Err(denied());
+    }
+    metadata["action_params"] =
+        crate::models::WorkQueueBulkDispatchConfig::action_params_from_config(&metadata["config"]);
+    metadata["trace_tag_template"] = Value::Null;
+    Ok(())
+}
+
 async fn binding(
     conn: &mut PgConnection,
     queue: &WorkQueue,
@@ -836,8 +869,8 @@ async fn binding(
         return Err(denied());
     }
     let (authority, authority_digest): (Value,String) = sqlx::query_as(
-        "SELECT authority,authority_digest FROM work_queue_item_runtime_admission WHERE item=$1 AND policy_revision=$2 FOR SHARE",
-    ).bind(item.id).bind(policy).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
+        "SELECT authority,authority_digest FROM work_queue_item_runtime_admission WHERE item=$1 AND policy_revision=$2 AND bulk=$3 FOR SHARE",
+    ).bind(item.id).bind(policy).bind(queue.uses_bulk_binding()).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
     if hash(&authority)? != authority_digest {
         return Err(denied());
     }
@@ -850,12 +883,13 @@ async fn binding(
         return Err(denied());
     }
     item.payload_binding()?;
-    let (metadata, template_digest): (Value,String) = sqlx::query_as(
+    let (mut metadata, template_digest): (Value,String) = sqlx::query_as(
         "SELECT metadata,metadata_digest FROM managed_dispatch_metadata_revision WHERE policy_revision=$1 AND component_kind='queues' AND component_id=$2 FOR SHARE",
     ).bind(policy).bind(queue.id).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
     if hash(&metadata)? != template_digest {
         return Err(denied());
     }
+    normalize_action_metadata(&mut metadata, snapshot.executable.action.r#ref.as_str())?;
     let invocation = crate::runtime_authority::InvocationBinding::Queue {
         queue_ref: queue.r#ref.clone(),
         action_ref: snapshot.executable.action.r#ref.clone(),
@@ -881,7 +915,9 @@ async fn binding(
     let contributors:Vec<(String,Value,String)>=sqlx::query_as("SELECT contributor,authority,authority_digest FROM (SELECT ''::TEXT AS contributor,authority,authority_digest FROM recorded_execution_input_authority WHERE owner_kind='queue_item' AND owner_id=$1 UNION ALL SELECT contributor,authority,authority_digest FROM recorded_queue_item_input WHERE item=$1) roots ORDER BY contributor")
         .bind(item.id).fetch_all(&mut *conn).await?;
     let mut contributor_digests = BTreeMap::new();
-    if contributors.is_empty() || contributors.len() > 256 {
+    if contributors.is_empty()
+        || contributors.len() > super::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS
+    {
         return Err(denied());
     }
     for (name, body, expected) in contributors {

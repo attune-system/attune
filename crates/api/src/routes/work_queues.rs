@@ -1,4 +1,5 @@
 //! Work queue definition and item API routes.
+pub(crate) mod bulk_dispatch;
 mod recorded;
 
 use std::{
@@ -32,7 +33,7 @@ use attune_common::{
         action::ActionRepository,
         execution::ExecutionRepository,
         iam_ownership::IamOwnershipRepository,
-        identity::IdentityRepository,
+        identity::{IdentityRepository, PermissionSetRepository},
         key::KeyRepository,
         pack::PackRepository,
         recorded_consumer_observations::RecordedConsumerObservations,
@@ -61,7 +62,8 @@ use crate::{
         work_queue::{
             ApplyWorkQueueItemsRequest, ApplyWorkQueueItemsResponse,
             BulkEnqueueWorkQueueItemsRequest, BulkEnqueueWorkQueueItemsResponse,
-            CreateWorkQueueRequest, EnqueueWorkQueueItemRequest, PreviewWorkQueueItemsRequest,
+            BulkPermissionPreview, BulkPermissionPreviewRequest, CreateWorkQueueRequest,
+            EnqueueWorkQueueItemRequest, PreviewWorkQueueItemsRequest,
             PreviewWorkQueueItemsResponse, ResolvedWorkQueueDispatchTuningResponse,
             UpdateWorkQueueItemRequest, UpdateWorkQueueRequest, WorkQueueItemBulkOperation,
             WorkQueueItemQueryParams, WorkQueueItemResponse, WorkQueueQueryParams,
@@ -236,8 +238,10 @@ pub async fn get_queue(
         let queue = WorkQueueRepository::find_by_id_for_share(&mut tx, queue.id)
             .await?
             .ok_or_else(|| ApiError::NotFound("Queue unavailable".into()))?;
-        let mut response = recorded::queue_response(queue);
+        let mut response = recorded::queue_response(queue.clone());
         populate_manual_dispatch_status(&mut tx, &mut response).await?;
+        response.bulk_readiness =
+            WorkQueueItemRepository::bulk_backlog_readiness(&mut tx, &queue).await?;
         if let Some(fence) = effect_fence {
             fence.ensure_fresh_on(&mut tx).await?;
         }
@@ -261,11 +265,13 @@ pub async fn get_queue(
     }
     let resolved_dispatch_tuning = resolve_queue_dispatch_tuning(&state, &user, &queue).await?;
     let mut response =
-        WorkQueueResponse::from_with_resolved_tuning(queue, resolved_dispatch_tuning);
+        WorkQueueResponse::from_with_resolved_tuning(queue.clone(), resolved_dispatch_tuning);
     response.manual_dispatch_pending = manual_dispatch_pending;
-    if response.manual_dispatch_pending {
+    if response.manual_dispatch_pending || queue.config.pointer("/dispatch/bulk").is_some() {
         let mut tx = state.db.begin().await?;
-        populate_manual_dispatch_wait(&mut tx, &mut response).await?;
+        populate_manual_dispatch_status(&mut tx, &mut response).await?;
+        response.bulk_readiness =
+            WorkQueueItemRepository::bulk_backlog_readiness(&mut tx, &queue).await?;
     }
     Ok((StatusCode::OK, Json(ApiResponse::new(response))))
 }
@@ -302,7 +308,7 @@ pub async fn create_queue(
     if recorded {
         recorded::creation(&mut tx, &user, pack_id, &request.r#ref).await?;
     }
-    attune_common::queue_definition::validate_work_queue_config_for_batch_mode(
+    let config = attune_common::queue_definition::validate_work_queue_config_for_batch_mode(
         request.batch_mode,
         &request.config,
     )?;
@@ -332,6 +338,15 @@ pub async fn create_queue(
     }
     let trace_tag_template = request.trace_tag_template.clone();
     ensure_action_reference_allowed(&action, pack_ref.as_deref(), "work queue", &request.r#ref)?;
+    validate_bulk_dispatch_target(
+        &mut tx,
+        &user,
+        &config,
+        &action.r#ref,
+        pack_ref.as_deref(),
+        &request.r#ref,
+    )
+    .await?;
     let effective_permission_set_refs = request
         .permission_set_refs
         .clone()
@@ -380,6 +395,7 @@ pub async fn create_queue(
         },
     )
     .await?;
+    validate_bulk_api_permissions(&mut tx, &queue).await?;
     tx.commit().await?;
 
     Ok((
@@ -462,6 +478,7 @@ pub async fn update_queue(
             || request.action_params.is_some()
             || request.item_schema.is_some()
             || request.config.is_some()
+            || request.config_patch.is_some()
             || request.permission_set_refs.is_some())
         && !matches!(&request.permission_set_refs, Some(Some(refs)) if refs.is_empty())
         && queue
@@ -477,13 +494,23 @@ pub async fn update_queue(
             "Managed queue ownership cannot change through a component edit".into(),
         ));
     }
+    if request.config.is_some() && request.config_patch.is_some() {
+        return Err(ApiError::BadRequest(
+            "Supply either config or config_patch".into(),
+        ));
+    }
+    let patched_config = request
+        .config_patch
+        .as_ref()
+        .map(|patch| merge_patch_value(queue.config.clone(), &JsonValue::Object(patch.clone())));
+    let next_config = request.config.as_ref().or(patched_config.as_ref());
     let metadata_changed = request.dispatch_action_ref.is_some()
         || request.batch_mode.is_some()
         || request.item_schema.is_some()
         || request.action_params.is_some()
         || request.trace_tag_template.is_some()
         || request.permission_set_refs.is_some()
-        || request.config.is_some();
+        || next_config.is_some();
     // Managed readmission can issue durable external approvals from the editor's
     // live IAM. An execution token cannot spend its requester's personal grants.
     if metadata_changed && !queue.is_adhoc && user.claims.token_type != TokenType::Access {
@@ -582,11 +609,24 @@ pub async fn update_queue(
     }
 
     let effective_batch_mode = request.batch_mode.unwrap_or(queue.batch_mode);
-    let effective_config = request.config.as_ref().unwrap_or(&queue.config);
-    attune_common::queue_definition::validate_work_queue_config_for_batch_mode(
+    let effective_config = next_config.unwrap_or(&queue.config);
+    let config = attune_common::queue_definition::validate_work_queue_config_for_batch_mode(
         effective_batch_mode,
         effective_config,
     )?;
+    if metadata_changed || reference_changed {
+        validate_bulk_dispatch_target(
+            &mut transaction,
+            &user,
+            &config,
+            dispatch_action_ref
+                .as_deref()
+                .unwrap_or(&queue.dispatch_action_ref),
+            resolved_pack_ref.as_deref(),
+            &queue.r#ref,
+        )
+        .await?;
+    }
     let effective_reference_visibility = request
         .reference_visibility
         .unwrap_or(queue.reference_visibility);
@@ -602,6 +642,7 @@ pub async fn update_queue(
     let current = attune_common::repositories::managed_component_readmission::ManagedComponentReadmission::lock_queue(&mut transaction, queue.id).await?;
     ensure_queue_update_target(&mut transaction, &queue, &current, authorized_managing_pack)
         .await?;
+
     let ownership_changed = match &pack_patch {
         Some(Patch::Set(pack)) => queue.pack != Some(*pack),
         Some(Patch::Clear) => queue.pack.is_some(),
@@ -610,6 +651,7 @@ pub async fn update_queue(
     if queue.is_adhoc && (metadata_changed || ownership_changed) {
         attune_common::repositories::ad_hoc_queue_admission::AdHocQueueAdmissionRepository::require_drained(&mut transaction, queue.id).await?;
     }
+    let visibility_rules_changed = request.reference_allowed_pack_refs.is_some();
     let queue = WorkQueueRepository::update(
         &mut *transaction,
         queue.id,
@@ -639,13 +681,20 @@ pub async fn update_queue(
                 Some(refs) => Patch::Set(refs),
                 None => Patch::Clear,
             }),
-            config: request.config,
+            config: request.config.or(patched_config),
             reference_visibility: request.reference_visibility,
             reference_allowed_pack_refs: request.reference_allowed_pack_refs,
             ..Default::default()
         },
     )
     .await?;
+    if metadata_changed
+        || ownership_changed
+        || request.reference_visibility.is_some()
+        || visibility_rules_changed
+    {
+        validate_bulk_api_permissions(&mut transaction, &queue).await?;
+    }
     if metadata_changed && !queue.is_adhoc {
         let editor = user
             .identity_id()
@@ -691,6 +740,36 @@ pub async fn step_queue(
     RequireAuth(user): RequireAuth,
     Path(queue_ref): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
+    request_manual_step(state, user, queue_ref, false).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/queues/{ref}/run-bulk",
+    tag = "queues",
+    params(("ref" = String, Path, description = "Queue reference identifier")),
+    responses(
+        (status = 202, description = "One bulk run requested for the disabled queue", body = SuccessResponse),
+        (status = 403, description = "Insufficient queue update permissions"),
+        (status = 404, description = "Queue not found"),
+        (status = 409, description = "Queue or compatible bulk items are unavailable")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn run_bulk_queue(
+    State(state): State<Arc<AppState>>,
+    RequireAuth(user): RequireAuth,
+    Path(queue_ref): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    request_manual_step(state, user, queue_ref, true).await
+}
+
+async fn request_manual_step(
+    state: Arc<AppState>,
+    user: AuthenticatedUser,
+    queue_ref: String,
+    bulk: bool,
+) -> ApiResult<impl IntoResponse> {
     let queue = WorkQueueRepository::find_by_ref(&state.db, &queue_ref)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Work queue '{}' not found", queue_ref)))?;
@@ -721,7 +800,28 @@ pub async fn step_queue(
     else {
         return Err(ApiError::Conflict("This queue has no ready items".into()));
     };
-    if let Some(wait) = manual_dispatch_wait(&mut tx, current.is_adhoc).await? {
+    if bulk {
+        if !WorkQueueRepository::manual_bulk_access(&mut tx, &["SELECT", "INSERT"]).await? {
+            return Err(ApiError::Conflict(
+                "Manual bulk dispatch is unavailable for this API database login".into(),
+            ));
+        }
+        if WorkQueueItemRepository::manual_bulk_readiness(&mut tx, &current, through_item).await?
+            != Some(attune_common::repositories::work_queue::WorkQueueBulkReadiness::Ready)
+        {
+            return Err(ApiError::Conflict(
+                "This queue has no compatible bulk run available".into(),
+            ));
+        }
+    } else if WorkQueueRepository::manual_bulk_item_limit(&mut tx, queue.id)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::Conflict(
+            "This queue already has a pending bulk run".into(),
+        ));
+    }
+    if let Some(wait) = manual_dispatch_wait(&mut tx, current.is_adhoc, bulk).await? {
         let message = match wait {
             ManualDispatchWait::Rollout => {
                 "Manual dispatch is waiting for coordinated runtime readiness"
@@ -732,7 +832,12 @@ pub async fn step_queue(
         };
         return Err(ApiError::Conflict(message.into()));
     }
-    if !WorkQueueRepository::request_manual_dispatch(&mut tx, queue.id, through_item).await? {
+    let accepted = if bulk {
+        WorkQueueRepository::request_manual_bulk(&mut tx, queue.id, through_item).await?
+    } else {
+        WorkQueueRepository::request_manual_dispatch(&mut tx, queue.id, through_item).await?
+    };
+    if !accepted {
         return Err(ApiError::Conflict(
             "This queue already has a pending step or is unavailable for manual dispatch".into(),
         ));
@@ -744,7 +849,11 @@ pub async fn step_queue(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(SuccessResponse::new("Manual queue dispatch requested")),
+        Json(SuccessResponse::new(if bulk {
+            "Manual bulk dispatch requested"
+        } else {
+            "Manual queue dispatch requested"
+        })),
     ))
 }
 
@@ -759,6 +868,10 @@ async fn populate_manual_dispatch_status(
         WorkQueueRepository::manual_dispatch_item_limit(&mut **tx, response.id)
             .await?
             .is_some();
+    response.manual_bulk_pending = WorkQueueRepository::manual_bulk_item_limit(tx, response.id)
+        .await?
+        .is_some();
+    response.manual_dispatch_pending |= response.manual_bulk_pending;
     if response.manual_dispatch_pending {
         populate_manual_dispatch_wait(tx, response).await?;
     }
@@ -774,6 +887,7 @@ enum ManualDispatchWait {
 async fn manual_dispatch_wait(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     is_adhoc: bool,
+    bulk: bool,
 ) -> ApiResult<Option<ManualDispatchWait>> {
     let recorded = if is_adhoc {
         None
@@ -783,8 +897,11 @@ async fn manual_dispatch_wait(
         };
         Some(ready)
     };
-    let available =
-        WorkQueueRepository::manual_dispatch_executor_available(tx, recorded.as_ref()).await?;
+    let available = if bulk {
+        WorkQueueRepository::manual_bulk_executor_available(tx, recorded.as_ref()).await?
+    } else {
+        WorkQueueRepository::manual_dispatch_executor_available(tx, recorded.as_ref()).await?
+    };
     Ok((!available).then_some(ManualDispatchWait::Executor))
 }
 
@@ -792,7 +909,7 @@ async fn populate_manual_dispatch_wait(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     response: &mut WorkQueueResponse,
 ) -> ApiResult<()> {
-    let wait = manual_dispatch_wait(tx, response.is_adhoc).await?;
+    let wait = manual_dispatch_wait(tx, response.is_adhoc, response.manual_bulk_pending).await?;
     response.manual_dispatch_waiting_for_rollout =
         matches!(wait, Some(ManualDispatchWait::Rollout));
     response.manual_dispatch_waiting_for_executor =
@@ -1613,10 +1730,26 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/queues", get(list_queues).post(create_queue))
         .route(
+            "/queues/bulk-permissions/preview",
+            axum::routing::post(preview_bulk_permissions),
+        )
+        .route(
+            "/queue-dispatches/current/items",
+            get(bulk_dispatch::list_items),
+        )
+        .route(
+            "/queue-dispatches/current/items/{item_id}/outcome",
+            axum::routing::put(bulk_dispatch::put_outcome),
+        )
+        .route(
             "/queues/{ref}",
             get(get_queue).put(update_queue).delete(delete_queue),
         )
         .route("/queues/{ref}/step", axum::routing::post(step_queue))
+        .route(
+            "/queues/{ref}/run-bulk",
+            axum::routing::post(run_bulk_queue),
+        )
         .route("/packs/{pack_ref}/queues", get(list_queues_by_pack))
         .route(
             "/queues/{ref}/items",
@@ -2061,6 +2194,211 @@ async fn enqueue_queue_item_in_transaction(
         contract,
     };
     let (payload, secrets) = prepare_queue_payload(state, queue, &binding, &request.payload)?;
+    let (snapshot, recorded_ad_hoc) = resolve_queue_enqueue_target(
+        state,
+        connection,
+        user,
+        queue,
+        requested_by_identity,
+        &payload_editors,
+    )
+    .await?;
+    let bulk = match queue
+        .config
+        .pointer("/dispatch/bulk/action_ref")
+        .and_then(JsonValue::as_str)
+    {
+        Some(reference) => {
+            let action = ActionRepository::find_by_ref(&mut *connection, reference)
+                .await?
+                .ok_or_else(|| ApiError::Conflict("Bulk dispatch action is unavailable".into()))?;
+            ensure_action_reference_allowed(
+                &action,
+                queue.pack_ref.as_deref(),
+                "work queue",
+                &queue.r#ref,
+            )?;
+            let bulk_queue = queue.for_bulk_dispatch(&action)?;
+            let (snapshot, _) = resolve_queue_enqueue_target(
+                state,
+                connection,
+                user,
+                &bulk_queue,
+                requested_by_identity,
+                &payload_editors,
+            )
+            .await?;
+            if bulk_queue.uses_api_bulk_delivery()
+                && snapshot.executable.workflow_definition.is_some()
+            {
+                return Err(ApiError::BadRequest(
+                    "API bulk delivery requires an action that can use its execution credential"
+                        .into(),
+                ));
+            }
+            if bulk_queue.uses_api_bulk_delivery()
+                && !bulk_queue
+                    .permission_set_refs
+                    .as_ref()
+                    .unwrap_or(
+                        &snapshot
+                            .executable
+                            .action
+                            .default_execution_permission_set_refs,
+                    )
+                    .iter()
+                    .any(|reference| reference != "standard")
+            {
+                return Err(ApiError::BadRequest(
+                    "API bulk delivery requires a queue item permission set on the execution"
+                        .into(),
+                ));
+            }
+            Some((bulk_queue, snapshot))
+        }
+        None => None,
+    };
+    if queue.is_adhoc && state.config.security.encryption_key.is_none() {
+        return Err(ApiError::NotImplemented(
+            "Delegated queue execution output encryption is unavailable".into(),
+        ));
+    }
+    let readiness_missing = || {
+        ApiError::NotImplemented(
+            "Recorded queue sponsorship requires coordinated runtime readiness".into(),
+        )
+    };
+    if recorded_ad_hoc {
+        return Err(readiness_missing());
+    }
+    let managed_identity = if queue.is_adhoc {
+        None
+    } else {
+        let identity = state
+            .recorded_consumer_identity
+            .as_deref()
+            .ok_or_else(readiness_missing)?;
+        identity
+            .require_current(
+                transaction,
+                attune_common::execution_authority::consumer_contract::ConsumerRole::Api,
+            )
+            .await
+            .map_err(|_| readiness_missing())?;
+        Some(identity)
+    };
+    let connection = &mut **transaction;
+    let item = WorkQueueItemRepository::create_bound_pinned(
+        &mut *connection,
+        CreateWorkQueueItemInput {
+            queue: queue.id,
+            queue_ref: queue.r#ref.clone(),
+            item_key: request.item_key,
+            priority: create_priority,
+            status: attune_common::models::WorkQueueItemStatus::Queued,
+            payload,
+            metadata: request.metadata,
+            trace_tag: source_trace_tag,
+            enqueue_source: API_ENQUEUE_SOURCE.to_string(),
+            requested_by_identity,
+            requested_by_execution,
+            requested_by_enforcement: None,
+            leased_execution: None,
+            lease_token: None,
+            lease_expires_at: None,
+            attempt_count: 0,
+            last_error: None,
+            ack_summary: None,
+        },
+        &snapshot,
+        &binding,
+    )
+    .await?;
+    let bulk = match bulk {
+        Some((bulk_queue, bulk_snapshot)) => {
+            let bulk_item = WorkQueueItemRepository::pin_bulk_executable(
+                connection,
+                &item,
+                &bulk_snapshot,
+                &bulk_queue.action_params,
+                bulk_queue.uses_api_bulk_delivery(),
+            )
+            .await?;
+            Some((bulk_queue, bulk_snapshot, bulk_item))
+        }
+        None => None,
+    };
+    if let Some(identity) = managed_identity {
+        let actor = requested_by_identity
+            .filter(|_| user.claims.token_type == TokenType::Access)
+            .map(
+                |identity_id| attune_common::runtime_authority::HumanAttribution {
+                    identity_id,
+                    login: user.login().to_string(),
+                },
+            );
+        attune_common::repositories::execution_admission::ExecutionAdmissionRepository::admit_queue_item(transaction, Some(identity), queue, &item, actor.clone(), &snapshot).await?;
+        if let Some((queue, snapshot, item)) = &bulk {
+            attune_common::repositories::execution_admission::ExecutionAdmissionRepository::admit_queue_item(
+                transaction, Some(identity), queue, item, actor, snapshot,
+            ).await?;
+        }
+        let connection = &mut **transaction;
+        if user.claims.token_type == TokenType::Access {
+            attune_common::repositories::recorded_input_authority::RecordedInputAuthorityRepository::capture_human(connection, "queue_item", item.id, requested_by_identity.ok_or_else(|| ApiError::Unauthorized("Input requester unavailable".into()))?).await?;
+        } else if let Some(parent) = requested_by_execution {
+            attune_common::repositories::recorded_input_authority::RecordedInputAuthorityRepository::copy(connection, "execution", parent, "queue_item", item.id).await?;
+        }
+    } else {
+        attune_common::repositories::delegated_execution::DelegatedExecutionRepository::accept_queue_item(connection,queue,&item,&snapshot).await?;
+        if let Some((queue, snapshot, item)) = &bulk {
+            attune_common::repositories::delegated_execution::DelegatedExecutionRepository::accept_queue_item(
+                connection, queue, item, snapshot,
+            ).await?;
+        }
+    }
+    let connection = &mut **transaction;
+    attune_common::repositories::execution_secret_value::ExecutionSecretValueRepository::replace_entity_with_conn(
+        &mut *connection, attune_common::secret_values::ENTITY_QUEUE_ITEM_PAYLOAD, item.id, &secrets,
+    ).await?;
+    if !queue.is_adhoc {
+        attune_common::repositories::queue_configuration_input::QueueConfigurationInputRepository::capture(
+            connection, queue, &item, &snapshot,
+            state.config.security.encryption_key.as_deref().ok_or_else(|| ApiError::Forbidden("Managed queue fixed-input encryption is unavailable".into()))?,
+        ).await?;
+        if let Some((queue, snapshot, item)) = &bulk {
+            attune_common::repositories::queue_configuration_input::QueueConfigurationInputRepository::capture(
+                connection, queue, item, snapshot,
+                state.config.security.encryption_key.as_deref().ok_or_else(|| ApiError::Forbidden("Managed queue fixed-input encryption is unavailable".into()))?,
+            ).await?;
+        }
+    }
+    if let Some(fence) = &effect_fence {
+        fence.ensure_fresh_on(connection).await?;
+    }
+    if let Some(identity) = managed_identity {
+        identity
+            .require_current(
+                transaction,
+                attune_common::execution_authority::consumer_contract::ConsumerRole::Api,
+            )
+            .await
+            .map_err(|_| readiness_missing())?;
+    }
+    Ok(EnqueueQueueItemResult {
+        item,
+        created: true,
+    })
+}
+
+async fn resolve_queue_enqueue_target(
+    state: &Arc<AppState>,
+    connection: &mut PgConnection,
+    user: &AuthenticatedUser,
+    queue: &WorkQueue,
+    requested_by_identity: Option<i64>,
+    payload_editors: &[attune_common::delegation::DelegationAuthority],
+) -> ApiResult<(attune_common::models::ExecutionExecutableSnapshot, bool)> {
     let recorded_ad_hoc = queue.is_adhoc && recorded::active(user)?;
     if recorded_ad_hoc {
         attune_common::repositories::ad_hoc_queue_admission::AdHocQueueAdmissionRepository::validate_shape(queue)?;
@@ -2184,107 +2522,7 @@ async fn enqueue_queue_item_in_transaction(
             "Dispatch action is unavailable for new queue admission".into(),
         ));
     }
-    if queue.is_adhoc && state.config.security.encryption_key.is_none() {
-        return Err(ApiError::NotImplemented(
-            "Delegated queue execution output encryption is unavailable".into(),
-        ));
-    }
-    let readiness_missing = || {
-        ApiError::NotImplemented(
-            "Recorded queue sponsorship requires coordinated runtime readiness".into(),
-        )
-    };
-    if recorded_ad_hoc {
-        return Err(readiness_missing());
-    }
-    let managed_identity = if queue.is_adhoc {
-        None
-    } else {
-        let identity = state
-            .recorded_consumer_identity
-            .as_deref()
-            .ok_or_else(readiness_missing)?;
-        identity
-            .require_current(
-                transaction,
-                attune_common::execution_authority::consumer_contract::ConsumerRole::Api,
-            )
-            .await
-            .map_err(|_| readiness_missing())?;
-        Some(identity)
-    };
-    let connection = &mut **transaction;
-    let item = WorkQueueItemRepository::create_bound_pinned(
-        &mut *connection,
-        CreateWorkQueueItemInput {
-            queue: queue.id,
-            queue_ref: queue.r#ref.clone(),
-            item_key: request.item_key,
-            priority: create_priority,
-            status: attune_common::models::WorkQueueItemStatus::Queued,
-            payload,
-            metadata: request.metadata,
-            trace_tag: source_trace_tag,
-            enqueue_source: API_ENQUEUE_SOURCE.to_string(),
-            requested_by_identity,
-            requested_by_execution,
-            requested_by_enforcement: None,
-            leased_execution: None,
-            lease_token: None,
-            lease_expires_at: None,
-            attempt_count: 0,
-            last_error: None,
-            ack_summary: None,
-        },
-        &snapshot,
-        &binding,
-    )
-    .await?;
-    if let Some(identity) = managed_identity {
-        let actor = requested_by_identity
-            .filter(|_| user.claims.token_type == TokenType::Access)
-            .map(
-                |identity_id| attune_common::runtime_authority::HumanAttribution {
-                    identity_id,
-                    login: user.login().to_string(),
-                },
-            );
-        attune_common::repositories::execution_admission::ExecutionAdmissionRepository::admit_queue_item(transaction, Some(identity), queue, &item, actor, &snapshot).await?;
-        let connection = &mut **transaction;
-        if user.claims.token_type == TokenType::Access {
-            attune_common::repositories::recorded_input_authority::RecordedInputAuthorityRepository::capture_human(connection, "queue_item", item.id, requested_by_identity.ok_or_else(|| ApiError::Unauthorized("Input requester unavailable".into()))?).await?;
-        } else if let Some(parent) = requested_by_execution {
-            attune_common::repositories::recorded_input_authority::RecordedInputAuthorityRepository::copy(connection, "execution", parent, "queue_item", item.id).await?;
-        }
-    } else {
-        attune_common::repositories::delegated_execution::DelegatedExecutionRepository::accept_queue_item(connection,queue,&item,&snapshot).await?;
-    }
-    let connection = &mut **transaction;
-    attune_common::repositories::execution_secret_value::ExecutionSecretValueRepository::replace_entity_with_conn(
-        &mut *connection, attune_common::secret_values::ENTITY_QUEUE_ITEM_PAYLOAD, item.id, &secrets,
-    ).await?;
-    if !queue.is_adhoc {
-        attune_common::repositories::queue_configuration_input::QueueConfigurationInputRepository::capture(
-            connection, queue, &item, &snapshot,
-            state.config.security.encryption_key.as_deref().ok_or_else(|| ApiError::Forbidden("Managed queue fixed-input encryption is unavailable".into()))?,
-        ).await?;
-    }
-    if let Some(fence) = &effect_fence {
-        fence.ensure_fresh_on(connection).await?;
-    }
-    if let Some(identity) = managed_identity {
-        identity
-            .require_current(
-                transaction,
-                attune_common::execution_authority::consumer_contract::ConsumerRole::Api,
-            )
-            .await
-            .map_err(|_| readiness_missing())?;
-    }
-    Ok(EnqueueQueueItemResult {
-        item,
-        created: true,
-    })
+    Ok((snapshot, recorded_ad_hoc))
 }
 
 fn validate_bulk_enqueue_limit(item_count: usize, maximum: usize) -> ApiResult<()> {
@@ -2314,6 +2552,190 @@ async fn resolve_pack(
         .ok_or_else(|| ApiError::NotFound(format!("Pack '{}' not found", pack_ref)))?;
 
     Ok((Some(pack.id), Some(pack.r#ref)))
+}
+
+async fn validate_bulk_dispatch_target(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &AuthenticatedUser,
+    config: &WorkQueueConfig,
+    primary: &str,
+    pack: Option<&str>,
+    queue: &str,
+) -> ApiResult<()> {
+    attune_common::queue_definition::validate_distinct_dispatch_actions(config, primary)?;
+    if let Some(bulk) = config
+        .dispatch
+        .as_ref()
+        .and_then(|dispatch| dispatch.bulk.as_ref())
+    {
+        let action = lock_dispatch_action(tx, None, &bulk.action_ref)
+            .await?
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("Bulk action '{}' not found", bulk.action_ref))
+            })?;
+        ensure_action_reference_allowed(&action, pack, "work queue", queue)?;
+        if recorded::active(user)? {
+            recorded::dispatch_target(tx, user, action.id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn validate_bulk_api_permissions(
+    connection: &mut PgConnection,
+    queue: &WorkQueue,
+) -> ApiResult<()> {
+    let Some(bulk) = queue
+        .config
+        .pointer("/dispatch/bulk")
+        .filter(|bulk| bulk.get("delivery").and_then(JsonValue::as_str) == Some("api"))
+    else {
+        return Ok(());
+    };
+    let reference = bulk
+        .get("action_ref")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| ApiError::BadRequest("API bulk delivery requires a bulk action".into()))?;
+    let action = ActionRepository::find_by_ref(&mut *connection, reference)
+        .await?
+        .ok_or_else(|| {
+            ApiError::BadRequest("API bulk delivery requires an available bulk action".into())
+        })?;
+    if action.workflow_def.is_some() {
+        return Err(ApiError::BadRequest(
+            "API bulk delivery requires a process action".into(),
+        ));
+    }
+    let refs = queue
+        .permission_set_refs
+        .as_deref()
+        .unwrap_or(&action.default_execution_permission_set_refs);
+    let mut context = queue_authorization_context(0, queue);
+    context.managing_pack_id =
+        IamOwnershipRepository::component_pack(&mut *connection, ComponentTarget::Queue, queue.id)
+            .await?;
+    let reference_visible = queue_item_reference_visible(
+        queue.pack_ref.as_deref(),
+        queue.reference_visibility,
+        &queue.reference_allowed_pack_refs,
+        std::slice::from_ref(&action.pack_ref),
+    );
+    let missing = missing_bulk_permissions(connection, refs, &context, reference_visible).await?;
+    if !missing.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "Bulk action permission sets need {} on queue '{}'",
+            missing.join(" and "),
+            queue.r#ref
+        )));
+    }
+    Ok(())
+}
+
+async fn missing_bulk_permissions(
+    connection: &mut PgConnection,
+    refs: &[String],
+    context: &AuthorizationContext,
+    reference_visible: bool,
+) -> ApiResult<Vec<String>> {
+    let refs = attune_common::delegation::named_refs(refs)?;
+    let sets = PermissionSetRepository::find_by_refs_for_share(connection, &refs).await?;
+    if sets.len() != refs.len() {
+        return Err(ApiError::BadRequest(
+            "One or more bulk action permission sets are unavailable".into(),
+        ));
+    }
+    let mut grants = attune_common::delegation::grants_from_sets(sets)?;
+    // The eventual enqueue requester supplies identity attributes. At authoring
+    // time check the target scope, leaving principal checks to runtime admission.
+    for grant in &mut grants {
+        if let Some(scope) = &mut grant.constraints {
+            scope.attributes = None;
+        }
+    }
+    let allows = |operation| {
+        AuthorizationService::is_allowed(&grants, Resource::QueueItems, operation, context)
+            && (reference_visible
+                || constrained_queue_item_grant_allowed(&grants, operation, context))
+    };
+    Ok([
+        (RbacAction::Read, "queue_items:read"),
+        (RbacAction::Update, "queue_items:update"),
+    ]
+    .into_iter()
+    .filter(|(operation, _)| !allows(*operation))
+    .map(|(_, name)| name.to_owned())
+    .collect())
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/queues/bulk-permissions/preview",
+    tag = "queues",
+    request_body = BulkPermissionPreviewRequest,
+    responses((status = 200, description = "Queue permissions missing from the selected execution sets",
+        body = ApiResponse<BulkPermissionPreview>)),
+    security(("bearer_auth" = []))
+)]
+pub async fn preview_bulk_permissions(
+    State(state): State<Arc<AppState>>,
+    RequireAuth(user): RequireAuth,
+    Json(request): Json<BulkPermissionPreviewRequest>,
+) -> ApiResult<Json<ApiResponse<BulkPermissionPreview>>> {
+    request.validate()?;
+    if user.claims.token_type != TokenType::Access {
+        return Err(ApiError::Forbidden(
+            "Bulk permission preview requires an access token".into(),
+        ));
+    }
+    let (_, pack) = resolve_pack(&state, request.pack_ref.as_deref()).await?;
+    let current = WorkQueueRepository::find_by_ref(&state.db, &request.queue_ref).await?;
+    if let Some(queue) = &current {
+        authorize_queue_update(&state, &user, queue).await?;
+    } else {
+        authorize_queue_create(&state, &user, &request.queue_ref, pack.as_deref()).await?;
+    }
+    let mut tx = state.db.begin().await?;
+    SchemaTypeRepository::lock_selection(&mut tx).await?;
+    let action = lock_dispatch_action(&mut tx, None, &request.action_ref)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("Bulk action unavailable".into()))?;
+    ensure_action_reference_allowed(&action, pack.as_deref(), "work queue", &request.queue_ref)?;
+    if action.workflow_def.is_some() {
+        return Err(ApiError::BadRequest(
+            "API bulk delivery requires a process action".into(),
+        ));
+    }
+    let refs = request
+        .permission_set_refs
+        .as_deref()
+        .unwrap_or(&action.default_execution_permission_set_refs);
+    if !state
+        .authorization_service()
+        .can_delegate_permission_sets_on(&mut tx, &user, refs)
+        .await?
+    {
+        return Err(ApiError::Forbidden(
+            "Bulk action execution permission sets exceed your delegation authority".into(),
+        ));
+    }
+    let mut context = AuthorizationContext::new(0);
+    context.target_ref = Some(request.queue_ref);
+    context.pack_ref = pack;
+    if let Some(queue) = current {
+        context.target_id = Some(queue.id);
+        context.managing_pack_id =
+            IamOwnershipRepository::component_pack(&mut *tx, ComponentTarget::Queue, queue.id)
+                .await?;
+    }
+    let reference_visible = queue_item_reference_visible(
+        context.pack_ref.as_deref(),
+        request.reference_visibility,
+        &request.reference_allowed_pack_refs,
+        std::slice::from_ref(&action.pack_ref),
+    );
+    let missing = missing_bulk_permissions(&mut tx, refs, &context, reference_visible).await?;
+    tx.commit().await?;
+    Ok(Json(ApiResponse::new(BulkPermissionPreview { missing })))
 }
 
 async fn lock_dispatch_action(

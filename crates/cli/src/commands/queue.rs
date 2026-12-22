@@ -1,4 +1,7 @@
-use std::io::{self, Read};
+use std::{
+    io::{self, Read},
+    path::PathBuf,
+};
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -32,6 +35,9 @@ pub enum QueueCommands {
     Step {
         /// Queue reference
         queue_ref: String,
+        /// Request one run of the configured bulk action
+        #[arg(long)]
+        bulk: bool,
     },
     /// Enqueue one work item from a JSON request
     Enqueue(QueueEnqueueArgs),
@@ -54,6 +60,10 @@ pub enum QueueCommands {
         /// Aggregate across requesters, or explicitly separate their batches
         #[arg(long, value_enum)]
         requester_grouping: Option<RequesterGrouping>,
+
+        /// Apply a YAML patch file. Use - to read it from stdin
+        #[arg(long, conflicts_with_all = ["trace_tag_template", "clear_trace_tag_template", "requester_grouping"])]
+        patch: Option<PathBuf>,
     },
     /// Query and maintain pending queue items
     Items {
@@ -254,6 +264,10 @@ struct QueueDetail {
     dispatch_action_ref: String,
     #[serde(default = "default_json_object")]
     config: JsonValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bulk_readiness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_set_refs: Option<Vec<String>>,
     #[serde(default)]
     trace_tag_template: Option<String>,
     reference_visibility: String,
@@ -422,8 +436,8 @@ pub async fn handle_queue_command(
         QueueCommands::Disable { queue_ref } => {
             handle_toggle(queue_ref, false, profile, api_url, output_format).await
         }
-        QueueCommands::Step { queue_ref } => {
-            handle_step(queue_ref, profile, api_url, output_format).await
+        QueueCommands::Step { queue_ref, bulk } => {
+            handle_step(queue_ref, bulk, profile, api_url, output_format).await
         }
         QueueCommands::Enqueue(args) => handle_enqueue(args, profile, api_url, output_format).await,
         QueueCommands::Update {
@@ -431,7 +445,11 @@ pub async fn handle_queue_command(
             trace_tag_template,
             clear_trace_tag_template,
             requester_grouping,
+            patch,
         } => {
+            if let Some(path) = patch {
+                return handle_yaml_patch(queue_ref, path, profile, api_url, output_format).await;
+            }
             handle_update(
                 queue_ref,
                 trace_tag_template,
@@ -532,13 +550,15 @@ async fn handle_toggle(
 
 async fn handle_step(
     queue_ref: String,
+    bulk: bool,
     profile: &Option<String>,
     api_url: &Option<String>,
     output_format: OutputFormat,
 ) -> Result<()> {
     let config = CliConfig::load_with_profile(profile.as_deref())?;
     let mut client = ApiClient::from_config(&config, api_url)?;
-    let path = format!("/queues/{}/step", encode_path_segment(&queue_ref));
+    let operation = if bulk { "run-bulk" } else { "step" };
+    let path = format!("/queues/{}/{operation}", encode_path_segment(&queue_ref));
     let response: QueueStepResponse = client.post_without_body(&path).await?;
     match output_format {
         OutputFormat::Table => {
@@ -547,6 +567,45 @@ async fn handle_step(
         }
         OutputFormat::Json | OutputFormat::Yaml => output::print_output(&response, output_format),
     }
+}
+
+async fn handle_yaml_patch(
+    queue_ref: String,
+    file: PathBuf,
+    profile: &Option<String>,
+    api_url: &Option<String>,
+    output_format: OutputFormat,
+) -> Result<()> {
+    let content = if file.as_os_str() == "-" {
+        let mut content = String::new();
+        io::stdin()
+            .read_to_string(&mut content)
+            .context("Read queue patch from stdin")?;
+        content
+    } else {
+        std::fs::read_to_string(&file)
+            .with_context(|| format!("Read queue patch {}", file.display()))?
+    };
+    let mut patch: serde_json::Map<String, JsonValue> =
+        serde_yaml_ng::from_str(&content).context("Queue patch must be a YAML mapping")?;
+    if patch.is_empty()
+        || patch
+            .keys()
+            .any(|key| !matches!(key.as_str(), "config" | "permission_set_refs"))
+    {
+        anyhow::bail!("Supply config, permission_set_refs, or both in the queue patch");
+    }
+    if let Some(config) = patch.remove("config") {
+        if !config.is_object() {
+            anyhow::bail!("Queue patch config must be a mapping");
+        }
+        patch.insert("config_patch".into(), config);
+    }
+    let config = CliConfig::load_with_profile(profile.as_deref())?;
+    let mut client = ApiClient::from_config(&config, api_url)?;
+    let path = format!("/queues/{}", encode_path_segment(&queue_ref));
+    let queue: QueueDetail = client.put(&path, &patch).await?;
+    print_queue(queue, output_format, Some("updated"))
 }
 
 async fn handle_update(

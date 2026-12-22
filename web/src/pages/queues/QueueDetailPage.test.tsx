@@ -20,6 +20,7 @@ let currentUser: {
 };
 let queueIsAdhoc = true;
 let queueEnabled = true;
+let queueBulkConfigured = false;
 let queueBatchMode = WorkQueueBatchMode.SINGLE;
 let manualDispatchPending = false;
 let queueStreamConnected = true;
@@ -99,7 +100,9 @@ vi.mock("@/hooks/useQueues", async (importOriginal) => ({
         batch_mode: queueBatchMode,
         item_schema: {},
         action_params: {},
-        config: {},
+        config: queueBulkConfigured
+          ? { dispatch: { bulk: { action_ref: "ops.sweep", threshold: 10 } } }
+          : {},
       },
     },
     isLoading: false,
@@ -157,6 +160,7 @@ describe("QueueDetailPage", () => {
     currentUser = { effective_permissions: [] };
     queueIsAdhoc = true;
     queueEnabled = true;
+    queueBulkConfigured = false;
     queueStreamConnected = true;
     stepQueue.isPending = false;
     queueBatchMode = WorkQueueBatchMode.SINGLE;
@@ -260,6 +264,20 @@ describe("QueueDetailPage", () => {
     );
     expect(stepQueue.mutateAsync).toHaveBeenCalledExactlyOnceWith("ops.inbox");
     expect(updateQueue.mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("requests a bulk run through its own queue control", async () => {
+    currentUser.effective_permissions = [
+      { resource: "queues", actions: ["update"] },
+    ];
+    queueEnabled = false;
+    queueBulkConfigured = true;
+    renderPage();
+    await userEvent.click(screen.getByRole("button", { name: "Run bulk now" }));
+    expect(stepQueue.mutateAsync).toHaveBeenCalledExactlyOnceWith({
+      ref: "ops.inbox",
+      bulk: true,
+    });
   });
 
   it.each([

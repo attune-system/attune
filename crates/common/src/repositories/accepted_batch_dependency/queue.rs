@@ -161,8 +161,8 @@ pub(super) async fn capture(
         {
             return Err(denied());
         }
-        let (policy,authority,expected_hash):(Id,Value,String) = sqlx::query_as("SELECT policy_revision,authority,authority_digest FROM work_queue_item_runtime_admission WHERE item=$1 FOR SHARE")
-            .bind(item.id).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
+        let (policy,authority,expected_hash):(Id,Value,String) = sqlx::query_as("SELECT policy_revision,authority,authority_digest FROM work_queue_item_runtime_admission WHERE item=$1 AND bulk=$2 FOR SHARE")
+            .bind(item.id).bind(queue.uses_bulk_binding()).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
         if hash(&authority)? != expected_hash {
             return Err(denied());
         }
@@ -243,7 +243,7 @@ pub(super) async fn capture(
         bytes = bytes
             .checked_add(serde_json::to_vec(&proof)?.len())
             .ok_or_else(denied)?;
-        if bytes > 1024 * 1024 || expected.len() > 256 {
+        if bytes > batch_proof_budget(ids.len()) || expected.len() > MAX_ACCEPTED_BATCH_ITEMS {
             return Err(denied());
         }
         proofs.push((item.id, proof));
@@ -331,7 +331,7 @@ pub(super) async fn check_item(
         return Err(denied());
     }
     let mut names = BTreeSet::new();
-    if proof.contributors.is_empty() || proof.contributors.len() > 256 {
+    if proof.contributors.is_empty() || proof.contributors.len() > MAX_ACCEPTED_BATCH_ITEMS {
         return Err(denied());
     }
     for (name, body, digest) in &proof.contributors {
@@ -569,19 +569,16 @@ impl QueueContributorSource {
 
 pub(super) async fn source(
     conn: &mut PgConnection,
-    renderer: &RuntimeAdmissionRecord,
+    batch: &QueueContributorBatch,
     item: Id,
     master: &str,
 ) -> Result<QueueContributorSource> {
-    let (body,expected,fixed):(Value,String,Option<Id>)=sqlx::query_as("SELECT proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$1 AND item=$2 FOR SHARE")
-        .bind(renderer.id).bind(item).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
+    let renderer = &batch.renderer;
+    let (body,expected,fixed):(Value,String,Option<Id>)=sqlx::query_as("SELECT proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$1 AND item=$2 AND pg_current_xact_id_if_assigned()::TEXT=$3 FOR SHARE")
+        .bind(renderer.id).bind(item).bind(&batch.transaction).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
     let proof: ItemProof = serde_json::from_value(body)?;
     authenticate(&proof, item, master)?;
     if hash(&serde_json::to_value(&proof)?)? != expected {
-        return Err(denied());
-    }
-    let current = RuntimeAuthorityRepository::require_retained_admission(conn, renderer.id).await?;
-    if current.authority != renderer.authority || current.owner_kind != "execution" {
         return Err(denied());
     }
     validate_origin(conn, renderer.id, &proof).await?;
@@ -597,7 +594,7 @@ pub(super) async fn source(
         RequestAttribution::QueueBatch { items, .. } => items.len(),
         _ => return Err(denied()),
     };
-    let mut fence = RuntimeAuthorityRepository::retained_admission_fence(conn, renderer.id).await?;
+    let mut fence = batch.fence.clone();
     for parent in &parents {
         fence = fence.intersect(parent.source_fence());
     }
@@ -644,7 +641,7 @@ pub(super) async fn validate_contributor_origins(
 ) -> Result<()> {
     let payload = proof.queue_payload.as_ref().ok_or_else(denied)?;
     if proof.contributors.is_empty()
-        || proof.contributors.len() > 256
+        || proof.contributors.len() > MAX_ACCEPTED_BATCH_ITEMS
         || payload.fields.len()
             > crate::repositories::queue_configuration_input::MAX_MANAGED_QUEUE_PROTECTED_FIELDS
     {
@@ -660,7 +657,7 @@ pub(super) async fn validate_contributor_origins(
             serde_json::from_str(field.source_ref.as_deref().ok_or_else(denied)?)?;
         if field.source_kind != "provenance"
             || provenance.origins.is_empty()
-            || provenance.origins.len() > 256
+            || !bounded_queue_origins(&provenance.origins)
         {
             return Err(denied());
         }

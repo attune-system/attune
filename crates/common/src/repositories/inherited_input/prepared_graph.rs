@@ -53,10 +53,14 @@ impl PreparedArchiveGraphBudget {
         additional_bytes: usize,
         additional_nodes: usize,
     ) -> Result<()> {
+        let queue_bytes = queue_proof_bytes(&self.charges)?;
         let bytes = self
             .charges
-            .values()
-            .try_fold(additional_bytes, |sum, charge| sum.checked_add(*charge))
+            .iter()
+            .filter(|(object, _)| !matches!(object, ReceiptGraphCharge::QueueAccepted(_)))
+            .try_fold(additional_bytes, |sum, (_, charge)| {
+                sum.checked_add(*charge)
+            })
             .ok_or_else(denied)?;
         let retained_nodes = self.nodes.len()
             + self
@@ -65,6 +69,7 @@ impl PreparedArchiveGraphBudget {
                 .filter(|charge| matches!(charge, ReceiptGraphCharge::Accepted(_)))
                 .count();
         if bytes > 1024 * 1024
+            || queue_bytes > MAX_QUEUE_PROOF_BYTES
             || retained_nodes
                 .checked_add(additional_nodes)
                 .is_none_or(|nodes| nodes > 256)
@@ -80,13 +85,16 @@ impl PreparedArchiveGraphBudget {
 #[derive(Default)]
 pub(crate) struct PreparedSourceGraphBudget {
     bytes: usize,
+    queue_bytes: usize,
     nodes: BTreeSet<(bool, Id)>,
     key_hash: Option<String>,
 }
 
 impl PreparedSourceGraphBudget {
+    /// Native archive callers charge the entire source graph to their own
+    /// aggregate storage budget, including queue contributor evidence.
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.queue_bytes
     }
     pub(super) fn node_count(&self) -> usize {
         self.nodes.len()
@@ -94,6 +102,7 @@ impl PreparedSourceGraphBudget {
     fn include_facts(
         &mut self,
         bytes: usize,
+        queue_bytes: usize,
         nodes: &BTreeSet<(bool, Id)>,
         key_hash: &str,
     ) -> Result<()> {
@@ -106,10 +115,17 @@ impl PreparedSourceGraphBudget {
         }
         self.key_hash.get_or_insert_with(|| key_hash.to_owned());
         self.bytes = self.bytes.checked_add(bytes).ok_or_else(denied)?;
+        self.queue_bytes = self
+            .queue_bytes
+            .checked_add(queue_bytes)
+            .ok_or_else(denied)?;
         self.nodes.extend(nodes.iter().copied());
         // Same conservative byte fold and actual node identities as
         // prepared_source_graph_bounds. Reserve one owning publication node.
-        if self.bytes > 1024 * 1024 || self.nodes.len() >= 256 {
+        if self.bytes > 1024 * 1024
+            || self.queue_bytes > MAX_QUEUE_PROOF_BYTES
+            || self.nodes.len() >= 256
+        {
             return Err(Error::PermissionDenied(
                 "Prepared source graph budget exceeded".into(),
             ));
@@ -118,8 +134,8 @@ impl PreparedSourceGraphBudget {
     }
     pub(crate) fn include(&mut self, other: &Self) -> Result<()> {
         if let Some(key_hash) = &other.key_hash {
-            self.include_facts(other.bytes, &other.nodes, key_hash)?;
-        } else if other.bytes != 0 || !other.nodes.is_empty() {
+            self.include_facts(other.bytes, other.queue_bytes, &other.nodes, key_hash)?;
+        } else if other.bytes != 0 || other.queue_bytes != 0 || !other.nodes.is_empty() {
             return Err(denied());
         }
         Ok(())
@@ -128,8 +144,27 @@ impl PreparedSourceGraphBudget {
         if accounting.key_hash != crate::crypto::hash_encryption_key(key) {
             return Err(denied());
         }
-        self.include_facts(accounting.bytes, &accounting.nodes, &accounting.key_hash)
+        let queue_bytes = queue_proof_bytes(&accounting.charges)?;
+        self.include_facts(
+            accounting
+                .bytes
+                .checked_sub(queue_bytes)
+                .ok_or_else(denied)?,
+            queue_bytes,
+            &accounting.nodes,
+            &accounting.key_hash,
+        )
     }
+}
+
+fn queue_proof_bytes(
+    charges: &std::collections::BTreeMap<ReceiptGraphCharge, usize>,
+) -> Result<usize> {
+    charges
+        .iter()
+        .filter(|(object, _)| matches!(object, ReceiptGraphCharge::QueueAccepted(_)))
+        .try_fold(0usize, |sum, (_, charge)| sum.checked_add(*charge))
+        .ok_or_else(denied)
 }
 
 impl InheritedInputRepository {
