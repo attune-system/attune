@@ -1063,12 +1063,12 @@ mod tests {
             .sum();
 
         assert_eq!(
-            path_count, 221,
+            path_count, 225,
             "Expected every mounted API path in the OpenAPI spec"
         );
 
         assert_eq!(
-            operation_count, 286,
+            operation_count, 290,
             "Expected every mounted API operation in the OpenAPI spec"
         );
 
