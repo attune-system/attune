@@ -91,6 +91,8 @@ pub(crate) struct PreparedSourceGraphBudget {
 }
 
 impl PreparedSourceGraphBudget {
+    /// Native archive callers charge the entire source graph to their own
+    /// aggregate storage budget, including queue contributor evidence.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes + self.queue_bytes
     }

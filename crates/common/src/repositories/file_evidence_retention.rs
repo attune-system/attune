@@ -41,7 +41,7 @@ mod purpose_retention_tests {
                     .unwrap();
             }
         }
-        assert_eq!(closure.queue.len(), 9);
+        assert_eq!(closure.queue.len(), 1);
         assert!(closure
             .queue
             .iter()
@@ -99,6 +99,23 @@ mod purpose_retention_tests {
             .unwrap();
         assert!(closure.charge_queue_bytes(1).is_err());
         closure.charge_bytes(MAX_BYTES).unwrap();
+    }
+    #[test]
+    fn repeated_batch_dependencies_share_one_pending_pin() {
+        let mut closure = Closure::default();
+        for item in 1..=1_200 {
+            closure.push("pack_runtime_policy_revision", 7, 1).unwrap();
+            closure.push("pack_release", 8, 1).unwrap();
+            closure
+                .push_queue_member("work_queue_item_configuration_input", item, 1)
+                .unwrap();
+        }
+        assert_eq!(closure.queue.len(), 1_202);
+        let (policy, _) = closure.pop().unwrap().unwrap();
+        assert!(closure.visit(&policy).unwrap());
+        closure.push("pack_runtime_policy_revision", 7, 1).unwrap();
+        assert_eq!(closure.queue.len(), 1_201);
+        assert!(closure.push("pack_runtime_policy_revision", 7, 33).is_err());
     }
     #[test]
     fn native_snapshot_selections_require_the_authenticated_storage_walker() {
@@ -411,6 +428,7 @@ const MAX_QUEUE_RETENTION_MEMBERS: usize = super::accepted_batch_dependency::MAX
 #[derive(Default)]
 struct Closure {
     queue: VecDeque<(Node, usize)>,
+    pending: BTreeSet<Node>,
     seen: BTreeSet<Node>,
     bytes: usize,
     proof_rows: usize,
@@ -520,9 +538,13 @@ impl Closure {
                     | "runtime_native_input_snapshot"
             )
         });
-        Ok(position
+        let next = position
             .and_then(|index| self.queue.remove(index))
-            .or_else(|| self.queue.pop_front()))
+            .or_else(|| self.queue.pop_front());
+        if let Some((node, _)) = &next {
+            self.pending.remove(node);
+        }
+        Ok(next)
     }
     fn rows(&mut self, count: usize) -> Result<()> {
         self.proof_rows = self.proof_rows.checked_add(count).ok_or_else(denied)?;
@@ -564,7 +586,7 @@ impl Closure {
             if self.seen.contains(&node) {
                 self.seen_queue_members += 1;
             } else {
-                self.queue.push_back((node, depth));
+                self.enqueue(node, depth)?;
             }
         }
         Ok(())
@@ -601,13 +623,20 @@ impl Closure {
         }
     }
     fn push(&mut self, kind: &str, id: i64, depth: usize) -> Result<()> {
-        if id <= 0
-            || depth > 32
-            || self.queue.len() + self.seen.len() > 2048 + self.queue_members.len()
-        {
+        self.enqueue(Node::new(kind, id), depth)
+    }
+    fn enqueue(&mut self, node: Node, depth: usize) -> Result<()> {
+        if node.id <= 0 || depth > 32 {
             return Err(denied());
         }
-        self.queue.push_back((Node::new(kind, id), depth));
+        if self.seen.contains(&node) || self.pending.contains(&node) {
+            return Ok(());
+        }
+        if self.queue.len() + self.seen.len() > 2048 + self.queue_members.len() {
+            return Err(denied());
+        }
+        self.pending.insert(node.clone());
+        self.queue.push_back((node, depth));
         Ok(())
     }
     fn charge(&mut self, value: &Value) -> Result<()> {
@@ -2151,9 +2180,6 @@ impl FileEvidenceRetentionRepository {
             for parent in evidence.physical_parents() {
                 let node = Self::native_parent(parent)?;
                 c.native_physical.insert(node.clone());
-                if depth > 32 || c.queue.len() + c.seen.len() > 2048 + c.queue_members.len() {
-                    return Err(denied());
-                }
                 let parent_depth = if matches!(
                     parent,
                     super::native_input_snapshot::NativeStorageParent::NativeSnapshot { .. }
@@ -2165,7 +2191,7 @@ impl FileEvidenceRetentionRepository {
                 } else {
                     depth + 1
                 };
-                c.queue.push_back((node, parent_depth));
+                c.enqueue(node, parent_depth)?;
             }
             c.rows(
                 evidence.receipt_edges().len()
@@ -2294,7 +2320,7 @@ impl FileEvidenceRetentionRepository {
             if let Some(id) = event.managing_pack {
                 c.push("pack", id, depth + 1)?;
             }
-            c.queue.push_back((
+            c.enqueue(
                 Node {
                     kind: "event".into(),
                     id: event.event,
@@ -2302,7 +2328,7 @@ impl FileEvidenceRetentionRepository {
                     generation: None,
                 },
                 depth + 1,
-            ));
+            )?;
             // Parent provenance is already frozen in C's RuntimeReadOrigin.
             // Event snapshot parents may introduce further registry references.
             for parent in event.payload.values().chain(event.config.values()) {

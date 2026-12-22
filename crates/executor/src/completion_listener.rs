@@ -1244,7 +1244,8 @@ impl CompletionListener {
         attempt_count: i32,
         retry_limit: u32,
     ) -> WorkQueueItemStatus {
-        if status == WorkQueueItemStatus::Retry && attempt_count > retry_limit as i32 {
+        if status == WorkQueueItemStatus::Retry && i64::from(attempt_count) > i64::from(retry_limit)
+        {
             return WorkQueueItemStatus::Failed;
         }
         status
@@ -1291,7 +1292,7 @@ impl CompletionListener {
                     "code": "queue_dispatch_retry_limit_exhausted",
                     "message": format!(
                         "queue item exhausted retry limit after {} attempt(s); configured retry_limit={}",
-                        retry_limit as i32 + 1,
+                        u64::from(retry_limit) + 1,
                         retry_limit
                     ),
                     "retry_error": ack_item.error.clone(),
@@ -1459,6 +1460,10 @@ mod tests {
         assert_eq!(
             CompletionListener::apply_retry_limit(WorkQueueItemStatus::Retry, 2, 1),
             WorkQueueItemStatus::Failed
+        );
+        assert_eq!(
+            CompletionListener::apply_retry_limit(WorkQueueItemStatus::Retry, 1, u32::MAX),
+            WorkQueueItemStatus::Retry
         );
     }
 

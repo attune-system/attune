@@ -185,6 +185,11 @@ serialized inputs and authority evidence. Attune has no total item-count cap
 per queue. The bulk enqueue endpoint has a separate
 `server.max_bulk_enqueue_items` setting, which defaults to 1,000 items per request.
 
+Native workflow archive preparation has its own aggregate 1 MiB evidence budget,
+including for cache selectors and native completion and success records. Large
+queue runs can dispatch with more accepted-input evidence than those archive
+operations can consume.
+
 Set the run limit before admitting the backlog. Queue configuration edits are
 subject to the existing admission rules for pending work. Apply the membership
 migration and update the Attune services before enabling runs that exceed the
