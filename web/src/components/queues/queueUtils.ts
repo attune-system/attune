@@ -16,6 +16,13 @@ export interface QueueTunableValue {
 }
 
 export interface QueueDispatchConfig {
+  bulk?: {
+    action_ref: string;
+    threshold: number;
+    delivery?: "inline" | "api";
+    max_items_per_run?: number;
+    action_params?: Record<string, JsonValue>;
+  };
   separate_requesters?: boolean;
   concurrency?: QueueTunableValue;
   batch_size?: QueueTunableValue;

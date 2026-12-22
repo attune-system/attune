@@ -1,6 +1,9 @@
 import type { CancelablePromise } from "./core/CancelablePromise";
 import { OpenAPI } from "./core/OpenAPI";
 import { request as __request } from "./core/request";
+import { ActionReferenceVisibility as ReferenceVisibility } from "./models/ActionReferenceVisibility";
+
+export { ReferenceVisibility };
 
 export type JsonValue =
   string | number | boolean | null | { [key: string]: JsonValue } | JsonValue[];
@@ -49,12 +52,6 @@ export enum WorkQueueItemStatus {
   CANCELLED = "cancelled",
 }
 
-export enum ReferenceVisibility {
-  PUBLIC = "public",
-  PRIVATE = "private",
-  RESTRICTED = "restricted",
-}
-
 export type NullableStringPatch =
   | {
       op: "set";
@@ -83,6 +80,13 @@ export interface WorkQueueSummary {
 
 export interface WorkQueueResponse extends WorkQueueSummary {
   manual_dispatch_pending: boolean;
+  manual_bulk_pending?: boolean;
+  bulk_readiness?:
+    | "ready"
+    | "paused"
+    | "below_threshold"
+    | "exceeds_limit"
+    | "incompatible_items";
   manual_dispatch_waiting_for_rollout: boolean;
   manual_dispatch_waiting_for_executor: boolean;
   pack?: number | null;

@@ -140,7 +140,10 @@ fn validate_work_queue_metadata(definition: &WorkQueueDefinition) -> Result<Work
         ));
     }
 
-    validate_work_queue_config_for_batch_mode(definition.batch_mode, &definition.config)
+    let config =
+        validate_work_queue_config_for_batch_mode(definition.batch_mode, &definition.config)?;
+    validate_distinct_dispatch_actions(&config, &definition.dispatch_action)?;
+    Ok(config)
 }
 
 pub fn validate_queue_reference_visibility_config(
@@ -230,6 +233,46 @@ pub fn validate_work_queue_config(config: &JsonValue) -> Result<WorkQueueConfig>
         .map_err(|e| Error::validation(format!("Invalid work queue config structure: {}", e)))?;
 
     if let Some(dispatch) = &config.dispatch {
+        if let Some(bulk) = &dispatch.bulk {
+            RefValidator::validate_component_ref(&bulk.action_ref)?;
+            if let Some(limit) = bulk.max_items_per_run {
+                if bulk.delivery != crate::models::WorkQueueBulkDelivery::Api
+                    || !(1
+                        ..=crate::repositories::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS
+                            as u32)
+                        .contains(&limit)
+                {
+                    return Err(Error::validation(
+                        format!(
+                            "config.dispatch.bulk.max_items_per_run requires API delivery and must be in 1..={}",
+                            crate::repositories::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS
+                        ),
+                    ));
+                }
+            }
+            if bulk.delivery == crate::models::WorkQueueBulkDelivery::Api
+                && bulk
+                    .action_params
+                    .values()
+                    .any(references_inline_bulk_items)
+            {
+                return Err(Error::validation(
+                    "API bulk action parameters cannot reference items or queue_items",
+                ));
+            }
+            if bulk.threshold == 0 {
+                return Err(Error::validation(
+                    "config.dispatch.bulk.threshold must be positive",
+                ));
+            }
+            if bulk.max_items_per_run.is_none()
+                && bulk.threshold > crate::models::MAX_WHOLE_BULK_BACKLOG_ITEMS
+            {
+                return Err(Error::validation(
+                    "Bulk thresholds above 256 require config.dispatch.bulk.max_items_per_run",
+                ));
+            }
+        }
         if let Some(concurrency) = &dispatch.concurrency {
             validate_tunable_value("config.dispatch.concurrency", concurrency)?;
         }
@@ -247,6 +290,31 @@ pub fn validate_work_queue_config(config: &JsonValue) -> Result<WorkQueueConfig>
     }
 
     Ok(config)
+}
+
+fn references_inline_bulk_items(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::String(expression) => ["items", "queue_items"].iter().any(|namespace| {
+            crate::template_resolver::workflow_template_uses_namespace(expression, namespace)
+        }),
+        JsonValue::Array(values) => values.iter().any(references_inline_bulk_items),
+        JsonValue::Object(properties) => properties.values().any(references_inline_bulk_items),
+        _ => false,
+    }
+}
+
+pub fn validate_distinct_dispatch_actions(config: &WorkQueueConfig, primary: &str) -> Result<()> {
+    if config
+        .dispatch
+        .as_ref()
+        .and_then(|dispatch| dispatch.bulk.as_ref())
+        .is_some_and(|bulk| bulk.action_ref == primary)
+    {
+        return Err(Error::validation(
+            "The bulk action must differ from the primary dispatch action",
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_work_queue_config_for_batch_mode(

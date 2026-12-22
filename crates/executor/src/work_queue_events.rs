@@ -3,7 +3,7 @@ use attune_common::{
     models::{
         event::Event,
         work_queue::{WorkQueue, WorkQueueDispatch},
-        Id, WorkQueueDispatchStatus, WorkQueueItemStatus,
+        Execution, Id, WorkQueueDispatchStatus, WorkQueueItemStatus,
     },
     mq::{EventCreatedPayload, MessageEnvelope, MessageType, Publisher},
     repositories::{
@@ -28,6 +28,7 @@ pub async fn maybe_emit_queue_started(
     queue: &WorkQueue,
     dispatch_id: Id,
     execution_id: Id,
+    action_ref: &str,
     leased_item_ids: &[Id],
 ) -> Result<()> {
     if latest_queue_lifecycle_event(pool, queue.id)
@@ -50,7 +51,7 @@ pub async fn maybe_emit_queue_started(
             "pack_ref": queue.pack_ref.clone(),
             "dispatch_id": dispatch_id,
             "execution_id": execution_id,
-            "dispatch_action_ref": queue.dispatch_action_ref.clone(),
+            "dispatch_action_ref": action_ref,
             "leased_item_count": leased_item_ids.len(),
             "leased_item_ids": leased_item_ids,
             "observed_at": Utc::now(),
@@ -66,7 +67,7 @@ pub async fn maybe_emit_queue_empty(
     publisher: &Publisher,
     queue: &WorkQueue,
     dispatch: &WorkQueueDispatch,
-    execution_id: Id,
+    execution: &Execution,
     leased_item_count: usize,
     terminal_dispatch_status: WorkQueueDispatchStatus,
 ) -> Result<()> {
@@ -99,8 +100,8 @@ pub async fn maybe_emit_queue_empty(
             "queue_ref": queue.r#ref.clone(),
             "pack_ref": queue.pack_ref.clone(),
             "dispatch_id": dispatch.id,
-            "execution_id": execution_id,
-            "dispatch_action_ref": queue.dispatch_action_ref.clone(),
+            "execution_id": execution.id,
+            "dispatch_action_ref": execution.action_ref,
             "leased_item_count": leased_item_count,
             "terminal_dispatch_status": terminal_dispatch_status,
             "active_dispatch_count": active_dispatch_count,

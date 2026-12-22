@@ -149,6 +149,7 @@ pub mod storage_probe_inspection;
 pub mod trigger;
 pub mod trigger_rollout;
 pub mod work_queue;
+pub mod work_queue_bulk;
 pub mod worker_delivery;
 pub mod workflow;
 pub mod workflow_cache_iteration;

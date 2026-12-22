@@ -3,12 +3,16 @@
 /* tslint:disable */
 /* eslint-disable */
 import type { ApiResponse_ApplyWorkQueueItemsResponse } from "../models/ApiResponse_ApplyWorkQueueItemsResponse";
+import type { ApiResponse_BulkDispatchPage } from "../models/ApiResponse_BulkDispatchPage";
 import type { ApiResponse_BulkEnqueueWorkQueueItemsResponse } from "../models/ApiResponse_BulkEnqueueWorkQueueItemsResponse";
+import type { ApiResponse_BulkPermissionPreview } from "../models/ApiResponse_BulkPermissionPreview";
 import type { ApiResponse_PreviewWorkQueueItemsResponse } from "../models/ApiResponse_PreviewWorkQueueItemsResponse";
 import type { ApiResponse_WorkQueueItemResponse } from "../models/ApiResponse_WorkQueueItemResponse";
 import type { ApiResponse_WorkQueueResponse } from "../models/ApiResponse_WorkQueueResponse";
 import type { ApplyWorkQueueItemsRequest } from "../models/ApplyWorkQueueItemsRequest";
+import type { BulkDispatchOutcome } from "../models/BulkDispatchOutcome";
 import type { BulkEnqueueWorkQueueItemsRequest } from "../models/BulkEnqueueWorkQueueItemsRequest";
+import type { BulkPermissionPreviewRequest } from "../models/BulkPermissionPreviewRequest";
 import type { CreateWorkQueueRequest } from "../models/CreateWorkQueueRequest";
 import type { EnqueueWorkQueueItemRequest } from "../models/EnqueueWorkQueueItemRequest";
 import type { PaginatedResponse_WorkQueueItemResponse } from "../models/PaginatedResponse_WorkQueueItemResponse";
@@ -70,6 +74,53 @@ export class QueuesService {
     });
   }
   /**
+   * @returns ApiResponse_BulkDispatchPage Unacknowledged items from the caller's bulk dispatch
+   * @throws ApiError
+   */
+  public static listCurrentBulkDispatchItems({
+    after,
+    limit,
+  }: {
+    after?: number | null;
+    limit?: number | null;
+  }): CancelablePromise<ApiResponse_BulkDispatchPage> {
+    return __request(OpenAPI, {
+      method: "GET",
+      url: "/api/v1/queue-dispatches/current/items",
+      query: {
+        after: after,
+        limit: limit,
+      },
+    });
+  }
+  /**
+   * @returns void
+   * @throws ApiError
+   */
+  public static setCurrentBulkDispatchItemOutcome({
+    itemId,
+    requestBody,
+  }: {
+    /**
+     * Leased item ID
+     */
+    itemId: number;
+    requestBody: BulkDispatchOutcome;
+  }): CancelablePromise<void> {
+    return __request(OpenAPI, {
+      method: "PUT",
+      url: "/api/v1/queue-dispatches/current/items/{item_id}/outcome",
+      path: {
+        item_id: itemId,
+      },
+      body: requestBody,
+      mediaType: "application/json",
+      errors: {
+        409: `A different outcome is already recorded`,
+      },
+    });
+  }
+  /**
    * @returns PaginatedResponse_WorkQueueSummary List of work queue definitions
    * @throws ApiError
    */
@@ -124,6 +175,22 @@ export class QueuesService {
         404: `Pack or dispatch action not found`,
         409: `Queue with same ref already exists`,
       },
+    });
+  }
+  /**
+   * @returns ApiResponse_BulkPermissionPreview Queue permissions missing from the selected execution sets
+   * @throws ApiError
+   */
+  public static previewBulkPermissions({
+    requestBody,
+  }: {
+    requestBody: BulkPermissionPreviewRequest;
+  }): CancelablePromise<ApiResponse_BulkPermissionPreview> {
+    return __request(OpenAPI, {
+      method: "POST",
+      url: "/api/v1/queues/bulk-permissions/preview",
+      body: requestBody,
+      mediaType: "application/json",
     });
   }
   /**
@@ -489,6 +556,31 @@ export class QueuesService {
         403: `Insufficient permissions`,
         404: `Queue or queue item not found`,
         409: `Queue item is not mutable`,
+      },
+    });
+  }
+  /**
+   * @returns SuccessResponse One bulk run requested for the disabled queue
+   * @throws ApiError
+   */
+  public static runBulkQueue({
+    ref,
+  }: {
+    /**
+     * Queue reference identifier
+     */
+    ref: string;
+  }): CancelablePromise<SuccessResponse> {
+    return __request(OpenAPI, {
+      method: "POST",
+      url: "/api/v1/queues/{ref}/run-bulk",
+      path: {
+        ref: ref,
+      },
+      errors: {
+        403: `Insufficient queue update permissions`,
+        404: `Queue not found`,
+        409: `Queue or compatible bulk items are unavailable`,
       },
     });
   }

@@ -231,11 +231,15 @@ use attune_common::audit::{AuditCategory, AuditOutcome};
 
         // Work queues
         crate::routes::work_queues::list_queues,
+        crate::routes::work_queues::bulk_dispatch::list_items,
+        crate::routes::work_queues::bulk_dispatch::put_outcome,
         crate::routes::work_queues::list_queues_by_pack,
         crate::routes::work_queues::get_queue,
         crate::routes::work_queues::create_queue,
         crate::routes::work_queues::update_queue,
         crate::routes::work_queues::step_queue,
+        crate::routes::work_queues::run_bulk_queue,
+        crate::routes::work_queues::preview_bulk_permissions,
         crate::routes::work_queues::delete_queue,
         crate::routes::work_queues::list_queue_items,
         crate::routes::work_queues::get_queue_item,

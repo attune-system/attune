@@ -2,6 +2,10 @@
 //! contexts have private fields and cannot be deserialized from API claims.
 use super::native_input_snapshot::IssuedWaitRead;
 use super::{
+    accepted_batch_dependency::{
+        bounded_queue_origins, QueueContributorBatch, MAX_ACCEPTED_BATCH_ITEMS,
+        MAX_QUEUE_MEMBER_READS,
+    },
     declared_input::{DeclaredInputPermit, DeclaredInputRepository},
     runtime_authority::{ApprovalEffectFence, RuntimeAdmissionRecord, RuntimeAuthorityRepository},
     runtime_target::{RuntimeTarget, RuntimeTargetRepository},
@@ -160,6 +164,8 @@ pub struct RenderSession {
     transaction: String,
     permit: DeclaredInputPermit,
     values: Vec<BoundValue>,
+    value_bytes: usize,
+    member_values: usize,
     fence: ApprovalEffectFence,
     purpose: InputSitePurpose,
     controls: Vec<ReadSelection>,
@@ -1362,12 +1368,16 @@ impl InheritedInputRepository {
         .len();
         if receipts.len()
             + direct.len()
-            + origins.len()
+            + origins
+                .iter()
+                .filter(|origin| !matches!(origin, SecretOrigin::QueueItem { .. }))
+                .count()
             + accepted_inputs.len()
             + native_snapshots.len()
             + policies.len()
             + approvals.len()
             > 256
+            || !bounded_queue_origins(&origins)
             || bytes > 1024 * 1024
         {
             return Err(denied());
@@ -1780,6 +1790,8 @@ impl InheritedInputRepository {
             transaction: transaction(conn).await?,
             permit,
             values: vec![],
+            value_bytes: 0,
+            member_values: 0,
             fence,
             purpose,
             controls: vec![],
@@ -2257,8 +2269,9 @@ impl InheritedInputRepository {
             }
             _ => return Err(denied()),
         };
+        let batch = QueueContributorBatch::lock(conn, &session.permit.source).await?;
         for item in items {
-            let source=super::accepted_batch_dependency::AcceptedBatchDependencyRepository::contributor_source(conn,&session.permit.source,item,master).await?;
+            let source = batch.member(conn, item, master).await?;
             session.fence = session.fence.intersect(source.fence());
             for (path, value) in source.roots()? {
                 insert(
@@ -2702,7 +2715,7 @@ impl InheritedInputRepository {
                 site: receipt.site.clone(),
             },
         });
-        if rendered.selections.len() > 256 {
+        if !bounded_selections(&rendered.selections) {
             return Err(denied());
         }
         Ok(())
@@ -2887,7 +2900,7 @@ impl InheritedInputRepository {
         selections.extend(session.controls);
         require_queue_marker(&session.permit.declaration, &selections)?;
         bounded(&value)?;
-        if selections.len() > 256 {
+        if !bounded_selections(&selections) {
             return Err(denied());
         }
         session.fence.ensure_fresh_on(conn).await?;
@@ -3039,7 +3052,7 @@ impl InheritedInputRepository {
                 rendered.selections.push(selected);
             }
         }
-        if rendered.selections.len() > 256 {
+        if !bounded_selections(&rendered.selections) {
             return Err(denied());
         }
         Ok(())
@@ -3068,7 +3081,7 @@ impl InheritedInputRepository {
         if !rendered.selections.contains(&selection) {
             rendered.selections.push(selection);
         }
-        if rendered.selections.len() > 256 {
+        if !bounded_selections(&rendered.selections) {
             return Err(denied());
         }
         Ok(())
@@ -3124,7 +3137,7 @@ impl InheritedInputRepository {
                 }
             }
         }
-        if destination.origins.len() > 256
+        if !bounded_queue_origins(&destination.origins)
             || destination.public_sources.len() > 256
             || destination.outcomes.len() > 256
             || destination.native_sources.len() > 256
@@ -3208,7 +3221,7 @@ impl InheritedInputRepository {
         if !related(conn, rendered.renderer.id, destination_admission.id).await? {
             return Err(denied());
         }
-        if rendered.declaration.is_some() {
+        let declaration = if rendered.declaration.is_some() {
             let declaration =
                 authored_declaration(conn, &rendered.renderer, rendered.declaration).await?;
             require_queue_marker(&declaration, &rendered.selections)?;
@@ -3218,9 +3231,14 @@ impl InheritedInputRepository {
                 destination,
                 rendered.renderer.owner_id,
             )?;
-        } else if rendered.queue_projection.is_some() {
-            return Err(denied());
-        }
+            Some(declaration)
+        } else {
+            if rendered.queue_projection.is_some() {
+                return Err(denied());
+            }
+            None
+        };
+        let mut queue_batch = None;
         let mut fence = rendered.fence.intersect(&deadline);
         let mut origins = Vec::new();
         let mut public_sources = Vec::new();
@@ -3433,11 +3451,21 @@ impl InheritedInputRepository {
                     }]
                 }
                 SelectionSource::QueueContributor { item } => {
-                    let declaration =
-                        authored_declaration(conn, &rendered.renderer, rendered.declaration)
-                            .await?;
-                    require_queue_marker(&declaration, &rendered.selections)?;
-                    let source=super::accepted_batch_dependency::AcceptedBatchDependencyRepository::contributor_source(conn,&rendered.renderer,*item,encryption_key).await?;
+                    if declaration
+                        .as_ref()
+                        .is_none_or(|site| !site.source_path.starts_with("/queue/"))
+                    {
+                        return Err(denied());
+                    }
+                    if queue_batch.is_none() {
+                        queue_batch =
+                            Some(QueueContributorBatch::lock(conn, &rendered.renderer).await?);
+                    }
+                    let source = queue_batch
+                        .as_ref()
+                        .ok_or_else(denied)?
+                        .member(conn, *item, encryption_key)
+                        .await?;
                     let (_, mut origins) = source.selection(&selected.context_path)?;
                     fence = fence.intersect(source.fence());
                     for parent in source.parents_for(&selected.context_path)? {
@@ -3595,7 +3623,7 @@ impl InheritedInputRepository {
                 }
             }
         }
-        if origins.len() > 256
+        if !bounded_queue_origins(&origins)
             || public_sources.len() > 256
             || outcomes.len() > 256
             || native_sources.len() > 256
@@ -4267,6 +4295,7 @@ impl InheritedInputRepository {
             let mut expected_queue_inputs = BTreeSet::new();
             let mut expected_admissions = BTreeSet::new();
             let mut expected_snapshots = BTreeSet::new();
+            let mut queue_batch = None;
             for selected in proof.selections {
                 let group = matches!(
                     &selected.source,
@@ -4511,7 +4540,15 @@ impl InheritedInputRepository {
                         if !declaration.source_path.starts_with("/queue/") {
                             return Err(denied());
                         }
-                        let source=super::accepted_batch_dependency::AcceptedBatchDependencyRepository::contributor_source(conn,&renderer_record,item,encryption_key).await?;
+                        if queue_batch.is_none() {
+                            queue_batch =
+                                Some(QueueContributorBatch::lock(conn, &renderer_record).await?);
+                        }
+                        let source = queue_batch
+                            .as_ref()
+                            .ok_or_else(denied)?
+                            .member(conn, item, encryption_key)
+                            .await?;
                         let (_, source_origins) = source.selection(&selected.context_path)?;
                         fence = Some(fence.ok_or_else(denied)?.intersect(source.fence()));
                         for parent in source.parents_for(&selected.context_path)? {
@@ -4722,7 +4759,7 @@ impl InheritedInputRepository {
             if saved.into_iter().collect::<BTreeSet<_>>() != expected_snapshots {
                 return Err(denied());
             }
-            if origins.len() > 256
+            if !bounded_queue_origins(&origins)
                 || public_sources.len() > 256
                 || outcomes.len() > 256
                 || native_sources.len() > 256
@@ -5146,7 +5183,7 @@ impl EvalContext for TraceContext<'_> {
         if let (true, Some(expected)) =
             (matches!(name, "items" | "queue_items"), self.queue_members)
         {
-            if expected.is_empty() || expected.len() > 256 {
+            if expected.is_empty() || expected.len() > MAX_ACCEPTED_BATCH_ITEMS {
                 return Err(EvalError::TypeError(
                     "Invalid admitted queue membership".into(),
                 ));
@@ -5174,7 +5211,7 @@ impl EvalContext for TraceContext<'_> {
                 if member.is_none_or(|item| !expected.contains_key(&item) || !sources.insert(item))
                     || index.is_none_or(|index| index >= expected.len())
                     || members
-                        .insert(index.unwrap_or(256), bound.value.clone())
+                        .insert(index.unwrap_or(usize::MAX), bound.value.clone())
                         .is_some()
                 {
                     return Err(EvalError::TypeError(
@@ -5217,6 +5254,14 @@ impl EvalContext for TraceContext<'_> {
         Ok(None)
     }
 }
+fn bounded_selections(selections: &[ReadSelection]) -> bool {
+    let members = selections
+        .iter()
+        .filter(|selection| matches!(selection.source, SelectionSource::QueueContributor { .. }))
+        .count();
+    members <= MAX_QUEUE_MEMBER_READS && selections.len() - members <= 256
+}
+
 fn selected_sources(
     values: &[BoundValue],
     fields: &BTreeSet<SelectedField>,
@@ -5412,7 +5457,12 @@ fn insert(
 ) -> Result<()> {
     check_pointer(&path)?;
     bounded(&value)?;
-    if session.values.len() >= 256
+    let is_member = matches!(source, SelectionSource::QueueContributor { .. });
+    let member_values = session.member_values + usize::from(is_member);
+    let bytes = session.value_bytes + serde_json::to_vec(&value)?.len();
+    if member_values > MAX_QUEUE_MEMBER_READS
+        || session.values.len() + 1 - member_values > 256
+        || bytes > 1024 * 1024
         || session
             .values
             .iter()
@@ -5420,16 +5470,8 @@ fn insert(
     {
         return Err(denied());
     }
-    let bytes = session
-        .values
-        .iter()
-        .map(|bound| serde_json::to_vec(&bound.value).map(|value| value.len()))
-        .collect::<std::result::Result<Vec<_>, _>>()?
-        .into_iter()
-        .sum::<usize>();
-    if bytes + serde_json::to_vec(&value)?.len() > 1024 * 1024 {
-        return Err(denied());
-    }
+    session.member_values = member_values;
+    session.value_bytes = bytes;
     session.values.push(BoundValue {
         path,
         value,

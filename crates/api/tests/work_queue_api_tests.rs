@@ -335,6 +335,620 @@ async fn queue_requester_grouping_round_trips_through_create_inspect_and_update(
 }
 
 #[tokio::test]
+async fn queue_bulk_dispatch_pins_both_actions_and_leases_the_whole_pending_backlog() -> Result<()>
+{
+    exercise_bulk_dispatch(None, false, false).await
+}
+
+#[tokio::test]
+#[ignore = "requires a run-owned RabbitMQ vhost via ATTUNE_TEST_MANUAL_QUEUE_BROKER_URL"]
+async fn queue_bulk_dispatch_publishes_one_execution_for_the_whole_backlog() -> Result<()> {
+    let broker_url = std::env::var("ATTUNE_TEST_MANUAL_QUEUE_BROKER_URL")?;
+    exercise_bulk_dispatch(Some(&broker_url), false, false).await
+}
+
+#[tokio::test]
+#[ignore = "requires a run-owned RabbitMQ vhost via ATTUNE_TEST_MANUAL_QUEUE_BROKER_URL"]
+async fn queue_bulk_dispatch_delivers_api_items_and_accepts_per_item_outcomes() -> Result<()> {
+    let broker_url = std::env::var("ATTUNE_TEST_MANUAL_QUEUE_BROKER_URL")?;
+    exercise_bulk_dispatch(Some(&broker_url), true, false).await
+}
+
+#[tokio::test]
+#[ignore = "requires a run-owned RabbitMQ vhost via ATTUNE_TEST_MANUAL_QUEUE_BROKER_URL"]
+async fn queue_manual_bulk_run_ignores_threshold_on_a_disabled_queue() -> Result<()> {
+    let broker_url = std::env::var("ATTUNE_TEST_MANUAL_QUEUE_BROKER_URL")?;
+    exercise_bulk_dispatch(Some(&broker_url), false, true).await
+}
+
+async fn exercise_bulk_dispatch(
+    broker_url: Option<&str>,
+    api_delivery: bool,
+    manual: bool,
+) -> Result<()> {
+    use attune_common::{
+        models::{WorkQueueBulkDispatchConfig, WorkQueueItemStatus},
+        repositories::work_queue::LeaseWorkQueueItemsInput,
+    };
+    use chrono::{Duration, Utc};
+    use uuid::Uuid;
+
+    let ctx = TestContext::new().await?.with_auth().await?;
+    let suffix = Uuid::new_v4().simple();
+    let login = format!("bulk_operator_{suffix}");
+    let admin = register_scoped_user(
+        &ctx,
+        &login,
+        json!([
+            {"resource": "queues", "actions": ["create", "read", "update"]},
+            {"resource": "queue_items", "actions": ["create", "read", "update"]},
+            {"resource": "actions", "actions": ["execute"]},
+        ]),
+    )
+    .await?;
+    let token = Some(admin.as_str());
+    let queue_ref = format!("adhoc.backlog_{suffix}");
+    let permission_refs = if api_delivery {
+        let set = PermissionSetRepository::create(
+            &ctx.pool,
+            CreatePermissionSetInput {
+                r#ref: format!("test.bulk_results_{suffix}"),
+                pack: None,
+                pack_ref: None,
+                label: None,
+                description: None,
+                grants: json!([{
+                    "resource": "queue_items", "actions":["read","update"],
+                    "constraints": {"refs": [queue_ref]}
+                }]),
+            },
+        )
+        .await?;
+        vec![set.r#ref]
+    } else {
+        Vec::new()
+    };
+    let primary_pack = format!("primary_{suffix}");
+    let bulk_pack = format!("bulk_{suffix}");
+    let (_, primary) =
+        create_pack_with_action(&ctx, &primary_pack, &format!("{primary_pack}.consume")).await;
+    let (_, bulk_action) =
+        create_pack_with_action(&ctx, &bulk_pack, &format!("{bulk_pack}.consume")).await;
+    let bulk = WorkQueueBulkDispatchConfig {
+        action_ref: bulk_action.r#ref,
+        threshold: if manual { 4 } else { 2 },
+        max_items_per_run: None,
+        delivery: if api_delivery {
+            attune_common::models::WorkQueueBulkDelivery::Api
+        } else {
+            Default::default()
+        },
+        action_params: serde_json::from_value(if api_delivery {
+            json!({"source":"orders"})
+        } else {
+            json!({"backlog":"{{ items }}","source":"orders"})
+        })?,
+    };
+    if api_delivery {
+        let preview = ctx.post(
+            "/api/v1/queues/bulk-permissions/preview",
+            json!({"queue_ref":queue_ref,"action_ref":bulk.action_ref,"permission_set_refs":[]}),
+            token,
+        ).await?;
+        assert_eq!(preview.status(), StatusCode::OK);
+        assert_eq!(
+            preview.json::<serde_json::Value>().await?["data"]["missing"],
+            json!(["queue_items:read", "queue_items:update"])
+        );
+        let denied = ctx
+            .post(
+                "/api/v1/queues",
+                json!({"ref":queue_ref, "label":"Backlog", "dispatch_action_ref":primary.r#ref,
+                "permission_set_refs":[], "config":{"dispatch":{"bulk":bulk}}}),
+                token,
+            )
+            .await?;
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    }
+    let create = ctx
+        .post(
+            "/api/v1/queues",
+            json!({
+                "ref": queue_ref,
+                "label": "Backlog",
+                "enabled": !manual,
+                "dispatch_action_ref": primary.r#ref,
+                "permission_set_refs": permission_refs,
+                "config": { "dispatch": { "bulk": bulk, "retry_limit": 3 } }
+            }),
+            token,
+        )
+        .await?;
+    assert_eq!(
+        create.status(),
+        StatusCode::CREATED,
+        "{}",
+        create.text().await?
+    );
+    let patch = ctx
+        .put(
+            &format!("/api/v1/queues/{queue_ref}"),
+            json!({"config_patch":{"dispatch":{"retry_limit":4}}}),
+            token,
+        )
+        .await?;
+    assert_eq!(patch.status(), StatusCode::OK, "{}", patch.text().await?);
+    let patched = patch.json::<serde_json::Value>().await?;
+    assert_eq!(
+        patched["data"]["config"]["dispatch"]["bulk"],
+        serde_json::to_value(&bulk)?
+    );
+    assert_eq!(patched["data"]["config"]["dispatch"]["retry_limit"], 4);
+    let queue = WorkQueueRepository::find_by_ref(&ctx.pool, &queue_ref)
+        .await?
+        .unwrap();
+
+    let lease = || LeaseWorkQueueItemsInput {
+        queue: queue.id,
+        separate_requesters: false,
+        ready_statuses: vec![WorkQueueItemStatus::Queued, WorkQueueItemStatus::Retry],
+        limit: 1,
+        batch_coalescing: None,
+        leased_execution: None,
+        lease_token: Uuid::new_v4(),
+        lease_expires_at: Utc::now() + Duration::minutes(5),
+    };
+    let items_url = format!("/api/v1/queues/{queue_ref}/items");
+    let primary_only = register_scoped_user(
+        &ctx,
+        &format!("primary_only_{suffix}"),
+        json!([
+            {"resource": "queue_items", "actions": ["create"]},
+            {"resource": "actions", "actions": ["execute"], "constraints": {"refs": [primary.r#ref]}}
+        ]),
+    ).await?;
+    let denied = ctx
+        .post(&items_url, json!({"payload": {}}), Some(&primary_only))
+        .await?;
+    assert_eq!(
+        denied.status(),
+        StatusCode::FORBIDDEN,
+        "{}",
+        denied.text().await?
+    );
+    assert!(WorkQueueItemRepository::list_for_queue(&ctx.pool, queue.id)
+        .await?
+        .is_empty());
+    let enqueue = |priority| {
+        ctx.post(
+            &items_url,
+            json!({"payload":{"priority":priority}, "priority":priority}),
+            token,
+        )
+    };
+    let first = enqueue(1).await?;
+    assert_eq!(
+        first.status(),
+        StatusCode::CREATED,
+        "{}",
+        first.text().await?
+    );
+    let mut tx = ctx.pool.begin().await?;
+    WorkQueueRepository::find_by_id_for_update(&mut tx, queue.id).await?;
+    assert!(
+        WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bulk)
+            .await?
+            .is_empty()
+    );
+    tx.rollback().await?;
+
+    for priority in [3, 2] {
+        let response = enqueue(priority).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "{}",
+            response.text().await?
+        );
+    }
+    let mut tx = ctx.pool.begin().await?;
+    WorkQueueRepository::find_by_id_for_update(&mut tx, queue.id).await?;
+    let mut changed = bulk.clone();
+    changed
+        .action_params
+        .insert("source".into(), json!("changed"));
+    assert!(
+        WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &changed)
+            .await?
+            .is_empty()
+    );
+    let through = if manual {
+        WorkQueueItemRepository::latest_ready_item_id(&mut tx, queue.id).await?
+    } else {
+        None
+    };
+    let items =
+        WorkQueueItemRepository::lease_bulk_dispatch(&mut tx, lease(), &bulk, through).await?;
+    assert_eq!(
+        items.iter().map(|item| item.priority).collect::<Vec<_>>(),
+        [3, 2, 1]
+    );
+    for item in &items {
+        assert_eq!(item.status, WorkQueueItemStatus::Leased);
+        assert_eq!(item.attempt_count, 1);
+        assert_eq!(
+            item.executable_snapshot
+                .as_ref()
+                .unwrap()
+                .pointer("/executable/action/ref")
+                .unwrap(),
+            &bulk.action_ref
+        );
+    }
+    assert!(WorkQueueItemRepository::lease_next_batch(&mut *tx, lease())
+        .await?
+        .is_empty());
+    tx.rollback().await?;
+
+    let mut tx = ctx.pool.begin().await?;
+    let primary_batch = WorkQueueItemRepository::lease_next_batch(&mut *tx, lease()).await?;
+    assert_eq!(primary_batch.len(), 1);
+    assert_eq!(
+        primary_batch[0]
+            .executable_snapshot
+            .as_ref()
+            .unwrap()
+            .pointer("/executable/action/ref")
+            .unwrap(),
+        &primary.r#ref
+    );
+    tx.rollback().await?;
+    if broker_url.is_none() {
+        use attune_common::models::WorkQueueBulkDelivery;
+        use attune_common::repositories::work_queue::WorkQueueBulkReadiness;
+        let mut tx = ctx.pool.begin().await?;
+        WorkQueueRepository::find_by_id_for_update(&mut tx, queue.id).await?;
+        let mut bounded = bulk.clone();
+        bounded.delivery = WorkQueueBulkDelivery::Api;
+        bounded.max_items_per_run = Some(113);
+        bounded.threshold = 257;
+        sqlx::query(
+            "WITH example AS (
+                SELECT binding.pack_release, binding.executable_snapshot, binding.action_params
+                FROM work_queue_item_bulk_executable binding JOIN work_queue_item i ON i.id=binding.item
+                WHERE i.queue=$1 ORDER BY i.id LIMIT 1
+             ), added AS (
+                INSERT INTO work_queue_item (queue,queue_ref,payload,enqueue_source)
+                SELECT $1,$2,'{}','test' FROM generate_series(1,260) RETURNING id
+             )
+             INSERT INTO work_queue_item_bulk_executable (item,pack_release,executable_snapshot,action_params,api_delivery)
+             SELECT added.id,example.pack_release,example.executable_snapshot,example.action_params,TRUE
+             FROM added CROSS JOIN example",
+        ).bind(queue.id).bind(&queue_ref).execute(&mut *tx).await?;
+        assert_eq!(
+            WorkQueueItemRepository::bulk_backlog_readiness(&mut tx, &queue).await?,
+            Some(WorkQueueBulkReadiness::ExceedsLimit)
+        );
+        for size in [113, 113, 34, 0] {
+            assert_eq!(
+                WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bounded)
+                    .await?
+                    .len(),
+                size
+            );
+        }
+        tx.rollback().await?;
+
+        let mut tx = ctx.pool.begin().await?;
+        WorkQueueRepository::find_by_id_for_update(&mut tx, queue.id).await?;
+        bounded.threshold = 50_000;
+        bounded.max_items_per_run = Some(1_000);
+        sqlx::query(
+            "WITH example AS (
+                SELECT binding.pack_release, binding.executable_snapshot, binding.action_params
+                FROM work_queue_item_bulk_executable binding JOIN work_queue_item i ON i.id=binding.item
+                WHERE i.queue=$1 ORDER BY i.id LIMIT 1
+             ), added AS (
+                INSERT INTO work_queue_item (queue,queue_ref,payload,enqueue_source)
+                SELECT $1,$2,'{}','test' FROM generate_series(1,49996) RETURNING id
+             )
+             INSERT INTO work_queue_item_bulk_executable (item,pack_release,executable_snapshot,action_params,api_delivery)
+             SELECT added.id,example.pack_release,example.executable_snapshot,example.action_params,TRUE
+             FROM added CROSS JOIN example",
+        ).bind(queue.id).bind(&queue_ref).execute(&mut *tx).await?;
+        assert!(
+            WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bounded)
+                .await?
+                .is_empty()
+        );
+        // The threshold counts all ready work. The chosen run still contains
+        // only the eligible pinned bindings.
+        sqlx::query("INSERT INTO work_queue_item (queue,queue_ref,payload,enqueue_source) VALUES ($1,$2,'{}','test')")
+            .bind(queue.id).bind(&queue_ref).execute(&mut *tx).await?;
+        let first = WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bounded).await?;
+        let second =
+            WorkQueueItemRepository::lease_bulk_backlog(&mut tx, lease(), &bounded).await?;
+        assert_eq!(first.len(), 1_000);
+        assert_eq!(second.len(), 1_000);
+        assert!(first.last().unwrap().id < second.first().unwrap().id);
+        tx.rollback().await?;
+    }
+    if let Some(broker_url) = broker_url {
+        use attune_common::mq::{Connection, MessageQueueConfig, Publisher, PublisherConfig};
+        use attune_executor::queue_dispatcher::WorkQueueDispatcher;
+        use std::{sync::Arc, time::Duration};
+
+        let connection = Connection::connect(broker_url).await?;
+        connection
+            .setup_common_infrastructure(&MessageQueueConfig::default())
+            .await?;
+        let publisher = Arc::new(
+            Publisher::new(
+                &connection,
+                PublisherConfig {
+                    confirm_publish: true,
+                    timeout_secs: 5,
+                    exchange: "attune.executions".into(),
+                },
+            )
+            .await?,
+        );
+        let dispatchers = [0, 1].map(|_| {
+            let dispatcher = WorkQueueDispatcher::new(
+                ctx.pool.clone(),
+                publisher.clone(),
+                ctx.state.config.security.encryption_key.clone(),
+                None,
+            );
+            tokio::spawn(async move { dispatcher.start().await })
+        });
+        let dispatched = tokio::time::timeout(Duration::from_secs(20), async {
+            if manual {
+                loop {
+                    let mut permit = ctx.pool.acquire().await?;
+                    if WorkQueueRepository::manual_bulk_executor_available(&mut permit, None)
+                        .await?
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let response = ctx
+                    .post(
+                        &format!("/api/v1/queues/{queue_ref}/run-bulk"),
+                        json!(null),
+                        token,
+                    )
+                    .await?;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::ACCEPTED,
+                    "{}",
+                    response.text().await?
+                );
+            }
+            loop {
+                let dispatches = WorkQueueDispatchRepository::search(
+                    &ctx.pool,
+                    &attune_common::repositories::work_queue::WorkQueueDispatchSearchFilters {
+                        queue: Some(queue.id),
+                        limit: 10,
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .rows;
+                if dispatches
+                    .iter()
+                    .any(|dispatch| dispatch.status == WorkQueueDispatchStatus::Dispatched)
+                {
+                    break Ok::<_, Box<dyn std::error::Error>>(dispatches);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        for dispatcher in dispatchers {
+            dispatcher.abort();
+            assert!(dispatcher.await.unwrap_err().is_cancelled());
+        }
+        let dispatched = dispatched??;
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(dispatched[0].leased_item_count, 3);
+        let execution = ExecutionRepository::find_by_id(&ctx.pool, dispatched[0].execution)
+            .await?
+            .unwrap();
+        assert_eq!(execution.action_ref, bulk.action_ref);
+        if api_delivery {
+            assert_eq!(execution.config, Some(json!({"source":"orders"})));
+            let outcomes = exercise_bulk_api(&ctx, execution.id, &admin).await?;
+            finish_bulk_execution(&ctx, broker_url, &publisher, &execution, queue.id, outcomes)
+                .await?;
+        } else {
+            assert_eq!(
+                execution.config,
+                Some(
+                    json!({"backlog": [{"priority":3}, {"priority":2}, {"priority":1}], "source":"orders"})
+                ),
+            );
+        }
+        drop(publisher);
+        connection.close().await?;
+    }
+    ctx.cleanup().await?;
+    Ok(())
+}
+
+async fn exercise_bulk_api(ctx: &TestContext, execution: i64, admin: &str) -> Result<[i64; 3]> {
+    let mut tx = ctx.pool.begin().await?;
+    helpers::delegated::start(&mut tx, execution).await?;
+    tx.commit().await?;
+    let token = helpers::delegated_source::execution_token(ctx, execution).await?;
+    let endpoint = "/api/v1/queue-dispatches/current/items";
+    assert_eq!(
+        ctx.get(endpoint, Some(admin)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = ctx
+        .get(&format!("{endpoint}?limit=1"), Some(&token))
+        .await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        response.text().await?
+    );
+    let page: serde_json::Value = response.json().await?;
+    let first = page["data"]["items"][0]["id"].as_i64().unwrap();
+    assert_eq!(page["data"]["items"][0]["payload"], json!({"priority":1}));
+    assert_eq!(page["data"]["next_after"], first);
+    let first_outcome = format!("{endpoint}/{first}/outcome");
+    for status in ["completed", "completed"] {
+        let response = ctx
+            .put(&first_outcome, json!({"status":status}), Some(&token))
+            .await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "{}",
+            response.text().await?
+        );
+    }
+    assert_eq!(
+        ctx.put(&first_outcome, json!({"status":"retry"}), Some(&token))
+            .await?
+            .status(),
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(
+        ctx.put(
+            &format!("{endpoint}/9223372036854775807/outcome"),
+            json!({"status":"completed"}),
+            Some(&token)
+        )
+        .await?
+        .status(),
+        StatusCode::NOT_FOUND,
+    );
+    let response = ctx.get(endpoint, Some(&token)).await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        response.text().await?
+    );
+    let page: serde_json::Value = response.json().await?;
+    let pending = page["data"]["items"].as_array().unwrap();
+    assert_eq!(pending.len(), 2);
+    let second = pending[0]["id"].as_i64().unwrap();
+    let third = pending[1]["id"].as_i64().unwrap();
+    assert!(page["data"]["next_after"].is_null());
+    let response = ctx
+        .put(
+            &format!("{endpoint}/{second}/outcome"),
+            json!({"status":"failed"}),
+            Some(&token),
+        )
+        .await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::NO_CONTENT,
+        "{}",
+        response.text().await?
+    );
+    Ok([first, second, third])
+}
+
+async fn finish_bulk_execution(
+    ctx: &TestContext,
+    broker_url: &str,
+    publisher: &attune_common::mq::Publisher,
+    execution: &attune_common::models::Execution,
+    queue: i64,
+    items: [i64; 3],
+) -> Result<()> {
+    use attune_common::{
+        models::WorkQueueItemStatus,
+        mq::{ExecutionCompletedPayload, MessageEnvelope, MessageType},
+        repositories::work_queue::UpdateWorkQueueInput,
+    };
+    use std::time::Duration;
+
+    WorkQueueRepository::update(
+        &ctx.pool,
+        queue,
+        UpdateWorkQueueInput {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let running = ExecutionRepository::find_by_id(&ctx.pool, execution.id)
+        .await?
+        .unwrap();
+    ExecutionRepository::transition_worker(
+        &ctx.pool,
+        execution.id,
+        running.worker,
+        ExecutionStatus::Failed,
+        None,
+    )
+    .await?;
+    let mut config = (*ctx.state.config).clone();
+    config.message_queue.as_mut().unwrap().url = broker_url.into();
+    let executor = attune_executor::service::ExecutorService::new(config).await?;
+    let task = tokio::spawn({
+        let executor = executor.clone();
+        async move { executor.start().await }
+    });
+    let result: Result<_> = async {
+        let payload = ExecutionCompletedPayload {
+            execution_id: execution.id,
+            action_id: execution.action.unwrap(),
+            action_ref: execution.action_ref.clone(),
+            status: "Failed".into(),
+            result: None,
+            completed_at: chrono::Utc::now(),
+        };
+        publisher
+            .publish_envelope(&MessageEnvelope::new(
+                MessageType::ExecutionCompleted,
+                payload,
+            ))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let rows = WorkQueueItemRepository::list_for_queue(&ctx.pool, queue).await?;
+                if rows
+                    .iter()
+                    .all(|row| row.status != WorkQueueItemStatus::Leased)
+                {
+                    return Ok::<_, attune_common::Error>(rows);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|error| format!("bulk completion did not release its leases: {error}"))?
+        .map_err(Into::into)
+    }
+    .await;
+    executor.stop().await?;
+    tokio::time::timeout(Duration::from_secs(15), task).await???;
+    let rows = result?;
+    for (item, status) in items.into_iter().zip([
+        WorkQueueItemStatus::Completed,
+        WorkQueueItemStatus::Failed,
+        WorkQueueItemStatus::Retry,
+    ]) {
+        let row = rows.iter().find(|row| row.id == item).unwrap();
+        assert_eq!(row.status, status);
+        assert!(row.leased_execution.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn queue_api_bulk_enqueues_items() {
     let ctx = TestContext::new()
         .await
@@ -1581,7 +2195,6 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
     use attune_common::{
         models::WorkQueueItemStatus,
         mq::{Connection, MessageQueueConfig, Publisher, PublisherConfig},
-        repositories::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS,
         repositories::{
             maintenance::MaintenanceRepository,
             work_queue::{LeaseWorkQueueItemsInput, WorkQueueDispatchSearchFilters},
@@ -1644,12 +2257,7 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
     for (case, mode, batch_size, expected_count) in [
         ("single", "single", 2, 1),
         ("batch", "batch", 2, 2),
-        (
-            "large",
-            "batch",
-            MAX_ACCEPTED_BATCH_ITEMS + 2,
-            MAX_ACCEPTED_BATCH_ITEMS,
-        ),
+        ("large", "batch", 1_000, 1_000),
     ] {
         let queue_ref = format!("step_fixture.{case}");
         let queue_url = format!("/api/v1/queues/{queue_ref}");
@@ -1796,7 +2404,8 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
         recovery_block.rollback().await?;
         renewed??;
         for (queue_id, expected_count, items) in queues {
-            let dispatched = tokio::time::timeout(Duration::from_secs(20), async {
+            let dispatch_timeout = if expected_count == 1_000 { 90 } else { 20 };
+            let dispatched = tokio::time::timeout(Duration::from_secs(dispatch_timeout), async {
                 loop {
                     let result = WorkQueueDispatchRepository::search(
                         &ctx.pool,
@@ -1820,6 +2429,16 @@ async fn disabled_queues_dispatch_one_execution_per_step() -> Result<()> {
             .await??;
             assert_eq!(dispatched.len(), 1);
             assert_eq!(dispatched[0].leased_item_count as usize, expected_count);
+            if expected_count == 1_000 {
+                let execution = ExecutionRepository::find_by_id(&ctx.pool, dispatched[0].execution)
+                    .await?
+                    .unwrap();
+                assert_eq!(execution.action_ref, action.r#ref);
+                assert_eq!(
+                    execution.config.unwrap()["items"].as_array().unwrap().len(),
+                    expected_count
+                );
+            }
             assert!(
                 WorkQueueRepository::manual_dispatch_item_limit(&ctx.pool, queue_id)
                     .await?

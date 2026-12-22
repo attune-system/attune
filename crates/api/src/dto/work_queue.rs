@@ -23,6 +23,51 @@ use attune_common::{
 use crate::dto::common::deserialize_double_option;
 use crate::dto::runtime::NullableStringPatch;
 
+#[derive(Deserialize, IntoParams)]
+pub struct BulkDispatchPageQuery {
+    pub after: Option<i64>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct BulkDispatchItem {
+    pub id: i64,
+    pub priority: i32,
+    pub payload: JsonValue,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct BulkDispatchPage {
+    pub items: Vec<BulkDispatchItem>,
+    pub next_after: Option<i64>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BulkDispatchOutcome {
+    pub status: attune_common::models::WorkQueueAckItemStatus,
+}
+
+#[derive(Deserialize, Validate, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BulkPermissionPreviewRequest {
+    #[validate(custom(function = "validate_queue_ref_field"))]
+    pub queue_ref: String,
+    #[validate(custom(function = "validate_action_ref_field"))]
+    pub action_ref: String,
+    pub pack_ref: Option<String>,
+    pub permission_set_refs: Option<Vec<String>>,
+    #[serde(default)]
+    pub reference_visibility: ActionReferenceVisibility,
+    #[serde(default)]
+    pub reference_allowed_pack_refs: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct BulkPermissionPreview {
+    pub missing: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateWorkQueueRequest {
@@ -173,6 +218,10 @@ pub struct UpdateWorkQueueRequest {
     #[schema(value_type = Object, required = false, nullable = true)]
     pub config: Option<JsonValue>,
 
+    /// Merge into the current queue config. JSON null removes a member.
+    #[schema(value_type = Object, required = false)]
+    pub config_patch: Option<serde_json::Map<String, JsonValue>>,
+
     /// Pack-level visibility for queue item submission/targeting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = "restricted", nullable = true)]
@@ -215,6 +264,11 @@ pub struct WorkQueueResponse {
     pub enabled: bool,
     /// Whether a manual step is waiting to create a dispatch.
     pub manual_dispatch_pending: bool,
+    /// Whether the pending request targets the bulk action.
+    pub manual_bulk_pending: bool,
+    /// Whether the pending items currently meet the bulk selection policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bulk_readiness: Option<attune_common::repositories::work_queue::WorkQueueBulkReadiness>,
     /// Whether a pending pack-managed step is waiting for coordinated runtime readiness.
     pub manual_dispatch_waiting_for_rollout: bool,
     /// Whether a pending step is waiting for an executor that supports manual dispatch.
@@ -556,6 +610,8 @@ impl From<WorkQueue> for WorkQueueResponse {
             description: queue.description,
             enabled: queue.enabled,
             manual_dispatch_pending: false,
+            manual_bulk_pending: false,
+            bulk_readiness: None,
             manual_dispatch_waiting_for_rollout: false,
             manual_dispatch_waiting_for_executor: false,
             accepting_new_items: queue.accepting_new_items,

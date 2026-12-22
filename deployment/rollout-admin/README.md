@@ -188,6 +188,21 @@ For an explicit deployment, use this sequence.
    For API-managed queue dispatch, grant table-level `SELECT` and `UPDATE`
    on at least one column of `work_queue_item_ad_hoc_dispatch` for read locks.
    Pack-managed leasing uses the fixed-input binding.
+   For bulk backlog dispatch, apply the bulk-dispatch migration and upgrade
+   the API and executors before enabling the queue setting. Dedicated API
+   logins need `INSERT` on `work_queue_item_bulk_executable`. Executors and
+   pack-retention consumers need `SELECT` on that table.
+   Apply the bulk parameter migration and upgrade the supervisor before enabling
+   API bulk delivery. Grant the API, executor, and supervisor logins `SELECT` on
+   `work_queue_bulk_api_dispatch` and `work_queue_bulk_api_outcome`. The executor
+   inserts the dispatch marker and the API inserts per-item outcomes. Grant
+   `INSERT` on those respective tables.
+   Apply the bulk controls migration before enabling bounded drains or manual
+   bulk runs. Grant the API `SELECT` on `work_queue_item_bulk_executable`
+   and `work_queue_bulk_drain` for queue diagnostics. Grant executors `SELECT`,
+   `INSERT`, and `DELETE` on `work_queue_bulk_drain`. Grant the API `SELECT`
+   and `INSERT` on `work_queue_manual_bulk_dispatch`, and executors `SELECT`
+   and `DELETE` on that table. Upgrade executors before enabling bounded drains.
 3. Configure each service to use its dedicated login and supply its owner-0600
    identity file with the staged `snapshot`, `instance` and `boot`. Activate the
    receipt and start the services. Admission requires fresh observations for

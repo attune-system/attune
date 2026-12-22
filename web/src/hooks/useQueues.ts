@@ -111,9 +111,16 @@ export function useStepQueue() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (ref: string) => QueuesService.stepQueue({ ref }),
-    onSettled: (_response, _error, ref) =>
-      queryClient.invalidateQueries({ queryKey: queueKeys.detail(ref) }),
+    mutationFn: (request: string | { ref: string; bulk: true }) =>
+      typeof request === "string"
+        ? QueuesService.stepQueue({ ref: request })
+        : QueuesService.runBulkQueue({ ref: request.ref }),
+    onSettled: (_response, _error, request) =>
+      queryClient.invalidateQueries({
+        queryKey: queueKeys.detail(
+          typeof request === "string" ? request : request.ref,
+        ),
+      }),
   });
 }
 

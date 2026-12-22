@@ -24,8 +24,16 @@ pub(super) async fn append(
     let (release, metadata, expected) = row.ok_or_else(denied)?;
     if invocation.dispatch_template_digest.as_deref() != Some(expected.as_str())
         || hash(&metadata)? != expected
-        || metadata["dispatch_action"].as_i64() != Some(target)
-        || metadata["dispatch_action_ref"].as_str() != Some(invocation.binding.action_ref())
+    {
+        return Err(denied());
+    }
+    let bulk = metadata
+        .pointer("/config/dispatch/bulk/action_ref")
+        .and_then(Value::as_str)
+        == Some(invocation.binding.action_ref());
+    if !bulk
+        && (metadata["dispatch_action"].as_i64() != Some(target)
+            || metadata["dispatch_action_ref"].as_str() != Some(invocation.binding.action_ref()))
     {
         return Err(denied());
     }
@@ -34,6 +42,7 @@ pub(super) async fn append(
         policy.policy.owner.pack_id,
         release,
         &metadata,
+        bulk,
     )?);
     if declarations.len() > 4096 {
         return Err(Error::validation("Too many authored input declarations"));
@@ -46,11 +55,20 @@ fn from_metadata(
     pack: Id,
     release: Id,
     metadata: &Value,
+    bulk: bool,
 ) -> Result<Vec<DeclaredInputBinding>> {
-    let params = metadata
-        .get("action_params")
-        .filter(|value| value.is_object())
-        .ok_or_else(denied)?;
+    let bulk_params;
+    let params = if bulk {
+        bulk_params = crate::models::WorkQueueBulkDispatchConfig::action_params_from_config(
+            &metadata["config"],
+        );
+        &bulk_params
+    } else {
+        metadata.get("action_params").ok_or_else(denied)?
+    };
+    if !params.is_object() {
+        return Err(denied());
+    }
     let revision = hash(metadata)?;
     let mut leaves = Vec::new();
     collect(params, "/queue/action_params", &mut leaves)?;
@@ -81,7 +99,7 @@ mod tests {
             "record":"{{ item.payload }}",
             "nested/path":{"~token":"{{ keystore.other }}"}
         },"dispatch_action":11,"dispatch_action_ref":"provider.run"});
-        let sites = from_metadata(11, 22, 33, &metadata).unwrap();
+        let sites = from_metadata(11, 22, 33, &metadata, false).unwrap();
         assert_eq!(sites.len(), 4);
         let token = sites
             .iter()
@@ -102,7 +120,7 @@ mod tests {
         // A selector change has different admission identity even at the same path.
         let mut changed = metadata.clone();
         changed["action_params"]["token"] = json!("{{ keystore.other }}");
-        let changed = from_metadata(11, 22, 33, &changed).unwrap();
+        let changed = from_metadata(11, 22, 33, &changed, false).unwrap();
         assert!(changed
             .iter()
             .all(|site| site.declaration_revision != token.declaration_revision));
@@ -112,7 +130,8 @@ mod tests {
             11,
             22,
             33,
-            &json!({"payload":{"token":"{{ keystore.business_token }}"}})
+            &json!({"payload":{"token":"{{ keystore.business_token }}"}}),
+            false,
         )
         .is_err());
     }

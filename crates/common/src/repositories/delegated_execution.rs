@@ -821,17 +821,25 @@ impl DelegatedExecutionRepository {
             ceiling.require_grants(&grants)?;
         }
         let hash = digest(&serde_json::to_value(grants)?).map_err(|_| denied())?;
-        sqlx::query("INSERT INTO delegated_queue_item_selection(item,owner,selected_refs,grant_digest) VALUES($1,$2,$3,$4)").bind(item.id).bind(owner).bind(refs).bind(hash).execute(conn).await?;
+        sqlx::query("INSERT INTO delegated_queue_item_selection(item,owner,selected_refs,grant_digest,bulk) VALUES($1,$2,$3,$4,$5)").bind(item.id).bind(owner).bind(refs).bind(hash).bind(queue.uses_bulk_binding()).execute(conn).await?;
         Ok(())
     }
     pub async fn queue_refs(
         conn: &mut PgConnection,
         items: &[crate::models::WorkQueueItem],
     ) -> Result<Vec<String>> {
+        Self::queue_refs_for_dispatch(conn, items, false).await
+    }
+
+    pub async fn queue_refs_for_dispatch(
+        conn: &mut PgConnection,
+        items: &[crate::models::WorkQueueItem],
+        bulk: bool,
+    ) -> Result<Vec<String>> {
         let mut retained = None;
         let mut owner = None;
         for item in items {
-            let (identity,refs,hash):(Id,Vec<String>,String)=sqlx::query_as("SELECT owner,selected_refs,grant_digest FROM delegated_queue_item_selection WHERE item=$1 FOR SHARE").bind(item.id).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
+            let (identity,refs,hash):(Id,Vec<String>,String)=sqlx::query_as("SELECT owner,selected_refs,grant_digest FROM delegated_queue_item_selection WHERE item=$1 AND bulk=$2 FOR SHARE").bind(item.id).bind(bulk).fetch_optional(&mut *conn).await?.ok_or_else(denied)?;
             if item.requested_by_identity != Some(identity)
                 || owner.is_some_and(|o| o != identity)
                 || retained.as_ref().is_some_and(|r| r != &refs)

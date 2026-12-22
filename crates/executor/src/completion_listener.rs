@@ -645,7 +645,34 @@ impl CompletionListener {
         }
 
         let expected_item_ids: Vec<_> = leased_items.iter().map(|item| item.id).collect();
-        let (validation, recorded_origins) = if let Some(accepted) = &accepted_completion {
+        use attune_common::repositories::work_queue_bulk::WorkQueueBulkRepository;
+        let api_delivery = WorkQueueBulkRepository::uses_api_delivery(&mut tx, dispatch.id).await?;
+        let (validation, recorded_origins) = if api_delivery {
+            let current = ExecutionRepository::find_by_id_for_update(&mut tx, execution.id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Bulk dispatch execution is missing"))?;
+            if !matches!(
+                current.status,
+                ExecutionStatus::Completed
+                    | ExecutionStatus::Failed
+                    | ExecutionStatus::Cancelled
+                    | ExecutionStatus::Timeout
+                    | ExecutionStatus::Abandoned
+            ) {
+                return Ok(current);
+            }
+            if let Some(accepted) = &accepted_completion {
+                QueueOutput::require_closed_recorded_producer(&mut tx, accepted).await?;
+            }
+            let ack = WorkQueueBulkRepository::completion_ack(
+                &mut tx,
+                dispatch.id,
+                &expected_item_ids,
+                expected_ack_version,
+            )
+            .await?;
+            (Ok(ack), None)
+        } else if let Some(accepted) = &accepted_completion {
             use attune_common::repositories::delegated_execution::ProtectedQueueAck;
             let (ack, origins) =
                 QueueOutput::recorded_ack_controls(&mut tx, accepted, encryption_key).await?;
@@ -705,9 +732,20 @@ impl CompletionListener {
                 .iter()
                 .position(|item| item.id == leased_item.id)
                 .expect("validated acknowledgement index is present");
-            let protected_output = attune_common::repositories::work_queue_output::WorkQueueOutputRepository::prepare_item_metadata(
-                &mut tx,execution.id,ack_index,new_status,ack_summary,last_error,encryption_key,
-            ).await?;
+            let protected_output = if api_delivery {
+                QueueOutput::status_only_item_metadata(new_status, ack_summary, last_error)
+            } else {
+                QueueOutput::prepare_item_metadata(
+                    &mut tx,
+                    execution.id,
+                    ack_index,
+                    new_status,
+                    ack_summary,
+                    last_error,
+                    encryption_key,
+                )
+                .await?
+            };
             let ack_summary = protected_output.summary.clone();
             let last_error = protected_output.error.clone();
 
@@ -788,7 +826,7 @@ impl CompletionListener {
                 publisher,
                 queue,
                 &dispatch,
-                execution.id,
+                execution,
                 leased_items.len(),
                 WorkQueueDispatchStatus::Completed,
             )
@@ -911,7 +949,7 @@ impl CompletionListener {
                 publisher,
                 &queue,
                 dispatch,
-                updated_execution.id,
+                &updated_execution,
                 leased_items.len(),
                 dispatch_status,
             )

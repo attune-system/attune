@@ -124,6 +124,45 @@ async fn queue_step_sends_bodyless_request_and_prints_acceptance() {
 }
 
 #[tokio::test]
+async fn queue_bulk_patch_and_step_use_the_bulk_api_contracts() {
+    let fixture = TestFixture::new().await;
+    fixture.write_authenticated_config("valid_token", "refresh_token");
+    let config = json!({"dispatch":{"bulk":{"delivery":"api","max_items_per_run":128}}});
+    let mut detail = queue_summary("ops.work");
+    detail["config"] = config.clone();
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/queues/ops.work"))
+        .and(body_json(
+            json!({"config_patch":config,"permission_set_refs":["ops.bulk_items"]}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":detail})))
+        .expect(1)
+        .mount(&fixture.mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/queues/ops.work/run-bulk"))
+        .and(body_string(""))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_json(json!({"success":true,"message":"Manual bulk dispatch requested"})),
+        )
+        .expect(1)
+        .mount(&fixture.mock_server)
+        .await;
+
+    command(&fixture)
+        .args(["queue", "update", "ops.work", "--patch", "-"])
+        .write_stdin("permission_set_refs: [ops.bulk_items]\nconfig:\n  dispatch:\n    bulk:\n      delivery: api\n      max_items_per_run: 128\n")
+        .assert()
+        .success();
+    command(&fixture)
+        .args(["queue", "step", "ops.work", "--bulk"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Manual bulk dispatch requested"));
+}
+
+#[tokio::test]
 async fn queue_step_reports_conflict_without_retrying() {
     let fixture = TestFixture::new().await;
     fixture.write_authenticated_config("valid_token", "refresh_token");

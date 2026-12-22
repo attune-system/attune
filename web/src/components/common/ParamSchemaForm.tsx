@@ -50,6 +50,7 @@ interface ParamSchemaFormProps {
   allowTemplates?: boolean;
   hideTemplateHint?: boolean;
   templateNamespace?: string;
+  templateExpression?: string;
 }
 
 /** All flat forms use a stored contract or a server-resolved authoring preview. */
@@ -64,6 +65,7 @@ export default function ParamSchemaForm({
   className = "",
   allowTemplates = false,
   templateNamespace = "event.payload",
+  templateExpression,
 }: ParamSchemaFormProps) {
   return (
     <div className={className}>
@@ -75,6 +77,7 @@ export default function ParamSchemaForm({
         disabled={disabled}
         allowTemplates={allowTemplates}
         templateNamespace={templateNamespace}
+        templateExpression={templateExpression}
         onChange={(next) => {
           if (typeof next === "object" && next !== null && !Array.isArray(next))
             onChange(Object.fromEntries(Object.entries(next)));

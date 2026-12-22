@@ -370,8 +370,8 @@ impl InteroperabilityInspectionRepository {
                 input_receipts
                     .push(json!({"id":receipt,"proof_digest":expected,"input_approvals":fixed}));
             }
-            let contributors: Vec<(i64,i32,Value,String,bool)> = sqlx::query_as("SELECT c.item,c.expected_items,CASE WHEN octet_length(c.authority::TEXT)<=1048576 THEN c.authority END,c.authority_digest,EXISTS(SELECT 1 FROM recorded_execution_input_authority original WHERE original.owner_kind='queue_item' AND original.owner_id=c.item AND original.authority_digest=c.authority_digest AND original.authority=c.authority) FROM recorded_queue_execution_input c WHERE c.execution=$1 ORDER BY c.item,c.contributor LIMIT 257").bind(id).fetch_all(&mut *tx).await?;
-            if contributors.len() > 256 {
+            let contributors: Vec<(i64,i32,Value,String,bool)> = sqlx::query_as("SELECT c.item,c.expected_items,CASE WHEN octet_length(c.authority::TEXT)<=1048576 THEN c.authority END,c.authority_digest,EXISTS(SELECT 1 FROM recorded_execution_input_authority original WHERE original.owner_kind='queue_item' AND original.owner_id=c.item AND original.authority_digest=c.authority_digest AND original.authority=c.authority) FROM recorded_queue_execution_input c WHERE c.execution=$1 ORDER BY c.item,c.contributor LIMIT $2").bind(id).bind(super::accepted_batch_dependency::ACCEPTED_BATCH_PROBE_LIMIT).fetch_all(&mut *tx).await?;
+            if contributors.len() > super::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS {
                 return Err(denied());
             }
             let mut contributor_metadata = Vec::new();

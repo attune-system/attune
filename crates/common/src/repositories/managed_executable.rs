@@ -188,8 +188,8 @@ impl ManagedExecutableRepository {
                 ).bind(rule_ref).bind(policy.owner.pack_id).bind(target.executable.action.id).fetch_optional(&mut *connection).await?
                     .ok_or_else(|| Error::validation("Rule invocation has no structurally owned dispatch source"))?,
                 InvocationBinding::Queue {queue_ref,..}=>sqlx::query_scalar(
-                    "SELECT id FROM work_queue WHERE ref = $1 AND pack = $2 AND dispatch_action = $3 AND management_origin = 'pack' AND retired_at IS NULL FOR SHARE",
-                ).bind(queue_ref).bind(policy.owner.pack_id).bind(target.executable.action.id).fetch_optional(&mut *connection).await?
+                    "SELECT id FROM work_queue WHERE ref = $1 AND pack = $2 AND (dispatch_action = $3 OR config #>> '{dispatch,bulk,action_ref}' = $4) AND management_origin = 'pack' AND retired_at IS NULL FOR SHARE",
+                ).bind(queue_ref).bind(policy.owner.pack_id).bind(target.executable.action.id).bind(&target.executable.action.r#ref).fetch_optional(&mut *connection).await?
                     .ok_or_else(|| Error::validation("Queue invocation has no structurally owned dispatch source"))?,
             };
             policy.invocations[index].source_id = Some(source);

@@ -12,7 +12,7 @@ use attune_common::repositories::{
 
 #[tokio::test]
 async fn queue_configuration_declaration_retains_authored_site_after_projection_edit() {
-    let (db, _, policy, _) = fixture().await;
+    let (db, _, mut policy, _) = fixture().await;
     let mut tx = db.begin().await.unwrap();
     attune_common::repositories::schema_type::SchemaTypeRepository::lock_reclamation(&mut tx)
         .await
@@ -22,12 +22,24 @@ async fn queue_configuration_declaration_retains_authored_site_after_projection_
         .await
         .unwrap()
         .unwrap();
+    let bulk_ref = format!("{}.leaf", policy.owner.pack_ref);
+    let mut bulk = policy.invocations.iter().find(|invocation| {
+        matches!(&invocation.binding, InvocationBinding::Action { action_ref } if action_ref == &bulk_ref)
+    }).unwrap().clone();
+    bulk.binding = InvocationBinding::Queue {
+        queue_ref: queue_ref.clone(),
+        action_ref: bulk_ref.clone(),
+    };
+    policy.invocations.push(bulk);
     let expression = "{{ keystore['business.credential'] }}";
     WorkQueueRepository::update(
         &mut *tx,
         queue.id,
         UpdateWorkQueueInput {
             action_params: Some(json!({"token":expression})),
+            config: Some(json!({"dispatch":{"bulk":{
+                "action_ref":bulk_ref,"threshold":2,"action_params":{"batch":"{{ items }}"}
+            }}})),
             ..Default::default()
         },
     )
@@ -38,8 +50,16 @@ async fn queue_configuration_declaration_retains_authored_site_after_projection_
         .policy
         .invocations
         .iter()
-        .find(|entry| matches!(entry.binding, InvocationBinding::Queue { .. }))
+        .find(|entry| matches!(&entry.binding, InvocationBinding::Queue { action_ref, .. } if action_ref == &queue.dispatch_action_ref))
         .unwrap();
+    let bulk = revision.policy.invocations.iter()
+        .find(|entry| matches!(&entry.binding, InvocationBinding::Queue { action_ref, .. } if action_ref == &bulk_ref))
+        .unwrap();
+    assert_eq!(bulk.source_id, Some(queue.id));
+    assert_eq!(
+        bulk.dispatch_template_digest,
+        invocation.dispatch_template_digest
+    );
     let digest = invocation.dispatch_template_digest.as_deref().unwrap();
     let path = "/queue/action_params/token";
     let (_, declaration) = DeclaredInputRepository::declaration_for_policy(
@@ -54,6 +74,37 @@ async fn queue_configuration_declaration_retains_authored_site_after_projection_
     .unwrap();
     assert_eq!(declaration.pack, policy.owner.pack_id);
     assert_eq!(declaration.release, policy.release_id);
+    assert!(DeclaredInputRepository::declaration_for_policy(
+        &mut tx,
+        revision.id,
+        &bulk.binding,
+        digest,
+        path,
+        expression,
+    )
+    .await
+    .is_err());
+    let (_, bulk_declaration) = DeclaredInputRepository::declaration_for_policy(
+        &mut tx,
+        revision.id,
+        &bulk.binding,
+        digest,
+        "/queue/action_params/batch",
+        "{{ items }}",
+    )
+    .await
+    .unwrap();
+    assert_ne!(bulk_declaration.action, declaration.action);
+    assert!(DeclaredInputRepository::declaration_for_policy(
+        &mut tx,
+        revision.id,
+        &invocation.binding,
+        digest,
+        "/queue/action_params/batch",
+        "{{ items }}",
+    )
+    .await
+    .is_err());
     // A live edit cannot authorize another selector through the old exact site.
     let replacement = "{{ keystore['unrelated.credential'] }}";
     WorkQueueRepository::update(
@@ -1756,6 +1807,14 @@ async fn queue_input_creation_marker_never_backfills_history_or_accepts_updated_
     sqlx::raw_sql(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../migrations/20261211000001_action_stdout_log_threshold.sql"
+    )))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    // The current fixed-input repository selects the primary or bulk binding.
+    sqlx::raw_sql(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../migrations/20261221000001_work_queue_bulk_dispatch.sql"
     )))
     .execute(db.pool())
     .await

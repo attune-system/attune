@@ -16,7 +16,32 @@ use std::collections::BTreeSet;
 mod queue;
 pub(in crate::repositories) use queue::QueueContributorSource;
 
-pub const MAX_ACCEPTED_BATCH_ITEMS: usize = 256;
+// Bound the membership evidence retained by a single execution. The SQL
+// constraint on the manifest uses the same 64 KiB budget for BIGINT IDs.
+pub const MAX_ACCEPTED_BATCH_ITEMS: usize = 64 * 1024 / std::mem::size_of::<Id>();
+pub(super) const ACCEPTED_BATCH_PROBE_LIMIT: i64 = MAX_ACCEPTED_BATCH_ITEMS as i64 + 1;
+pub(super) const MAX_QUEUE_MEMBER_READS: usize = 2 * MAX_ACCEPTED_BATCH_ITEMS + 4;
+
+pub(super) fn batch_proof_budget(member_count: usize) -> usize {
+    if member_count <= 256 {
+        1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    }
+}
+
+pub(super) fn bounded_queue_origins(origins: &[crate::secret_provenance::SecretOrigin]) -> bool {
+    let members = origins
+        .iter()
+        .filter(|origin| {
+            matches!(
+                origin,
+                crate::secret_provenance::SecretOrigin::QueueItem { .. }
+            )
+        })
+        .count();
+    members <= MAX_QUEUE_MEMBER_READS && origins.len() - members <= 256
+}
 
 pub(super) struct QueueDispatchRebinding<'a> {
     pub source: Id,
@@ -44,6 +69,45 @@ pub(in crate::repositories) struct BatchRetentionEvidence {
     pub bytes: usize,
     pub schema: Value,
     pub executable: Value,
+}
+
+/// A retained renderer whose member ledger and approvals have been validated
+/// under transaction locks. Check the transaction on each member read so this
+/// witness cannot outlive its locks.
+pub(super) struct QueueContributorBatch {
+    renderer: RuntimeAdmissionRecord,
+    transaction: String,
+    fence: ApprovalEffectFence,
+}
+
+impl QueueContributorBatch {
+    pub(super) async fn lock(
+        conn: &mut PgConnection,
+        renderer: &RuntimeAdmissionRecord,
+    ) -> Result<Self> {
+        let (current, fence) =
+            RuntimeAuthorityRepository::retained_admission_with_fence(conn, renderer.id).await?;
+        if current.authority != renderer.authority || current.owner_kind != "execution" {
+            return Err(denied());
+        }
+        let transaction = sqlx::query_scalar("SELECT pg_current_xact_id()::TEXT")
+            .fetch_one(conn)
+            .await?;
+        Ok(Self {
+            renderer: current,
+            transaction,
+            fence,
+        })
+    }
+
+    pub(super) async fn member(
+        &self,
+        conn: &mut PgConnection,
+        item: Id,
+        master: &str,
+    ) -> Result<QueueContributorSource> {
+        queue::source(conn, self, item, master).await
+    }
 }
 
 pub struct AcceptedBatchDependencyRepository;
@@ -100,8 +164,8 @@ impl AcceptedBatchDependencyRepository {
                 Value,
             );
             let row: Option<AcceptedDispatchRow> = sqlx::query_as(
-                "SELECT a.source_admission,r.policy_revision,r.authority,r.authority_digest,a.template,a.template_digest,a.schema_binding,a.schema_digest,i.executable_snapshot FROM work_queue_item_ad_hoc_dispatch a JOIN work_queue_item_runtime_admission r ON r.item = a.item JOIN work_queue_item i ON i.id = a.item WHERE a.item = $1 AND i.queue = (a.template->>'id')::BIGINT AND i.queue_ref = a.template->>'ref'")
-                .bind(item).fetch_optional(&mut *conn).await?;
+                "SELECT a.source_admission,r.policy_revision,r.authority,r.authority_digest,a.template,a.template_digest,a.schema_binding,a.schema_digest,CASE WHEN a.bulk THEN b.executable_snapshot ELSE i.executable_snapshot END FROM work_queue_item_ad_hoc_dispatch a JOIN work_queue_item_runtime_admission r ON r.item = a.item AND r.bulk = a.bulk JOIN work_queue_item i ON i.id = a.item LEFT JOIN work_queue_item_bulk_executable b ON b.item = i.id WHERE a.item = $1 AND r.authority->'binding'->>'action_ref' = $2 AND i.queue = (a.template->>'id')::BIGINT AND i.queue_ref = a.template->>'ref'")
+                .bind(item).bind(record.authority.binding.action_ref()).fetch_optional(&mut *conn).await?;
             let (
                 source,
                 policy,
@@ -146,7 +210,7 @@ impl AcceptedBatchDependencyRepository {
             );
             let contributors:Vec<(String,Value,String)> = sqlx::query_as("SELECT contributor,authority,authority_digest FROM (SELECT ''::TEXT AS contributor,authority,authority_digest FROM recorded_execution_input_authority WHERE owner_kind = 'queue_item' AND owner_id = $1 UNION ALL SELECT contributor,authority,authority_digest FROM recorded_queue_item_input WHERE item = $1) contributors ORDER BY contributor")
                 .bind(item).fetch_all(&mut *conn).await?;
-            if contributors.len() > 256 {
+            if contributors.len() > MAX_ACCEPTED_BATCH_ITEMS {
                 return Err(denied());
             }
             expected_slots += contributors.len().max(1);
@@ -166,7 +230,9 @@ impl AcceptedBatchDependencyRepository {
                 queue_payload: None,
             };
             proof_bytes += serde_json::to_vec(&proof)?.len();
-            if proof_bytes > 1024 * 1024 || expected_slots > 256 {
+            if proof_bytes > batch_proof_budget(ids.len())
+                || expected_slots > MAX_ACCEPTED_BATCH_ITEMS
+            {
                 return Err(denied());
             }
             if proofs
@@ -178,7 +244,7 @@ impl AcceptedBatchDependencyRepository {
             check_item(conn, &record, *item, &proof, queue_ref).await?;
             proofs.push((*item, proof));
         }
-        if expected_contributors.len() > 256 {
+        if expected_contributors.len() > MAX_ACCEPTED_BATCH_ITEMS {
             return Err(denied());
         }
         let copied:Vec<(Id,String,Value,String,i32)> = sqlx::query_as("SELECT item,contributor,authority,authority_digest,expected_items FROM recorded_queue_execution_input WHERE execution = $1 ORDER BY item,contributor")
@@ -389,9 +455,9 @@ impl AcceptedBatchDependencyRepository {
         admission: Id,
     ) -> Result<Vec<BatchRetentionEvidence>> {
         type RetainedItemRow = (Option<Id>, Id, Value, String, Option<Id>);
-        let rows: Vec<RetainedItemRow> = sqlx::query_as("SELECT source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$1 ORDER BY item LIMIT 257")
-            .bind(admission).fetch_all(conn).await?;
-        if rows.len() > 256 {
+        let rows: Vec<RetainedItemRow> = sqlx::query_as("SELECT source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission=$1 ORDER BY item LIMIT $2")
+            .bind(admission).bind(ACCEPTED_BATCH_PROBE_LIMIT).fetch_all(conn).await?;
+        if rows.len() > MAX_ACCEPTED_BATCH_ITEMS {
             return Err(denied());
         }
         rows.into_iter()
@@ -443,15 +509,6 @@ impl AcceptedBatchDependencyRepository {
         queue::authenticate(&proof, item, master)?;
         queue::validate_origin(conn, admission, &proof).await
     }
-    pub(in crate::repositories) async fn contributor_source(
-        conn: &mut PgConnection,
-        renderer: &RuntimeAdmissionRecord,
-        item: Id,
-        master: &str,
-    ) -> Result<QueueContributorSource> {
-        queue::source(conn, renderer, item, master).await
-    }
-
     pub(crate) async fn validate(
         conn: &mut PgConnection,
         record: &RuntimeAdmissionRecord,
@@ -486,8 +543,8 @@ impl AcceptedBatchDependencyRepository {
             return Err(denied());
         }
         type BatchItemRow = (Id, Option<Id>, Id, Value, String, Option<Id>);
-        let rows: Vec<BatchItemRow> = sqlx::query_as("SELECT item,source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission = $1 ORDER BY item")
-            .bind(record.id).fetch_all(&mut *conn).await?;
+        let rows: Vec<BatchItemRow> = sqlx::query_as("SELECT item,source_admission,target_policy,proof,proof_digest,configuration_input FROM runtime_accepted_batch_item WHERE admission = $1 ORDER BY item LIMIT $2")
+            .bind(record.id).bind(ids.len() as i64 + 1).fetch_all(&mut *conn).await?;
         if rows.iter().map(|row| row.0).collect::<Vec<_>>() != ids {
             return Err(denied());
         }
@@ -606,7 +663,10 @@ async fn check_item(
         policy.id,
         &proof.authority.binding,
         &record.authority.selected_refs,
-        record.authority.attribution.clone(),
+        // The preceding check verifies this member against the batch attribution.
+        // Grant selection depends on the binding and refs, so use the already
+        // validated member attribution here instead of cloning the entire batch.
+        proof.authority.attribution.clone(),
     )?;
     if narrowed.grants != record.authority.grants {
         return Err(denied());

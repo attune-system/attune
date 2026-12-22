@@ -398,13 +398,16 @@ async fn manifests(
     owner: Id,
 ) -> Result<Vec<(String, Value, String)>> {
     let sql=match kind {
-        "execution"=>"SELECT contributor,authority,authority_digest FROM (SELECT ''::TEXT AS contributor,authority,authority_digest FROM recorded_execution_input_authority WHERE owner_kind='execution' AND owner_id=$1 UNION ALL SELECT item::TEXT || ':' || contributor,authority,authority_digest FROM recorded_queue_execution_input WHERE execution=$1) roots ORDER BY contributor LIMIT 257",
-        "queue_item"=>"SELECT contributor,authority,authority_digest FROM (SELECT ''::TEXT AS contributor,authority,authority_digest FROM recorded_execution_input_authority WHERE owner_kind='queue_item' AND owner_id=$1 UNION ALL SELECT contributor,authority,authority_digest FROM recorded_queue_item_input WHERE item=$1) roots ORDER BY contributor LIMIT 257",
+        "execution"=>"SELECT contributor,authority,authority_digest FROM (SELECT ''::TEXT AS contributor,authority,authority_digest FROM recorded_execution_input_authority WHERE owner_kind='execution' AND owner_id=$1 UNION ALL SELECT item::TEXT || ':' || contributor,authority,authority_digest FROM recorded_queue_execution_input WHERE execution=$1) roots ORDER BY contributor LIMIT $2",
+        "queue_item"=>"SELECT contributor,authority,authority_digest FROM (SELECT ''::TEXT AS contributor,authority,authority_digest FROM recorded_execution_input_authority WHERE owner_kind='queue_item' AND owner_id=$1 UNION ALL SELECT contributor,authority,authority_digest FROM recorded_queue_item_input WHERE item=$1) roots ORDER BY contributor LIMIT $2",
         _=>return Err(denied()),
     };
-    let rows: Vec<(String, Value, String)> =
-        sqlx::query_as(sql).bind(owner).fetch_all(conn).await?;
-    if rows.len() > 256 {
+    let rows: Vec<(String, Value, String)> = sqlx::query_as(sql)
+        .bind(owner)
+        .bind(crate::repositories::accepted_batch_dependency::ACCEPTED_BATCH_PROBE_LIMIT)
+        .fetch_all(conn)
+        .await?;
+    if rows.len() > crate::repositories::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS {
         return Err(denied());
     }
     let mut names = std::collections::BTreeSet::new();

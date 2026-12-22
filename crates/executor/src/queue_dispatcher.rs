@@ -335,6 +335,7 @@ impl WorkQueueDispatcher {
                     &queue,
                     dispatch.id,
                     execution.id,
+                    &execution.action_ref,
                     &leased_item_ids,
                 )
                 .await
@@ -398,8 +399,7 @@ impl WorkQueueDispatcher {
                 return Ok(());
             }
             for _ in 0..MAX_LEASED_DISPATCHES_PER_POLL {
-                let Some(dispatch) = self.prepare_next_dispatch(queue.id, None, false).await?
-                else {
+                let Some(dispatch) = self.prepare_automatic_dispatch(queue, None).await? else {
                     break;
                 };
                 self.publish_dispatch(dispatch).await?;
@@ -445,7 +445,7 @@ impl WorkQueueDispatcher {
         let open_slots = context.concurrency - active_dispatches;
         for _ in 0..open_slots {
             let Some(dispatch) = self
-                .prepare_next_dispatch(queue.id, Some((&context, queue.updated)), false)
+                .prepare_automatic_dispatch(queue, Some((&context, queue.updated)))
                 .await?
             else {
                 break;
@@ -458,7 +458,10 @@ impl WorkQueueDispatcher {
     }
 
     async fn dispatch_manual_batch(&self, queue_id: i64) -> Result<()> {
-        if let Some(dispatch) = self.prepare_next_dispatch(queue_id, None, true).await? {
+        if let Some(dispatch) = self
+            .prepare_next_dispatch(queue_id, None, true, false)
+            .await?
+        {
             self.publish_dispatch(dispatch).await?;
         }
         Ok(())
@@ -711,11 +714,35 @@ impl WorkQueueDispatcher {
         Ok(true)
     }
 
+    async fn prepare_automatic_dispatch(
+        &self,
+        queue: &WorkQueue,
+        context: Option<(&ResolvedQueueContext, chrono::DateTime<Utc>)>,
+    ) -> Result<Option<PreparedDispatch>> {
+        if queue.config.pointer("/dispatch/bulk/action_ref").is_some() {
+            match self
+                .prepare_next_dispatch(queue.id, context, false, true)
+                .await
+            {
+                Ok(Some(dispatch)) => return Ok(Some(dispatch)),
+                Ok(None) => {}
+                Err(error) => warn!(
+                    queue = %queue.r#ref,
+                    %error,
+                    "Bulk dispatch could not be prepared"
+                ),
+            }
+        }
+        self.prepare_next_dispatch(queue.id, context, false, false)
+            .await
+    }
+
     async fn prepare_next_dispatch(
         &self,
         queue_id: i64,
         ad_hoc_context: Option<(&ResolvedQueueContext, chrono::DateTime<Utc>)>,
         manual: bool,
+        bulk: bool,
     ) -> Result<Option<PreparedDispatch>> {
         let encryption_key = self.encryption_key.as_deref();
         let lease_token = Uuid::new_v4();
@@ -743,10 +770,15 @@ impl WorkQueueDispatcher {
             Some(identity)
         };
         let mut manual_boot = None;
+        let mut bulk = bulk;
         let through_item = if manual {
-            let Some(through_item) =
-                WorkQueueRepository::manual_dispatch_item_limit(&mut *tx, queue_id).await?
-            else {
+            let bulk_cutoff =
+                WorkQueueRepository::manual_bulk_item_limit(&mut tx, queue_id).await?;
+            bulk = bulk_cutoff.is_some();
+            let Some(through_item) = (match bulk_cutoff {
+                Some(cutoff) => Some(cutoff),
+                None => WorkQueueRepository::manual_dispatch_item_limit(&mut *tx, queue_id).await?,
+            }) else {
                 return Ok(None);
             };
             if let Some(identity) = managed_identity {
@@ -762,11 +794,24 @@ impl WorkQueueDispatcher {
                 return Ok(None);
             }
             if !WorkQueueItemRepository::has_ready_items(&mut tx, queue_id, through_item).await? {
-                WorkQueueRepository::consume_manual_dispatch(&mut tx, queue_id).await?;
+                if bulk {
+                    WorkQueueRepository::consume_manual_bulk(&mut tx, queue_id).await?;
+                } else {
+                    WorkQueueRepository::consume_manual_dispatch(&mut tx, queue_id).await?;
+                }
                 tx.commit().await?;
                 return Ok(None);
             }
             Some(through_item)
+        } else {
+            None
+        };
+        let bulk_config = if bulk {
+            let config: WorkQueueConfig = serde_json::from_value(queue.config.clone())?;
+            let Some(bulk_config) = config.dispatch.and_then(|dispatch| dispatch.bulk) else {
+                return Ok(None);
+            };
+            Some(bulk_config)
         } else {
             None
         };
@@ -797,7 +842,9 @@ impl WorkQueueDispatcher {
             let Some((context, updated)) = ad_hoc_context else {
                 return Ok(None);
             };
-            if queue.updated != updated {
+            if queue.updated != updated
+                || !Self::dispatch_slot_available(&mut tx, queue_id, context).await?
+            {
                 return Ok(None);
             }
             (queue, context.clone(), None)
@@ -827,7 +874,10 @@ impl WorkQueueDispatcher {
             lease_token,
             lease_expires_at,
         };
-        let mut items = if let Some(anchor) = anchor {
+        let mut items = if let Some(bulk_config) = &bulk_config {
+            WorkQueueItemRepository::lease_bulk_dispatch(&mut tx, lease, bulk_config, through_item)
+                .await?
+        } else if let Some(anchor) = anchor {
             WorkQueueItemRepository::lease_batch_from_dispatch_item(
                 &mut tx,
                 lease,
@@ -842,9 +892,31 @@ impl WorkQueueDispatcher {
         };
 
         if items.is_empty() {
+            if manual
+                && bulk
+                && WorkQueueItemRepository::manual_bulk_readiness(
+                    &mut tx,
+                    queue,
+                    through_item.expect("manual cutoff"),
+                )
+                .await?
+                    != Some(attune_common::repositories::work_queue::WorkQueueBulkReadiness::Ready)
+            {
+                WorkQueueRepository::consume_manual_bulk(&mut tx, queue_id).await?;
+            }
             tx.commit().await?;
             return Ok(None);
         }
+        let bulk_queue = if bulk {
+            let snapshot: attune_common::models::ExecutionExecutableSnapshot =
+                serde_json::from_value(items[0].executable_snapshot.clone().ok_or_else(|| {
+                    anyhow!("Bulk queue item executable snapshot is unavailable")
+                })?)?;
+            Some(queue.for_bulk_dispatch(&snapshot.executable.action)?)
+        } else {
+            None
+        };
+        let queue = bulk_queue.as_ref().unwrap_or(queue);
         let accepted_queue = attune_common::repositories::ad_hoc_queue_admission::AdHocQueueAdmissionRepository::template(&mut tx, queue, &items).await?;
         let accepted_context = if let Some(pinned) = &accepted_queue {
             Some(ResolvedQueueContext {
@@ -948,10 +1020,20 @@ impl WorkQueueDispatcher {
         let permission_set_refs = if let Some(admission) = &admission {
             admission.authority().selected_refs.clone()
         } else {
-            attune_common::repositories::delegated_execution::DelegatedExecutionRepository::queue_refs(&mut tx,&items).await?
+            attune_common::repositories::delegated_execution::DelegatedExecutionRepository::queue_refs_for_dispatch(&mut tx,&items,bulk).await?
         };
+        if queue.uses_api_bulk_delivery()
+            && (dispatch_snapshot.executable.workflow_definition.is_some()
+                || !permission_set_refs
+                    .iter()
+                    .any(|reference| reference != "standard"))
+        {
+            return Err(anyhow!(
+                "API bulk dispatch requires a process action with queue item permissions"
+            ));
+        }
         let binding = if accepted_queue.is_some() {
-            attune_common::repositories::ad_hoc_queue_admission::AdHocQueueAdmissionRepository::schema(&mut tx, items[0].id).await?
+            attune_common::repositories::ad_hoc_queue_admission::AdHocQueueAdmissionRepository::schema(&mut tx, items[0].id, bulk).await?
         } else if let Some(input) = fixed_inputs.first() {
             input.schema().clone()
         } else if recorded {
@@ -1297,6 +1379,11 @@ impl WorkQueueDispatcher {
         )
         .await?;
 
+        if queue.uses_api_bulk_delivery() {
+            attune_common::repositories::work_queue_bulk::WorkQueueBulkRepository::enable_api_delivery(
+                &mut tx, dispatch.id,
+            ).await?;
+        }
         if let Some(admission) = &admission {
             admission.ensure_fresh_on(&mut tx).await?;
         }
@@ -1321,7 +1408,11 @@ impl WorkQueueDispatcher {
             {
                 return Ok(None);
             }
-            WorkQueueRepository::consume_manual_dispatch(&mut tx, queue_id).await?;
+            if bulk {
+                WorkQueueRepository::consume_manual_bulk(&mut tx, queue_id).await?;
+            } else {
+                WorkQueueRepository::consume_manual_dispatch(&mut tx, queue_id).await?;
+            }
         }
         tx.commit().await?;
         for receipt in &input_receipts {
@@ -1462,7 +1553,14 @@ impl WorkQueueDispatcher {
             .as_object()
             .is_none_or(|action_params| action_params.is_empty())
         {
-            return Self::build_default_execution_config(queue, items);
+            return if queue.uses_api_bulk_delivery() {
+                Ok(Self::rendered_from_queue_path_sources(
+                    json!({}),
+                    Vec::new(),
+                ))
+            } else {
+                Self::build_default_execution_config(queue, items)
+            };
         }
 
         let context =
@@ -1479,7 +1577,9 @@ impl WorkQueueDispatcher {
                 pack_secret_paths,
             );
         }
-        Self::mark_queue_item_secret_paths(&context, queue, items)?;
+        if !queue.uses_api_bulk_delivery() {
+            Self::mark_queue_item_secret_paths(&context, queue, items)?;
+        }
         let rendered = context
             .render_json_with_sensitivity(&queue.action_params)
             .map_err(|error| {
@@ -1578,6 +1678,9 @@ impl WorkQueueDispatcher {
             "queue",
             Self::build_queue_metadata(queue, parsed_config, items, dispatch_id),
         );
+        if queue.uses_api_bulk_delivery() {
+            return Ok(context);
+        }
         context.set_var(
             "items",
             JsonValue::Array(items.iter().map(|item| item.payload.clone()).collect()),
@@ -1921,7 +2024,7 @@ impl WorkQueueDispatcher {
         let payload = ExecutionRequestedPayload {
             execution_id: dispatch.execution_id,
             action_id: dispatch.action_id,
-            action_ref: dispatch.action_ref,
+            action_ref: dispatch.action_ref.clone(),
             parent_id: None,
             enforcement_id: None,
             config: dispatch.config,
@@ -1960,6 +2063,7 @@ impl WorkQueueDispatcher {
             &queue,
             dispatch_id,
             execution_id,
+            &dispatch.action_ref,
             &leased_item_ids,
         )
         .await

@@ -48,10 +48,16 @@ is closed to new items.
 `POST /api/v1/queues/{ref}/step` takes no body and returns `202 Accepted` when
 the executor has a step to process. The executor creates one execution using
 the queue's normal priority, batching, concurrency, and delay rules, including
-the 256-item dispatch limit. Items added after the request wait for a later
+the execution membership and input budgets. Items added after the request wait for a later
 step or for automatic processing.
+When a bulk action is configured, **Run bulk now** requests one bulk execution
+from the disabled queue. It uses the same permissions, rollout checks, and
+dispatch slots as a step. It bypasses the automatic bulk threshold and still
+requires compatible pending items within the bulk run limit. Use
+`POST /api/v1/queues/{ref}/run-bulk` or `attune queue step <ref> --bulk`.
 `GET /api/v1/queues/{ref}` reports `manual_dispatch_pending` while the step is
-waiting. `manual_dispatch_waiting_for_rollout` reports missing aggregate rollout
+waiting and `manual_bulk_pending` when it targets the bulk action.
+`manual_dispatch_waiting_for_rollout` reports missing aggregate rollout
 evidence for a pending pack-managed step. `manual_dispatch_waiting_for_executor`
 reports the absence of a compatible executor with fresh capability evidence.
 An executor needs its own fresh report to claim a pending step. Pack-managed
@@ -113,6 +119,149 @@ admission validates every item's accepted authority independently; contributors'
 grants are never combined. Dispatches without recorded authority still require a
 single requester for Key resolution and execution API grants. The grouping
 control does not bypass coordinated execution-credential readiness checks.
+
+## Bulk backlog dispatch
+
+Set **Bulk action** and **Bulk dispatch threshold** when creating or editing an
+API-managed queue. The API and pack queue YAML use the same configuration.
+
+```yaml
+config:
+  dispatch:
+    bulk:
+      action_ref: orders.process_backlog
+      threshold: 50
+```
+
+When automatic dispatch has an open slot and the number of pending items reaches
+the threshold, the executor can lease the current backlog in one transaction.
+By default the secondary action receives the payloads in its `items` array,
+ordered by descending priority and then arrival. To use a different parameter
+name or add values, choose **Customize bulk action parameters** under **Dispatch
+behaviour** or set `config.dispatch.bulk.action_params` in the queue YAML.
+
+```yaml
+dispatch_action: orders.process_order
+action_params:
+  order: "{{ item }}"
+config:
+  dispatch:
+    bulk:
+      action_ref: orders.process_backlog
+      threshold: 50
+      action_params:
+        records: "{{ queue_items }}"
+        source: orders
+```
+
+The example declares `records` as an array and `source` as a string in the bulk
+action's parameter schema. `{{ items }}` yields payloads, and `{{ queue_items }}`
+yields records with item IDs and payloads. Templates can also use `queue` and
+the same configuration and Key namespaces as the primary mapping. Omitting the
+bulk mapping or leaving it empty selects the default input for the delivery
+mode. Manual steps use the primary action.
+
+The backlog consists of queued and retry items at the time of the lease.
+In-flight work stays with its execution, and later arrivals wait for another
+dispatch. Whole-backlog mode requires the full pending set to share compatible
+accepted bulk bindings and accepts thresholds from 1 through 256. When the
+backlog exceeds 256 items or has incompatible bindings, the primary action
+continues dispatching. Requester separation still applies when enabled. The queue details explain whether the automatic threshold is met,
+the whole backlog fits, and the pending items share a compatible binding.
+This preflight describes item selection. Execution admission also checks the
+retained authority and input limits.
+
+### Drain a large backlog in bounded runs
+
+In API delivery mode, set **Items per bulk run** or configure
+`config.dispatch.bulk.max_items_per_run`. When the queue reaches the threshold,
+the executor starts a drain and records the current queue item cutoff. Each run
+leases a priority-ordered group of compatible items up to the configured run
+size. Later runs can finish eligible items inside the cutoff even when the count
+falls below the threshold. Items that arrive after the cutoff enter a later
+dispatch. Existing execution slots and accepted-input limits apply to every run.
+Each execution has a 64 KiB membership-ID budget, with additional bounds on
+serialized inputs and authority evidence. Attune has no total item-count cap
+per queue. The bulk enqueue endpoint has a separate
+`server.max_bulk_enqueue_items` setting, which defaults to 1,000 items per request.
+
+Set the run limit before admitting the backlog. Queue configuration edits are
+subject to the existing admission rules for pending work. Apply the membership
+migration and update the Attune services before enabling runs that exceed the
+earlier 256-item execution limit.
+
+For API-managed queues, use `attune queue update orders.inbox --patch bulk.yaml`
+to apply a YAML patch. The API can apply the same recursive merge through
+`PUT /api/v1/queues/{ref}` with `config_patch`. Use `null` to remove a setting.
+
+```yaml
+permission_set_refs: [orders.bulk_items]
+config:
+  dispatch:
+    batch_size:
+      source: literal
+      value: 1000
+    bulk:
+      action_ref: orders.process_backlog
+      threshold: 50000
+      delivery: api
+      max_items_per_run: 1000
+      action_params:
+        source: orders
+```
+
+The bulk target, parameter mapping, and delivery mode are pinned at item
+admission. When those settings change, items with earlier bindings can drain
+through the primary action. Each new item requires authorization for both
+targets. The queue permission override applies to both actions when set.
+Otherwise each uses its own defaults.
+
+### Deliver bulk items and outcomes through the API
+
+Choose **Queue items API** for bulk item delivery or set
+`config.dispatch.bulk.delivery: api`. The bulk action receives only its
+configured parameters through the usual action input. In this mode the mapping
+can refer to `queue` metadata, and payloads are available through the scoped API.
+
+```yaml
+permission_set_refs:
+  - orders.bulk_items
+config:
+  dispatch:
+    retry_limit: 3
+    bulk:
+      action_ref: orders.process_backlog
+      threshold: 50
+      delivery: api
+      action_params:
+        source: orders
+```
+
+A process action uses its `ATTUNE_API_TOKEN` with grants for `queue_items:read`
+and `queue_items:update` on the target queue. Protected item payloads also require
+`queue_items:decrypt` and authorization for their recorded origins. Set those
+permissions in the selected execution permission sets.
+The queue editor lists the effective set references and **Check bulk
+permissions** validates the target queue scope. Queue create and update apply
+the same scope check before saving API delivery. Runtime admission still checks
+the actual caller and retained grants.
+
+1. Request `GET /api/v1/queue-dispatches/current/items?limit=16` with the action's
+   bearer token. The response includes `data.items` with item IDs, priorities and
+   payloads. Page by passing `data.next_after` as `after` until it is null.
+2. Send `PUT /api/v1/queue-dispatches/current/items/{item_id}/outcome` with
+   `{"status":"completed"}`, `{"status":"retry"}`, `{"status":"failed"}`, or
+   `{"status":"skipped"}`. The response is 204. Repeating the same outcome is
+   safe during the lease. A different outcome for the same item returns 409.
+3. Attune applies the recorded outcomes when the execution finishes. Items
+   without an outcome enter the queue's retry policy. The retry limit also
+   applies to explicit `retry` outcomes. Failed executions and supervisor lease
+   recovery preserve outcomes submitted during the active lease.
+
+The endpoints address the caller's active bulk dispatch and accept status
+controls only. Stdout can carry ordinary logs. API pagination keeps item data
+and outcomes out of stdio while retaining the existing per-dispatch admission
+limit.
 
 ## Dispatch execution permissions
 

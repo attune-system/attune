@@ -975,6 +975,17 @@ the same scoped `queues:update` permission as `queue enable` and
 `queue disable`. A successful response confirms that the step was accepted.
 The executor follows the queue's normal capacity and delay rules.
 
+Use `attune queue step core.inbox --bulk` to request one run of the configured
+bulk action. The manual run bypasses the automatic bulk threshold and uses the
+queue's bulk size and item compatibility rules.
+
+#### Update Bulk Queue Settings
+
+Use `attune queue update orders.inbox --patch bulk.yaml` for an API-managed
+queue. The patch can contain `config`, `permission_set_refs`, or both. Inside
+`config`, mappings merge recursively and null removes a setting. Use
+`--patch -` to read YAML from stdin. [Bulk queue configuration](../api/api-work-queues.md#drain-a-large-backlog-in-bounded-runs)
+
 #### Query and Maintain Pending Queue Items
 Queue item selector commands use PostgreSQL SQL/JSONPath and only operate on pending mutable items (`queued` and `retry`).
 

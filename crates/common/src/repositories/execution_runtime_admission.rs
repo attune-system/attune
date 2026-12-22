@@ -592,8 +592,8 @@ impl ExecutionAdmissionRepository {
         let authority = &admission.authority;
         let digest = crate::value_schema::digest(&serde_json::to_value(authority)?)
             .map_err(|_| Error::validation("Invalid queue authority"))?;
-        sqlx::query("INSERT INTO work_queue_item_runtime_admission (item,policy_revision,authority,authority_digest) VALUES ($1,$2,$3,$4)")
-            .bind(item.id).bind(authority.policy_id).bind(sqlx::types::Json(&authority)).bind(digest).execute(&mut *connection).await?;
+        sqlx::query("INSERT INTO work_queue_item_runtime_admission (item,policy_revision,authority,authority_digest,bulk) VALUES ($1,$2,$3,$4,$5)")
+            .bind(item.id).bind(authority.policy_id).bind(sqlx::types::Json(&authority)).bind(digest).bind(queue.uses_bulk_binding()).execute(&mut *connection).await?;
         admission.ensure_fresh_on(connection).await?;
         Ok(())
     }
@@ -612,7 +612,7 @@ impl ExecutionAdmissionRepository {
         if queue.is_adhoc {
             super::ad_hoc_queue_admission::AdHocQueueAdmissionRepository::validate_shape(queue)?;
             if items.is_empty()
-                || items.len() > 256
+                || items.len() > super::accepted_batch_dependency::MAX_ACCEPTED_BATCH_ITEMS
                 || (queue.batch_mode == crate::models::WorkQueueBatchMode::Single
                     && items.len() != 1)
             {
@@ -635,8 +635,8 @@ impl ExecutionAdmissionRepository {
         }
         for item in items {
             let record: Option<(i64, sqlx::types::Json<SelectedRuntimeAuthority>, String)> = sqlx::query_as(
-                "SELECT policy_revision,authority,authority_digest FROM work_queue_item_runtime_admission WHERE item = $1 FOR SHARE",
-            ).bind(item.id).fetch_optional(&mut *connection).await?;
+                "SELECT policy_revision,authority,authority_digest FROM work_queue_item_runtime_admission WHERE item = $1 AND bulk = $2 FOR SHARE",
+            ).bind(item.id).bind(queue.uses_bulk_binding()).fetch_optional(&mut *connection).await?;
             let (revision, authority, digest) = record.ok_or_else(|| {
                 Error::PermissionDenied(
                     "Queue item has no accepted runtime admission; readmission is required".into(),
@@ -653,7 +653,7 @@ impl ExecutionAdmissionRepository {
             let mut next_fence =
                 RuntimeAuthorityRepository::selected_effect_fence(connection, &authority).await?;
             if queue.is_adhoc {
-                if let Some(source) = super::ad_hoc_queue_admission::AdHocQueueAdmissionRepository::source_effect_fence(connection, item.id).await? {
+                if let Some(source) = super::ad_hoc_queue_admission::AdHocQueueAdmissionRepository::source_effect_fence(connection, item.id, queue.uses_bulk_binding()).await? {
                     next_fence = next_fence.intersect(&source);
                 }
             }
